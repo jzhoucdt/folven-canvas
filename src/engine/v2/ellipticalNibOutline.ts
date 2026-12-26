@@ -121,7 +121,7 @@ export function buildEllipticalNibOutline(
   } else {
     for (let index = 1; index < circles.length; index++) {
       const end = circles[index];
-      const pointed = index === circles.length - 1 && flickStrength > 0.65 && end.radius < 0.35 * brushSize;
+		const pointed = index === circles.length - 1 && flickStrength > 0.45 && end.radius < 0.45 * brushSize;
       appendRing(capsulePolygon(circles[index - 1], end, pointed));
     }
   }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BrushPreset, StrokePoint } from '../../../types/ink';
-import { modelStrokeV2, StrokeModelerV2 } from '../strokeModeler';
+import { fairModeledSpans, modelStrokeV2, StrokeModelerV2 } from '../strokeModeler';
 import { V2_BRUSH_PROFILES } from '../profiles';
 
 const brush: BrushPreset = { id: 'fountain', name: 'Fountain', kind: 'fountain', color: '#111', size: 3, opacity: 1, smoothing: 0.28 };
@@ -119,6 +119,20 @@ describe('StrokeModelerV2', () => {
 		const rawEnergy = energy(points.map(({ y }) => y));
 		const modeledEnergy = energy(result.map(({ y }) => y));
 		expect(modeledEnergy / rawEnergy).toBeLessThan(0.15);
+	});
+
+	it('fairing reduces wobble while preserving endpoints and corner pins exactly', () => {
+		const samples = Array.from({ length: 81 }, (_, index) => ({
+			...point(index * 0.5, (index % 2 ? 0.55 : -0.55) + 0.08 * Math.sin(index), index * 2),
+			isCornerPin: index === 40,
+		}));
+		const result = fairModeledSpans(samples, brush, V2_BRUSH_PROFILES.fountain);
+		const energy = (values: number[]) => values.slice(2).reduce((sum, value, index) =>
+			sum + (value - 2 * values[index + 1] + values[index]) ** 2, 0);
+		expect(energy(result.map(({ y }) => y))).toBeLessThan(energy(samples.map(({ y }) => y)));
+		expect(result[0]).toEqual(samples[0]);
+		expect(result.at(-1)).toEqual(samples.at(-1));
+		expect(result[40]).toEqual(samples[40]);
 	});
 
 	it('keeps most of the radius of a fast 12px circle', () => {

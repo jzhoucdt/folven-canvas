@@ -132,7 +132,7 @@ describe('v2 compatibility and platform parity', () => {
 			expect(Math.abs(restored.tiltY - tiltY)).toBeLessThan(1e-8);
 		}
 		expect(mmPerSecToWebPxPerMs(25.4)).toBeCloseTo(0.096);
-		expect(profileToBrushTipDescriptor(brush, V2_BRUSH_PROFILES.gel).scaleY).toBeCloseTo(1.04 * 0.86);
+		expect(profileToBrushTipDescriptor(brush, V2_BRUSH_PROFILES.gel).scaleY).toBeCloseTo(V2_BRUSH_PROFILES.gel.baseScale * V2_BRUSH_PROFILES.gel.aspect);
 	});
 
 	it('builds 60-point and 500-point v2 strokes within the performance budget', () => {

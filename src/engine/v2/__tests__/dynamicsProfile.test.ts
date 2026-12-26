@@ -149,4 +149,19 @@ describe("v2 width dynamics", () => {
 		expect(samples.at(-1)?.x).toBe(20);
 		expect(flickStrength).toBe(0);
 	});
+
+	it("keeps a small moving lift-off graceful while a small slow stop stays full", () => {
+		const smallBrush = { ...fountain, size: 1.1 };
+		const moving = strokeAtSpeed(32, 0.6, 1);
+		for (let index = moving.length - 4; index < moving.length; index++) {
+			moving[index] = { ...moving[index], pressure: Math.max(0, 0.5 - (index - (moving.length - 4)) * 0.17) };
+		}
+		const lift = build(moving, smallBrush);
+		const stop = build(strokeAtSpeed(16, 0.025, 0.5), smallBrush);
+		expect(lift.flickStrength).toBeGreaterThan(0.25);
+		expect(lift.taperLength).toBeGreaterThan(0);
+		expect(lift.samples.at(-1)?.radius).toBeLessThan(0.75 * (lift.samples[Math.floor(lift.samples.length / 2)]?.radius ?? Infinity));
+		expect(stop.flickStrength).toBe(0);
+		expect(stop.taperLength).toBe(0);
+	});
 });

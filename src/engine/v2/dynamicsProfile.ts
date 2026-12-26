@@ -16,6 +16,17 @@ const smoothstep = (a: number, b: number, value: number) => {
 };
 const distance = (a: ModeledSample, b: ModeledSample) =>
 	Math.hypot(a.x - b.x, a.y - b.y);
+const median = (values: number[]) => {
+	if (!values.length) return 0;
+	values.sort((a, b) => a - b);
+	const middle = Math.floor(values.length / 2);
+	return values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+};
+const shapePressure = (curved: number, contrast: number) => {
+	if (contrast <= 0.01) return curved;
+	const centered = (clampUnit(curved) - 0.5) * 2;
+	return 0.5 + (0.5 * Math.tanh(centered * contrast)) / Math.tanh(contrast);
+};
 
 export interface DynamicsProfile {
 	samples: V2OutlineSample[];
@@ -115,6 +126,7 @@ function exitMotion(
 ) {
 	let end = samples.length - 1;
 	while (end > 0 && samples[end].isEndCatchUp) end--;
+	const lastContactIdx = end;
 	let index = end;
 	// Skip coincident samples for the point budget while retaining genuine elapsed time.
 	let distinctSamples = 1;
@@ -127,7 +139,7 @@ function exitMotion(
 		if (arc[index] > arc[index - 1]) distinctSamples++;
 		index--;
 	}
-	if (index === end) return { velocity: 0, dpDt: 0 };
+	if (index === end) return { velocity: 0, dpDt: 0, rawDpDt: 0, lastContactIdx };
 
 	const next = index + 1;
 	const span = time[next] - time[index];
@@ -139,7 +151,7 @@ function exitMotion(
 		distinctSamples > 3 ? (time[end] - time[index] - 36) / span : 0;
 	const fraction = clampUnit(Math.max(arcFraction, timeFraction));
 	const duration = time[end] - lerp(time[index], time[next], fraction);
-	if (duration <= 0) return { velocity: 0, dpDt: 0 };
+	if (duration <= 0) return { velocity: 0, dpDt: 0, rawDpDt: 0, lastContactIdx };
 
 	const startX = lerp(samples[index].x, samples[next].x, fraction);
 	const startY = lerp(samples[index].y, samples[next].y, fraction);
@@ -150,6 +162,10 @@ function exitMotion(
 		dpDt:
 			(pressure[end] - lerp(pressure[index], pressure[next], fraction)) /
 			duration,
+		rawDpDt:
+			(samples[end].pressure - lerp(samples[index].pressure, samples[next].pressure, fraction)) /
+			duration,
+		lastContactIdx,
 	};
 }
 
@@ -161,7 +177,7 @@ function pressureDiameter(
 	return (
 		size *
 		profile.baseScale *
-		(1 - profile.thinning + profile.thinning * pressure)
+		(1 + profile.thinning * (2 * pressure - 1))
 	);
 }
 
@@ -205,10 +221,18 @@ export function buildDynamicsProfile(
 	}
 
 	const pressure = smoothPressures(samples, time);
+	const speedSegments: number[] = [];
+	for (let index = 1; index < samples.length; index++) {
+		const midpointArc = (arc[index] + arc[index - 1]) / 2;
+		if (midpointArc >= length * 0.2 && midpointArc <= length * 0.8) {
+		speedSegments.push((arc[index] - arc[index - 1]) / Math.max(1e-6, time[index] - time[index - 1]));
+		}
+	}
+	const medianSpeed = Math.min(0.45, Math.max(0.06, median(speedSegments)));
 	const simulate =
 		options.simulatePressure ??
 		resolveSimulatePressure(samples, options.pointerType);
-	const { velocity: exitVelocity, dpDt } = exitMotion(
+	const { velocity: exitVelocity, rawDpDt, lastContactIdx } = exitMotion(
 		samples,
 		arc,
 		time,
@@ -224,17 +248,33 @@ export function buildDynamicsProfile(
 		};
 	}
 
-	const releaseAssist =
-		!simulate && dpDt < -0.008 && exitVelocity > 0.14
-			? 1 + clampUnit((-dpDt - 0.008) / 0.025) * 0.28
-			: 1;
+	const sizeFactor = Math.min(1.8, Math.max(0.42, Math.pow(size / 2.8, 0.72)));
+	const vStopScaled = profile.vStop * sizeFactor;
+	const vFlickScaled = profile.vFlick * sizeFactor;
+	const contactLength = arc[lastContactIdx];
+	const midPressure = median(samples
+		.filter((_, index) => index <= lastContactIdx && arc[index] >= contactLength * 0.25 && arc[index] <= contactLength * 0.75)
+		.map((sample) => sample.pressure));
+	const rawEndPressure = samples[lastContactIdx].pressure;
+	const rawPDrop = Math.max(0, midPressure - rawEndPressure);
+	const relExit = medianSpeed > 0.02 ? exitVelocity / medianSpeed : 1;
+	const deadStop = relExit < 0.42 || exitVelocity < 0.042 * sizeFactor;
+	const releaseEvidence = !simulate && !deadStop && (rawDpDt < -0.0035 || rawPDrop > 0.14);
+	const pressureLift = smoothstep(0.0035, 0.012, -rawDpDt);
+	const dropLift = smoothstep(0.14, 0.40, rawPDrop);
+	const motionLift = smoothstep(0.42, 0.90, relExit) *
+		smoothstep(0.042 * sizeFactor, 0.11 * sizeFactor, exitVelocity);
+	const liftFlick = releaseEvidence
+		? profile.liftFlickGain * Math.max(pressureLift, dropLift) * motionLift
+		: 0;
+	const releaseAssist = releaseEvidence ? 1 + 0.55 * liftFlick : 1;
 	const effectiveExit = exitVelocity * releaseAssist;
-	const flickStrength =
-		smoothstep(profile.vStop, profile.vFlick, effectiveExit) * (1 - dotWeight);
+	const speedFlick = smoothstep(vStopScaled, vFlickScaled, effectiveExit);
+	const flickStrength = clampUnit(Math.max(speedFlick, liftFlick)) * (1 - dotWeight);
 	const taperLength =
 		flickStrength *
 		Math.min(
-			length * 0.38,
+			length * 0.40,
 			Math.max(
 				size * profile.minExitWidths,
 				Math.min(
@@ -246,13 +286,14 @@ export function buildDynamicsProfile(
 	const tipRatio = lerp(1, profile.minTipRatio, flickStrength);
 
 	const initialSpeed = startVelocity(samples, arc, time);
-	const slowness = 1 - smoothstep(0.15, 0.55, initialSpeed);
+	const initialRelativeSpeed = initialSpeed / Math.max(0.5, sizeFactor);
+	const slowness = 1 - smoothstep(0.06, 0.32, initialRelativeSpeed);
 	const entryRatio = lerp(profile.entryFast, profile.entrySlow, slowness);
-	const entryLength = Math.min(7, Math.max(2, size * profile.entryWidths));
-	const swellPeak = Math.min(0.4 * size, entryLength / 2);
-	const swellGain = !simulate
-		? 0.04 * slowness * smoothstep(0.45, 0.8, pressure[0])
-		: 0;
+	const entryLength = Math.min(8, Math.max(2.2, size * profile.entryWidths));
+	const entryArcLimit = Math.min(length * 0.30, Math.max(8, size * 4));
+	const entryAnchorPressure = Math.max(0.08, ...Array.from(pressure).filter((_, index) => arc[index] <= entryArcLimit));
+	const entryPressureEnabled = !simulate && entryAnchorPressure > 0.24;
+	const swellGain = profile.entryAccent * slowness * (1 - dotWeight) * smoothstep(0.22, 0.52, entryAnchorPressure);
 	const minimumBodyDiameter = Math.max(size * profile.minBodyRatio, 0.85);
 
 	const outlinedSamples = samples.map((sample, index): V2OutlineSample => {
@@ -261,30 +302,31 @@ export function buildDynamicsProfile(
 			: index === 0
 				? initialSpeed
 				: (arc[index] - arc[index - 1]) / (time[index] - time[index - 1]);
-		const speedBias = (0.32 - speed) / (0.32 + speed);
+		const speedBias = (medianSpeed - speed) / (medianSpeed + speed + 1e-6);
 		const curved = simulate
 			? 0
 			: applyPressureCurve(pressure[index], pressureGamma);
-		const shaped = curved + 0.35 * (smoothstep(0, 1, curved) - curved);
-		const effectivePressure = clampUnit(
+		const shaped = shapePressure(curved, profile.pressureContrast);
+		let effectivePressure = clampUnit(
 			simulate
 				? 0.52 + speedBias * profile.simulatedVelocityGain
 				: shaped +
 						speedBias * profile.velocityCoupling * 4 * shaped * (1 - shaped),
 		);
+		const entryU = clampUnit(arc[index] / entryLength);
+		if (entryPressureEnabled && arc[index] <= entryLength) {
+			const recovery = 1 - (1 - entryU) * (1 - entryU);
+			const anchoredPressure = entryAnchorPressure * lerp(0.86, 1, recovery);
+			effectivePressure = lerp(effectivePressure, anchoredPressure, 1 - recovery);
+		}
 		const bodyRadius =
 			Math.max(
 				pressureDiameter(size, profile, effectivePressure),
 				minimumBodyDiameter,
 			) / 2;
 
-		const u = clampUnit(arc[index] / entryLength);
-		const swell =
-			swellGain > 0 && swellPeak > 0
-				? swellGain *
-					smoothstep(0, swellPeak, arc[index]) *
-					(1 - smoothstep(swellPeak, entryLength, arc[index]))
-				: 0;
+		const u = entryU;
+		const swell = swellGain * Math.sin(Math.PI * u);
 		const attackScale =
 			lerp(entryRatio, 1, 1 - (1 - u) * (1 - u)) * (1 + swell);
 		const remaining = length - arc[index];
