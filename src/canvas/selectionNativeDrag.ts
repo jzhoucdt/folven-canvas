@@ -80,6 +80,100 @@ export interface StartSelectionNativeDragOptions {
   dpr?: number;
 }
 
+export interface BeginPointerDragPreviewOptions {
+  stagedId?: string;
+  blob?: Blob;
+  pngBase64?: string;
+  clientX: number;
+  clientY: number;
+  originClientX?: number;
+  originClientY?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  previewWidth?: number;
+  previewHeight?: number;
+  dpr?: number;
+}
+
+export interface MovePointerDragPreviewOptions {
+  clientX: number;
+  clientY: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  dpr?: number;
+}
+
+let pointerMoveFrame = 0;
+let pointerMoveInFlight = false;
+let pendingPointerMove: MovePointerDragPreviewOptions | null = null;
+let pointerPreviewActive = false;
+let pointerPreviewGeneration = 0;
+
+function sendPointerMove(options: MovePointerDragPreviewOptions): void {
+  pointerMoveInFlight = true;
+  void invoke('move_pointer_drag_preview', { ...options }).catch(() => undefined).finally(() => {
+    pointerMoveInFlight = false;
+    if (pendingPointerMove && pointerPreviewActive) {
+      const latest = pendingPointerMove;
+      pendingPointerMove = null;
+      sendPointerMove(latest);
+    }
+  });
+}
+
+export async function beginPointerDragPreview(options: BeginPointerDragPreviewOptions): Promise<boolean> {
+  if (!isTauri()) return false;
+  const generation = ++pointerPreviewGeneration;
+  beginNativeSelectionDrag();
+  try {
+    const { blob, ...request } = options;
+    await invoke('begin_pointer_drag_preview', { request: {
+      ...request,
+      ...(!request.stagedId && blob ? { pngBase64: await blobBase64(blob) } : {}),
+    } });
+    if (generation === pointerPreviewGeneration) pointerPreviewActive = true;
+    return true;
+  } catch {
+    if (generation === pointerPreviewGeneration) endNativeSelectionDrag();
+    return false;
+  }
+}
+
+/** Coalesces pen and touch updates to one scheduled or in-flight IPC call. */
+export function movePointerDragPreview(options: MovePointerDragPreviewOptions): void {
+  if (!pointerPreviewActive) return;
+  pendingPointerMove = options;
+  if (pointerMoveFrame || pointerMoveInFlight) return;
+  pointerMoveFrame = requestAnimationFrame(() => {
+    pointerMoveFrame = 0;
+    if (pointerMoveInFlight || !pendingPointerMove || !pointerPreviewActive) return;
+    const latest = pendingPointerMove;
+    pendingPointerMove = null;
+    sendPointerMove(latest);
+  });
+}
+
+export async function endPointerDragPreview(): Promise<void> {
+  pointerPreviewGeneration += 1;
+  pointerPreviewActive = false;
+  if (pointerMoveFrame) cancelAnimationFrame(pointerMoveFrame);
+  pointerMoveFrame = 0;
+  pendingPointerMove = null;
+  try {
+    if (isTauri()) await invoke('end_pointer_drag_preview');
+  } finally {
+    endNativeSelectionDrag();
+  }
+}
+
+export async function dropPngIntoWebPane(options: { label: string; stagedId: string; localX: number; localY: number }): Promise<void> {
+  await invoke('drop_png_into_web_pane', options);
+}
+
+export async function copyDragPngToClipboard(stagedId: string): Promise<void> {
+  await invoke('copy_drag_png_to_clipboard', { stagedId });
+}
+
 interface NativeDragResponse {
   status: 'dropped' | 'cancelled' | 'released' | 'busy' | 'unsupported';
   path?: string;

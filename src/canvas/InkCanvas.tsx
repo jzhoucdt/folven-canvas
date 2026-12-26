@@ -45,7 +45,9 @@ import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseAct
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
-import { isNativeSelectionDragActive, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
+import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
+  movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
+import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
@@ -408,6 +410,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const selectionHoldPng = useRef<Promise<Blob> | null>(null);
   const selectionHoldStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
   const [selectionLifted, setSelectionLifted] = useState(false);
+  const pointerDragSessionRef = useRef<{ pointerId: number; stagedId?: string; blob: Blob;
+    captureTarget: Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
+    source: 'transform' | 'select' } | null>(null);
   useEffect(() => () => {
     if (liftTimer.current) clearTimeout(liftTimer.current);
     if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
@@ -416,6 +421,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     selectionHoldAbort.current?.abort();
     liftAbort.current?.abort();
     liftSequence.current += 1;
+    const pointerSession = pointerDragSessionRef.current;
+    pointerDragSessionRef.current = null;
+    if (pointerSession) {
+      if (pointerSession.captureTarget.hasPointerCapture?.(pointerSession.pointerId)) {
+        pointerSession.captureTarget.releasePointerCapture?.(pointerSession.pointerId);
+      }
+      void endPointerDragPreview();
+    }
   }, []);
   useEffect(() => () => { if (liftGhostUrl) URL.revokeObjectURL(liftGhostUrl); }, [liftGhostUrl]);
   useLayoutEffect(() => {
@@ -432,6 +445,24 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     buttonLassoPreviousIds.current = undefined;
     releaseActiveLasso(lassoOwner);
   }, [lassoOwner]);
+  useEffect(() => {
+    const cancel = () => {
+      const session = pointerDragSessionRef.current;
+      if (!session) return;
+      pointerDragSessionRef.current = null;
+      if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+      gesture.current = null;
+      pointerId.current = null;
+      setSelectionLifted(false);
+      setLiftGhostUrl(null);
+      stopSelectionTracking();
+      void endPointerDragPreview();
+    };
+    const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') cancel(); };
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', onEscape);
+    return () => { window.removeEventListener('blur', cancel); window.removeEventListener('keydown', onEscape); };
+  }, [stopSelectionTracking]);
   const lastPointer = useRef<Point | null>(null);
   const lastCanvasPointer = useRef<{ id: number; type: string; x: number; y: number; time: number; moved: boolean; maskId?: string } | null>(null);
   const motion = useRef<PointerEvent | null>(null);
@@ -2352,6 +2383,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(() => {
     selectionEvent.current = (event) => {
       if (event.type === 'blur' && event.target !== event.currentTarget) return;
+      const pointerSession = pointerDragSessionRef.current;
+      if (pointerSession) {
+        const pointer = event.type === 'blur' ? null : event as PointerEvent;
+        if (!pointer || pointer.pointerId !== pointerSession.pointerId || pointer.type === 'pointercancel' || pointer.type === 'lostpointercapture') {
+          cancelPointerDragSession();
+          return;
+        }
+        pointer.stopPropagation();
+        if (pointer.type === 'pointermove') {
+          movePointerDragPreview({ clientX: pointer.clientX, clientY: pointer.clientY, viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+        } else if (pointer.type === 'pointerup') {
+          void finishPointerDragSession(pointer);
+        }
+        return;
+      }
       const current = gesture.current;
       const active = getActiveLassoOwner();
       if (current?.kind !== 'select' || active?.ownerId !== lassoOwner) return;
@@ -2401,6 +2448,74 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     selectionHoldPng.current = null;
     selectionHoldStaged.current = null;
     selectionHoldSequence.current += 1;
+  }
+
+  function cancelPointerDragSession(): void {
+    const session = pointerDragSessionRef.current;
+    if (!session) return;
+    pointerDragSessionRef.current = null;
+    void endPointerDragPreview();
+    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    gesture.current = null;
+    pointerId.current = null;
+    setTransform(null);
+    setSelectionLifted(false);
+    setLiftGhostUrl(null);
+    liftPng.current = null;
+    liftStaged.current = null;
+    clearSelectionHoldAtB();
+    stopSelectionTracking();
+  }
+
+  async function finishPointerDragSession(event: PointerEvent): Promise<void> {
+    const session = pointerDragSessionRef.current;
+    if (!session || session.pointerId !== event.pointerId) return;
+    pointerDragSessionRef.current = null;
+    await endPointerDragPreview();
+    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    gesture.current = null;
+    pointerId.current = null;
+    setTransform(null);
+    setSelectionLifted(false);
+    setLiftGhostUrl(null);
+    liftPng.current = null;
+    liftStaged.current = null;
+    clearSelectionHoldAtB();
+    stopSelectionTracking();
+    const pane = hitTestVisibleWebPane(event.clientX, event.clientY);
+    try {
+      if (pane && session.stagedId) {
+        await dropPngIntoWebPane({ label: pane.label, stagedId: session.stagedId, localX: pane.localX, localY: pane.localY });
+        notify('已发送选区图片到内置浏览器');
+      } else if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
+        if (session.stagedId) await copyDragPngToClipboard(session.stagedId);
+        else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
+        }
+        notify('已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴');
+      }
+    } catch {
+      notify('无法分享选区图片');
+    }
+  }
+
+  async function startPointerDragSession(pointerIdValue: number, staged: StagedSelectionDrag | null, blob: Blob,
+    captureTarget: Element, source: 'transform' | 'select', clientX: number, clientY: number,
+    originClientX: number, originClientY: number, previewWidth: number, previewHeight: number): Promise<boolean> {
+    const capture = captureTarget as Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
+    const session = { pointerId: pointerIdValue, stagedId: staged?.stagedId, blob, captureTarget: capture, source };
+    pointerDragSessionRef.current = session;
+    const started = await beginPointerDragPreview({ stagedId: staged?.stagedId, blob, clientX, clientY, originClientX, originClientY,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, previewWidth, previewHeight, dpr: window.devicePixelRatio || 1 });
+    if (!started) {
+      if (pointerDragSessionRef.current === session) pointerDragSessionRef.current = null;
+      return false;
+    }
+    if (pointerDragSessionRef.current !== session) {
+      await endPointerDragPreview();
+      return false;
+    }
+    return true;
   }
 
   function updateSelectionHoldAtB(current: Extract<Gesture, { kind: 'select' }>, event: PointerEvent): void {
@@ -2463,6 +2578,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
         const staged = await (selectionHoldStaged.current ?? stageSelectionNativeDrag(blob));
         if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
+        if (isTauri() && (event.pointerType === 'pen' || event.pointerType === 'touch')) {
+          const canvas = root.current;
+          const rectCenterX = (current.startClient!.x + origin.x) / 2;
+          const rectCenterY = (current.startClient!.y + origin.y) / 2;
+          const tip = liftOrigin.current;
+          const started = await startPointerDragSession(event.pointerId, staged, blob, canvas ?? event.target as Element, 'select',
+            tip?.clientX ?? event.clientX, tip?.clientY ?? event.clientY, rectCenterX, rectCenterY,
+            region.maxX - region.minX, region.maxY - region.minY);
+          if (!started) throw new Error('Pointer preview unavailable');
+          return;
+        }
         suppressLostCaptureRef.current = true;
         const canvas = root.current;
         if (canvas?.hasPointerCapture?.(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
@@ -2483,9 +2609,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (!controller.signal.aborted) notify('无法分享选区图片');
       } finally {
         suppressLostCaptureRef.current = false;
-        setSelectionLifted(false);
-        setLiftGhostUrl(null);
-        clearSelectionHoldAtB();
+        if (pointerDragSessionRef.current?.pointerId !== event.pointerId) {
+          setSelectionLifted(false);
+          setLiftGhostUrl(null);
+          clearSelectionHoldAtB();
+        }
       }
     }, timing.liftAfterMs);
   }
@@ -2583,6 +2711,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const eventStartedAt = import.meta.env.VITE_INKOS_DIAGNOSTICS === '1' ? performance.now() : 0;
     if (disabled) return;
     if (pointerId.current !== null && pointerId.current !== e.pointerId) return;
+    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
+      movePointerDragPreview({ clientX: e.clientX, clientY: e.clientY, viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+      return;
+    }
     if (isValidCoalescedPoint(e.nativeEvent)) {
       const cursor = world(local(e), liveCamera.current);
       liveRoom()?.sendCursor({ targetId, ...cursor, tool, active: Boolean(gesture.current || touches.has(e.pointerId)), page: collabPage });
@@ -2765,6 +2898,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function up(e: ReactPointerEvent<HTMLDivElement>, cancel = false): void {
+    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
+      if (cancel || e.type === 'lostpointercapture') cancelPointerDragSession();
+      else void finishPointerDragSession(e.nativeEvent);
+      return;
+    }
     if (e.type === 'lostpointercapture' && suppressLostCaptureRef.current) return;
     const wasPanningTouch = touches.end(e.pointerId);
     if (wasPanningTouch) flushCameraFrame();
@@ -2851,6 +2989,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
           const staged = await (liftStaged.current ?? stageSelectionNativeDrag(blob));
           if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
+          if (isTauri() && (origin?.pointerType === 'pen' || origin?.pointerType === 'touch')) {
+            active.dragRequested = true;
+            active.nativeStarted = true;
+            const tip = liftOrigin.current ?? origin;
+            const tipX = tip?.clientX ?? e.clientX;
+            const tipY = tip?.clientY ?? e.clientY;
+            const rootRect = root.current?.getBoundingClientRect();
+            const boxMid = screen(center(currentBox), liveCamera.current);
+            const originClientX = rootRect ? rootRect.left + boxMid.x : tipX;
+            const originClientY = rootRect ? rootRect.top + boxMid.y : tipY;
+            const started = await startPointerDragSession(e.pointerId, staged, blob, liftCapture.current ?? root.current!, 'transform',
+              tipX, tipY, originClientX, originClientY,
+              currentBox.maxX - currentBox.minX, currentBox.maxY - currentBox.minY);
+            if (!started) throw new Error('Pointer preview unavailable');
+            return;
+          }
           active.dragRequested = true;
           suppressLostCaptureRef.current = true;
           const captureTarget = liftCapture.current as (Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void }) | null;
@@ -2873,7 +3027,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           if (!controller.signal.aborted) notify('无法分享选区图片');
         } finally {
           suppressLostCaptureRef.current = false;
-          if (sequence === liftSequence.current) {
+          if (pointerDragSessionRef.current?.pointerId !== e.pointerId && sequence === liftSequence.current) {
             if (gesture.current === current) {
               gesture.current = null;
               if (pointerId.current === e.pointerId) pointerId.current = null;
