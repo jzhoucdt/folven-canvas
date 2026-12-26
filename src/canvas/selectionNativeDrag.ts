@@ -73,6 +73,8 @@ export interface StartSelectionNativeDragOptions {
   originScreenY?: number;
   originClientX?: number;
   originClientY?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
   previewWidth?: number;
   previewHeight?: number;
   dpr?: number;
@@ -133,6 +135,8 @@ export async function startSelectionNativeDrag(input: Blob | StartSelectionNativ
         originScreenY: options.originScreenY,
         originClientX: options.originClientX,
         originClientY: options.originClientY,
+        viewportWidth: options.viewportWidth,
+        viewportHeight: options.viewportHeight,
         previewWidth: options.previewWidth,
         previewHeight: options.previewHeight,
         dpr: options.dpr,

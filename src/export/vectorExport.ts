@@ -200,7 +200,7 @@ function svgStroke(stroke: Stroke, layerOpacity: number, dark: boolean, index: n
   const paint = fill ? `fill="${color}"` : `fill="none" stroke="${color}" stroke-width="${stroke.brush.size}" stroke-linecap="round" stroke-linejoin="round"${dash.length ? ` stroke-dasharray="${dash.join(' ')}"` : ''}`;
   const blend = stroke.brush.kind === 'highlighter' ? ` style="mix-blend-mode:${dark ? 'screen' : 'multiply'}"` : '';
   const grain = pencilGrain(stroke);
-  return `<path d="${path}" ${paint} opacity="${alpha}"${blend}/>${grain ? `<path d="${grain}" fill="${color}" opacity="${alpha * .28}"/>` : ''}`;
+  return `<path d="${path}" ${paint} opacity="${alpha}"${fill ? ' fill-rule="nonzero"' : ''}${blend}/>${grain ? `<path d="${grain}" fill="${color}" opacity="${alpha * .28}"/>` : ''}`;
 }
 
 export function generateSvg(content: InkSelection, bounds: BBox, paper?: PaperConfig, scale = 1, layers?: readonly LayerMeta[],

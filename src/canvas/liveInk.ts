@@ -136,12 +136,14 @@ function clear(context: CanvasRenderingContext2D, area: BBox) {
   context.clearRect(area.minX, area.minY, area.maxX - area.minX, area.maxY - area.minY);
 }
 
-function expandBoundsWithOutline(bounds: BBox, outline: number[][] | undefined): BBox {
-  for (const [horizontal, vertical] of outline ?? []) {
-    bounds.minX = Math.min(bounds.minX, horizontal);
-    bounds.maxX = Math.max(bounds.maxX, horizontal);
-    bounds.minY = Math.min(bounds.minY, vertical);
-    bounds.maxY = Math.max(bounds.maxY, vertical);
+function expandBoundsWithOutline(bounds: BBox, { outline, outlineSubpaths }: PreparedStrokeGeometry): BBox {
+  for (const ring of outlineSubpaths ?? (outline ? [outline] : [])) {
+    for (const [x, y] of ring) {
+      bounds.minX = Math.min(bounds.minX, x);
+      bounds.maxX = Math.max(bounds.maxX, x);
+      bounds.minY = Math.min(bounds.minY, y);
+      bounds.maxY = Math.max(bounds.maxY, y);
+    }
   }
   return bounds;
 }
@@ -414,7 +416,7 @@ export class LiveInkLayer {
       before.darkPaper === darkPaper;
 
     // V2 keeps the painted prefix on the live canvas and clips the next fill to the
-    // dirty tail and any changed outline edges. A full ring also handles revisited
+    // dirty tail and any changed capsules. A single fill also handles revisited
     // parts of the stroke, where independently baked chunks would change the fill.
     if (useV2 || final || real.shape || real.snappedShape || !real.points.length) {
       this.releaseBuffers();
@@ -444,7 +446,7 @@ export class LiveInkLayer {
       }
       const geometry = prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
         { isFinal: final, previewLegacyWithV2, modelSamples });
-      const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry.outline);
+      const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
       const pixels = pixelBounds(transform, bounds);
       const tailBounds = useV2 && stroke.points.length ? v2DirtyTailBounds(stroke) : bounds;
       const next: LiveFrame = {
@@ -605,10 +607,10 @@ export class LiveInkLayer {
         outline: tailOutline,
       };
       const tailStroke: Stroke = { ...real, points: tailRaw };
-      const tailBounds = expandBoundsWithOutline(strokeBounds(tailStroke), tailOutline);
+      const tailBounds = expandBoundsWithOutline(strokeBounds(tailStroke), tailGeometry);
       const fullBounds = before && before.stroke.id === real.id
         ? combineBounds(before.bounds, tailBounds)
-        : expandBoundsWithOutline(strokeBounds(real), tailOutline);
+        : expandBoundsWithOutline(strokeBounds(real), tailGeometry);
       const pixels = pixelBounds(transform, fullBounds);
       const next: LiveFrame = {
         ...transform,
@@ -723,7 +725,7 @@ export class LiveInkLayer {
         meanTiltWidth: currentMeanTiltWidth,
       });
     }
-    const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry.outline);
+    const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
     const pixels = pixelBounds(transform, bounds);
     const next: LiveFrame = {
       ...transform,

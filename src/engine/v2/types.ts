@@ -41,6 +41,7 @@ export interface V2BrushProfile {
 
 export interface V2OutlineResult {
 	outline: number[][];
+	outlineSubpaths?: number[][][];
 	outlineMode: "polyline";
 }
 

@@ -32,6 +32,7 @@ export const inkHitRadius = (zoom: number): number => 3 / zoom;
 interface HitGeometry {
   zoom: number;
   outline?: Point[];
+  outlineSubpaths?: Point[][];
   paths: readonly (readonly Point[])[];
 }
 
@@ -43,9 +44,11 @@ function geometryForStroke(stroke: Stroke, zoom: number): HitGeometry {
   if (cached?.zoom === geometryZoom) return cached;
   const geometry = prepareStrokeGeometry(stroke, geometryZoom);
   const centerline = geometry.centerline ?? geometry.points;
+  const toPoints = (ring: number[][]) => ring.map(([x, y]) => ({ x, y }));
   const prepared = {
     zoom: geometryZoom,
-    outline: geometry.outline?.map(([x, y]) => ({ x, y })),
+    outline: !geometry.outlineSubpaths && geometry.outline ? toPoints(geometry.outline) : undefined,
+    outlineSubpaths: geometry.outlineSubpaths?.map(toPoints),
     paths: centerline ? [centerline] : strokePaths(stroke),
   };
   hitGeometry.set(stroke, prepared);
@@ -73,12 +76,14 @@ export function hitInkStrokeColor(stroke: Stroke, point: Point, zoom: number): s
   if (point.x < bbox.minX - tolerance || point.x > bbox.maxX + tolerance ||
     point.y < bbox.minY - tolerance || point.y > bbox.maxY + tolerance) return null;
 
-  const { outline, paths } = geometryForStroke(stroke, zoom);
+  const { outline, outlineSubpaths, paths } = geometryForStroke(stroke, zoom);
   const filled = shape && isClosedShape(shape) && (shape.maskReveal || shape.fillMode !== 'stroke');
   const fillOnly = filled && (shape.maskReveal || shape.fillMode === 'fill');
-  const radius = outline?.length ? tolerance : Math.max(tolerance, (shape?.strokeWidth ?? brush.size) / 2);
+  const radius = (outlineSubpaths?.length ?? outline?.length) ? tolerance : Math.max(tolerance, (shape?.strokeWidth ?? brush.size) / 2);
+  const hitsOutline = outlineSubpaths ? outlineSubpaths.some((ring) => pointInPolygon(point, ring)) :
+    !!outline?.length && pointInPolygon(point, outline);
   if (!fillOnly &&
-    (outline?.length && pointInPolygon(point, outline) || paths.some((path) => pathHitsPoint(path, point, radius ** 2)))) {
+    (hitsOutline || paths.some((path) => pathHitsPoint(path, point, radius ** 2)))) {
     return normalizeHex(shape?.fillMode === 'fill' ? shape.fillColor : shape?.strokeColor ?? brush.color);
   }
   return filled && pointInShapeFill(shape, point) ? normalizeHex(shape.fillColor) : null;

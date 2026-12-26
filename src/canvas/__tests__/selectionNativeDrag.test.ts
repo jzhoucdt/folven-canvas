@@ -27,10 +27,12 @@ describe('selection native drag payload', () => {
     const transitions: boolean[] = [];
     const unsubscribe = subscribeNativeSelectionDrag((active) => transitions.push(active));
     const blob = new Blob(['png'], { type: 'image/png' });
-    const drag = startSelectionNativeDrag({ blob, stagedId: 'staged-1', originClientX: 42, originClientY: 24 });
+    const drag = startSelectionNativeDrag({ blob, stagedId: 'staged-1', originClientX: 42, originClientY: 24,
+      viewportWidth: 960, viewportHeight: 540 });
     expect(isNativeSelectionDragActive()).toBe(true);
     await drag;
-    expect(invoke.mock.calls[0][1].request).toEqual(expect.objectContaining({ originClientX: 42, originClientY: 24 }));
+    expect(invoke.mock.calls[0][1].request).toEqual(expect.objectContaining({ originClientX: 42, originClientY: 24,
+      viewportWidth: 960, viewportHeight: 540 }));
     expect(isNativeSelectionDragActive()).toBe(true);
     await vi.advanceTimersByTimeAsync(299);
     expect(isNativeSelectionDragActive()).toBe(true);

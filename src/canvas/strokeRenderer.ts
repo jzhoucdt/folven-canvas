@@ -83,16 +83,17 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
   if (!points.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
-    const polygon = geometry.outline;
-    if (!polygon?.length) return;
-    if (geometry.outlineMode === 'polyline') {
-      path.moveTo(polygon[0][0], polygon[0][1]);
-      for (let index = 1; index < polygon.length; index++) {
-        path.lineTo(polygon[index][0], polygon[index][1]);
+    if (geometry.outlineSubpaths || geometry.outlineMode === 'polyline') {
+      for (const ring of geometry.outlineSubpaths ?? (geometry.outline ? [geometry.outline] : [])) {
+        if (!ring.length) continue;
+        path.moveTo(ring[0][0], ring[0][1]);
+        for (let index = 1; index < ring.length; index++) path.lineTo(ring[index][0], ring[index][1]);
+        path.closePath();
       }
-      path.closePath();
       return;
     }
+    const polygon = geometry.outline;
+    if (!polygon?.length) return;
     const previous = polygon[polygon.length - 1];
     path.moveTo((polygon[0][0] + previous[0]) / 2, (polygon[0][1] + previous[1]) / 2);
     for (let index = 0; index < polygon.length; index++) {
@@ -272,7 +273,7 @@ export function drawStroke(
       ctx.lineWidth = layer.width;
       ctx.stroke(path);
     }
-  } else if (style.fill) ctx.fill(path);
+  } else if (style.fill) ctx.fill(path, 'nonzero');
   else {
     ctx.lineWidth = brush.size;
     ctx.lineCap = ctx.lineJoin = 'round';
