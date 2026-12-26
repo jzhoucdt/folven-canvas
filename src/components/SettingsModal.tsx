@@ -185,7 +185,7 @@ function AppearanceSettings() {
       </Row>
       <Row label="光学效果" desc="可按设备性能调整玻璃效果">
         <LiquidSegmented compact ariaLabel="光学效果" value={tier} onChange={setOpticalTier}
-          options={[{ value: 'full', label: '液态折射' }, { value: 'specular', label: '镜面' }, { value: 'satin', label: '缎面' }]} />
+          options={[{ value: 'specular', label: '微磨砂陶瓷' }, { value: 'full', label: '液态折射' }, { value: 'satin', label: '纯陶瓷' }]} />
       </Row>
       <Row label="界面缩放" desc="调整全局 UI 元素大小">
         <LiquidSegmented compact ariaLabel="界面缩放" value={theme.uiScale} onChange={(uiScale) => setTheme({ uiScale })}
@@ -349,6 +349,8 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label="防误触（手掌拒绝）" desc="书写时忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
       <Toggle label="允许鼠标和触摸书写" checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
+      <Toggle label="使用 2.0 笔锋渲染历史笔记" desc="仅预览旧钢笔和中性笔笔迹，可随时切回"
+        checked={stylus.previewLegacyWithV2 ?? false} change={(previewLegacyWithV2) => setStylus({ previewLegacyWithV2 })} />
       <Toggle label="停顿时规整图形" desc="画完后按住不动，自动识别直线、圆、矩形等" checked={stylus.holdToSnapEnabled}
         change={(holdToSnapEnabled) => setStylus({ holdToSnapEnabled })} />
       <Slider label="规整延迟" min={200} max={1200} step={25} value={stylus.holdToSnapDelayMs}

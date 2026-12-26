@@ -6,12 +6,14 @@ import { useCollabStore } from '../../store/collabStore';
 import { useInkStore } from '../../store/useInkStore';
 import type { ExternalDriveSource, WorkspaceResource } from '../../types/ink';
 import { VideoWorkspace } from '../VideoWorkspace';
+import videoWorkspaceCss from '../videoWorkspace.css?raw';
 
 const serverUrl = 'https://sync.example.test';
 const baidu: ExternalDriveSource = { provider: 'baidu', fsId: '23', path: '/lesson.mp4' };
 const webdav: ExternalDriveSource = { provider: 'webdav', connectionId: 'nas', path: '/lesson.mp4' };
 const ticket = (stream_url: string) => Response.json({ ticket: 'short-lived', stream_url, expires_in: 100 });
 let testNumber = 0;
+const language = document.documentElement.lang;
 
 function show(source: ExternalDriveSource, paneId = 'p0') {
   const externalSource = source.provider === 'baidu'
@@ -42,6 +44,7 @@ function mockAllowedBaidu() {
 }
 
 beforeEach(() => {
+  document.documentElement.lang = 'zh-CN';
   testNumber += 1;
   const { workspaceSettings } = useInkStore.getInitialState();
   useInkStore.setState({ workspaceSettings: { ...workspaceSettings, serverUrl, authToken: 'test-account-' + testNumber, syncEnabled: true } });
@@ -63,6 +66,7 @@ afterEach(async () => {
   useInkStore.setState(useInkStore.getInitialState(), true);
   useCollabStore.setState(useCollabStore.getInitialState(), true);
   window.localStorage.clear();
+  document.documentElement.lang = language;
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -70,6 +74,99 @@ afterEach(async () => {
 });
 
 describe('External video playback', () => {
+  it('distinguishes a pending Baidu ticket, initial buffering, seeking, and a ready pause', async () => {
+    let finishTicket!: (response: Response) => void;
+    const mintTicket = vi.fn(() => new Promise<Response>((resolve) => { finishTicket = resolve; }));
+    const request = vi.fn<typeof fetch>((input) => String(input).includes('/stream-ticket/')
+      ? mintTicket() : Promise.resolve(baiduStatus(true)));
+    vi.stubGlobal('fetch', request);
+    const { container } = show(baidu);
+    const overlay = () => container.querySelector('.video-loading[data-visible]');
+    expect(overlay()?.textContent).toBe('正在解析网盘播放流…');
+    await waitFor(() => expect(mintTicket).toHaveBeenCalledOnce());
+    await act(async () => { finishTicket(ticket('/stream?ticket=ready')); });
+    await waitFor(() => expect(overlay()?.textContent).toBe('正在缓冲视频…'));
+
+    const video = container.querySelector('video')!;
+    let readyState = 3;
+    let bufferedEnd = 60;
+    Object.defineProperties(video, {
+      readyState: { get: () => readyState },
+      buffered: { get: () => ({ length: 1, start: () => 24, end: () => bufferedEnd }) },
+    });
+    loadVideo(video);
+    fireEvent.canPlay(video);
+    expect(overlay()).toBeNull();
+    const progress = () => container.querySelector<HTMLElement>('.video-buffer')?.style;
+    expect(progress()?.left).toBe('10%');
+    expect(progress()?.width).toBe('15%');
+
+    bufferedEnd = 72;
+    fireEvent.progress(video);
+    expect(progress()?.width).toBe('20%');
+    bufferedEnd = 84;
+    fireEvent.timeUpdate(video);
+    expect(progress()?.width).toBe('25%');
+
+    fireEvent.pause(video);
+    fireEvent.waiting(video);
+    expect(overlay()).toBeNull();
+    readyState = 1;
+    fireEvent.seeking(video);
+    expect(overlay()?.textContent).toBe('正在缓冲视频…');
+    readyState = 3;
+    fireEvent.seeked(video);
+    expect(overlay()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '播放' }));
+    readyState = 1;
+    fireEvent.waiting(video);
+    expect(overlay()?.textContent).toBe('正在缓冲视频…');
+    fireEvent.playing(video);
+    expect(overlay()).toBeNull();
+  });
+
+  it('shows reconnecting while retrying a failed stream on a paused player, then gives the error priority', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(ticket('/stream?ticket=initial'))
+      .mockImplementation(async () => Response.json({ detail: 'Network failure' }, { status: 500 }));
+    vi.stubGlobal('fetch', request);
+    const { container } = show(webdav);
+    await advance(0);
+    const video = container.querySelector('video')!;
+    fireEvent.error(video);
+    expect(container.querySelector('.video-loading[data-visible]')?.textContent).toBe('正在重连播放流…');
+    await advance(2000);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole('alert').textContent).toContain('WebDAV 连接异常');
+    expect(container.querySelector('.video-loading')).toBeNull();
+  });
+
+  it('keeps the speed trigger, portaled menu, and source badge readable on the dark video surface in light mode', async () => {
+    document.documentElement.className = '';
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.removeAttribute('data-optical-tier');
+    mockAllowedBaidu();
+    const { container } = show(baidu);
+    const trigger = screen.getByRole('combobox', { name: '播放速度' });
+    expect(trigger.classList.contains('video-speed-select-trigger')).toBe(true);
+    expect(trigger.closest('.video-controls')?.getAttribute('data-glass-tone')).toBe('dark');
+    expect(screen.getByText('百度网盘流式').closest('.video-source-badge')?.getAttribute('data-glass-tone')).toBe('dark');
+
+    fireEvent.click(trigger);
+    await waitFor(() => expect(screen.getByRole('listbox', { name: '播放速度' })).toBeTruthy());
+    const menu = screen.getByRole('listbox', { name: '播放速度' });
+    expect(menu.classList.contains('video-speed-select-menu')).toBe(true);
+    expect(menu.closest('.lg-select-portal-host')?.parentElement).toBe(document.body);
+    expect(menu.getAttribute('data-glass-tone')).toBe('dark');
+    expect(screen.getByRole('option', { name: '0.5×' })).toBeTruthy();
+
+    expect(videoWorkspaceCss).toMatch(/\.video-workspace \.video-speed-select-trigger\s*\{[^}]*background:\s*rgba\(18,\s*20,\s*24,\s*0\.94\)[^}]*color:\s*#f4f4f6/s);
+    expect(videoWorkspaceCss).toMatch(/\.lg-select-portal-host \.video-speed-select-menu\.lg-control\s*\{[^}]*background:\s*rgba\(18,\s*20,\s*24,\s*0\.94\)[^}]*color:\s*#f4f4f6/s);
+    expect(videoWorkspaceCss).toMatch(/\.video-source-badge\s*\{[^}]*background:\s*rgba\(16,\s*17,\s*20,\s*0\.88\)[^}]*color:\s*#ECEDEF/s);
+    expect(container.querySelector('.video-controls')?.getAttribute('data-glass-tone')).toBe('dark');
+  });
+
   it.each([
     { source: baidu, path: '/api/integrations/baidu/stream-ticket/', badge: '百度网盘流式' },
     { source: webdav, path: '/api/integrations/webdav/nas/stream-ticket', badge: 'WebDAV 流式' },
@@ -110,6 +207,27 @@ describe('External video playback', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试' }));
     await waitFor(() => expect(container.querySelector('video')?.src).toBe(`${serverUrl}/stream?ticket=reconnected`));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('force-renews an external stream before resuming after a long pause and preserves the playhead', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(ticket('/stream?ticket=first'))
+      .mockResolvedValueOnce(ticket('/stream?ticket=renewed'));
+    vi.stubGlobal('fetch', request);
+    const { container } = show(webdav);
+    await advance(0);
+    const video = container.querySelector('video')!;
+    video.currentTime = 47;
+    fireEvent.pause(video);
+    await advance(60_000);
+
+    fireEvent.click(container.querySelector('.video-actions button')!);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(video.currentTime).toBe(47);
+    expect(container.querySelectorAll('video')).toHaveLength(2);
   });
 
   it('renews at 80% of the ticket lifetime and stops after unmount', async () => {

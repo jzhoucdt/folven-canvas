@@ -8,7 +8,7 @@ import type { PreparedStrokeGeometry } from '../workers/inkGeometryClient';
 import { canRasterizeInWorker, getInkRasterWorkerStats, rasterizeInkTileIncrementally, releaseRasterStrokes } from '../workers/inkRasterClient';
 import { boundsTouch, combineBounds, mergeDirtyRects } from './dirtyRects';
 import type { Camera } from './geometry';
-import { strokeBounds } from './geometry';
+import { strokeBounds, strokeDisplayBounds } from './geometry';
 import { StrokeSegmentCache } from './strokeSegmentCache';
 import { drawStroke } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
@@ -62,6 +62,7 @@ interface Content {
   hidden: ReadonlySet<string>;
   fade?: { ids: ReadonlySet<string>; startedAt: number; bounds: BBox[] };
   darkPaper: boolean;
+  previewLegacyWithV2?: boolean;
 }
 
 function layerId(content: Content, stroke: Stroke): LayerId {
@@ -338,7 +339,7 @@ function intersect(a: BBox, b: BBox): BBox | undefined {
 function sameVisualStroke(before: Stroke, after: Stroke): boolean {
   return before.id === after.id && before.layerId === after.layerId && before.points === after.points &&
     before.brush === after.brush && before.bbox === after.bbox && before.snappedShape === after.snappedShape &&
-    before.rulerSnap === after.rulerSnap && before.shape === after.shape;
+    before.rulerSnap === after.rulerSnap && before.shape === after.shape && before.engineVersion === after.engineVersion;
 }
 
 function reorderedStrokes(previous: readonly Stroke[], current: readonly Stroke[]): Stroke[] {
@@ -393,19 +394,49 @@ function isPureTailDelta(
 
 type InkFootprint = Pick<LiveInk, 'stroke' | 'geometry' | 'bounds' | 'snappedShape' | 'rulerSnap'>;
 
+function equalOutlinePoint(a: number[], b: number[]): boolean {
+  return a[0] === b[0] && a[1] === b[1];
+}
+
+function equalOutlineRing(a: number[][], b: number[][]): boolean {
+  return a === b || (a.length === b.length && a.every((point, index) => equalOutlinePoint(point, b[index])));
+}
+
+function outlineSubpathDamage(a: number[][][], b: number[][][]): BBox | undefined {
+  const shared = Math.min(a.length, b.length);
+  let prefix = 0, suffix = 0;
+  while (prefix < shared && equalOutlineRing(a[prefix], b[prefix])) prefix++;
+  if (prefix === a.length && prefix === b.length) return;
+  while (suffix < shared - prefix && equalOutlineRing(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
+  const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const rings of [a, b]) {
+    for (let index = prefix; index < rings.length - suffix; index++) {
+      for (const [x, y] of rings[index]) {
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+  }
+  return bounds;
+}
+
 export function overlayDamage(before: InkFootprint, after: InkFootprint): BBox | undefined {
   const { brush } = after.stroke;
   if (brush.kind === 'pencil' || before.snappedShape || after.snappedShape || after.stroke.shape) {
     return combineBounds(before.bounds, after.bounds);
   }
+  const oldRings = before.geometry.outlineSubpaths, rings = after.geometry.outlineSubpaths;
+  if (oldRings && rings) return outlineSubpathDamage(oldRings, rings);
+  if (oldRings || rings) return combineBounds(before.bounds, after.bounds);
   const a = before.geometry.outline, b = after.geometry.outline;
   if (a?.length && b?.length) {
-    const equal = (p: number[], q: number[]) => p[0] === q[0] && p[1] === q[1];
     const shared = Math.min(a.length, b.length);
     let prefix = 0, suffix = 0;
-    while (prefix < shared && equal(a[prefix], b[prefix])) prefix++;
+    while (prefix < shared && equalOutlinePoint(a[prefix], b[prefix])) prefix++;
     if (prefix === a.length && prefix === b.length) return;
-    while (suffix < shared - prefix && equal(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
+    while (suffix < shared - prefix && equalOutlinePoint(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
     const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
     // Include the neighboring control points for the midpoint quadratic joins at both ends.
     for (const points of [a, b]) for (let i = prefix - 1; i <= points.length - suffix; i++) {
@@ -491,9 +522,12 @@ function contentShown(content: Content, stroke: Stroke): boolean {
 function viewportInk(content: Content, bounds: BBox, revision: number, old?: ViewportInk): ViewportInk {
   if (old?.revision === revision && sameBounds(old.bounds, bounds)) return old;
   const candidates = content.index.queryViewport(bounds);
-  const visible = candidates.filter((stroke) => contentShown(content, stroke) && boundsTouch(stroke.bbox, bounds));
+  const visible = candidates.filter((stroke) => contentShown(content, stroke) &&
+    boundsTouch(strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false), bounds));
   // 瓦片和局部重放共用这一份视口候选，边缘瓦片也不会准备离屏笔迹。
-  const index = new RBush<BBox & { stroke: Stroke }>().load(visible.map((stroke) => ({ ...stroke.bbox, stroke })));
+  const index = new RBush<BBox & { stroke: Stroke }>().load(visible.map((stroke) => ({
+    ...strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false), stroke,
+  })));
   return { bounds, index, revision, scanned: candidates.length, hit: visible.length };
 }
 
@@ -571,12 +605,18 @@ export class InkTileCache {
     this.content = content;
     const changes = strokeChanges ?? (before && getIncrementalStrokeChanges(before.strokes, content.strokes));
     if (changes?.removed.length) releaseRasterStrokes(changes.removed);
-    if (!before || before.darkPaper !== content.darkPaper || before.layerOrder !== content.layerOrder ||
+    if (!before || before.darkPaper !== content.darkPaper || before.previewLegacyWithV2 !== content.previewLegacyWithV2 ||
+      before.layerOrder !== content.layerOrder ||
       !sameLayerSet(before.layers, content.layers) ||
       !sameBandLayerOpacity(before.layerOpacity, content.layerOpacity, content.layers) ||
       before.strokeOpacity !== content.strokeOpacity || before.resolveLayer !== content.resolveLayer) {
       for (const tile of this.tiles.values()) releaseTile(tile);
       this.tiles.clear();
+      if (before && before.previewLegacyWithV2 !== content.previewLegacyWithV2) {
+        this.geometryByZoom.clear();
+        this.geometry = new WeakMap();
+        this.geometryZoom = -1;
+      }
       this.contentRevision++;
       this.contentDirty = undefined;
       this.orderedStrokes = content.strokes;
@@ -773,12 +813,16 @@ export class InkTileCache {
     if (missing.size) {
       const batch = [...missing];
       if (batch.length <= 24 && batch.reduce((total, stroke) => total + stroke.points.length, 0) <= 1800) {
-        for (const stroke of batch) this.geometry.set(stroke, prepareStrokeGeometry(stroke, zoom));
+        for (const stroke of batch) this.geometry.set(stroke, prepareStrokeGeometry(stroke, zoom, {
+          previewLegacyWithV2: content.previewLegacyWithV2,
+        }));
       } else if (!this.pending) {
         const request = batch.slice(0, maxBatch);
         const geometry = this.geometry;
         this.pending = true;
-        void prepareStrokeGeometryBatch(request, zoom).then((results) => {
+        void prepareStrokeGeometryBatch(request, zoom, {
+          previewLegacyWithV2: content.previewLegacyWithV2,
+        }).then((results) => {
           request.forEach((stroke, i) => geometry.set(stroke, results[i]));
         }).finally(() => {
           this.pending = false;
@@ -826,8 +870,8 @@ export class InkTileCache {
     if (segmented) return segmented;
     const cached = this.geometry.get(stroke);
     if (cached) return cached;
-    if (zoom === 1) return undefined;
-    const prepared = prepareStrokeGeometry(stroke, zoom);
+    if (zoom === 1 && !this.content?.previewLegacyWithV2) return undefined;
+    const prepared = prepareStrokeGeometry(stroke, zoom, { previewLegacyWithV2: this.content?.previewLegacyWithV2 });
     this.geometry.set(stroke, prepared);
     return prepared;
   }
@@ -870,6 +914,7 @@ export class InkTileCache {
         width, height, scale,
         translateX: gutter - tile.x * scale, translateY: gutter - tile.y * scale,
         darkPaper: content.darkPaper, zoom, bounds: tileWorldBounds(tile, scale, gutter),
+        previewLegacyWithV2: content.previewLegacyWithV2,
         opacities: tile.strokes.map((stroke) => (layerOpacity?.get(layerId(content, stroke)) ?? 1) * (content.strokeOpacity?.(stroke) ?? 1)),
       },
       strokes: tile.strokes,
@@ -949,7 +994,9 @@ export class InkTileCache {
         strokeBounds(stroke);
       if (!boundsTouch(bounds, frame.ink.bounds)) return [];
       return [{ stroke, points, samples: points.length, snappedShape, rulerSnap, final, bounds,
-        geometry: prepareStrokeGeometry(stroke, frame.zoom, { isFinal: final }, appending ? before.geometry : undefined) }];
+        geometry: prepareStrokeGeometry(stroke, frame.zoom, {
+          isFinal: final, previewLegacyWithV2: content.previewLegacyWithV2,
+        }, appending ? before.geometry : undefined) }];
     }).sort((a, b) => compareStrokes(content, a.stroke, b.stroke));
   }
 

@@ -25,7 +25,7 @@ import {
 } from './sessionHandoff';
 import {
   createSyncClient, createSyncOperation, documentIdForTarget, isCursorGapError, isMissingSyncEndpoint,
-  normalizeSyncUrl, SyncHttpError,
+  normalizeSyncUrl, resolveFreshSyncConfig, SyncHttpError,
   type BlobDownloadProgress, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
   type SyncEntityVersionMeta, type SyncOperation, type SyncSnapshot, type SyncVersion,
   type SyncProgress,
@@ -41,6 +41,7 @@ import { blockedSyncDocumentIds, cleanDocumentForSync, cloudDocumentSources, has
   isCoverBlobHash, isLocalOnlyDocument, isTrashedDocument, localOnlyDocumentIds, retainLocalCover, retainLocalDocumentSources,
   trashedDocumentIds, entityImageBlobHashes, type BlobUploadOwner } from './workspaceBlobReferences';
 import { emitCloudQuotaNotice } from './cloudQuotaNotice';
+import { classifyNetworkError, formatNetworkError } from './networkGuard';
 import { isCloudQuotaError } from './syncClient';
 import { evictOnDemandCacheLru, recordOnDemandCacheAccess, touchWorkspaceOnDemandCache } from './onDemandCache';
 import { decodeStrokeFromWire, encodeStrokeForWire } from './strokeCompactCodec';
@@ -114,6 +115,7 @@ const FAILURE_LABELS: Record<SyncFailureCode, string> = {
 
 /** 把同步错误分型，供 SyncPanel 按原因展示，不再统一显示"同步失败"。 */
 export function classifySyncFailure(error: unknown): { code: SyncFailureCode; label: string } {
+  if (classifyNetworkError(error)) return { code: 'network', label: formatNetworkError(error) };
   if (error instanceof BlobUploadError) return { code: 'blob_upload', label: FAILURE_LABELS.blob_upload };
   if (error instanceof SyncHttpError) {
     if (isCursorGapError(error)) {
@@ -678,7 +680,7 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
             ...(progress.total !== null ? { totalBytes: progress.total } : {}) });
           for (const listener of listeners) notifyBlobProgress(listener, progress);
         };
-        let length = options.pdf ? await cachedPdfLength(inkDb, hash) : undefined;
+        let length = options.pdf ? (options.totalBytes ?? await cachedPdfLength(inkDb, hash)) : undefined;
         if (options.pdf && !length) {
           const head = await client.headBlob(hash, controller.signal).catch(() => undefined);
           if (head?.acceptRanges && head.contentLength) length = head.contentLength;
@@ -721,7 +723,7 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
       }, (error: unknown) => {
         if (controller.signal.aborted) transfers.removeTransfer(id);
         else transfers.failTransfer(id, error instanceof Error ? error.message : String(error), async () => {
-          await downloadDocumentBlob(config, hash, onProgress, { ...options, signal: undefined });
+          await downloadDocumentBlob(resolveFreshSyncConfig(config), hash, onProgress, { ...options, signal: undefined });
           if (useTransferStore.getState().items[id]?.status === 'error') transfers.removeTransfer(id);
         });
         throw error;
@@ -1958,7 +1960,7 @@ export async function snapshotIfDue(config: SyncConfig, client: Client, scope: s
     } catch (error) {
       signal?.throwIfAborted();
       if (isCloudQuotaError(error)) emitCloudQuotaNotice(error, docId);
-      const message = error instanceof Error ? error.message : String(error);
+      const message = classifyNetworkError(error) ? formatNetworkError(error) : error instanceof Error ? error.message : String(error);
       console.warn(`[sync] snapshot for ${docId} failed, kept dirty for retry: ${message}`);
       try {
         await inkDb.transaction('rw', inkDb.kv, async () => {

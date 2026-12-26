@@ -4,7 +4,7 @@ import type { Stroke } from '../../types/ink';
 import { prepareStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
 import { drawStroke } from '../strokeRenderer';
-import { InkTileCache, registerTileCache, setTileCacheVisibility } from '../tileCache';
+import { InkTileCache, overlayDamage, registerTileCache, setTileCacheVisibility } from '../tileCache';
 
 vi.mock('../strokeRenderer', () => ({ drawStroke: vi.fn() }));
 
@@ -48,6 +48,20 @@ function setContent(cache: InkTileCache, strokes: Stroke[]) {
 afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('damages only changed v2 rings between an identical prefix and suffix', () => {
+  const stroke = makeStroke();
+  const first = [[0, 0], [1, 0], [0, 1]];
+  const middle = [[10, 10], [11, 10], [10, 11]];
+  const last = [[30, 30], [31, 30], [30, 31]];
+  const frame = (outlineSubpaths: number[][][]) => ({ stroke, bounds: stroke.bbox,
+    snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap, geometry: { outline: first, outlineSubpaths } });
+  const before = frame([first, middle, last]);
+  expect(overlayDamage(before, frame(structuredClone([first, middle, last])))).toBeUndefined();
+  expect(overlayDamage(before, frame([first, [[12, 12], [13, 12], [12, 13]], last])))
+    .toEqual({ minX: 10, minY: 10, maxX: 13, maxY: 13 });
+  expect(overlayDamage(before, frame([first, last]))).toEqual({ minX: 10, minY: 10, maxX: 11, maxY: 11 });
 });
 
 describe('static ink tiles', () => {
