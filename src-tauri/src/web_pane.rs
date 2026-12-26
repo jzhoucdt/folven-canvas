@@ -333,6 +333,18 @@ impl WebPaneRegistry {
             .ok_or_else(|| "Web pane is closed".into())
     }
 
+    fn get_for_owner_and_label(&self, owner: &str, label: &str) -> Result<Pane, String> {
+        self.panes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((pane_owner, pane_id), pane)| {
+                pane_owner == owner && (pane.label == label || pane_id == label)
+            })
+            .map(|(_, pane)| pane.clone())
+            .ok_or_else(|| "Web pane is closed".into())
+    }
+
     fn remove(&self, key: &PaneKey) {
         self.panes.lock().unwrap().remove(key);
     }
@@ -368,6 +380,102 @@ fn child(owner: &Webview, pane: &Pane) -> Result<Webview, String> {
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result<String, String> {
+    if png_base64.is_empty()
+        || !png_base64
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        || base64::Engine::decode(&base64::engine::general_purpose::STANDARD, png_base64).is_err()
+        || !local_x.is_finite()
+        || !local_y.is_finite()
+        || local_x < 0.0
+        || local_y < 0.0
+    {
+        return Err("Invalid PNG drop data".into());
+    }
+    let encoded = serde_json::to_string(png_base64).map_err(message)?;
+    let x = local_x.to_string();
+    let y = local_y.to_string();
+    Ok(format!(
+        r#"(() => {{
+  const base64 = {encoded};
+  const x = {x}, y = {y};
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  const file = new File([bytes], 'folven-selection.png', {{ type: 'image/png' }});
+  const makeTransfer = () => {{
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    return transfer;
+  }};
+  const hit = document.elementFromPoint(x, y) || document.activeElement || document.body;
+  const fileInputFor = element => {{
+    if (element?.matches?.('input[type="file"]')) return element;
+    const label = element?.closest?.('label');
+    if (!label) return null;
+    if (label.control?.matches?.('input[type="file"]')) return label.control;
+    return label.querySelector('input[type="file"]');
+  }};
+  const input = fileInputFor(hit);
+  if (input) {{
+    input.files = makeTransfer().files;
+    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return;
+  }}
+  const dropDt = makeTransfer();
+  hit.dispatchEvent(new DragEvent('dragenter', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
+  hit.dispatchEvent(new DragEvent('dragover', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
+  const dropEvent = new DragEvent('drop', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }});
+  hit.dispatchEvent(dropEvent);
+  if (dropEvent.defaultPrevented) return;
+  const editable = element => element?.matches?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
+  const visible = element => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
+  let target = hit.closest?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
+  if (!editable(target) && editable(document.activeElement)) target = document.activeElement;
+  if (!editable(target)) target = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')).find(visible) || null;
+  if (!target) return;
+  target.focus({{ preventScroll: true }});
+  const pasteDt = makeTransfer();
+  const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
+  if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
+  target.dispatchEvent(pasteEvent);
+}})()"#
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn drop_png_into_web_pane(
+    webview: Webview,
+    registry: State<'_, WebPaneRegistry>,
+    label: String,
+    staged_id: String,
+    local_x: f64,
+    local_y: f64,
+) -> Result<(), String> {
+    if !local_x.is_finite() || !local_y.is_finite() || local_x < 0.0 || local_y < 0.0 {
+        return Err("Invalid web pane drop coordinates".into());
+    }
+    let (path, png_bytes) = crate::native_drag::get_staged_file(&staged_id)
+        .ok_or_else(|| "Staged selection is unavailable".to_owned())?;
+    #[cfg(windows)]
+    {
+        let clipboard_path = path.clone();
+        let clipboard_bytes = png_bytes.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::native_drag::copy_png_and_file_to_clipboard(&clipboard_path, &clipboard_bytes)
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    let pane = registry.get_for_owner_and_label(webview.window().label(), &label)?;
+    let view = child(&webview, &pane)?;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes);
+    let script = build_drop_png_script(&encoded, local_x, local_y)?;
+    view.eval(&script).map_err(message)
 }
 
 fn navigate(view: &Webview, pane: &Pane, url: Url) -> Result<(), String> {
@@ -596,9 +704,7 @@ pub(crate) async fn web_pane_clear_profile(
     profile_scope: Option<String>,
 ) -> Result<(), String> {
     let root = web_panes_root(&webview)?;
-    let target = profile_scope
-        .as_deref()
-        .map(|raw| profile_id(Some(raw)));
+    let target = profile_scope.as_deref().map(|raw| profile_id(Some(raw)));
     let _guard = registry.lifecycle.lock().await;
     let panes = registry.take_profile(target.as_deref());
     for pane in panes {
@@ -1032,9 +1138,15 @@ mod tests {
         let registry = WebPaneRegistry::default();
         let first = ("main".to_owned(), "a".to_owned());
         let other = ("popout-b".to_owned(), "a".to_owned());
-        let pane = registry.insert(first.clone(), bounds(), profile_id(None)).unwrap();
-        assert!(registry.insert(first.clone(), bounds(), profile_id(None)).is_err());
-        let second = registry.insert(other.clone(), bounds(), profile_id(None)).unwrap();
+        let pane = registry
+            .insert(first.clone(), bounds(), profile_id(None))
+            .unwrap();
+        assert!(registry
+            .insert(first.clone(), bounds(), profile_id(None))
+            .is_err());
+        let second = registry
+            .insert(other.clone(), bounds(), profile_id(None))
+            .unwrap();
         assert_ne!(pane.label, second.label);
         assert_eq!(registry.get(&first).unwrap().bounds, bounds());
         registry.remove_window("popout-b");
@@ -1043,6 +1155,63 @@ mod tests {
         registry.remove(&first);
         registry.remove(&first);
         assert!(registry.get(&first).is_err());
+    }
+
+    #[test]
+    fn drop_lookup_accepts_pane_id_or_full_label_only_for_the_owner() {
+        let registry = WebPaneRegistry::default();
+        let pane = registry
+            .insert(
+                ("main".to_owned(), "image-pane".to_owned()),
+                bounds(),
+                profile_id(None),
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .get_for_owner_and_label("main", "image-pane")
+                .unwrap()
+                .label,
+            pane.label
+        );
+        assert_eq!(
+            registry
+                .get_for_owner_and_label("main", &pane.label)
+                .unwrap()
+                .label,
+            pane.label
+        );
+        assert!(registry
+            .get_for_owner_and_label("popout-other", "image-pane")
+            .is_err());
+        assert!(registry
+            .get_for_owner_and_label("popout-other", &pane.label)
+            .is_err());
+    }
+
+    #[test]
+    fn drop_script_dispatches_file_input_drop_and_guarded_paste_fallback() {
+        let script = build_drop_png_script("aGVsbG8=", 12.5, 20.0).unwrap();
+        assert!(script.contains("new File([bytes], 'folven-selection.png'"));
+        assert!(script.contains("input[type=\"file\"]"));
+        assert!(script.contains("input.files = makeTransfer().files"));
+        assert!(script.contains("dispatchEvent(new Event('input'"));
+        assert!(script.contains("dispatchEvent(new Event('change'"));
+        let enter = script.find("'dragenter'").unwrap();
+        let over = script.find("'dragover'").unwrap();
+        let drop = script.find("'drop'").unwrap();
+        assert!(enter < over && over < drop);
+        assert!(script.contains("if (dropEvent.defaultPrevented) return;"));
+        assert!(script.contains("new ClipboardEvent('paste'"));
+        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
+        assert!(script.contains("const x = 12.5, y = 20"));
+    }
+
+    #[test]
+    fn drop_script_rejects_invalid_base64_and_coordinates() {
+        assert!(build_drop_png_script("abc;alert(1)", 0.0, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", f64::NAN, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", 0.0, -1.0).is_err());
     }
 
     #[test]
