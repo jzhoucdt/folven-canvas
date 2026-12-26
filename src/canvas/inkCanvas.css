@@ -319,6 +319,8 @@
 }
 .ink-lift-ghost {
   position: fixed;
+  top: 0;
+  left: 0;
   z-index: 60;
   width: min(240px, 34vw);
   max-height: 220px;

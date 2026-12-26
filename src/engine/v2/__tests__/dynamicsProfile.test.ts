@@ -45,26 +45,28 @@ function build(points: readonly StrokePoint[], brush = fountain) {
 	const dynamics = buildDynamicsProfile(points, brush, profile, 1, {
 		pointerType: "pen",
 	});
-	const outline = buildEllipticalNibOutline(
+	const { outlineSubpaths = [] } = buildEllipticalNibOutline(
 		dynamics.samples,
 		profile,
 		brush.size,
 		dynamics.flickStrength,
-	).outline;
-	return { ...dynamics, outline };
+	);
+	return { ...dynamics, outlineSubpaths };
 }
 
-/** Vertical section of a closed outline through a horizontal stroke. */
-function widthAt(outline: number[][], x: number): number {
+/** Vertical section of the capsule union through a horizontal stroke. */
+function widthAt(outlineSubpaths: number[][][], x: number): number {
 	const intersections: number[] = [];
-	for (let index = 0; index < outline.length; index++) {
-		const [x0, y0] = outline[index];
-		const [x1, y1] = outline[(index + 1) % outline.length];
-		if ((x0 <= x && x < x1) || (x1 <= x && x < x0)) {
-			intersections.push(y0 + ((y1 - y0) * (x - x0)) / (x1 - x0));
+	for (const ring of outlineSubpaths) {
+		for (let index = 0; index < ring.length; index++) {
+			const [x0, y0] = ring[index];
+			const [x1, y1] = ring[(index + 1) % ring.length];
+			if ((x0 <= x && x < x1) || (x1 <= x && x < x0)) {
+				intersections.push(y0 + ((y1 - y0) * (x - x0)) / (x1 - x0));
+			}
 		}
 	}
-	expect(intersections).toHaveLength(2);
+	expect(intersections.length).toBeGreaterThanOrEqual(2);
 	return Math.max(...intersections) - Math.min(...intersections);
 }
 
@@ -72,13 +74,13 @@ describe("v2 width dynamics", () => {
 	it.each(["fountain", "gel"] as const)(
 		"keeps slow starts and stops full with a %s nib",
 		(kind) => {
-			const { outline, flickStrength, taperLength } = build(
+			const { outlineSubpaths, flickStrength, taperLength } = build(
 				strokeAtSpeed(40, 0.1, 0.5),
 				{ ...fountain, kind },
 			);
-			const bodyWidth = widthAt(outline, 20);
-			expect(widthAt(outline, 1)).toBeGreaterThanOrEqual(0.75 * bodyWidth);
-			expect(widthAt(outline, 39)).toBeGreaterThanOrEqual(0.75 * bodyWidth);
+			const bodyWidth = widthAt(outlineSubpaths, 20);
+			expect(widthAt(outlineSubpaths, 1)).toBeGreaterThanOrEqual(0.75 * bodyWidth);
+			expect(widthAt(outlineSubpaths, 39)).toBeGreaterThanOrEqual(0.75 * bodyWidth);
 			expect(flickStrength).toBe(0);
 			expect(taperLength).toBe(0);
 		},
@@ -88,7 +90,7 @@ describe("v2 width dynamics", () => {
 		"tapers a fast %s flick below 20% of body width",
 		(kind) => {
 			const stroke = strokeAtSpeed(42, 0.75, 1.5);
-			const { outline, flickStrength, exitVelocity, samples } = build(stroke, {
+			const { outlineSubpaths, flickStrength, exitVelocity, samples } = build(stroke, {
 				...fountain,
 				kind,
 			});
@@ -96,21 +98,22 @@ describe("v2 width dynamics", () => {
 			expect(exitVelocity).toBeCloseTo(0.75, 12);
 			expect(flickStrength).toBeGreaterThan(0.9);
 			expect(samples.at(-1)?.radius).toBeLessThan(0.2 * bodyRadius);
-			expect(widthAt(outline, 42)).toBeLessThan(0.2 * widthAt(outline, 21));
+			expect(widthAt(outlineSubpaths, 42)).toBeLessThan(0.2 * widthAt(outlineSubpaths, 21));
 		},
 	);
 
 	it.each([0, 2, 5])(
 		"protects a low-pressure %ipx mark with a full dot",
 		(length) => {
-			const { outline, dotWeight, flickStrength } = build([
+			const { outlineSubpaths, dotWeight, flickStrength } = build([
 				sample(0, 0, 0.05),
 				sample(length, 12, 0.05),
 			]);
-			const heights = outline.map(([, y]) => y);
+			const heights = outlineSubpaths.flat().map(([, y]) => y);
 			expect(dotWeight).toBe(1);
 			expect(flickStrength).toBe(0);
-			expect(outline).toHaveLength(16);
+			expect(outlineSubpaths).toHaveLength(1);
+			expect(outlineSubpaths[0]).toHaveLength(16);
 			expect(
 				Math.max(...heights) - Math.min(...heights),
 			).toBeGreaterThanOrEqual(Math.max(fountain.size * 0.72, 1.35));
@@ -118,8 +121,8 @@ describe("v2 width dynamics", () => {
 	);
 
 	it("preserves the absolute 1.35px height for fine nibs", () => {
-		const { outline } = build([sample(0, 0, 0.05)], { ...fountain, size: 1.5 });
-		const heights = outline.map(([, y]) => y);
+		const { outlineSubpaths } = build([sample(0, 0, 0.05)], { ...fountain, size: 1.5 });
+		const heights = outlineSubpaths.flat().map(([, y]) => y);
 		expect(Math.max(...heights) - Math.min(...heights)).toBeGreaterThanOrEqual(
 			1.35,
 		);
@@ -137,13 +140,7 @@ describe("v2 width dynamics", () => {
 			]);
 			expect(committed.exitVelocity).toBe(live.exitVelocity);
 			expect(committed.flickStrength).toBe(live.flickStrength);
-			expect(committed.outline).toHaveLength(live.outline.length);
-			const maxDiff = Math.max(
-				...committed.outline.map(([x, y], index) =>
-					Math.hypot(x - live.outline[index][0], y - live.outline[index][1]),
-				),
-			);
-			expect(maxDiff).toBe(0);
+			expect(committed.outlineSubpaths).toEqual(live.outlineSubpaths);
 		},
 	);
 

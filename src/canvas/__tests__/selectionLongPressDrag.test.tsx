@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
+import { isTauri } from '@tauri-apps/api/core';
 import { act, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,7 @@ import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasIntera
 import { InkCanvas } from '../InkCanvas';
 
 const { renderCopyPng, renderRegionPng, nativeDrag, stageNative } = vi.hoisted(() => ({ renderCopyPng: vi.fn(), renderRegionPng: vi.fn(), nativeDrag: vi.fn(), stageNative: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...(await importOriginal<typeof import('@tauri-apps/api/core')>()), isTauri: vi.fn() }));
 vi.mock('../clipboard', async (importOriginal) => ({ ...(await importOriginal<typeof import('../clipboard')>()), renderSelectionCopyPng: renderCopyPng, renderRegionCopyPng: renderRegionPng }));
 vi.mock('../selectionNativeDrag', () => ({ startSelectionNativeDrag: nativeDrag, stageSelectionNativeDrag: stageNative }));
 
@@ -34,6 +36,7 @@ describe('selection long-press drag-out', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    vi.mocked(isTauri).mockReturnValue(false);
     renderCopyPng.mockReset().mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
     nativeDrag.mockReset().mockResolvedValue('dropped');
     stageNative.mockReset().mockResolvedValue({ stagedId: 'stage-1', path: 'C:/temp/stage-1.png' });
@@ -78,11 +81,12 @@ describe('selection long-press drag-out', () => {
       button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true }));
   }
 
-  it('lifts, renders with copy options, starts native drag and leaves canvas coordinates unchanged', async () => {
+  it.each([false, true])('lifts an existing selection and keeps canvas coordinates (Tauri=%s)', async (tauri) => {
     vi.useFakeTimers();
+    vi.mocked(isTauri).mockReturnValue(tauri);
     let finishNative!: (result: 'dropped') => void;
     nativeDrag.mockImplementation(() => new Promise((resolve) => { finishNative = resolve; }));
-    const canvas = await render();
+    await render();
     const original = useInkStore.getState().strokesByTarget[targetId][0];
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
     const releaseCapture = vi.fn();
@@ -91,12 +95,13 @@ describe('selection long-press drag-out', () => {
     act(() => pointer(interior, 'pointerdown', 15, 15));
     await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); });
     expect(mount.querySelector('.ink-selection')?.getAttribute('data-lifted')).toBe('true');
-    expect(mount.querySelector('.ink-lift-ghost')).not.toBeNull();
+    expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
     expect(mount.querySelector('[role="toolbar"]')).toBeNull();
     expect(renderCopyPng).toHaveBeenCalledWith(selection(), expect.objectContaining({ layers: expect.any(Array) }));
 
     expect(releaseCapture).toHaveBeenCalledWith(1);
-    expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob), stagedId: 'stage-1', pointerType: 'mouse' }));
+    expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob), stagedId: 'stage-1', pointerType: 'mouse',
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }));
     await act(async () => { finishNative('dropped'); await Promise.resolve(); });
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
     expect(useInkStore.getState().strokesByTarget[targetId][0]).toEqual(original);
@@ -145,8 +150,9 @@ describe('selection long-press drag-out', () => {
     expect(nativeDrag).not.toHaveBeenCalled();
   });
 
-  it('lifts a select-rect A-to-B region while held and includes the PDF substrate', async () => {
+  it.each([false, true])('lifts a held A-to-B region with the PDF substrate (Tauri=%s)', async (tauri) => {
     vi.useFakeTimers();
+    vi.mocked(isTauri).mockReturnValue(tauri);
     let finishNative!: (result: 'dropped') => void;
     nativeDrag.mockImplementation(() => new Promise((resolve) => { finishNative = resolve; }));
     captureSubstrate.mockResolvedValue({ imageDataUrl: 'data:image/png;base64,AA==', bounds: { minX: 35, minY: 35, maxX: 55, maxY: 55 }, opacity: .8 });
@@ -161,10 +167,11 @@ describe('selection long-press drag-out', () => {
     expect(renderRegionPng).toHaveBeenCalledWith(expect.objectContaining({ minX: 35, minY: 35, maxX: 55, maxY: 55 }), expect.any(Object),
       expect.objectContaining({ substrate: expect.objectContaining({ opacity: .8 }) }));
     expect(mount.querySelector('.ink-selection')?.getAttribute('data-lifted')).toBe('true');
-    expect(mount.querySelector('.ink-lift-ghost')).not.toBeNull();
-    expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ stagedId: 'stage-1', pointerType: 'mouse' }));
+    expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
+    expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ stagedId: 'stage-1', pointerType: 'mouse',
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }));
     act(() => pointer(canvas, 'lostpointercapture', 55, 55));
-    expect(mount.querySelector('.ink-lift-ghost')).not.toBeNull();
+    expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
 
     await act(async () => { finishNative('dropped'); await Promise.resolve(); });
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();

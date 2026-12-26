@@ -16,6 +16,7 @@ export interface PreparedCenterlinePart {
 export interface PreparedStrokeGeometry {
   points?: StrokePoint[];
   outline?: number[][];
+  outlineSubpaths?: number[][][];
   outlineMode?: 'midpoint-quadratic' | 'polyline';
   centerline?: StrokePoint[];
   centerlineParts?: PreparedCenterlinePart[];

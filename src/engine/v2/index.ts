@@ -20,7 +20,7 @@ export function buildStrokeOutlineV2(
   points: readonly StrokePoint[], brush: BrushPreset, pressureGamma: number, options: V2BuildOptions = {},
 ): V2OutlineResult {
   if (brush.kind !== 'fountain' && brush.kind !== 'gel' && brush.kind !== 'ballpoint') {
-    return { outline: [], outlineMode: 'polyline' };
+    return { outline: [], outlineSubpaths: [], outlineMode: 'polyline' };
   }
   const profile = V2_BRUSH_PROFILES[brush.kind];
   const canonical = trimStationaryTail(points.map(canonicalizeStrokePoint));

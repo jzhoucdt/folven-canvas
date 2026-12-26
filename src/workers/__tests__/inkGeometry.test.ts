@@ -53,7 +53,9 @@ describe('live and worker contour parity', () => {
     expect(performGeometryRequest({ kind: 'prepare', strokes: [structuredClone(ink)], zoom, options }))
       .toEqual({ kind: 'prepare', geometry: [reference] });
     expect(cache.render({ kind: 'render', id: 2, strokeIds: [ink.id], tile: { ...tile, ...options } }).kind).toBe('bitmap');
-    expect(paths[1].commands).toEqual([...(reference.outline ?? []), []]);
+    const expectedV2Path = (reference.outlineSubpaths ?? (reference.outline ? [reference.outline] : []))
+      .flatMap((ring) => [...ring, []]);
+    expect(paths[1].commands).toEqual(expectedV2Path);
 
     expect(cache.render({ kind: 'render', id: 3, strokeIds: [ink.id], tile }).kind).toBe('bitmap');
     expect(paths[2]).toEqual(paths[0]);

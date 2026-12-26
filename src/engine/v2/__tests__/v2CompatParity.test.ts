@@ -25,20 +25,23 @@ describe('v2 compatibility and platform parity', () => {
 		const committed = prepareStrokeGeometry(v2Stroke, 1, { isFinal: true });
 		const worker = performGeometryRequest({ kind: 'prepare', strokes: [v2Stroke], zoom: 1, options: { isFinal: true } });
 		expect(worker.kind).toBe('prepare');
-		if (worker.kind === 'prepare') expect(worker.geometry[0].outline).toEqual(committed.outline);
+		expect(committed.outlineSubpaths?.length).toBeGreaterThan(1);
+		if (worker.kind === 'prepare') expect(worker.geometry[0].outlineSubpaths).toEqual(committed.outlineSubpaths);
 
 		// Verify LiveInkLayer progressive feed + final frame matches committed outline to <= 1e-6 px
 		class RecordingPath {
-			vertices: [number, number][] = [];
-			moveTo(x: number, y: number) { this.vertices.push([x, y]); }
-			lineTo(x: number, y: number) { this.vertices.push([x, y]); }
+			subpaths: [number, number][][] = [];
+			closed = 0;
+			moveTo(x: number, y: number) { this.subpaths.push([[x, y]]); }
+			lineTo(x: number, y: number) { this.subpaths.at(-1)?.push([x, y]); }
 			quadraticCurveTo() {}
-			closePath() {}
+			closePath() { this.closed++; }
 		}
 		const drawnPaths: RecordingPath[] = [];
+		const fillRules: CanvasFillRule[] = [];
 		const ctx = {
 			save() {}, restore() {}, resetTransform() {}, setTransform() {}, beginPath() {}, rect() {}, clip() {},
-			clearRect() {}, fill(path: RecordingPath) { drawnPaths.push(path); },
+			clearRect() {}, fill(path: RecordingPath, rule: CanvasFillRule) { drawnPaths.push(path); fillRules.push(rule); },
 		};
 		const fakeCanvas = {
 			width: 400, height: 400, style: { mixBlendMode: '' },
@@ -52,14 +55,22 @@ describe('v2 compatibility and platform parity', () => {
 			live.paint(fakeCanvas, { ...v2Stroke, points: v2Stroke.points.slice(0, 10) }, [], camera, 1, false, 1, false, false);
 			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, false, false);
 			drawnPaths.length = 0;
+			fillRules.length = 0;
 			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, true, false);
 			expect(drawnPaths).toHaveLength(1);
-			const liveOutline = drawnPaths[0].vertices;
-			const expectedOutline = committed.outline ?? [];
+			expect(fillRules).toEqual(['nonzero']);
+			const liveOutline = drawnPaths[0].subpaths;
+			const expectedOutline = committed.outlineSubpaths ?? [];
+			expect(drawnPaths[0].closed).toBe(expectedOutline.length);
 			expect(liveOutline).toHaveLength(expectedOutline.length);
 			let maxDiff = 0;
 			for (let i = 0; i < expectedOutline.length; i++) {
-				maxDiff = Math.max(maxDiff, Math.abs(liveOutline[i][0] - expectedOutline[i][0]), Math.abs(liveOutline[i][1] - expectedOutline[i][1]));
+				expect(liveOutline[i]).toHaveLength(expectedOutline[i].length);
+				for (let j = 0; j < expectedOutline[i].length; j++) {
+					const [x, y] = liveOutline[i][j];
+					const [expectedX, expectedY] = expectedOutline[i][j];
+					maxDiff = Math.max(maxDiff, Math.hypot(x - expectedX, y - expectedY));
+				}
 			}
 			expect(maxDiff).toBeLessThanOrEqual(1e-6);
 		} finally {
@@ -75,12 +86,10 @@ describe('v2 compatibility and platform parity', () => {
 		}));
 		const encoded = encodeStrokeForWire(canonical);
 		const decoded = decodeStrokeFromWire(encoded as unknown as Record<string, unknown>);
-		const expected = prepareStrokeGeometry(canonical, 1, { isFinal: true }).outline ?? [];
-		const actual = prepareStrokeGeometry(decoded, 1, { isFinal: true }).outline ?? [];
-		expect(actual).toHaveLength(expected.length);
-		const maxDiff = Math.max(0, ...actual.flatMap((coordinate, index) => coordinate.map((value, axis) =>
-			Math.abs(value - expected[index][axis]))));
-		expect(maxDiff).toBe(0);
+		const expected = prepareStrokeGeometry(canonical, 1, { isFinal: true }).outlineSubpaths;
+		const actual = prepareStrokeGeometry(decoded, 1, { isFinal: true }).outlineSubpaths;
+		expect(expected?.length).toBeGreaterThan(1);
+		expect(actual).toEqual(expected);
 	});
 
 	it('keeps legacy drawStroke caches isolated while toggling the v2 preview', () => {
@@ -141,8 +150,8 @@ describe('v2 compatibility and platform parity', () => {
 		const outline = buildStrokeOutlineV2(long, brush, 1, { isFinal: true });
 		const elapsed = performance.now() - start;
 		console.log(`v2 buildStrokeOutlineV2: 60-point CJK average ${cjkAverage.toFixed(3)}ms, 500-point stroke ${elapsed.toFixed(3)}ms`);
-		expect(outline.outline.length).toBeGreaterThan(0);
-		expect(outline.outline.flat().every(Number.isFinite)).toBe(true);
+		expect(outline.outlineSubpaths?.length).toBeGreaterThan(0);
+		expect(outline.outlineSubpaths?.flat(2).every(Number.isFinite)).toBe(true);
 		expect(elapsed).toBeLessThan(15);
 		expect(modelStrokeV2(long, brush, V2_BRUSH_PROFILES.gel, { isFinal: true }).length).toBeGreaterThanOrEqual(500);
 	});
