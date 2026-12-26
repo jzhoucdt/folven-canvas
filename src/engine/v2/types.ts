@@ -22,12 +22,17 @@ export interface V2BrushProfile {
 	nibAngleDeg: number;
 	baseScale: number;
 	thinning: number;
+	pressureContrast: number;
 	minBodyRatio: number;
 	velocityCoupling: number;
 	simulatedVelocityGain: number;
 	entrySlow: number;
 	entryFast: number;
 	entryWidths: number;
+	entryAccent: number;
+	liftFlickGain: number;
+	fairingStrength: number;
+	fairingRadiusPx: number;
 	vStop: number;
 	vFlick: number;
 	minExitWidths: number;

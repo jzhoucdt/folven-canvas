@@ -54,7 +54,7 @@ function crossSection(subpaths: Point[][], axis: 0 | 1, position: number): numbe
 
 describe('v2 elliptical nib', () => {
   it.each([
-    ['fountain', 1.25, 1.38],
+    ['fountain', 1.65, 1.85],
     ['gel', 1.05, 1.14],
   ] as const)('gives %s the calibrated vertical/horizontal thickness ratio', (kind, min, max) => {
     const profile = V2_BRUSH_PROFILES[kind];
