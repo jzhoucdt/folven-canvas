@@ -53,7 +53,7 @@ import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './ca
 import { CollabOverlay } from './CollabOverlay';
 import { canvasViewport, fitCanvasViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useFollowCamera } from './collabViewport';
 import { applyMatrix, applyStrokeBrushPatch, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, invertMatrix, multiplyMatrix, objectCorners,
-  pointInPolygon, rotateAround, scaleAround, screen, snapRotationRadians, strokeBounds, transformSelection, translate, world } from './geometry';
+  pointInPolygon, rotateAround, scaleAround, screen, snapRotationRadians, strokeBounds, strokeDisplayBounds, transformSelection, translate, world } from './geometry';
 import type { Camera, Matrix, Point } from './geometry';
 import { hitInkStrokeColor, inkHitRadius, registerInkColorSampler } from './inkEyedropper';
 import { appendLaserPoint, paintLaserTrails, type LaserTrail } from './laserTrail';
@@ -71,6 +71,8 @@ import { BlockQuoteLayer, embedCanvasSelection } from '../blocknote/blockWorkspa
 import { handlePoint, SelectionBox } from './SelectionBox';
 import type { Handle } from './SelectionBox';
 import { clearMaskShapePeek, setMaskShapePeek } from './shapePaint';
+import { computeSelectionProxySpec, drawSelectionProxy, LARGE_SELECTION_PROXY_THRESHOLD, rasterizeSelectionProxy, releaseSelectionProxy,
+  shouldUseSelectionProxy } from './selectionProxy';
 import { drawStroke } from './strokeRenderer';
 import { detectStylusButton, isPenContact, resolveStylusButtonAction, shouldFinishButtonLasso, shouldStartButtonLasso,
   updateHeldStylusButton } from './stylusButtons';
@@ -85,6 +87,28 @@ function zeroDomCanvas(canvas: HTMLCanvasElement | null | undefined): void {
   if (!canvas) return;
   canvas.width = 0;
   canvas.height = 0;
+}
+
+export { LARGE_SELECTION_PROXY_THRESHOLD } from './selectionProxy';
+type SelectionProxy = NonNullable<ReturnType<typeof rasterizeSelectionProxy>> & {
+  key: string;
+  source: readonly Stroke[];
+  layerOpacity: ReadonlyMap<LayerId, number>;
+  authorOpacity: (stroke: Stroke) => number;
+  fade: { ids: ReadonlySet<string>; startedAt: number } | undefined;
+};
+const preparedGeometryCache = new WeakMap<Stroke, Map<string, ReturnType<typeof prepareStrokeGeometry>>>();
+
+function cachedPreparedGeometry(stroke: Stroke, zoom: number, previewLegacyWithV2: boolean) {
+  const key = `${zoom}:${previewLegacyWithV2}`;
+  let byVariant = preparedGeometryCache.get(stroke);
+  if (!byVariant) { byVariant = new Map(); preparedGeometryCache.set(stroke, byVariant); }
+  let geometry = byVariant.get(key);
+  if (!geometry) {
+    geometry = prepareStrokeGeometry(stroke, zoom, { previewLegacyWithV2 });
+    byVariant.set(key, geometry);
+  }
+  return geometry;
 }
 
 interface Props {
@@ -404,10 +428,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const overlayVisible = useRef(false);
   const activeCanvas = useRef<HTMLCanvasElement>(null);
   const selectionCanvas = useRef<HTMLCanvasElement>(null);
+  const selectionProxy = useRef<SelectionProxy | null>(null);
   const nib = useRef<HTMLDivElement>(null);
   const nibLocate = useRef(createNibLocateState());
   const lastNibRippleAt = useRef(Number.NEGATIVE_INFINITY);
   const lastNibSize = useRef(-1);
+  const lastNibInk = useRef('');
+  const lastNibFillOpacity = useRef('');
+  const lastNibVisibleRef = useRef(false);
+  const setNibVisible = useCallback((visible: boolean) => {
+    if (lastNibVisibleRef.current === visible) return;
+    lastNibVisibleRef.current = visible;
+    if (nib.current) nib.current.style.visibility = visible ? 'visible' : 'hidden';
+    if (root.current) {
+      if (visible) root.current.dataset.nibVisible = 'true';
+      else delete root.current.dataset.nibVisible;
+    }
+  }, []);
   const sidePill = useRef<HTMLDivElement>(null);
   const snapPill = useRef<HTMLDivElement>(null);
   const writingLock = useInkWritingLock();
@@ -856,26 +893,26 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreen || !hasSelection || !draftedStrokes.length) return [];
     return draftedStrokes.map((stroke) => ({
       stroke,
-      bounds: strokeBounds(stroke, previewLegacyWithV2),
-      geometry: prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 }),
+      bounds: strokeDisplayBounds(stroke, previewLegacyWithV2),
+      ...(draftedStrokes.length <= LARGE_SELECTION_PROXY_THRESHOLD
+        ? { geometry: cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2) } : {}),
     })).sort((a, b) => (layerOrder.get(resolveLayer(a.stroke)) ?? 0) - (layerOrder.get(resolveLayer(b.stroke)) ?? 0));
   }, [draftedStrokes, geometryZoom, hasSelection, layerOrder, offscreen, previewLegacyWithV2, resolveLayer]);
   const selectedGeometry = useMemo(() => {
-    if (offscreen || !hasSelection) return [];
-    if (!rebuildLockedScaleStrokes || !transform) return baseSelectedGeometry;
-    const rebuilt = transformSelection({ ...emptySelection, strokes: draftedStrokes }, transform.matrix, {
-      scaleStrokeWidth: false,
-    }).strokes;
-    return rebuilt.map((stroke) => ({
-      stroke,
-      bounds: strokeBounds(stroke, previewLegacyWithV2),
-      geometry: prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 }),
-    })).sort((a, b) => (layerOrder.get(resolveLayer(a.stroke)) ?? 0) - (layerOrder.get(resolveLayer(b.stroke)) ?? 0));
-  }, [baseSelectedGeometry, draftedStrokes, geometryZoom, hasSelection, layerOrder, offscreen, previewLegacyWithV2, rebuildLockedScaleStrokes, resolveLayer, transform]);
+    if (!rebuildLockedScaleStrokes || !transform || draftedStrokes.length > LARGE_SELECTION_PROXY_THRESHOLD) return baseSelectedGeometry;
+    const rebuilt = transformSelection({ ...emptySelection, strokes: draftedStrokes }, transform.matrix, { scaleStrokeWidth: false }).strokes;
+    return rebuilt.map((stroke) => ({ stroke, bounds: strokeBounds(stroke, previewLegacyWithV2), geometry: cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2) }))
+      .sort((a, b) => (layerOrder.get(resolveLayer(a.stroke)) ?? 0) - (layerOrder.get(resolveLayer(b.stroke)) ?? 0));
+  }, [baseSelectedGeometry, draftedStrokes, layerOrder, previewLegacyWithV2, rebuildLockedScaleStrokes, resolveLayer, transform]);
+  const selectedStrokeBounds = useMemo(() => selectedGeometry.reduce<BBox | null>((acc, item) => acc ? {
+    minX: Math.min(acc.minX, item.bounds.minX), minY: Math.min(acc.minY, item.bounds.minY),
+    maxX: Math.max(acc.maxX, item.bounds.maxX), maxY: Math.max(acc.maxY, item.bounds.maxY),
+  } : item.bounds, null), [selectedGeometry]);
   useLayoutEffect(() => {
     const surface = root.current;
     if (offscreen || !surface) return;
-    const selectionMatrix = hasSelection && transform && !rebuildLockedScaleStrokes ? transform.matrix : null;
+    const selectionMatrix = hasSelection && transform &&
+      (!rebuildLockedScaleStrokes || draftedStrokes.length > LARGE_SELECTION_PROXY_THRESHOLD) ? transform.matrix : null;
     const inverse = selectionMatrix && invertMatrix(selectionMatrix);
     const pick = (stroke: Stroke, point: Point, zoom: number) => {
       const layer = resolveLayer(stroke);
@@ -902,7 +939,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
       return null;
     });
-  }, [hasSelection, index, layerOpacity, layerOrder, offscreen, order, rebuildLockedScaleStrokes, resolveLayer,
+  }, [draftedStrokes.length, hasSelection, index, layerOpacity, layerOrder, offscreen, order, rebuildLockedScaleStrokes, resolveLayer,
     selectedGeometry, selectedIds, transform, visibleLayers]);
   const tilesReady = useCallback(() => {
     if (offscreenRef.current || staticFrame.current || !repaintStatic.current) return;
@@ -950,6 +987,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     zeroDomCanvas(liveCanvas.current);
     zeroDomCanvas(activeCanvas.current);
     zeroDomCanvas(selectionCanvas.current);
+    selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
   }, []);
 
   const local = useCallback((e: {clientX: number; clientY: number}): Point => {
@@ -1190,11 +1228,46 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     ctx.setTransform(dpr * z, 0, 0, dpr * z, dpr * x, dpr * y);
     let cullBounds: BBox | null = worldVisible;
-    if (transform && !rebuildLockedScaleStrokes) {
+    const largeTransform = shouldUseSelectionProxy(draftedStrokes.length, Boolean(transform));
+    if (largeTransform) {
+      const spec = computeSelectionProxySpec(selectedStrokeBounds, worldVisible, z, dpr);
+      const bounds = spec?.bounds;
+      const hasDynamicOverlay = Boolean(fade || maskPeeks.current.size);
+      const key = `${draftedStrokes.length}:${darkPaper}:${previewLegacyWithV2}:${viewport.dpr}:${width}:${height}:${z}:${bounds?.minX}:${bounds?.minY}:${bounds?.maxX}:${bounds?.maxY}`;
+      const cached = selectionProxy.current;
+      const cacheHit = !hasDynamicOverlay && cached && cached.key === key && cached.source === draftedStrokes &&
+        cached.layerOpacity === layerOpacity && cached.authorOpacity === authorOpacity && cached.fade === fade;
+      if (spec && !cacheHit) {
+        const proxy = rasterizeSelectionProxy(spec, selectedGeometry, (proxyCtx, item) => {
+          const stroke = item.stroke;
+          const shape = stroke.shape;
+          const peek = shape && maskPeeks.current.get(stroke.id);
+          if (shape && peek) setMaskShapePeek(shape, peek.opacity);
+          try {
+            const alpha = fade?.ids.has(stroke.id) ? strokeFadeOpacity(fade.startedAt, performance.now()) : 1;
+            drawStroke(proxyCtx, stroke, darkPaper, true, cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2),
+              (layerOpacity.get(resolveLayer(stroke)) ?? 1) * authorOpacity(stroke) * alpha);
+          } finally {
+            if (shape && peek) clearMaskShapePeek(shape);
+          }
+        });
+        if (proxy) {
+          releaseSelectionProxy(selectionProxy.current);
+          selectionProxy.current = { ...proxy, key, source: draftedStrokes, layerOpacity, authorOpacity, fade };
+        }
+      }
+    } else if (selectionProxy.current) {
+      selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
+    }
+    if (transform && (!rebuildLockedScaleStrokes || draftedStrokes.length > LARGE_SELECTION_PROXY_THRESHOLD)) {
       const m = transform.matrix;
       ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
       const inv = invertMatrix(m);
       cullBounds = inv ? computePointsBBox(boxCorners(worldVisible).map((p) => applyMatrix(p, inv))) : null;
+    }
+    if (largeTransform && selectionProxy.current) {
+      drawSelectionProxy(ctx, selectionProxy.current);
+      return;
     }
     for (const { stroke, bounds, geometry } of selectedGeometry) {
       if (cullBounds && !boxesIntersect(bounds, cullBounds)) continue;
@@ -1203,12 +1276,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (shape && peek) setMaskShapePeek(shape, peek.opacity);
       try {
         const alpha = fade?.ids.has(stroke.id) ? strokeFadeOpacity(fade.startedAt, performance.now()) : 1;
-        drawStroke(ctx, stroke, darkPaper, true, geometry, alpha * (layerOpacity.get(resolveLayer(stroke)) ?? 1) * authorOpacity(stroke));
+        drawStroke(ctx, stroke, darkPaper, true, geometry ?? cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2), alpha * (layerOpacity.get(resolveLayer(stroke)) ?? 1) * authorOpacity(stroke));
       } finally {
         if (shape && peek) clearMaskShapePeek(shape);
       }
     }
-  }, [camera.x, camera.y, zoom, viewport, selectedGeometry, transform, rebuildLockedScaleStrokes, darkPaper, layerOpacity, authorOpacity, offscreen, resolveLayer, fade]);
+  }, [camera.x, camera.y, zoom, viewport, selectedGeometry, selectedStrokeBounds, draftedStrokes, transform, rebuildLockedScaleStrokes, darkPaper, layerOpacity, authorOpacity, offscreen, resolveLayer, fade, geometryZoom, previewLegacyWithV2]);
   useLayoutEffect(paintSelection, [paintSelection]);
   useLayoutEffect(() => {
     if (!fade || offscreen) return;
@@ -1578,11 +1651,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     setNoteId(null);
     dismissMathAnswer();
     activeSideButtonRef.current = null;
-    if (nib.current) nib.current.style.visibility = 'hidden';
+    setNibVisible(false);
     if (sidePill.current) sidePill.current.hidden = true;
-  }, [readOnly, cancelTransformFrame, dismissMathAnswer, renderActive, selectionIds.length, sendLiveInk, setSelectionIds, setWriting, stopSelectionTracking, targetId]);
+  }, [readOnly, cancelTransformFrame, dismissMathAnswer, renderActive, selectionIds.length, sendLiveInk, setSelectionIds, setWriting, stopSelectionTracking, targetId, setNibVisible]);
   const commitTransform = useCallback((ids: readonly string[], next: SelectionTransform) => {
     if (editsBlockedRef.current) return;
+    selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
     const matrix = next.matrix;
     if (matrix.a === 1 && matrix.b === 0 && matrix.c === 0 && matrix.d === 1 && matrix.e === 0 && matrix.f === 0) return;
     const state = useInkStore.getState();
@@ -2367,14 +2441,16 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       lastNibSize.current = size;
     }
     const erasing = activeBrush.kind === 'eraser';
-    style.setProperty('--nib-ink', erasing ? 'rgba(248, 248, 246, 0.72)' : activeBrush.color);
-    style.setProperty('--nib-fill-opacity', `${activeBrush.opacity * (erasing ? 1 : activeBrush.kind === 'highlighter' ? 0.28 : 0.16) * 100}%`);
+    const nibInk = erasing ? 'rgba(248, 248, 246, 0.72)' : activeBrush.color;
+    const nibFillOpacity = `${activeBrush.opacity * (erasing ? 1 : activeBrush.kind === 'highlighter' ? 0.28 : 0.16) * 100}%`;
+    if (lastNibInk.current !== nibInk) { style.setProperty('--nib-ink', nibInk); lastNibInk.current = nibInk; }
+    if (lastNibFillOpacity.current !== nibFillOpacity) { style.setProperty('--nib-fill-opacity', nibFillOpacity); lastNibFillOpacity.current = nibFillOpacity; }
     style.transform = `translate3d(${p.x - size / 2}px, ${p.y - size / 2}px, 0)`;
-    const wasVisible = style.visibility === 'visible';
     const visible = e.pointerType !== 'touch' && !spaceHeld.current && e.target === root.current &&
       action !== 'pan' && action !== 'lasso' && action !== 'undo' &&
-      (temporaryBrush || brushKinds.has(tool));
-    style.visibility = visible ? 'visible' : 'hidden';
+      (!!temporaryBrush || brushKinds.has(tool));
+    const wasVisible = lastNibVisibleRef.current;
+    setNibVisible(visible);
     if (visible && !wasVisible && e.buttons === 0) triggerNibRipple(e.timeStamp);
   }
 
@@ -2949,7 +3025,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (cancel) {
         activeSideButtonRef.current = null;
         if (sidePill.current) sidePill.current.hidden = true;
-        if (nib.current) nib.current.style.visibility = 'hidden';
+        setNibVisible(false);
       } else {
         const p = event ? local(event) : undefined;
         const { action } = penButton(e.nativeEvent, false, p);
@@ -3304,7 +3380,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (pointerId.current !== null) return;
       lastPointer.current = null;
       if (motion.current?.pointerId === e.pointerId) motion.current = null;
-      if (nib.current) nib.current.style.visibility = 'hidden';
+      setNibVisible(false);
       if (activeSideButtonRef.current?.pointerId === e.pointerId) {
         activeSideButtonRef.current = null;
         if (sidePill.current) sidePill.current.hidden = true;

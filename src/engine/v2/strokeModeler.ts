@@ -280,9 +280,15 @@ function findCornersRange(
 	if (points.length < 3) return [];
 	const start = Math.max(1, rangeStart);
 	const threshold = Math.cos((profile.cornerAngleDeg * Math.PI) / 180);
-	const cosine = new Float64Array(points.length).fill(1);
-	const cross = new Float64Array(points.length);
-	const evalStart = Math.max(1, start - 2);
+	const evalStart = Math.min(points.length - 1, Math.max(1, start - 2));
+	// Corner evaluation only needs the active tail and the immediately preceding
+	// sample used by the zig-zag guard. Keeping these arrays bounded avoids a
+	// full-stroke allocation for every incremental preview frame.
+	const arrayStart = Math.max(0, evalStart - 1);
+	const cosine = new Float64Array(points.length - arrayStart).fill(1);
+	const cross = new Float64Array(points.length - arrayStart);
+	const cosineAt = (index: number) => cosine[index - arrayStart];
+	const crossAt = (index: number) => cross[index - arrayStart];
 	for (let index = evalStart; index < points.length - 1; index++) {
 		const before = Math.max(0, lowerBoundArc(arc, arc[index] - 4, 0, index) - 1);
 		const after = Math.min(points.length - 1, lowerBoundArc(arc, arc[index] + 4, index + 1, points.length - 1));
@@ -293,13 +299,13 @@ function findCornersRange(
 		const inLength = Math.hypot(inX, inY);
 		const outLength = Math.hypot(outX, outY);
 		if (inLength < 1 || outLength < 1) continue;
-		cosine[index] = (inX * outX + inY * outY) / (inLength * outLength);
-		cross[index] = inX * outY - inY * outX;
+		cosine[index - arrayStart] = (inX * outX + inY * outY) / (inLength * outLength);
+		cross[index - arrayStart] = inX * outY - inY * outX;
 	}
 	const corners: number[] = [];
 	for (let index = start; index < points.length - 1; index++) {
-		if (cosine[index] > threshold) continue;
-		const zigzag = [index - 1, index, index + 1].every((candidate) => candidate > 0 && candidate < points.length - 1 && cosine[candidate] <= threshold) && cross[index - 1] * cross[index] < 0 && cross[index] * cross[index + 1] < 0;
+		if (cosineAt(index) > threshold) continue;
+		const zigzag = [index - 1, index, index + 1].every((candidate) => candidate > 0 && candidate < points.length - 1 && cosineAt(candidate) <= threshold) && crossAt(index - 1) * crossAt(index) < 0 && crossAt(index) * crossAt(index + 1) < 0;
 		if (zigzag) continue;
 		if (!isFinal && arc[points.length - 1] - arc[index] < 6 && points[points.length - 1].timestamp - points[index].timestamp < 12) continue;
 		corners.push(index);
@@ -565,34 +571,45 @@ export class StrokeModelerV2 {
 	}
 
 	feed(point: StrokePoint): void {
+		this.feedBatch([point]);
+	}
+
+	/** Feed a coalesced pointer batch and rebuild the mutable tail once. */
+	feedBatch(points: readonly StrokePoint[]): void {
 		if (this.finished) throw new Error('Cannot feed a finished stroke modeler');
-		const raw = canonicalizeStrokePoint(point);
-		if (!this.points.length) {
-			this.points.push(raw);
-			this.cumulativeArc.push(0);
-			this.smoother.reset(raw);
-			this.targets.push(raw);
-			if (this.brush.smoothing === 0) {
-				this.committed.push({ ...raw, velocity: { x: 0, y: 0 } });
-				return;
+		if (!points.length) return;
+		for (const point of points) {
+			const raw = canonicalizeStrokePoint(point);
+			if (!this.points.length) {
+				this.points.push(raw);
+				this.cumulativeArc.push(0);
+				this.smoother.reset(raw);
+				this.targets.push(raw);
+				if (this.brush.smoothing === 0) this.committed.push({ ...raw, velocity: { x: 0, y: 0 } });
+				continue;
 			}
+			const previous = this.points[this.points.length - 1];
+			const dt = normalizedDt(previous, raw);
+			this.points.push(raw);
+			this.cumulativeArc.push(this.cumulativeArc[this.cumulativeArc.length - 1] + distance(previous, raw));
+			if (this.brush.smoothing === 0) {
+				this.targets.push(raw);
+				this.committed.push({ ...raw, velocity: { x: 0, y: 0 } });
+			} else {
+				this.targets.push(this.smoother.push(raw, dt));
+			}
+		}
+		if (this.brush.smoothing > 0) {
+			// Re-evaluate the mutable tail once per coalesced batch while retaining
+			// the already frozen prefix.
 			this.recomputeTail(false);
-			return;
 		}
-		const prev = this.points[this.points.length - 1];
-		const dt = normalizedDt(prev, raw);
-		this.points.push(raw);
-		this.cumulativeArc.push(this.cumulativeArc[this.cumulativeArc.length - 1] + distance(prev, raw));
-		if (this.brush.smoothing === 0) {
-			this.targets.push(raw);
-			this.committed.push({ ...raw, velocity: { x: 0, y: 0 } });
-			return;
-		}
-		this.targets.push(this.smoother.push(raw, dt));
-		this.recomputeTail(false);
 	}
 
 	getCommittedSamples(): readonly ModeledSample[] { return this.committed; }
+
+	/** Index of the last contact sample that can no longer change during preview. */
+	getFrozenCount(): number { return this.frozenCount; }
 
 	getPreviewSamples(): readonly ModeledSample[] {
 		return this.committed;

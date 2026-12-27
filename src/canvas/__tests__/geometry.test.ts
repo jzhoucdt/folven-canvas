@@ -1,13 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasPageFrame, Stroke } from '../../types/ink';
 import { applyMatrix, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, objectCorners,
-  polygonBoxIntersectionArea, rotateAround, scaleAround, snapRotationRadians, transformSelection, translate } from '../geometry';
+  polygonBoxIntersectionArea, rotateAround, scaleAround, snapRotationRadians, strokeDisplayBounds, transformSelection, translate } from '../geometry';
 
 const frame: CanvasPageFrame = {
   id: 'frame', targetId: 'board:test', docId: 'pdf', page: 2, x: 10, y: 20, w: 60, h: 80, z: 3, createdAt: 0,
 };
 
 describe('selection transforms', () => {
+  it('caches display bounds per immutable stroke and preview mode', () => {
+    const stroke: Stroke = {
+      id: 'cached', targetId: 'board:test', layerId: 'main', cluster_id: null, dirty: true, createdAt: 0, updatedAt: 0,
+      engineVersion: 2, bbox: { minX: 1, minY: 2, maxX: 3, maxY: 4 },
+      points: [{ x: 1, y: 2, pressure: 1, tiltX: 0, tiltY: 0, timestamp: 1 }, { x: 3, y: 4, pressure: 1, tiltX: 0, tiltY: 0, timestamp: 2 }],
+      brush: { id: 'gel', name: 'Gel', kind: 'gel', color: '#000', size: 2, opacity: 1, smoothing: 0 },
+    };
+    const first = strokeDisplayBounds(stroke, false);
+    const second = strokeDisplayBounds(stroke, false);
+    expect(second).toBe(first);
+    expect(first.minX).toBeLessThanOrEqual(stroke.bbox.minX);
+    expect(first.maxY).toBeGreaterThanOrEqual(stroke.bbox.maxY);
+  });
+
   it('translates, scales, and rotates a PDF page frame while preserving its source and paint order', () => {
     const selection = { ...emptySelection, pageFrames: [frame] };
     const [translated] = transformSelection(selection, translate(10, -5)).pageFrames;

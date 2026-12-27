@@ -110,6 +110,21 @@ describe('StrokeModelerV2', () => {
 		expect(streamed).toEqual(batch);
 	});
 
+	it('feedBatch updates long strokes without quadratic point feeding', () => {
+		const points = Array.from({ length: 500 }, (_, index) => point(index * 0.3, Math.sin(index * 0.08) * 4, index * 4));
+		const batched = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		for (let index = 0; index < points.length; index += 37) batched.feedBatch(points.slice(index, index + 37));
+		const result = batched.finish();
+		expect(result.length).toBeGreaterThanOrEqual(points.length);
+		expect(result.every((sample) => Number.isFinite(sample.x) && Number.isFinite(sample.y))).toBe(true);
+
+		const zeroSmoothing = { ...brush, smoothing: 0 };
+		const direct = new StrokeModelerV2(zeroSmoothing, V2_BRUSH_PROFILES.fountain);
+		direct.feedBatch(points);
+		expect(direct.getCommittedSamples()).toHaveLength(points.length);
+		expect(direct.getCommittedSamples().every((sample) => Number.isFinite(sample.x) && Number.isFinite(sample.y))).toBe(true);
+	});
+
 	it('suppresses high-frequency grid wobble on a slow horizontal stroke', () => {
 		const points = Array.from({ length: 120 }, (_, index) => point(index * 0.3,
 			(index % 2 ? 0.55 : -0.55) + ((index * 17) % 5) * 0.06, index * 1000 / 240));
