@@ -943,12 +943,22 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             return stored
 
     def owned_blob(self, owner, sha256):
+        return self.owned_blobs(owner, (sha256,)).get(sha256)
+
+    def owned_blobs(self, owner, hashes):
+        if not hashes:
+            return {}
+        markers = ", ".join("?" for _ in hashes)
         with self.transaction() as run:
-            return run(
-                """SELECT b.size, b.storage_backend, b.storage_key FROM blob_owners o
-                   LEFT JOIN blobs b ON b.sha256 = o.sha256 WHERE o.owner = ? AND o.sha256 = ?""",
-                (owner, sha256),
-            ).fetchone()
+            rows = run(
+                f"""SELECT o.sha256, b.size, b.storage_backend, b.storage_key, length(c.contents) AS content_size
+                    FROM blob_owners o LEFT JOIN blobs b ON b.sha256 = o.sha256
+                    LEFT JOIN blob_contents c ON c.sha256 = o.sha256
+                        AND COALESCE(NULLIF(b.storage_backend, ''), 'local') = 'local'
+                    WHERE o.owner = ? AND o.sha256 IN ({markers})""",
+                (owner, *hashes),
+            )
+            return {row["sha256"]: row for row in rows}
 
     def record_blob_upload(self, owner, sha256, session_id, size, backend, key, content_type,
                            content_md5, upload_id, expires_at):

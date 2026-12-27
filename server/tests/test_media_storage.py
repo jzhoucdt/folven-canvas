@@ -18,7 +18,8 @@ MD5 = base64.b64encode(hashlib.md5(DATA).digest()).decode()
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    for name in ("INKOS_ENV", "INKOS_STORAGE_KEY_PREFIX", "INKOS_MEDIA_STORAGE_BACKEND", "INKOS_MEDIA_STORAGE_FACTORY"):
+    for name in ("INKOS_ENV", "INKOS_STORAGE_KEY_PREFIX", "INKOS_MEDIA_STORAGE_BACKEND", "INKOS_MEDIA_STORAGE_FACTORY",
+                 "INKOS_BLOB_BACKEND"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -100,6 +101,35 @@ def test_dual_write_and_custom_factory(tmp_path, monkeypatch):
     assert dual.get_bytes(key) is None
     monkeypatch.setenv("INKOS_MEDIA_STORAGE_BACKEND", "unknown")
     with pytest.raises(ValueError):
+        create_storage(tmp_path)
+
+
+@pytest.mark.parametrize("backend", [None, "local", "oss"])
+def test_configured_factory_selects_object_storage(tmp_path, monkeypatch, backend):
+    class OssStorage(LocalDiskStorage):
+        backend = "oss"
+
+    primary = OssStorage(tmp_path / "oss")
+    monkeypatch.setattr(__name__ + ".test_factory", lambda: primary, raising=False)
+    monkeypatch.setenv("INKOS_MEDIA_STORAGE_FACTORY", f"{__name__}:test_factory")
+    if backend is not None:
+        monkeypatch.setenv("INKOS_MEDIA_STORAGE_BACKEND", backend)
+    assert create_storage(tmp_path / "local") is primary
+
+
+@pytest.mark.parametrize("backend", [None, "local"])
+def test_legacy_object_storage_config_cannot_fall_back_to_disk(tmp_path, monkeypatch, backend):
+    monkeypatch.setenv("INKOS_BLOB_BACKEND", "oss")
+    if backend is not None:
+        monkeypatch.setenv("INKOS_MEDIA_STORAGE_BACKEND", backend)
+    with pytest.raises(ValueError, match="INKOS_BLOB_BACKEND"):
+        create_storage(tmp_path)
+
+
+def test_configured_factory_cannot_return_local_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(__name__ + ".test_factory", lambda: LocalDiskStorage(tmp_path), raising=False)
+    monkeypatch.setenv("INKOS_MEDIA_STORAGE_FACTORY", f"{__name__}:test_factory")
+    with pytest.raises(ValueError, match="local"):
         create_storage(tmp_path)
 
 
