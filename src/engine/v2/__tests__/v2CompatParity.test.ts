@@ -18,9 +18,10 @@ const stroke = (engineVersion?: 1 | 2): Stroke => ({
 });
 
 describe('v2 compatibility and platform parity', () => {
-	it('keeps legacy selection explicit and prepares identical v2 geometry across live, committed, and worker', () => {
-		expect(shouldUseInkEngineV2(stroke(), false)).toBe(false);
-		expect(shouldUseInkEngineV2(stroke(), true)).toBe(true);
+	it('defaults unversioned legacy strokes to v2 while keeping explicit v1 opt-out and identical v2 geometry across live, committed, and worker', () => {
+		expect(shouldUseInkEngineV2(stroke())).toBe(true);
+		expect(shouldUseInkEngineV2(stroke(1))).toBe(false);
+		expect(shouldUseInkEngineV2(stroke(2))).toBe(true);
 		const v2Stroke = stroke(2);
 		const committed = prepareStrokeGeometry(v2Stroke, 1, { isFinal: true });
 		const worker = performGeometryRequest({ kind: 'prepare', strokes: [v2Stroke], zoom: 1, options: { isFinal: true } });
@@ -92,7 +93,7 @@ describe('v2 compatibility and platform parity', () => {
 		expect(actual).toEqual(expected);
 	});
 
-	it('keeps legacy drawStroke caches isolated while toggling the v2 preview', () => {
+	it('keeps explicit v1 strokes on quadratic paths and unversioned legacy strokes on v2 polylines without mutating input', () => {
 		class RecordedPath {
 			commands: string[] = [];
 			moveTo() { this.commands.push('move'); }
@@ -100,27 +101,31 @@ describe('v2 compatibility and platform parity', () => {
 			quadraticCurveTo() { this.commands.push('quadratic'); }
 			closePath() { this.commands.push('close'); }
 		}
-		const ink = stroke();
-		ink.points = ink.points.map((sample, index) => ({ ...sample, timestamp: index === 0 ? 0 : sample.timestamp,
+		const legacyInk = stroke();
+		legacyInk.points = legacyInk.points.map((sample, index) => ({ ...sample, timestamp: index === 0 ? 0 : sample.timestamp,
 			...(index === 1 ? { pressure: undefined } : {}) }));
-		const original = structuredClone(ink);
+		const v1Ink = stroke(1);
+		v1Ink.points = legacyInk.points.map((sample) => ({ ...sample }));
+		const original = structuredClone(legacyInk);
 		const paths: RecordedPath[] = [];
 		const context = { save() {}, restore() {}, fill(path: RecordedPath) { paths.push(path); } };
 		const previousPath2D = globalThis.Path2D;
 		(globalThis as unknown as { Path2D: typeof RecordedPath }).Path2D = RecordedPath;
 		try {
-			drawStroke(context as unknown as CanvasRenderingContext2D, ink, false, true, undefined, 1, false, false, false);
-			drawStroke(context as unknown as CanvasRenderingContext2D, ink, false, true, undefined, 1, false, false, true);
-			drawStroke(context as unknown as CanvasRenderingContext2D, ink, false, true, undefined, 1, false, false, false);
+			drawStroke(context as unknown as CanvasRenderingContext2D, v1Ink, false, true, undefined, 1, false, false, false);
+			drawStroke(context as unknown as CanvasRenderingContext2D, legacyInk, false, true, undefined, 1, false, false, false);
 			expect(paths[0].commands).toContain('quadratic');
 			expect(paths[1].commands).toContain('line');
 			expect(paths[1].commands).not.toContain('quadratic');
-			expect(paths[2].commands).toContain('quadratic');
-			expect(ink).toEqual(original);
+			expect(legacyInk).toEqual(original);
 		} finally {
 			(globalThis as unknown as { Path2D: typeof RecordedPath }).Path2D = previousPath2D as unknown as typeof RecordedPath;
 		}
-		const ruler = { ...ink, rulerSnap: { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } } };
+		const ruler = {
+			...legacyInk,
+			brush: { ...legacyInk.brush, smoothing: 1 },
+			rulerSnap: { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } },
+		};
 		expect(shouldUseInkEngineV2(ruler, true)).toBe(false);
 	});
 

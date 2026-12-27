@@ -173,7 +173,8 @@ describe('vector export and artboards', () => {
     const inkStream = streams.lookup(streams.size() - 1, PDFRawStream);
     const inkOperators = new TextDecoder().decode(decodePDFRawStream(inkStream).decode());
     expect(inkOperators).toContain('0 1 -1 0 0 0 cm');
-    expect(inkOperators).toContain(' c\n');
+    expect(inkOperators).toContain(' l\n');
+    expect(inkOperators).toContain('\nf\n');
   });
 
   it('exports visible PDF page numbers with their stable annotation IDs', async () => {
@@ -319,9 +320,20 @@ describe('vector export and artboards', () => {
 
   it('computes padded content bounds with non-stroke objects and collapsed notes', () => {
     expect(computeContentBounds(emptySelection)).toBeNull();
-    expect(computeContentBounds(content, 2)).toEqual({ minX: 5, minY: 25, maxX: 60, maxY: 70 });
+    const expectedStrokeBounds = stroke.bbox;
+    expect(computeContentBounds(content, 2)).toEqual({
+      minX: expectedStrokeBounds.minX - 2,
+      minY: expectedStrokeBounds.minY - 2,
+      maxX: expectedStrokeBounds.maxX + 2,
+      maxY: expectedStrokeBounds.maxY + 2,
+    });
     const note = { id: 'note', targetId: stroke.targetId, x: -20, y: -4, width: 60, height: 200,
       content: '$x^2$', collapsed: true, createdAt: 1, updatedAt: 1 };
-    expect(computeContentBounds({ ...content, notes: [note] }, 8)).toEqual({ minX: -28, minY: -12, maxX: 66, maxY: 76 });
+    expect(computeContentBounds({ ...content, notes: [note] }, 8)).toEqual({
+      minX: Math.min(-20, expectedStrokeBounds.minX) - 8,
+      minY: Math.min(-4, expectedStrokeBounds.minY) - 8,
+      maxX: Math.max(40, expectedStrokeBounds.maxX) + 8,
+      maxY: Math.max(28, expectedStrokeBounds.maxY) + 8,
+    });
   });
 });
