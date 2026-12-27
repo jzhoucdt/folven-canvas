@@ -810,7 +810,9 @@ function saveDockLayout(workspaceId: string,
     const ownerConfig = resolveStudyWorkspace(workspace, documents);
     const key = guestDockStorageKey(workspaceId, room.shareToken);
     const override = getGuestDockOverride(key);
-    const current = override ? { ...ownerConfig, ...override } : ownerConfig;
+    const current = override
+      ? withDockLayout(ownerConfig, override.dockRoot, override.activeGroupId, override.dockPreset)
+      : ownerConfig;
     const next = update(current);
     if (next !== current) {
       setGuestDockOverride(key, {

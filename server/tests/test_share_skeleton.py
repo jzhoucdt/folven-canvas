@@ -1,6 +1,8 @@
 import json
 from hashlib import sha256
 
+import pytest
+
 from server.app.blob_transfer import BlobTransfer
 from server.app import share_rooms
 from server.app.share_bundle import SHARE_BUNDLE_CHUNK_BYTES
@@ -67,6 +69,45 @@ def test_skeleton_prioritizes_target_chunks_and_keeps_full_bootstrap(room_client
 
     assert client.get(f"{base}/bootstrap").json()["strokes"]
     assert client.get(f"{base}/bundle").status_code == 200
+
+
+@pytest.mark.parametrize(("focused_id", "active_group_id", "expected"), [
+    ("open-chapter", "canvas-group", "pdf-page:open-chapter:7"),
+    ("open-canvas", "pdf-group", f"workspace-canvas:{WORKSPACE}:open-canvas"),
+    (None, "canvas-group", f"workspace-canvas:{WORKSPACE}:open-canvas"),
+])
+def test_skeleton_selects_nested_workspace_focus(room_client, focused_id, active_group_id, expected):
+    client, _ = room_client
+    workspace = {
+        "focusedDocId": focused_id,
+        "activeGroupId": active_group_id,
+        "resources": [
+            {"id": "open-canvas", "kind": "canvas", "targetId": f"workspace-canvas:{WORKSPACE}:open-canvas"},
+        ],
+        "dockRoot": {"type": "split", "children": [
+            {"type": "group", "id": "pdf-group", "activeTabId": "first-chapter", "tabs": [
+                {"id": "first-chapter", "kind": "pdf", "docId": "first-chapter"},
+            ]},
+            {"type": "group", "id": "canvas-group", "activeTabId": "open-canvas-tab", "tabs": [
+                {"id": "open-canvas-tab", "kind": "canvas", "canvasId": "open-canvas"},
+            ]},
+        ]},
+    }
+    push(client,
+         operation("documents", WORKSPACE, value={"kind": "workspace", "workspace": workspace}),
+         operation("documents", "first-chapter", value={"kind": "pdf", "parentWorkspaceId": WORKSPACE}),
+         operation("documents", "open-chapter", value={
+             "kind": "pdf", "parentWorkspaceId": WORKSPACE, "readingState": {"page": 7},
+         }),
+         operation("notes", "first-chapter-note", value={"targetId": "pdf-page:first-chapter:1"}))
+    token = create_share(client)["token"]
+
+    response = client.get(f"/api/share/{token}/skeleton")
+
+    assert response.status_code == 200, response.text
+    skeleton = response.json()
+    assert skeleton["initialTargetId"] == expected
+    assert skeleton["bundle"]["targets"][0]["targetId"] == expected
 
 
 def test_skeleton_prewarm_reuses_chunks_with_fresh_scoped_participants(room_client, monkeypatch):

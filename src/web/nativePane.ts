@@ -5,6 +5,34 @@ import { randomUuid } from '../utils/randomUuid';
 
 const hidden = { x: 0, y: 0, width: 0, height: 0 };
 
+interface VisiblePaneEntry {
+  id: string;
+  host: HTMLElement;
+  isVisible: () => boolean;
+}
+
+const visiblePanes = new Map<string, VisiblePaneEntry>();
+
+export function hitTestVisibleWebPane(clientX: number, clientY: number): { label: string; localX: number; localY: number } | null {
+  for (const pane of visiblePanes.values()) {
+    if (!pane.isVisible()) continue;
+    const rect = pane.host.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom) {
+      return { label: pane.id, localX: clientX - rect.left, localY: clientY - rect.top };
+    }
+  }
+  return null;
+}
+
+export function registerVisibleWebPaneForTests(id: string, host: HTMLElement, isVisible: () => boolean = () => true): () => void {
+  visiblePanes.set(id, { id, host, isVisible });
+  return () => visiblePanes.delete(id);
+}
+
+export function clearVisibleWebPanesForTests(): void {
+  visiblePanes.clear();
+}
+
 function paneBounds(host: HTMLElement): WebPaneBounds {
   const rect = host.getBoundingClientRect();
   const x = Math.max(0, Math.ceil(rect.left));
@@ -48,6 +76,8 @@ export function mountNativePane(bridge: NonNullable<RuntimeAdapter['webPane']>, 
     };
     tryOpen();
   });
+
+  visiblePanes.set(id, { id, host, isVisible: () => !closed && opened && !frozen });
 
   function followDock() {
     if (closed) return;
@@ -115,6 +145,7 @@ export function mountNativePane(bridge: NonNullable<RuntimeAdapter['webPane']>, 
     dispose() {
       if (closed) return;
       closed = true;
+      visiblePanes.delete(id);
       cancelAnimationFrame(frame);
       resizeObserver?.disconnect();
       layoutObserver?.disconnect();

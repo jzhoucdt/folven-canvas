@@ -394,19 +394,49 @@ function isPureTailDelta(
 
 type InkFootprint = Pick<LiveInk, 'stroke' | 'geometry' | 'bounds' | 'snappedShape' | 'rulerSnap'>;
 
+function equalOutlinePoint(a: number[], b: number[]): boolean {
+  return a[0] === b[0] && a[1] === b[1];
+}
+
+function equalOutlineRing(a: number[][], b: number[][]): boolean {
+  return a === b || (a.length === b.length && a.every((point, index) => equalOutlinePoint(point, b[index])));
+}
+
+function outlineSubpathDamage(a: number[][][], b: number[][][]): BBox | undefined {
+  const shared = Math.min(a.length, b.length);
+  let prefix = 0, suffix = 0;
+  while (prefix < shared && equalOutlineRing(a[prefix], b[prefix])) prefix++;
+  if (prefix === a.length && prefix === b.length) return;
+  while (suffix < shared - prefix && equalOutlineRing(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
+  const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const rings of [a, b]) {
+    for (let index = prefix; index < rings.length - suffix; index++) {
+      for (const [x, y] of rings[index]) {
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+  }
+  return bounds;
+}
+
 export function overlayDamage(before: InkFootprint, after: InkFootprint): BBox | undefined {
   const { brush } = after.stroke;
   if (brush.kind === 'pencil' || before.snappedShape || after.snappedShape || after.stroke.shape) {
     return combineBounds(before.bounds, after.bounds);
   }
+  const oldRings = before.geometry.outlineSubpaths, rings = after.geometry.outlineSubpaths;
+  if (oldRings && rings) return outlineSubpathDamage(oldRings, rings);
+  if (oldRings || rings) return combineBounds(before.bounds, after.bounds);
   const a = before.geometry.outline, b = after.geometry.outline;
   if (a?.length && b?.length) {
-    const equal = (p: number[], q: number[]) => p[0] === q[0] && p[1] === q[1];
     const shared = Math.min(a.length, b.length);
     let prefix = 0, suffix = 0;
-    while (prefix < shared && equal(a[prefix], b[prefix])) prefix++;
+    while (prefix < shared && equalOutlinePoint(a[prefix], b[prefix])) prefix++;
     if (prefix === a.length && prefix === b.length) return;
-    while (suffix < shared - prefix && equal(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
+    while (suffix < shared - prefix && equalOutlinePoint(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
     const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
     // Include the neighboring control points for the midpoint quadratic joins at both ends.
     for (const points of [a, b]) for (let i = prefix - 1; i <= points.length - suffix; i++) {

@@ -29,9 +29,10 @@ class RecordedPath {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('live and worker contour parity', () => {
-  it('switches cached raster outlines with the preview setting without a stroke delta', () => {
-    const ink = stroke('fountain', .28);
-    const original = structuredClone(ink);
+  it('renders unversioned legacy fountain strokes with v2 by default and keeps explicit v1 on legacy outlines', () => {
+    const legacyV2 = stroke('fountain', .28);
+    const explicitV1: Stroke = { ...stroke('fountain', .28), id: 'fountain-v1', engineVersion: 1 };
+    const original = structuredClone(legacyV2);
     const paths: RecordedPath[] = [];
     const context = { save: vi.fn(), restore: vi.fn(), setTransform: vi.fn(), fill(path: RecordedPath) { paths.push(path); } };
     vi.stubGlobal('Path2D', RecordedPath);
@@ -40,28 +41,28 @@ describe('live and worker contour parity', () => {
       transferToImageBitmap() { return {}; }
     });
     const zoom = 1;
-    const tile = { width: 600, height: 210, scale: zoom, zoom, translateX: 0, translateY: 0, darkPaper: false, bounds: ink.bbox };
+    const tile = { width: 600, height: 210, scale: zoom, zoom, translateX: 0, translateY: 0, darkPaper: false, bounds: legacyV2.bbox };
     const cache = new InkRasterCache();
-    const delta = structuredClone(packRasterStrokes([ink]));
-    expect(delta.points.length).toBe(ink.points.length * 6);
+    const delta = structuredClone(packRasterStrokes([legacyV2, explicitV1]));
+    expect(delta.points.length).toBe((legacyV2.points.length + explicitV1.points.length) * 6);
     expect(delta.extended).toBeUndefined();
-    expect(cache.render({ kind: 'render', id: 1, strokeIds: [ink.id], tile, delta }).kind).toBe('bitmap');
+    expect(cache.render({ kind: 'render', id: 1, strokeIds: [legacyV2.id], tile, delta }).kind).toBe('bitmap');
 
-    const options = { previewLegacyWithV2: true };
-    const reference = prepareStrokeGeometry(ink, zoom, options);
+    const reference = prepareStrokeGeometry(legacyV2, zoom);
     expect(reference.outlineMode).toBe('polyline');
-    expect(performGeometryRequest({ kind: 'prepare', strokes: [structuredClone(ink)], zoom, options }))
+    expect(performGeometryRequest({ kind: 'prepare', strokes: [structuredClone(legacyV2)], zoom }))
       .toEqual({ kind: 'prepare', geometry: [reference] });
-    expect(cache.render({ kind: 'render', id: 2, strokeIds: [ink.id], tile: { ...tile, ...options } }).kind).toBe('bitmap');
-    expect(paths[1].commands).toEqual([...(reference.outline ?? []), []]);
+    const expectedV2Path = (reference.outlineSubpaths ?? (reference.outline ? [reference.outline] : []))
+      .flatMap((ring) => [...ring, []]);
+    expect(paths[0].commands).toEqual(expectedV2Path);
 
-    expect(cache.render({ kind: 'render', id: 3, strokeIds: [ink.id], tile }).kind).toBe('bitmap');
-    expect(paths[2]).toEqual(paths[0]);
-    expect(ink).toEqual(original);
+    expect(cache.render({ kind: 'render', id: 2, strokeIds: [explicitV1.id], tile }).kind).toBe('bitmap');
+    expect(paths[1].commands).not.toEqual(expectedV2Path);
+    expect(legacyV2).toEqual(original);
   });
 
-  it.each(['gel', 'ballpoint', 'fountain'] as const)('traces exactly the same legacy %s path on both canvases', (kind) => {
-    const ink = stroke(kind, .65);
+  it.each(['gel', 'ballpoint', 'fountain'] as const)('traces exactly the same explicit v1 %s path on both canvases', (kind) => {
+    const ink: Stroke = { ...stroke(kind, .65), engineVersion: 1 };
     const reference = prepareStrokeGeometry(ink, 1);
     for (const [index, point] of ink.points.entries()) {
       point.timestamp = 0;
@@ -93,7 +94,7 @@ describe('live and worker contour parity', () => {
   });
 
   it.each([.15, .4, .75, .9])('matches full recomputation when a fold arrives across the append boundary at %s', (smoothing) => {
-    const ink = stroke('fountain', smoothing);
+    const ink: Stroke = { ...stroke('fountain', smoothing), engineVersion: 1 };
     const tail = ink.points.splice(65);
     const corner = ink.points.at(-1)!;
     const options = { isFinal: false };

@@ -16,7 +16,7 @@ import { computePointsBBox } from '../engine/spatialIndex';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import { canonicalizeStrokePoint } from '../engine/v2/profiles';
 import { adjustSnappedShape, recognizeShapeWithGuide, snapRecognizedShape } from '../engine/shapeSnap';
-import { AI_AUTHOR_KEY, authorFilterHelper, getIncrementalStrokeChanges, selectDocumentLayers, strokesWithErasePreview, useInkStore } from '../store/useInkStore';
+import { AI_AUTHOR_KEY, authorFilterHelper, getIncrementalStrokeChanges, sanitizeBrushPreset, selectDocumentLayers, strokesWithErasePreview, useInkStore } from '../store/useInkStore';
 import { getCollabRoomClient, registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
 import { resolveMathAutoMode } from '../store/libraryState';
 import { autoLayerIdForBrush, autoLayerIdForStroke, isWritableLayer, resolveManualLayer } from '../store/layers';
@@ -45,7 +45,9 @@ import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseAct
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
-import { isNativeSelectionDragActive, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
+import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
+  movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
+import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
@@ -290,11 +292,37 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return resolveManualLayer(layers, activeId)?.id;
   });
   const layerNotice = useInkStore((state) => state.layerNotice?.targetId === targetId ? state.layerNotice : null);
+  const [blockedLayerNotice, setBlockedLayerNotice] = useState<{
+    docId: string | null;
+    layerId: LayerId;
+    layerName: string;
+    locked: boolean;
+    visible: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!layerNotice || useInkStore.getState().layerNotice !== layerNotice) return;
-    notify(layerNotice.text);
+    if (layerNotice.recoverable && layerNotice.layerId) {
+      const layerName = layerNotice.layerName || '当前图层';
+      const locked = Boolean(layerNotice.locked);
+      const visible = layerNotice.visible !== false;
+      const reason = !visible && locked ? '已隐藏并锁定' : locked ? '已锁定' : '已隐藏';
+      notify(`「${layerName}」图层${reason}`);
+      setBlockedLayerNotice({ docId: layerNotice.docId ?? null, layerId: layerNotice.layerId, layerName, locked, visible });
+    } else {
+      notify(layerNotice.text);
+    }
     useInkStore.setState({ layerNotice: null });
   }, [layerNotice, notify]);
+  useEffect(() => {
+    if (!blockedLayerNotice) return;
+    const currentLayer = layers.find((item) => item.id === blockedLayerNotice.layerId);
+    if (currentLayer && isWritableLayer(currentLayer)) {
+      setBlockedLayerNotice(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setBlockedLayerNotice(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [blockedLayerNotice, layers]);
   const storedStrokes = useInkStore((s) => s.strokesByTarget[targetId]) ?? noStrokes;
   const liveNotes = useInkStore((s) => s.notesByTarget[targetId]) ?? emptySelection.notes;
   const liveClips = useInkStore((s) => s.clipsByTarget[targetId]) ?? emptySelection.clips;
@@ -400,7 +428,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const liftStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
   const liftGhost = useRef<HTMLDivElement>(null);
   const [liftGhostUrl, setLiftGhostUrl] = useState<string | null>(null);
-  const [hideLiftGhost, setHideLiftGhost] = useState(false);
   const suppressLostCaptureRef = useRef(false);
   const selectionHoldSequence = useRef(0);
   const selectionHoldStageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -409,6 +436,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const selectionHoldPng = useRef<Promise<Blob> | null>(null);
   const selectionHoldStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
   const [selectionLifted, setSelectionLifted] = useState(false);
+  const pointerDragSessionRef = useRef<{ pointerId: number; stagedId?: string; blob: Blob;
+    captureTarget: Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
+    source: 'transform' | 'select' } | null>(null);
   useEffect(() => () => {
     if (liftTimer.current) clearTimeout(liftTimer.current);
     if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
@@ -417,6 +447,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     selectionHoldAbort.current?.abort();
     liftAbort.current?.abort();
     liftSequence.current += 1;
+    const pointerSession = pointerDragSessionRef.current;
+    pointerDragSessionRef.current = null;
+    if (pointerSession) {
+      if (pointerSession.captureTarget.hasPointerCapture?.(pointerSession.pointerId)) {
+        pointerSession.captureTarget.releasePointerCapture?.(pointerSession.pointerId);
+      }
+      void endPointerDragPreview();
+    }
   }, []);
   useEffect(() => () => { if (liftGhostUrl) URL.revokeObjectURL(liftGhostUrl); }, [liftGhostUrl]);
   useLayoutEffect(() => {
@@ -433,6 +471,24 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     buttonLassoPreviousIds.current = undefined;
     releaseActiveLasso(lassoOwner);
   }, [lassoOwner]);
+  useEffect(() => {
+    const cancel = () => {
+      const session = pointerDragSessionRef.current;
+      if (!session) return;
+      pointerDragSessionRef.current = null;
+      if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+      gesture.current = null;
+      pointerId.current = null;
+      setSelectionLifted(false);
+      setLiftGhostUrl(null);
+      stopSelectionTracking();
+      void endPointerDragPreview();
+    };
+    const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') cancel(); };
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', onEscape);
+    return () => { window.removeEventListener('blur', cancel); window.removeEventListener('keydown', onEscape); };
+  }, [stopSelectionTracking]);
   const lastPointer = useRef<Point | null>(null);
   const lastCanvasPointer = useRef<{ id: number; type: string; x: number; y: number; time: number; moved: boolean; maskId?: string } | null>(null);
   const motion = useRef<PointerEvent | null>(null);
@@ -2085,7 +2141,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       liftStaged.current = null;
       liftCapture.current = null;
       setSelectionLifted(false);
-      setHideLiftGhost(false);
       setLiftGhostUrl(null);
     }
     predicted.current = [];
@@ -2168,8 +2223,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (temporary === 'undo') return;
     const activeTool = readOnly ? 'pan' : temporary === 'lasso' ? 'select-lasso' : temporary ?? state.activeTool;
     const preset = state.brushSlots.find((slot) => slot.kind === activeTool);
-    const selectedBrush = state.activeBrushPreset.kind === activeTool ? state.activeBrushPreset :
+    const rawSelectedBrush = state.activeBrushPreset.kind === activeTool ? state.activeBrushPreset :
       preset ?? { ...state.activeBrushPreset, kind: activeTool as BrushPreset['kind'] };
+    const selectedBrush = sanitizeBrushPreset(rawSelectedBrush);
     if ((e.pointerType === 'mouse' && e.button === 1) || spaceHeld.current || activeTool === 'pan') {
       pauseFollowingViewport();
       const client = { x: event.clientX, y: event.clientY };
@@ -2354,6 +2410,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(() => {
     selectionEvent.current = (event) => {
       if (event.type === 'blur' && event.target !== event.currentTarget) return;
+      const pointerSession = pointerDragSessionRef.current;
+      if (pointerSession) {
+        const pointer = event.type === 'blur' ? null : event as PointerEvent;
+        if (!pointer || pointer.pointerId !== pointerSession.pointerId || pointer.type === 'pointercancel' || pointer.type === 'lostpointercapture') {
+          cancelPointerDragSession();
+          return;
+        }
+        pointer.stopPropagation();
+        if (pointer.type === 'pointermove') {
+          movePointerDragPreview({ clientX: pointer.clientX, clientY: pointer.clientY, viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+        } else if (pointer.type === 'pointerup') {
+          void finishPointerDragSession(pointer);
+        }
+        return;
+      }
       const current = gesture.current;
       const active = getActiveLassoOwner();
       if (current?.kind !== 'select' || active?.ownerId !== lassoOwner) return;
@@ -2403,6 +2475,74 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     selectionHoldPng.current = null;
     selectionHoldStaged.current = null;
     selectionHoldSequence.current += 1;
+  }
+
+  function cancelPointerDragSession(): void {
+    const session = pointerDragSessionRef.current;
+    if (!session) return;
+    pointerDragSessionRef.current = null;
+    void endPointerDragPreview();
+    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    gesture.current = null;
+    pointerId.current = null;
+    setTransform(null);
+    setSelectionLifted(false);
+    setLiftGhostUrl(null);
+    liftPng.current = null;
+    liftStaged.current = null;
+    clearSelectionHoldAtB();
+    stopSelectionTracking();
+  }
+
+  async function finishPointerDragSession(event: PointerEvent): Promise<void> {
+    const session = pointerDragSessionRef.current;
+    if (!session || session.pointerId !== event.pointerId) return;
+    pointerDragSessionRef.current = null;
+    await endPointerDragPreview();
+    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    gesture.current = null;
+    pointerId.current = null;
+    setTransform(null);
+    setSelectionLifted(false);
+    setLiftGhostUrl(null);
+    liftPng.current = null;
+    liftStaged.current = null;
+    clearSelectionHoldAtB();
+    stopSelectionTracking();
+    const pane = hitTestVisibleWebPane(event.clientX, event.clientY);
+    try {
+      if (pane && session.stagedId) {
+        await dropPngIntoWebPane({ label: pane.label, stagedId: session.stagedId, localX: pane.localX, localY: pane.localY });
+        notify('已发送选区图片到内置浏览器');
+      } else if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
+        if (session.stagedId) await copyDragPngToClipboard(session.stagedId);
+        else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
+        }
+        notify('已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴');
+      }
+    } catch {
+      notify('无法分享选区图片');
+    }
+  }
+
+  async function startPointerDragSession(pointerIdValue: number, staged: StagedSelectionDrag | null, blob: Blob,
+    captureTarget: Element, source: 'transform' | 'select', clientX: number, clientY: number,
+    originClientX: number, originClientY: number, previewWidth: number, previewHeight: number): Promise<boolean> {
+    const capture = captureTarget as Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
+    const session = { pointerId: pointerIdValue, stagedId: staged?.stagedId, blob, captureTarget: capture, source };
+    pointerDragSessionRef.current = session;
+    const started = await beginPointerDragPreview({ stagedId: staged?.stagedId, blob, clientX, clientY, originClientX, originClientY,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, previewWidth, previewHeight, dpr: window.devicePixelRatio || 1 });
+    if (!started) {
+      if (pointerDragSessionRef.current === session) pointerDragSessionRef.current = null;
+      return false;
+    }
+    if (pointerDragSessionRef.current !== session) {
+      await endPointerDragPreview();
+      return false;
+    }
+    return true;
   }
 
   function updateSelectionHoldAtB(current: Extract<Gesture, { kind: 'select' }>, event: PointerEvent): void {
@@ -2462,16 +2602,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         const blob = await startPrepare();
         if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
         liftOrigin.current = { clientX: origin.x, clientY: origin.y, pointerType: event.pointerType };
-        setLiftGhostUrl(URL.createObjectURL(blob));
+        if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
         const staged = await (selectionHoldStaged.current ?? stageSelectionNativeDrag(blob));
         if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
+        if (isTauri() && (event.pointerType === 'pen' || event.pointerType === 'touch')) {
+          const canvas = root.current;
+          const rectCenterX = (current.startClient!.x + origin.x) / 2;
+          const rectCenterY = (current.startClient!.y + origin.y) / 2;
+          const tip = liftOrigin.current;
+          const started = await startPointerDragSession(event.pointerId, staged, blob, canvas ?? event.target as Element, 'select',
+            tip?.clientX ?? event.clientX, tip?.clientY ?? event.clientY, rectCenterX, rectCenterY,
+            region.maxX - region.minX, region.maxY - region.minY);
+          if (!started) throw new Error('Pointer preview unavailable');
+          return;
+        }
         suppressLostCaptureRef.current = true;
         const canvas = root.current;
         if (canvas?.hasPointerCapture?.(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-        if (isTauri()) {
-          if (liftGhost.current) { liftGhost.current.style.visibility = 'hidden'; liftGhost.current.style.display = 'none'; }
-          setHideLiftGhost(true);
-        }
         current.lifted = true;
         gesture.current = null;
         pointerId.current = null;
@@ -2481,6 +2628,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         const rectCenterY = (current.startClient!.y + origin.y) / 2;
         const result = await startSelectionNativeDrag({ blob, stagedId: staged?.stagedId, pointerType: event.pointerType as 'mouse' | 'pen' | 'touch',
           originClientX: rectCenterX, originClientY: rectCenterY,
+          viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
           originScreenX: (window.screenX + rectCenterX) * dpr, originScreenY: (window.screenY + rectCenterY) * dpr,
           previewWidth: region.maxX - region.minX, previewHeight: region.maxY - region.minY, dpr });
         if (result === 'copied') notify('已复制选区图片，可直接粘贴');
@@ -2488,11 +2636,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (!controller.signal.aborted) notify('无法分享选区图片');
       } finally {
         suppressLostCaptureRef.current = false;
-        if (liftGhost.current) liftGhost.current.style.display = '';
-        setSelectionLifted(false);
-        setHideLiftGhost(false);
-        setLiftGhostUrl(null);
-        clearSelectionHoldAtB();
+        if (pointerDragSessionRef.current?.pointerId !== event.pointerId) {
+          setSelectionLifted(false);
+          setLiftGhostUrl(null);
+          clearSelectionHoldAtB();
+        }
       }
     }, timing.liftAfterMs);
   }
@@ -2590,6 +2738,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const eventStartedAt = import.meta.env.VITE_INKOS_DIAGNOSTICS === '1' ? performance.now() : 0;
     if (disabled) return;
     if (pointerId.current !== null && pointerId.current !== e.pointerId) return;
+    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
+      movePointerDragPreview({ clientX: e.clientX, clientY: e.clientY, viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+      return;
+    }
     if (isValidCoalescedPoint(e.nativeEvent)) {
       const cursor = world(local(e), liveCamera.current);
       liveRoom()?.sendCursor({ targetId, ...cursor, tool, active: Boolean(gesture.current || touches.has(e.pointerId)), page: collabPage });
@@ -2772,6 +2925,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function up(e: ReactPointerEvent<HTMLDivElement>, cancel = false): void {
+    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
+      if (cancel || e.type === 'lostpointercapture') cancelPointerDragSession();
+      else void finishPointerDragSession(e.nativeEvent);
+      return;
+    }
     if (e.type === 'lostpointercapture' && suppressLostCaptureRef.current) return;
     const wasPanningTouch = touches.end(e.pointerId);
     if (wasPanningTouch) flushCameraFrame();
@@ -2855,18 +3013,30 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         try {
           const blob = await startPrepare();
           if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
-          setLiftGhostUrl(URL.createObjectURL(blob));
+          if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
           const staged = await (liftStaged.current ?? stageSelectionNativeDrag(blob));
           if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
+          if (isTauri() && (origin?.pointerType === 'pen' || origin?.pointerType === 'touch')) {
+            active.dragRequested = true;
+            active.nativeStarted = true;
+            const tip = liftOrigin.current ?? origin;
+            const tipX = tip?.clientX ?? e.clientX;
+            const tipY = tip?.clientY ?? e.clientY;
+            const rootRect = root.current?.getBoundingClientRect();
+            const boxMid = screen(center(currentBox), liveCamera.current);
+            const originClientX = rootRect ? rootRect.left + boxMid.x : tipX;
+            const originClientY = rootRect ? rootRect.top + boxMid.y : tipY;
+            const started = await startPointerDragSession(e.pointerId, staged, blob, liftCapture.current ?? root.current!, 'transform',
+              tipX, tipY, originClientX, originClientY,
+              currentBox.maxX - currentBox.minX, currentBox.maxY - currentBox.minY);
+            if (!started) throw new Error('Pointer preview unavailable');
+            return;
+          }
           active.dragRequested = true;
           suppressLostCaptureRef.current = true;
           const captureTarget = liftCapture.current as (Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void }) | null;
           if (captureTarget?.hasPointerCapture?.(e.pointerId)) captureTarget.releasePointerCapture?.(e.pointerId);
           liftCapture.current = null;
-          if (isTauri()) {
-            if (liftGhost.current) { liftGhost.current.style.visibility = 'hidden'; liftGhost.current.style.display = 'none'; }
-            setHideLiftGhost(true);
-          }
           active.nativeStarted = true;
           const dpr = window.devicePixelRatio || 1;
           const rootRect = root.current?.getBoundingClientRect();
@@ -2875,6 +3045,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           const originClientY = rootRect ? rootRect.top + boxMid.y : origin?.clientY;
           const result = await startSelectionNativeDrag({ blob, stagedId: staged?.stagedId, pointerType: origin?.pointerType as 'mouse' | 'pen' | 'touch',
             originClientX, originClientY,
+            viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
             originScreenX: originClientX !== undefined ? (window.screenX + originClientX) * dpr : undefined,
             originScreenY: originClientY !== undefined ? (window.screenY + originClientY) * dpr : undefined,
             previewWidth: currentBox.maxX - currentBox.minX, previewHeight: currentBox.maxY - currentBox.minY, dpr });
@@ -2883,15 +3054,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           if (!controller.signal.aborted) notify('无法分享选区图片');
         } finally {
           suppressLostCaptureRef.current = false;
-          if (liftGhost.current) liftGhost.current.style.display = '';
-          if (sequence === liftSequence.current) {
+          if (pointerDragSessionRef.current?.pointerId !== e.pointerId && sequence === liftSequence.current) {
             if (gesture.current === current) {
               gesture.current = null;
               if (pointerId.current === e.pointerId) pointerId.current = null;
               setTransform(null);
             }
             setSelectionLifted(false);
-            setHideLiftGhost(false);
             setLiftGhostUrl(null);
             liftPng.current = null;
             liftStaged.current = null;
@@ -3289,6 +3458,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     <div className="ink-nib" ref={nib} />
     <div className="lg-control ink-canvas-pill ink-side-pill" ref={sidePill} aria-hidden="true" hidden />
     <div className="lg-control ink-canvas-pill ink-snap-pill" ref={snapPill} aria-hidden="true" hidden />
+    {blockedLayerNotice && <div className="lg-control ink-layer-block-notice" role="status" data-layer-block-notice="true"
+      onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+      <span className="ink-layer-block-notice-text">
+        {`「${blockedLayerNotice.layerName}」图层${!blockedLayerNotice.visible && blockedLayerNotice.locked
+          ? '已隐藏并锁定' : blockedLayerNotice.locked ? '已锁定' : '已隐藏'}，无法书写`}
+      </span>
+      <button type="button" className="ink-layer-block-notice-action" data-layer-restore-btn="true"
+        onClick={() => {
+          const restored = useInkStore.getState().restoreLayerWritable(blockedLayerNotice.layerId, blockedLayerNotice.docId);
+          setBlockedLayerNotice(null);
+          if (restored) notify(`已恢复「${blockedLayerNotice.layerName}」图层`);
+        }}>
+        {!blockedLayerNotice.visible && blockedLayerNotice.locked ? '显示并解锁' : blockedLayerNotice.locked ? '解锁图层' : '显示图层'}
+      </button>
+      <button type="button" className="ink-layer-block-notice-close" aria-label="关闭提示"
+        onClick={() => setBlockedLayerNotice(null)}>×</button>
+    </div>}
     {mathWavePosition && <div className="ink-math-wave-bar" role="status" aria-label="正在识别算式"
       style={{ left: mathWavePosition.x, top: mathWavePosition.y + 5 }} />}
     {mathAnswer && mathPosition && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
@@ -3308,7 +3494,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       </> : <MathAnswerConfirmation answer={mathAnswer} onToggle={toggleMathAnswerFormat} onAccept={acceptMathAnswer}
         onEdit={() => setEditingMath(true)} onDismiss={dismissMathAnswer} />}
     </LiquidSurface>}
-    {liftGhostUrl && <div ref={liftGhost} className="ink-lift-ghost" aria-hidden="true" style={{ visibility: hideLiftGhost ? 'hidden' : 'visible' }}>
+    {liftGhostUrl && <div ref={liftGhost} className="ink-lift-ghost" aria-hidden="true">
       <img src={liftGhostUrl} alt="" draggable={false} onLoad={(event) => {
         const image = event.currentTarget;
         if (image.naturalWidth && image.naturalHeight) image.parentElement?.style.setProperty('aspect-ratio', `${image.naturalWidth} / ${image.naturalHeight}`);

@@ -9,7 +9,7 @@ import { adaptStrokeColorForSurface, drawStroke, traceStroke } from '../strokeRe
 
 function makeStroke(points: StrokePoint[], kind: Stroke['brush']['kind'] = 'fountain'): Stroke {
   const stroke: Stroke = {
-    id: 'ink', targetId: 'board:test', layerId: 'main',
+    id: 'ink', targetId: 'board:test', layerId: 'main', engineVersion: 1,
     brush: { id: kind, name: kind, kind, color: '#202124', size: 4, opacity: .8, smoothing: .65 },
     pointerType: 'pen', pressureGamma: .8, points,
     bbox: { minX: 0, minY: 0, maxX: 0, maxY: 0 },

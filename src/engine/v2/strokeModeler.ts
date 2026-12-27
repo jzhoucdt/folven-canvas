@@ -192,6 +192,84 @@ function modelEndPoint(state: SpringState, target: StrokePoint, omega: number): 
 	return { x: target.x, y: target.y, vx: 0, vy: 0 };
 }
 
+/** Zero-phase arc-length Taubin fairing with fixed endpoints and corner pins. */
+export function fairModeledSpans(
+	samples: readonly ModeledSample[],
+	brush: BrushPreset,
+	profile: V2BrushProfile,
+): ModeledSample[] {
+	if (brush.smoothing <= 0 || brush.smoothing >= 0.999 || profile.fairingStrength <= 0 || samples.length < 5) return [...samples];
+	let contactEnd = samples.length - 1;
+	while (contactEnd >= 0 && samples[contactEnd].isEndCatchUp) contactEnd--;
+	if (contactEnd < 4) return [...samples];
+	const result = samples.slice();
+	const normalized = Math.min(brush.smoothing, 0.75) / 0.28;
+	const smoothScale = clamp(Math.pow(normalized, 0.45), 0.65, 1.35);
+	const radius = profile.fairingRadiusPx * smoothScale;
+	const lambda = 0.88 * profile.fairingStrength;
+	const mu = 0.45 * profile.fairingStrength;
+	const pins = [0];
+	for (let index = 1; index < contactEnd; index++) if (samples[index].isCornerPin) pins.push(index);
+	pins.push(contactEnd);
+
+	for (let spanIndex = 0; spanIndex < pins.length - 1; spanIndex++) {
+		const start = pins[spanIndex];
+		const end = pins[spanIndex + 1];
+		if (end - start < 2) continue;
+		const arc = new Float64Array(end - start + 1);
+		for (let index = start + 1; index <= end; index++) arc[index - start] = arc[index - start - 1] + distance(samples[index - 1], samples[index]);
+		const spanLength = arc[arc.length - 1];
+		if (spanLength <= 2.5) continue;
+		const interpolate = (pts: readonly ModeledSample[], target: number, right: number) => {
+			while (right < arc.length - 1 && arc[right] < target) right++;
+			const left = Math.max(0, right - 1);
+			const fraction = (target - arc[left]) / Math.max(1e-9, arc[right] - arc[left]);
+			return {
+				x: lerp(pts[left].x, pts[right].x, fraction),
+				y: lerp(pts[left].y, pts[right].y, fraction),
+			};
+		};
+		const gaussianAverage = (pts: readonly ModeledSample[]) => {
+			const averaged = pts.map((sample) => ({ ...sample }));
+			const offsets = [-1, -0.5, 0.5, 1];
+			const weights = [0.12, 0.24, 0.24, 0.12];
+			const pointers = [1, 1, 1, 1];
+			for (let local = 1; local < pts.length - 1; local++) {
+				const halfW = Math.min(radius, arc[local], spanLength - arc[local]);
+				let totalX = pts[local].x * 0.28;
+				let totalY = pts[local].y * 0.28;
+				for (let tap = 0; tap < offsets.length; tap++) {
+					const point = interpolate(pts, arc[local] + offsets[tap] * halfW, pointers[tap]);
+					// Advance the pointer to the bracket used by this monotonically increasing target.
+					while (pointers[tap] < arc.length - 1 && arc[pointers[tap]] < arc[local] + offsets[tap] * halfW) pointers[tap]++;
+					totalX += point.x * weights[tap];
+					totalY += point.y * weights[tap];
+				}
+				averaged[local].x = totalX;
+				averaged[local].y = totalY;
+			}
+			return averaged;
+		};
+		let current = samples.slice(start, end + 1).map((sample) => ({ ...sample }));
+		for (let round = 0; round < 2; round++) {
+			const average = gaussianAverage(current);
+			const next = current.map((sample, local) => ({
+				...sample,
+				x: local === 0 || local === current.length - 1 ? sample.x : sample.x + lambda * (average[local].x - sample.x),
+				y: local === 0 || local === current.length - 1 ? sample.y : sample.y + lambda * (average[local].y - sample.y),
+			}));
+			const average2 = gaussianAverage(next);
+			for (let local = 1; local < next.length - 1; local++) {
+				next[local].x -= mu * (average2[local].x - next[local].x);
+				next[local].y -= mu * (average2[local].y - next[local].y);
+			}
+			current = next;
+		}
+		for (let local = 0; local < current.length; local++) result[start + local] = current[local];
+	}
+	return result;
+}
+
 function findCornersRange(
 	points: readonly StrokePoint[],
 	arc: readonly number[] | Float64Array,
@@ -390,7 +468,7 @@ export function modelStrokeV2(points: readonly StrokePoint[], brush: BrushPreset
 		const catchUp = modelEndSteps(checkpoint.state, canonical.at(-1)!, omega, samples.at(-1)!);
 		for (const extra of catchUp) samples.push(extra);
 	}
-	return samples;
+	return options.isFinal !== false ? fairModeledSpans(samples, brush, profile) : samples;
 }
 
 /** Display-only tail extension. It is applied after pressure and exit-speed analysis. */
@@ -482,6 +560,7 @@ export class StrokeModelerV2 {
 		if (isFinal && this.committed.length) {
 			const catchUp = modelEndSteps(checkpoint.state, this.points.at(-1)!, this.omega, this.committed.at(-1)!);
 			for (const extra of catchUp) this.committed.push(extra);
+			this.committed = fairModeledSpans(this.committed, this.brush, this.profile);
 		}
 	}
 

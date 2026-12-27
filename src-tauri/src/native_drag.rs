@@ -1,5 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::sync::atomic::AtomicI32;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::{
     collections::VecDeque,
     fs,
@@ -11,9 +15,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(windows)]
-use std::sync::atomic::AtomicU32;
-#[cfg(windows)]
 use tauri::Emitter;
+#[cfg(windows)]
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 const MAX_PNG_BYTES: usize = 25 * 1024 * 1024;
 const STALE_FILE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -27,6 +33,20 @@ static ACTIVE_DRAG_TID: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static ACTIVE_PREVIEW_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STAGED: OnceLock<Mutex<VecDeque<StagedFile>>> = OnceLock::new();
+#[cfg(windows)]
+static POINTER_TARGET_X: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static POINTER_TARGET_Y: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static POINTER_PREVIEW: OnceLock<Mutex<Option<PointerPreviewSession>>> = OnceLock::new();
+#[cfg(windows)]
+static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(windows)]
+struct PointerPreviewSession {
+    _preview: PreviewWindowGuard,
+    _window: tauri::WebviewWindow,
+}
 
 struct StagedFile {
     id: String,
@@ -42,7 +62,7 @@ pub struct StagedNativeDrag {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartNativeDragRequest {
     pub staged_id: Option<String>,
@@ -54,6 +74,24 @@ pub struct StartNativeDragRequest {
     pub origin_client_x: Option<f64>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub origin_client_y: Option<f64>,
+    pub viewport_width: Option<f64>,
+    pub viewport_height: Option<f64>,
+    pub preview_width: Option<f64>,
+    pub preview_height: Option<f64>,
+    pub dpr: Option<f64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeginPointerDragPreviewRequest {
+    pub staged_id: Option<String>,
+    pub png_base64: Option<String>,
+    pub client_x: f64,
+    pub client_y: f64,
+    pub origin_client_x: Option<f64>,
+    pub origin_client_y: Option<f64>,
+    pub viewport_width: Option<f64>,
+    pub viewport_height: Option<f64>,
     pub preview_width: Option<f64>,
     pub preview_height: Option<f64>,
     pub dpr: Option<f64>,
@@ -70,10 +108,114 @@ pub struct NativeDragResult {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn client_origin_to_physical_offset(client_x: f64, client_y: f64, dpr: f64) -> (i32, i32) {
     let dpr = dpr.clamp(0.5, 4.0);
+    let client_x = if client_x.is_finite() { client_x } else { 0.0 };
+    let client_y = if client_y.is_finite() { client_y } else { 0.0 };
     (
         (client_x * dpr).round() as i32,
         (client_y * dpr).round() as i32,
     )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn client_origin_to_physical_offset_for_viewport(
+    client_x: f64,
+    client_y: f64,
+    dpr: f64,
+    viewport_size: Option<(f64, f64)>,
+    physical_client_size: Option<(f64, f64)>,
+) -> (i32, i32) {
+    let client_x = if client_x.is_finite() { client_x } else { 0.0 };
+    let client_y = if client_y.is_finite() { client_y } else { 0.0 };
+    if let Some(((vw, vh), (pw, ph))) = viewport_size.zip(physical_client_size) {
+        if [vw, vh, pw, ph]
+            .into_iter()
+            .all(|n| n.is_finite() && n > 0.0)
+        {
+            return (
+                (client_x * (pw / vw)).round() as i32,
+                (client_y * (ph / vh)).round() as i32,
+            );
+        }
+    }
+    client_origin_to_physical_offset(client_x, client_y, dpr)
+}
+
+#[cfg(windows)]
+struct DpiAwarenessGuard {
+    previous: DPI_AWARENESS_CONTEXT,
+}
+
+#[cfg(windows)]
+impl DpiAwarenessGuard {
+    fn per_monitor_v2() -> Self {
+        Self {
+            previous: unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            },
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpiAwarenessGuard {
+    fn drop(&mut self) {
+        if !self.previous.0.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(self.previous) };
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clamp_snap_origin(
+    origin: Option<(f64, f64)>,
+    initial_cursor: (i32, i32),
+    dpr: f64,
+) -> Option<(f64, f64)> {
+    let (ox, oy) = origin?;
+    if !ox.is_finite() || !oy.is_finite() || !dpr.is_finite() || dpr <= 0.0 {
+        return None;
+    }
+    let (cx, cy) = (f64::from(initial_cursor.0), f64::from(initial_cursor.1));
+    let (dx, dy) = (ox - cx, oy - cy);
+    let distance = dx.hypot(dy);
+    if distance > 520.0 * dpr {
+        return None;
+    }
+    let max_lift_distance = 180.0 * dpr;
+    if distance > max_lift_distance {
+        let scale = max_lift_distance / distance;
+        return Some((cx + dx * scale, cy + dy * scale));
+    }
+    origin
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compute_preview_center(
+    origin: Option<(f64, f64)>,
+    cursor: (i32, i32),
+    elapsed_secs: f64,
+    _dpr: f64,
+) -> (i32, i32) {
+    const SNAP_SECONDS: f64 = 0.12;
+    let Some((ox, oy)) = origin else {
+        return cursor;
+    };
+    if !ox.is_finite()
+        || !oy.is_finite()
+        || !elapsed_secs.is_finite()
+        || elapsed_secs >= SNAP_SECONDS
+    {
+        return cursor;
+    }
+    let t = (elapsed_secs / SNAP_SECONDS).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let interpolate = |from: f64, to: i32| {
+        let to = f64::from(to);
+        (from + (to - from) * eased)
+            .round()
+            .clamp(from.min(to).ceil(), from.max(to).floor()) as i32
+    };
+    (interpolate(ox, cursor.0), interpolate(oy, cursor.1))
 }
 
 pub fn decode_and_validate_png(png_base64: &str) -> Result<Vec<u8>, String> {
@@ -152,6 +294,15 @@ fn cache() -> &'static Mutex<VecDeque<StagedFile>> {
     STAGED.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+pub(crate) fn get_staged_file(staged_id: &str) -> Option<(PathBuf, Vec<u8>)> {
+    cache()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.id == staged_id)
+        .map(|entry| (entry.path.clone(), entry.png_bytes.clone()))
+}
+
 fn stage_bytes(bytes: Vec<u8>) -> Result<StagedNativeDrag, String> {
     let dir = std::env::temp_dir().join("folven-canvas-drag");
     let path = write_temp_drag_png(&dir, &bytes)?;
@@ -183,6 +334,246 @@ fn stage_bytes(bytes: Vec<u8>) -> Result<StagedNativeDrag, String> {
 #[tauri::command]
 pub fn stage_native_selection_drag(png_base64: String) -> Result<StagedNativeDrag, String> {
     stage_bytes(decode_and_validate_png(&png_base64)?)
+}
+
+#[tauri::command]
+pub fn begin_pointer_drag_preview(
+    window: tauri::WebviewWindow,
+    request: BeginPointerDragPreviewRequest,
+) -> Result<(), String> {
+    if !request.client_x.is_finite() || !request.client_y.is_finite() {
+        return Err("Pointer coordinates must be finite".to_owned());
+    }
+    if [
+        request.origin_client_x,
+        request.origin_client_y,
+        request.viewport_width,
+        request.viewport_height,
+        request.preview_width,
+        request.preview_height,
+        request.dpr,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !value.is_finite())
+    {
+        return Err("Pointer preview values must be finite".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        end_pointer_drag_preview_internal();
+        let (path, png_bytes) = if let Some(staged_id) = request.staged_id.as_deref() {
+            get_staged_file(staged_id).ok_or_else(|| "Staged drag PNG was not found".to_owned())?
+        } else if let Some(png_base64) = request.png_base64.as_deref() {
+            let png_bytes = decode_and_validate_png(png_base64)?;
+            let path =
+                write_temp_drag_png(&std::env::temp_dir().join("folven-canvas-drag"), &png_bytes)?;
+            (path, png_bytes)
+        } else {
+            return Err("A stagedId or pngBase64 is required".to_owned());
+        };
+        let _dpi = DpiAwarenessGuard::per_monitor_v2();
+        let hwnd = window
+            .hwnd()
+            .map_err(|error| format!("Could not get main window handle: {error}"))?;
+        let screen_point = client_point_to_screen(
+            hwnd,
+            request.client_x,
+            request.client_y,
+            request.viewport_width.zip(request.viewport_height),
+            request.dpr.unwrap_or(1.0),
+        )?;
+        let origin_screen = request
+            .origin_client_x
+            .zip(request.origin_client_y)
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| {
+                client_point_to_screen(
+                    hwnd,
+                    x,
+                    y,
+                    request.viewport_width.zip(request.viewport_height),
+                    request.dpr.unwrap_or(1.0),
+                )
+            })
+            .transpose()?;
+        POINTER_TARGET_X.store(screen_point.0, Ordering::Release);
+        POINTER_TARGET_Y.store(screen_point.1, Ordering::Release);
+        let preview_request = StartNativeDragRequest {
+            staged_id: Some(path.to_string_lossy().into_owned()),
+            png_base64: None,
+            pointer_type: Some("pointer".to_owned()),
+            origin_screen_x: origin_screen.map(|point| f64::from(point.0)),
+            origin_screen_y: origin_screen.map(|point| f64::from(point.1)),
+            origin_client_x: None,
+            origin_client_y: None,
+            viewport_width: request.viewport_width,
+            viewport_height: request.viewport_height,
+            preview_width: request.preview_width,
+            preview_height: request.preview_height,
+            dpr: request.dpr,
+        };
+        // Pointer preview coordinates are authoritative and do not use the legacy pen release tracker.
+        let provider = std::sync::Arc::new(|| {
+            Some((
+                POINTER_TARGET_X.load(Ordering::Acquire),
+                POINTER_TARGET_Y.load(Ordering::Acquire),
+            ))
+        });
+        let preview = create_preview_window_with_cursor(&png_bytes, &preview_request, provider)?;
+        let mut session = pointer_preview()
+            .lock()
+            .map_err(|_| "Pointer preview state is unavailable".to_owned())?;
+        *session = Some(PointerPreviewSession {
+            _preview: preview,
+            _window: window.clone(),
+        });
+        let _ = window.emit("inkos://native-selection-drag-state", true);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        if request.staged_id.is_none() && request.png_base64.as_deref().is_none_or(str::is_empty) {
+            return Err("A stagedId or pngBase64 is required".to_owned());
+        }
+        if request
+            .png_base64
+            .as_deref()
+            .is_some_and(|value| decode_and_validate_png(value).is_err())
+        {
+            return Err("Invalid PNG payload".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn move_pointer_drag_preview(
+    window: tauri::WebviewWindow,
+    client_x: f64,
+    client_y: f64,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    dpr: Option<f64>,
+) -> Result<(), String> {
+    if !client_x.is_finite() || !client_y.is_finite() {
+        return Err("Pointer coordinates must be finite".to_owned());
+    }
+    if [viewport_width, viewport_height, dpr]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        return Err("Pointer preview values must be finite".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        if pointer_preview()
+            .lock()
+            .map_err(|_| "Pointer preview state is unavailable".to_owned())?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let _dpi = DpiAwarenessGuard::per_monitor_v2();
+        let hwnd = window
+            .hwnd()
+            .map_err(|error| format!("Could not get main window handle: {error}"))?;
+        let point = client_point_to_screen(
+            hwnd,
+            client_x,
+            client_y,
+            viewport_width.zip(viewport_height),
+            dpr.unwrap_or(1.0),
+        )?;
+        POINTER_TARGET_X.store(point.0, Ordering::Release);
+        POINTER_TARGET_Y.store(point.1, Ordering::Release);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, viewport_width, viewport_height, dpr);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn end_pointer_drag_preview(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        end_pointer_drag_preview_internal();
+        let _ = window.emit("inkos://native-selection-drag-state", false);
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pointer_preview() -> &'static Mutex<Option<PointerPreviewSession>> {
+    POINTER_PREVIEW.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(windows)]
+fn end_pointer_drag_preview_internal() {
+    if let Ok(mut session) = pointer_preview().lock() {
+        let old = session.take();
+        let window = old.as_ref().map(|active| active._window.clone());
+        drop(old);
+        if let Some(window) = window {
+            let _ = window.emit("inkos://native-selection-drag-state", false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn client_point_to_screen(
+    hwnd: windows::Win32::Foundation::HWND,
+    client_x: f64,
+    client_y: f64,
+    viewport: Option<(f64, f64)>,
+    dpr: f64,
+) -> Result<(i32, i32), String> {
+    use windows::Win32::{
+        Foundation::POINT, Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::GetClientRect,
+    };
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect) }
+        .map_err(|error| format!("Could not read client rect: {error}"))?;
+    let physical_size = (
+        f64::from(rect.right - rect.left),
+        f64::from(rect.bottom - rect.top),
+    );
+    let (x, y) = client_origin_to_physical_offset_for_viewport(
+        client_x,
+        client_y,
+        dpr,
+        viewport,
+        Some(physical_size),
+    );
+    let mut point = POINT { x, y };
+    if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+        return Err("Could not map pointer to screen coordinates".to_owned());
+    }
+    Ok((point.x, point.y))
+}
+
+#[tauri::command]
+pub async fn copy_drag_png_to_clipboard(staged_id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let (path, png_bytes) = get_staged_file(&staged_id)
+            .ok_or_else(|| "Staged drag PNG was not found".to_owned())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            copy_png_and_file_to_clipboard(&path, &png_bytes)
+        })
+        .await
+        .map_err(|error| format!("Clipboard task failed: {error}"))??;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = staged_id;
+        Err("Unsupported platform".into())
+    }
 }
 
 struct DragGuard {
@@ -255,17 +646,37 @@ pub async fn start_native_selection_drag(
     {
         let mut request = request;
         use windows::Win32::{
-            Foundation::POINT, Graphics::Gdi::ClientToScreen,
-            UI::WindowsAndMessaging::GetWindowThreadProcessId,
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{GetClientRect, GetWindowThreadProcessId},
         };
         let main_hwnd = window
             .hwnd()
             .map_err(|error| format!("Could not get main window handle: {error}"))?;
         let main_tid = unsafe { GetWindowThreadProcessId(main_hwnd, None) };
-        if let (Some(client_x), Some(client_y)) = (request.origin_client_x, request.origin_client_y)
+        if let Some((client_x, client_y)) = request
+            .origin_client_x
+            .zip(request.origin_client_y)
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
         {
-            let (x, y) =
-                client_origin_to_physical_offset(client_x, client_y, request.dpr.unwrap_or(1.0));
+            let _dpi = DpiAwarenessGuard::per_monitor_v2();
+            let mut rect = RECT::default();
+            let physical_client_size =
+                unsafe { GetClientRect(main_hwnd, &mut rect) }
+                    .ok()
+                    .map(|()| {
+                        (
+                            f64::from(rect.right - rect.left),
+                            f64::from(rect.bottom - rect.top),
+                        )
+                    });
+            let (x, y) = client_origin_to_physical_offset_for_viewport(
+                client_x,
+                client_y,
+                request.dpr.unwrap_or(1.0),
+                request.viewport_width.zip(request.viewport_height),
+                physical_client_size,
+            );
             let mut point = POINT { x, y };
             if unsafe { ClientToScreen(main_hwnd, &mut point) }.as_bool() {
                 request.origin_screen_x = Some(point.x as f64);
@@ -363,6 +774,137 @@ pub fn build_hdrop_bytes(normalized_path: &str) -> Vec<u8> {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     bytes
+}
+
+#[cfg(windows)]
+pub fn build_dib24_bytes(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (rgba, width, height) = decode_png_rgba(png_bytes)?;
+    let row_stride = width
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(3))
+        .map(|n| n & !3)
+        .ok_or_else(|| "PNG dimensions are too large".to_owned())?;
+    let image_size = row_stride
+        .checked_mul(height)
+        .ok_or_else(|| "PNG dimensions are too large".to_owned())?;
+    let capacity = 40usize
+        .checked_add(image_size)
+        .ok_or_else(|| "PNG dimensions are too large".to_owned())?;
+    let mut result = Vec::with_capacity(capacity);
+    result.extend_from_slice(&40u32.to_le_bytes());
+    result.extend_from_slice(
+        &(i32::try_from(width).map_err(|_| "PNG width is too large")?).to_le_bytes(),
+    );
+    result.extend_from_slice(
+        &(i32::try_from(height).map_err(|_| "PNG height is too large")?).to_le_bytes(),
+    );
+    result.extend_from_slice(&1u16.to_le_bytes());
+    result.extend_from_slice(&24u16.to_le_bytes());
+    result.extend_from_slice(&0u32.to_le_bytes());
+    result.extend_from_slice(
+        &(u32::try_from(image_size).map_err(|_| "PNG image is too large")?).to_le_bytes(),
+    );
+    result.extend_from_slice(&[0; 16]);
+    let padding = row_stride - width * 3;
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            let alpha = u32::from(rgba[at + 3]);
+            let composite = |component: u8| {
+                ((u32::from(component) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+            };
+            result.extend_from_slice(&[
+                composite(rgba[at + 2]),
+                composite(rgba[at + 1]),
+                composite(rgba[at]),
+            ]);
+        }
+        result.resize(result.len() + padding, 0);
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_png_and_file_to_clipboard(path: &Path, png_bytes: &[u8]) -> Result<(), String> {
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{GlobalFree, HANDLE},
+            System::{
+                DataExchange::{
+                    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+                    SetClipboardData,
+                },
+                Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            },
+        },
+    };
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+    let lock = CLIPBOARD_LOCK.get_or_init(|| Mutex::new(()));
+    let _serial = lock
+        .lock()
+        .map_err(|_| "Clipboard lock is unavailable".to_owned())?;
+    let mut opened = false;
+    for _ in 0..15 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("Could not open Windows clipboard".to_owned());
+    }
+    let _clipboard = ClipboardGuard;
+    unsafe { EmptyClipboard() }
+        .map_err(|error| format!("Could not empty Windows clipboard: {error}"))?;
+    let normalized = normalize_shell_path_str(&path.to_string_lossy());
+    let formats = [
+        (15u32, build_hdrop_bytes(&normalized)),
+        (
+            unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) },
+            1u32.to_le_bytes().to_vec(),
+        ),
+        (
+            unsafe { RegisterClipboardFormatW(w!("PNG")) },
+            png_bytes.to_vec(),
+        ),
+        (8u32, build_dib24_bytes(png_bytes)?),
+    ];
+    for (format, bytes) in formats {
+        if format == 0 {
+            return Err("Could not register Windows clipboard format".to_owned());
+        }
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .map_err(|error| format!("Could not allocate clipboard data: {error}"))?;
+        let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
+        if pointer.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(memory));
+            }
+            return Err("Could not lock clipboard data".to_owned());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+            let _ = GlobalUnlock(memory);
+        }
+        if let Err(error) = unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) } {
+            unsafe {
+                let _ = GlobalFree(Some(memory));
+            }
+            return Err(format!(
+                "Could not set Windows clipboard format {format}: {error}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -495,6 +1037,7 @@ pub fn cancel_active_drag() {
     if tid != 0 {
         wake_drag_thread(tid, true);
     }
+    end_pointer_drag_preview_internal();
 }
 
 #[cfg(windows)]
@@ -527,6 +1070,9 @@ fn wake_drag_thread(drag_tid: u32, cancel: bool) {
 }
 
 #[cfg(windows)]
+type PreviewCursor = std::sync::Arc<dyn Fn() -> Option<(i32, i32)> + Send + Sync>;
+
+#[cfg(windows)]
 struct PreviewState {
     hwnd: windows::Win32::Foundation::HWND,
     frame: Vec<u8>,
@@ -541,7 +1087,8 @@ struct PreviewState {
     origin: Option<(f64, f64)>,
     released_since: Option<Instant>,
     pen: bool,
-    cursor_provider: std::sync::Arc<dyn Fn() -> (i32, i32) + Send + Sync>,
+    pointer_driven: bool,
+    cursor_provider: PreviewCursor,
     surface: PersistentSurface,
     stop_flag: std::sync::Arc<AtomicBool>,
     saw_pressed: bool,
@@ -686,11 +1233,13 @@ unsafe extern "system" fn preview_wnd_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, HTTRANSPARENT, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER,
+        DefWindowProcW, HTTRANSPARENT, MA_NOACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WM_TIMER,
     };
     match message {
         WM_NCHITTEST => windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => windows::Win32::Foundation::LRESULT(0),
         WM_TIMER => {
             if preview_state()
                 .lock()
@@ -756,12 +1305,14 @@ fn create_preview_window(
     png: &[u8],
     request: &StartNativeDragRequest,
 ) -> Result<PreviewWindowGuard, String> {
-    let cursor_provider = std::sync::Arc::new(|| {
+    let last_cursor = Mutex::new(None);
+    let cursor_provider = std::sync::Arc::new(move || {
+        let mut last_cursor = last_cursor.lock().ok()?;
         let mut point = windows::Win32::Foundation::POINT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point);
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_ok() {
+            *last_cursor = Some((point.x, point.y));
         }
-        (point.x, point.y)
+        *last_cursor
     });
     create_preview_window_with_cursor(png, request, cursor_provider)
 }
@@ -770,33 +1321,18 @@ fn create_preview_window(
 fn create_preview_window_with_cursor(
     png: &[u8],
     request: &StartNativeDragRequest,
-    cursor_provider: std::sync::Arc<dyn Fn() -> (i32, i32) + Send + Sync>,
+    cursor_provider: PreviewCursor,
 ) -> Result<PreviewWindowGuard, String> {
     use std::sync::mpsc;
     let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
     let thread_stop = stop_flag.clone();
     let png = png.to_vec();
-    let request = StartNativeDragRequest {
-        staged_id: request.staged_id.clone(),
-        png_base64: request.png_base64.clone(),
-        pointer_type: request.pointer_type.clone(),
-        origin_screen_x: request.origin_screen_x,
-        origin_screen_y: request.origin_screen_y,
-        origin_client_x: request.origin_client_x,
-        origin_client_y: request.origin_client_y,
-        preview_width: request.preview_width,
-        preview_height: request.preview_height,
-        dpr: request.dpr,
-    };
+    let request = request.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let join = std::thread::Builder::new()
         .name("folven-drag-preview".to_owned())
         .spawn(move || {
-            unsafe {
-                let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
-                    windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                );
-            }
+            let _dpi = DpiAwarenessGuard::per_monitor_v2();
             let hwnd = match initialize_preview_window(
                 &png,
                 &request,
@@ -850,13 +1386,13 @@ fn create_preview_window_with_cursor(
 fn initialize_preview_window(
     png: &[u8],
     request: &StartNativeDragRequest,
-    cursor_provider: std::sync::Arc<dyn Fn() -> (i32, i32) + Send + Sync>,
+    cursor_provider: PreviewCursor,
     stop_flag: std::sync::Arc<AtomicBool>,
 ) -> Result<windows::Win32::Foundation::HWND, String> {
     use windows::{
         core::w,
         Win32::{
-            Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND},
+            Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, POINT, SIZE},
             System::LibraryLoader::GetModuleHandleW,
             UI::WindowsAndMessaging::{
                 CreateWindowExW, RegisterClassW, SetTimer, ShowWindow, SW_SHOWNOACTIVATE,
@@ -907,13 +1443,24 @@ fn initialize_preview_window(
         let fw = (width + pad * 2) as i32;
         let fh = (height + pad * 2) as i32;
         let surface = PersistentSurface::new(fw, fh)?;
+        let initial_cursor = cursor_provider().ok_or("Could not read the initial drag cursor")?;
+        let origin = clamp_snap_origin(
+            request.origin_screen_x.zip(request.origin_screen_y),
+            initial_cursor,
+            f64::from(dpr),
+        );
+        let center = compute_preview_center(origin, initial_cursor, 0.0, f64::from(dpr));
+        let position = POINT {
+            x: center.0 - fw / 2,
+            y: center.1 - fh / 2,
+        };
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             w!("FolvenCanvasNativeDragPreview"),
             w!(""),
             WS_POPUP,
-            0,
-            0,
+            position.x,
+            position.y,
             fw,
             fh,
             Some(HWND::default()),
@@ -922,39 +1469,39 @@ fn initialize_preview_window(
             None,
         )
         .map_err(|e| e.to_string())?;
-        if SetTimer(Some(hwnd), 1, 16, None) == 0 {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-            return Err("Could not start native preview timer".to_owned());
-        }
-        let origin = request.origin_screen_x.zip(request.origin_screen_y);
-        *preview_state()
-            .lock()
-            .map_err(|_| "Preview state unavailable".to_owned())? = Some(PreviewState {
-            hwnd,
-            frame,
-            thumb,
-            thumb_width: width,
-            thumb_height: height,
-            pad,
-            dpr,
-            width: fw,
-            height: fh,
-            started: Instant::now(),
-            origin,
-            released_since: None,
-            pen: request.pointer_type.as_deref() == Some("pen"),
-            cursor_provider,
-            surface,
-            stop_flag,
-            saw_pressed: false,
-            geometry_lut,
-        });
-        if let Err(error) = tick_preview() {
-            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 1);
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-            if let Ok(mut state) = preview_state().lock() {
-                *state = None;
+        let size = SIZE { cx: fw, cy: fh };
+        let setup = update_layered_surface(hwnd, &surface, &frame, position, size).and_then(|()| {
+            let mut state = preview_state()
+                .lock()
+                .map_err(|_| "Preview state unavailable".to_owned())?;
+            if SetTimer(Some(hwnd), 1, 16, None) == 0 {
+                return Err("Could not start native preview timer".to_owned());
             }
+            *state = Some(PreviewState {
+                hwnd,
+                frame,
+                thumb,
+                thumb_width: width,
+                thumb_height: height,
+                pad,
+                dpr,
+                width: fw,
+                height: fh,
+                started: Instant::now(),
+                origin,
+                released_since: None,
+                pen: request.pointer_type.as_deref() == Some("pen"),
+                pointer_driven: request.pointer_type.as_deref() == Some("pointer"),
+                cursor_provider,
+                surface,
+                stop_flag,
+                saw_pressed: false,
+                geometry_lut,
+            });
+            Ok(())
+        });
+        if let Err(error) = setup {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             return Err(error);
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1119,7 +1666,7 @@ fn tick_preview() -> Result<(), String> {
         return Err("Preview window state is unavailable".to_owned());
     };
     let drag_tid = ACTIVE_DRAG_TID.load(Ordering::Acquire);
-    if drag_tid != 0 {
+    if drag_tid != 0 && !state.pointer_driven {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
         };
@@ -1165,16 +1712,15 @@ fn tick_preview() -> Result<(), String> {
             spring_pop_scale(elapsed) as f32,
         )
     };
-    let (cursor_x, cursor_y) = (state.cursor_provider)();
-    let progress = (state.started.elapsed().as_secs_f64() / 0.11).clamp(0., 1.);
-    let mut x = cursor_x;
-    let mut y = cursor_y;
-    if let Some((ox, oy)) = state.origin {
-        if (ox - cursor_x as f64).hypot(oy - cursor_y as f64) < 900. {
-            x = (ox + (cursor_x as f64 - ox) * progress) as i32;
-            y = (oy + (cursor_y as f64 - oy) * progress) as i32;
-        }
-    }
+    let Some(cursor) = (state.cursor_provider)() else {
+        return Ok(());
+    };
+    let (x, y) = compute_preview_center(
+        state.origin,
+        cursor,
+        state.started.elapsed().as_secs_f64(),
+        f64::from(state.dpr),
+    );
     let size = SIZE {
         cx: state.width,
         cy: state.height,
@@ -1193,6 +1739,8 @@ struct PreviewWindowGuard {
     stop_flag: std::sync::Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
+#[cfg(windows)]
+unsafe impl Send for PreviewWindowGuard {}
 #[cfg(windows)]
 impl Drop for PreviewWindowGuard {
     fn drop(&mut self) {
@@ -1258,9 +1806,7 @@ fn run_windows_drag(
             }
         }
         let _ole = OleGuard;
-        let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
-            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        );
+        let _dpi = DpiAwarenessGuard::per_monitor_v2();
         ACTIVE_DRAG_TID.store(GetCurrentThreadId(), Ordering::Release);
         struct DragThreadGuard;
         impl Drop for DragThreadGuard {
@@ -1631,6 +2177,18 @@ mod tests {
         }
         bytes
     }
+    #[cfg(windows)]
+    fn rgba_test_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        bytes
+    }
     #[test]
     fn decodes_png_with_and_without_data_url_prefix() {
         let b = sample_png();
@@ -1646,6 +2204,84 @@ mod tests {
         assert!(decode_and_validate_png("").is_err());
         assert!(decode_and_validate_png("%%%bad%%%").is_err());
         assert!(decode_and_validate_png(&encode(b"no png")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dib24_is_bottom_up_padded_and_composited_over_white() {
+        let png = rgba_test_png(1, 2, &[255, 0, 0, 0, 0, 0, 255, 255]);
+        let dib = build_dib24_bytes(&png).unwrap();
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 8);
+        assert_eq!(&dib[40..44], &[255, 0, 0, 0]);
+        assert_eq!(&dib[44..48], &[255, 255, 255, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_windows_clipboard_contains_all_four_drag_formats() {
+        use windows::{
+            core::w,
+            Win32::{
+                Foundation::HGLOBAL,
+                System::{
+                    DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+                    },
+                    Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+                },
+            },
+        };
+        let _serial = REAL_WIN32_TEST_LOCK.lock().unwrap();
+        let png = rgba_test_png(1, 2, &[255, 0, 0, 0, 0, 0, 255, 255]);
+        let dir = temp_dir("clipboard");
+        let path = write_temp_drag_png(&dir, &png).unwrap();
+        copy_png_and_file_to_clipboard(&path, &png).unwrap();
+        unsafe { OpenClipboard(None) }.unwrap();
+        struct ClipboardTestGuard;
+        impl Drop for ClipboardTestGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        let _clipboard = ClipboardTestGuard;
+        let read_format = |format: u32| {
+            let handle = unsafe { GetClipboardData(format) }.unwrap();
+            let global = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(global) };
+            let pointer = unsafe { GlobalLock(global) }.cast::<u8>();
+            assert!(!pointer.is_null());
+            let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+            unsafe {
+                let _ = GlobalUnlock(global);
+            }
+            bytes
+        };
+        let hdrop = read_format(15);
+        assert_eq!(u32::from_le_bytes(hdrop[..4].try_into().unwrap()), 20);
+        let path_units: Vec<u16> = hdrop[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        assert!(String::from_utf16_lossy(&path_units).contains("folven-selection-"));
+        let preferred = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+        assert_eq!(
+            u32::from_le_bytes(read_format(preferred)[..4].try_into().unwrap()),
+            1
+        );
+        let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        assert_eq!(read_format(png_format), png);
+        let dib = read_format(8);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 24);
+        assert_eq!(&dib[40..48], &[255, 0, 0, 0, 255, 255, 255, 0]);
+        let _ = fs::remove_dir_all(dir);
     }
     #[test]
     fn writes_exact_png_bytes_and_prunes_only_stale_pngs() {
@@ -1810,6 +2446,8 @@ mod tests {
             origin_screen_y: None,
             origin_client_x: None,
             origin_client_y: None,
+            viewport_width: None,
+            viewport_height: None,
             preview_width: None,
             preview_height: None,
             dpr: Some(1.0),
@@ -1825,10 +2463,10 @@ mod tests {
             let x_provider = cursor_x.clone();
             let y_provider = cursor_y.clone();
             let provider = std::sync::Arc::new(move || {
-                (
+                Some((
                     x_provider.load(Ordering::Acquire),
                     y_provider.load(Ordering::Acquire),
-                )
+                ))
             });
             let preview = create_preview_window_with_cursor(&png, &request, provider).unwrap();
             let hwnd = preview.hwnd;
@@ -1950,6 +2588,7 @@ mod tests {
     #[test]
     fn origin_coordinate_conversion_handles_dpi_and_negative_monitors() {
         assert_eq!(client_origin_to_physical_offset(12.4, 8.6, 1.0), (12, 9));
+        assert_eq!(client_origin_to_physical_offset(12.4, 8.6, 1.25), (16, 11));
         assert_eq!(client_origin_to_physical_offset(12.4, 8.6, 1.5), (19, 13));
         assert_eq!(client_origin_to_physical_offset(12.4, 8.6, 2.0), (25, 17));
         assert_eq!(
@@ -1958,6 +2597,120 @@ mod tests {
         );
         assert_eq!(client_origin_to_physical_offset(10.0, 10.0, 9.0), (40, 40));
         assert_eq!(client_origin_to_physical_offset(10.0, 10.0, 0.1), (5, 5));
+    }
+
+    #[test]
+    fn viewport_conversion_accounts_for_dpi_and_webview_zoom_per_axis() {
+        for dpr in [1.0, 1.25, 1.5, 2.0] {
+            let physical = (1600.0 * dpr, 960.0 * dpr);
+            for zoom in [0.8, 1.0, 1.25] {
+                let viewport = (1600.0 / zoom, 960.0 / zoom);
+                let offset = client_origin_to_physical_offset_for_viewport(
+                    viewport.0 * 0.25,
+                    viewport.1 * 0.75,
+                    dpr,
+                    Some(viewport),
+                    Some(physical),
+                );
+                let screen = (-3300 + offset.0, -1500 + offset.1);
+                assert_eq!(
+                    screen,
+                    (-3300 + (400.0 * dpr) as i32, -1500 + (720.0 * dpr) as i32)
+                );
+            }
+        }
+        assert_eq!(
+            client_origin_to_physical_offset_for_viewport(
+                -100.0,
+                50.0,
+                1.0,
+                Some((800.0, 500.0)),
+                Some((1200.0, 1000.0))
+            ),
+            (-150, 100),
+        );
+        for (viewport, physical) in [
+            (None, Some((1200.0, 1000.0))),
+            (Some((800.0, 500.0)), None),
+            (Some((0.0, 500.0)), Some((1200.0, 1000.0))),
+            (Some((800.0, f64::INFINITY)), Some((1200.0, 1000.0))),
+            (Some((800.0, 500.0)), Some((1200.0, -1000.0))),
+        ] {
+            assert_eq!(
+                client_origin_to_physical_offset_for_viewport(
+                    -100.0, 50.0, 1.25, viewport, physical
+                ),
+                (-125, 63),
+            );
+        }
+    }
+
+    #[test]
+    fn snap_origin_rejects_stale_coordinates_and_caps_lift_distance() {
+        let cursor = (-2400, -800);
+        let (cx, cy) = (f64::from(cursor.0), f64::from(cursor.1));
+        for dpr in [1.0, 1.25, 1.5, 2.0] {
+            let near = Some((cx + 180.0 * dpr, cy));
+            assert_eq!(clamp_snap_origin(near, cursor, dpr), near);
+            let diagonal = Some((cx - 240.0 * dpr, cy + 320.0 * dpr));
+            assert_eq!(
+                clamp_snap_origin(diagonal, cursor, dpr),
+                Some((cx - 108.0 * dpr, cy + 144.0 * dpr)),
+            );
+            assert_eq!(
+                clamp_snap_origin(Some((cx + 520.0 * dpr, cy)), cursor, dpr),
+                near,
+            );
+            for stale in [
+                None,
+                Some((cx + 521.0 * dpr, cy)),
+                Some((f64::NAN, cy)),
+                Some((cx, f64::INFINITY)),
+            ] {
+                let clamped = clamp_snap_origin(stale, cursor, dpr);
+                assert_eq!(clamped, None);
+                assert_eq!(compute_preview_center(clamped, cursor, 0.0, dpr), cursor);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_center_monotonically_reaches_cursor_without_overshoot() {
+        let cursor = (-2400, -800);
+        for dpr in [1.0, 1.25, 1.5, 2.0] {
+            let origin = (-2400.0 - 120.0 * dpr, -800.0 + 80.0 * dpr);
+            let start = (origin.0 as i32, origin.1 as i32);
+            assert_eq!(
+                compute_preview_center(Some(origin), cursor, 0.0, dpr),
+                start
+            );
+            let mut last = start;
+            for ms in 1..=120 {
+                let center =
+                    compute_preview_center(Some(origin), cursor, f64::from(ms) / 1000.0, dpr);
+                assert!((last.0..=cursor.0).contains(&center.0));
+                assert!((cursor.1..=last.1).contains(&center.1));
+                last = center;
+            }
+            for elapsed in [0.12, 0.22, 1.0, f64::NAN, f64::INFINITY] {
+                assert_eq!(
+                    compute_preview_center(Some(origin), cursor, elapsed, dpr),
+                    cursor
+                );
+            }
+        }
+        assert_eq!(
+            compute_preview_center(Some((-4.7, 4.7)), (0, 0), 0.0, 1.0),
+            (-4, 4)
+        );
+        assert_eq!(
+            compute_preview_center(Some((4.2, -4.2)), (10, -10), 0.0, 1.0),
+            (5, -5)
+        );
+        assert_eq!(
+            compute_preview_center(Some((80.0, -40.0)), (0, 0), 0.06, 1.0),
+            (10, -5)
+        );
     }
 
     #[cfg(windows)]

@@ -5,7 +5,8 @@ const { invoke, isTauri } = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn(
 vi.mock('@tauri-apps/api/core', () => ({ isTauri, invoke }));
 
 import { isNativeSelectionDragActive, resetNativeSelectionDragStateForTests, stageSelectionNativeDrag, startSelectionNativeDrag,
-  subscribeNativeSelectionDrag } from '../selectionNativeDrag';
+  subscribeNativeSelectionDrag, beginPointerDragPreview, movePointerDragPreview, endPointerDragPreview,
+  dropPngIntoWebPane, copyDragPngToClipboard } from '../selectionNativeDrag';
 
 describe('selection native drag payload', () => {
   let clipboardDescriptor: PropertyDescriptor | undefined;
@@ -27,10 +28,12 @@ describe('selection native drag payload', () => {
     const transitions: boolean[] = [];
     const unsubscribe = subscribeNativeSelectionDrag((active) => transitions.push(active));
     const blob = new Blob(['png'], { type: 'image/png' });
-    const drag = startSelectionNativeDrag({ blob, stagedId: 'staged-1', originClientX: 42, originClientY: 24 });
+    const drag = startSelectionNativeDrag({ blob, stagedId: 'staged-1', originClientX: 42, originClientY: 24,
+      viewportWidth: 960, viewportHeight: 540 });
     expect(isNativeSelectionDragActive()).toBe(true);
     await drag;
-    expect(invoke.mock.calls[0][1].request).toEqual(expect.objectContaining({ originClientX: 42, originClientY: 24 }));
+    expect(invoke.mock.calls[0][1].request).toEqual(expect.objectContaining({ originClientX: 42, originClientY: 24,
+      viewportWidth: 960, viewportHeight: 540 }));
     expect(isNativeSelectionDragActive()).toBe(true);
     await vi.advanceTimersByTimeAsync(299);
     expect(isNativeSelectionDragActive()).toBe(true);
@@ -57,6 +60,37 @@ describe('selection native drag payload', () => {
     Object.defineProperty(blob, 'arrayBuffer', { value: async () => new TextEncoder().encode('png').buffer });
     await expect(stageSelectionNativeDrag(blob)).resolves.toEqual({ stagedId: 'staged-1', path: 'C:\\Temp\\selection.png' });
     expect(invoke).toHaveBeenCalledWith('stage_native_selection_drag', expect.objectContaining({ pngBase64: expect.any(String) }));
+  });
+
+  it('runs the pointer preview lifecycle and coalesces moves while an IPC call is in flight', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    let finishMove!: () => void;
+    invoke.mockImplementation((command: string) => command === 'move_pointer_drag_preview'
+      ? new Promise<void>((resolve) => { finishMove = resolve; }) : Promise.resolve());
+
+    await expect(beginPointerDragPreview({ stagedId: 'staged-1', clientX: 12, clientY: 14 })).resolves.toBe(true);
+    movePointerDragPreview({ clientX: 20, clientY: 22, dpr: 2 });
+    movePointerDragPreview({ clientX: 30, clientY: 32, dpr: 2 });
+    frames.shift()!(0);
+    expect(invoke).toHaveBeenCalledWith('move_pointer_drag_preview', { clientX: 30, clientY: 32, dpr: 2 });
+    movePointerDragPreview({ clientX: 40, clientY: 42, dpr: 2 });
+    movePointerDragPreview({ clientX: 50, clientY: 52, dpr: 2 });
+    finishMove();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(invoke).toHaveBeenLastCalledWith('move_pointer_drag_preview', { clientX: 50, clientY: 52, dpr: 2 });
+    await endPointerDragPreview();
+    expect(invoke).toHaveBeenCalledWith('begin_pointer_drag_preview', { request: { stagedId: 'staged-1', clientX: 12, clientY: 14 } });
+    expect(invoke).toHaveBeenCalledWith('end_pointer_drag_preview');
+  });
+
+  it('invokes pane drop and clipboard copy commands with their staged payloads', async () => {
+    await dropPngIntoWebPane({ label: 'pane-1', stagedId: 'staged-1', localX: 6, localY: 9 });
+    await copyDragPngToClipboard('staged-1');
+    expect(invoke).toHaveBeenNthCalledWith(1, 'drop_png_into_web_pane', { label: 'pane-1', stagedId: 'staged-1', localX: 6, localY: 9 });
+    expect(invoke).toHaveBeenNthCalledWith(2, 'copy_drag_png_to_clipboard', { stagedId: 'staged-1' });
   });
 
   it('passes physical screen origin and staged metadata without copying after native release', async () => {

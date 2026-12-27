@@ -420,6 +420,10 @@ pub fn run() {
             local_streamer::unregister_direct_stream,
             native_drag::start_native_selection_drag,
             native_drag::stage_native_selection_drag,
+            native_drag::begin_pointer_drag_preview,
+            native_drag::move_pointer_drag_preview,
+            native_drag::end_pointer_drag_preview,
+            native_drag::copy_drag_png_to_clipboard,
             #[cfg(desktop)]
             web_pane::web_pane_open,
             #[cfg(desktop)]
@@ -440,6 +444,8 @@ pub fn run() {
             web_pane::web_pane_seek_anchor,
             #[cfg(desktop)]
             web_pane::web_pane_capture_region,
+            #[cfg(desktop)]
+            web_pane::drop_png_into_web_pane,
             ocr_sidecar::run_local_ocr_cluster,
             updater::get_updater_config,
             updater::check_for_update,
