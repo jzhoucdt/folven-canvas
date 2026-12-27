@@ -591,7 +591,9 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       && (!tab.docId || knownDocumentIds.has(tab.docId) || knownResourceIds.has(tab.docId)));
   }, [guest, guestLayoutKey, ownerConfig, workspaceDocs]);
   const config = useMemo(() => {
-    const local = guest && guestLayout ? { ...ownerConfig, ...guestLayout } : ownerConfig;
+    const local = guest && guestLayout
+      ? withDockLayout(ownerConfig, guestLayout.dockRoot, guestLayout.activeGroupId, guestLayout.dockPreset)
+      : ownerConfig;
     return authorizedWorkspaceView(local, allowedResourceIds);
   }, [allowedResourceIds, guest, guestLayout, ownerConfig]);
   const ownerDockLayout = useMemo(() => ({
