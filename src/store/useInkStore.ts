@@ -329,7 +329,16 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   hydratedWorkspaceIds: string[];
   hydratingWorkspaceIds: string[];
   persistenceError: string | null;
-  layerNotice: { targetId: CanvasTargetId; text: string } | null;
+  layerNotice: {
+    targetId: CanvasTargetId;
+    text: string;
+    docId?: string | null;
+    layerId?: LayerId;
+    layerName?: string;
+    locked?: boolean;
+    visible?: boolean;
+    recoverable?: boolean;
+  } | null;
   spatialLinks: SpatialLink[];
   linkingDraft: LinkingDraft | null;
   reboxingLink: { linkId: string; side: 'from' | 'to'; targetId: CanvasTargetId } | null;
@@ -393,6 +402,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setBrushSlots(slots: BrushPreset[]): void;
   updateBrushSlot(id: string, patch: Partial<Omit<BrushPreset, 'id'>>): void;
   setActiveColor(color: string): void;
+  selectQuickInkSlot(index: number): void;
   setActiveSize(size: number): void;
   setActiveOpacity(opacity: number): void;
   setEngineeringSubMode(mode: EngineeringSubMode): void;
@@ -420,6 +430,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setCollaborationPolicy(policy: Partial<Pick<InkStore, 'protectOwnerLayer' | 'allowForkExport' | 'isSharedWorkspace' | 'workspaceOwnerUserId'>>): void;
   setLayerVisibility(id: LayerId, visible: boolean, docId?: string): void;
   setLayerLocked(id: LayerId, locked: boolean, docId?: string): void;
+  restoreLayerWritable(id: LayerId, docId?: string | null): boolean;
   setLayerOpacity(id: LayerId, opacity: number, docId?: string): void;
   setLayerMode(mode: LayerMode, docId?: string): void;
   selectLayer(id: LayerId, docId?: string): void;
@@ -544,6 +555,8 @@ const defaultPreferences: InkPreferences = {
   activeTool: 'gel',
   activeBrushPreset: defaultBrushes[0],
   brushSlots: defaultBrushes.map((brush) => ({ ...brush })),
+  quickInkSlots: { writing: ['#202124', '#DC2626', '#2563EB'], highlighter: ['#F5D547', '#9BD77A', '#F4A3B5'] },
+  activeQuickInkIndices: { writing: 2, highlighter: 2 },
   wheelSlots: DEFAULT_WHEEL_SLOTS,
   activeWheelSlotIndex: 0,
   boardPaper: { pattern: 'dot-ruled', tone: 'auto', spacing: 28, opacity: 0.85 },
@@ -577,6 +590,45 @@ const defaultPreferences: InkPreferences = {
 };
 
 export const MAX_RECENT_COLORS = 6;
+export type QuickInkGroup = 'writing' | 'highlighter';
+export const DEFAULT_WRITING_QUICK_INKS = ['#202124', '#DC2626', '#2563EB'] as const;
+export const DEFAULT_HIGHLIGHTER_QUICK_INKS = ['#F5D547', '#9BD77A', '#F4A3B5'] as const;
+
+export function quickInkGroupForBrush(kind: InkTool | BrushKind | undefined): QuickInkGroup {
+  return kind === 'highlighter' ? 'highlighter' : 'writing';
+}
+
+export function sanitizeQuickInkSlots(value: InkPreferences['quickInkSlots']): NonNullable<InkPreferences['quickInkSlots']> {
+  const sanitizeGroup = (colors: unknown, defaults: readonly string[]) => {
+    const normalized = Array.isArray(colors) ? colors.map(normalizeRecentHex).filter((color): color is string => color !== null) : [];
+    const used = new Set<string>();
+    return [0, 1, 2].map((index) => {
+      const candidate = normalized[index];
+      const color = candidate && !used.has(candidate) ? candidate : defaults.find((fallback) => !used.has(fallback))!;
+      used.add(color);
+      return color;
+    });
+  };
+  return {
+    writing: sanitizeGroup(value?.writing, DEFAULT_WRITING_QUICK_INKS),
+    highlighter: sanitizeGroup(value?.highlighter, DEFAULT_HIGHLIGHTER_QUICK_INKS),
+  };
+}
+
+function sanitizeQuickInkIndices(value: InkPreferences['activeQuickInkIndices']): NonNullable<InkPreferences['activeQuickInkIndices']> {
+  const index = (candidate: unknown) => typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 0 && candidate <= 2 ? candidate : 2;
+  return { writing: index(value?.writing), highlighter: index(value?.highlighter) };
+}
+
+export function sanitizeBrushPreset(brush: BrushPreset): BrushPreset {
+  const defaults = defaultBrushes.find(({ kind }) => kind === brush.kind);
+  if (!defaults) return brush;
+  return {
+    ...brush,
+    size: Number.isFinite(brush.size) && brush.size > 0 ? brush.size : defaults.size,
+    opacity: Number.isFinite(brush.opacity) && brush.opacity > 0 ? Math.min(1, brush.opacity) : defaults.opacity,
+  };
+}
 
 /**
  * Normalizes uiScale to one of the allowed discrete values: 100, 110, or 120.
@@ -1336,9 +1388,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const activeTool = slot && wheelSlotTool(slot);
     if (!activeTool) return;
     const fallback = wheel.brushSlots.find(({ id }) => id === current.id) ?? current;
-    const activeBrushPreset = slot.kind === 'brush' ? slot.preset ?? fallback : activeTool === 'eraser'
+    const rawBrush = slot.kind === 'brush' ? slot.preset ?? fallback : activeTool === 'eraser'
       ? wheel.brushSlots.find(({ kind }) => kind === 'eraser') ?? DEFAULT_ERASER : fallback;
-    return { wheelSlots: wheel.wheelSlots, brushSlots: wheel.brushSlots, activeTool, activeBrushPreset, activeWheelSlotIndex: index };
+    const activeBrushPreset = sanitizeBrushPreset(rawBrush);
+    const group = quickInkGroupForBrush(activeTool === 'eraser' ? activeBrushPreset.kind : activeTool);
+    const slots = sanitizeQuickInkSlots(get().quickInkSlots);
+    const activeQuickInkIndices = sanitizeQuickInkIndices(get().activeQuickInkIndices);
+    const matched = normalizeRecentHex(activeBrushPreset.color);
+    const matchedIndex = matched ? slots[group].findIndex((candidate) => normalizeRecentHex(candidate) === matched) : -1;
+    if (matchedIndex >= 0) activeQuickInkIndices[group] = matchedIndex;
+    return {
+      wheelSlots: wheel.wheelSlots, brushSlots: wheel.brushSlots, activeTool, activeBrushPreset,
+      activeWheelSlotIndex: index, activeQuickInkIndices,
+    };
   }
 
   function activateWheelSlot(index: number, wheel = buildToolWheelFromStore(get())): void {
@@ -1486,7 +1548,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const layer = ensured.find((item) => item.id === id);
     if (!layer || layer.locked || !layer.visible) {
       const message = !layer ? '\u6ca1\u6709\u53ef\u5199\u56fe\u5c42' : layer.locked ? '\u5f53\u524d\u56fe\u5c42\u5df2\u9501\u5b9a' : '\u5f53\u524d\u56fe\u5c42\u5df2\u9690\u85cf';
-      set({ layerNotice: { targetId, text: message } });
+      const recoverable = Boolean(layer && !layer.system && layer.id !== 'base');
+      set({
+        layerNotice: {
+          targetId,
+          text: message,
+          docId,
+          layerId: layer?.id,
+          layerName: layer?.name,
+          locked: layer?.locked,
+          visible: layer?.visible,
+          recoverable,
+        },
+      });
       return null;
     }
     if (ensured !== layers) saveLayers(docId, { layers: ensured });
@@ -2015,6 +2089,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         if (typeof preferences.workspaceSidebarOpen !== 'boolean') preferences.workspaceSidebarOpen = true;
         preferences.workspaceSidebarWidth = clampWorkspaceSidebarWidth(preferences.workspaceSidebarWidth);
         preferences.recentColors = sanitizeRecentColors(preferences.recentColors);
+        preferences.quickInkSlots = sanitizeQuickInkSlots(preferences.quickInkSlots);
+        preferences.activeQuickInkIndices = sanitizeQuickInkIndices(preferences.activeQuickInkIndices);
+        preferences.brushSlots = preferences.brushSlots.map(sanitizeBrushPreset);
+        preferences.activeBrushPreset = sanitizeBrushPreset(preferences.activeBrushPreset);
         preferences.selectionColors = parseSelectionColors(preferences.selectionColors) ?? [...defaultPreferences.selectionColors];
         preferences.themeSettings.uiScale = normalizeUiScale(preferences.themeSettings.uiScale);
         const wheel = buildToolWheelFromStore({
@@ -3061,11 +3139,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     toggleZenMode: () => savePreferences({ zenMode: !get().zenMode }),
     setActiveTool: (activeTool) => {
       const patch = activeToolPatch(get(), activeTool);
-      if (patch) savePreferences(patch);
+      if (patch) {
+        const group = activeTool === 'highlighter' ? 'highlighter' : 'writing';
+        const color = patch.activeBrushPreset?.color;
+        const index = color ? sanitizeQuickInkSlots(get().quickInkSlots)[group].findIndex((slot) => normalizeRecentHex(slot) === normalizeRecentHex(color)) : -1;
+        const activeQuickInkIndices = sanitizeQuickInkIndices(get().activeQuickInkIndices);
+        if (index >= 0) activeQuickInkIndices[group] = index;
+        savePreferences({ ...patch, activeQuickInkIndices });
+      }
     },
     setActiveBrushPreset: (preset) => {
       const wheel = buildToolWheelFromStore(get());
-      const brush = typeof preset === 'string' ? wheel.brushSlots.find((slot) => slot.id === preset) : preset;
+      const selected = typeof preset === 'string' ? wheel.brushSlots.find((slot) => slot.id === preset) : preset;
+      const brush = selected && sanitizeBrushPreset(selected);
       if (!brush) return;
       const index = wheel.wheelSlots.findIndex((slot) => slot.kind === 'brush' && slot.brushId === brush.id);
       const slot = wheel.wheelSlots[index];
@@ -3079,6 +3165,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } else savePreferences({ activeBrushPreset: brush, activeTool: brush.kind, activeWheelSlotIndex: -1 });
     },
     setBrushSlots: (brushSlots) => {
+      brushSlots = brushSlots.map(sanitizeBrushPreset);
       const { activeBrushPreset, activeTool, wheelSlots } = get();
       const nextSlots = wheelSlots.map((slot) => {
         const updated = slot.kind === 'brush' && brushSlots.find(({ id }) => id === slot.brushId);
@@ -3097,7 +3184,37 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const { activeTool, setShapeConfig, setLaserConfig } = get();
       if (activeTool === 'shape') setShapeConfig({ color });
       else if (activeTool === 'laser') setLaserConfig({ color });
-      else editActiveBrush({ color }, recentColorPatch(color));
+      else {
+        const state = get();
+        const group = quickInkGroupForBrush(activeTool);
+        const quickInkSlots = sanitizeQuickInkSlots(state.quickInkSlots);
+        const activeQuickInkIndices = sanitizeQuickInkIndices(state.activeQuickInkIndices);
+        const slots = quickInkSlots[group];
+        const normalized = normalizeRecentHex(color);
+        const matchingIndex = normalized ? slots.findIndex((slot) => normalizeRecentHex(slot) === normalized) : -1;
+        const currentColor = normalizeRecentHex(state.activeBrushPreset.color);
+        const currentSlotIndex = currentColor ? slots.findIndex((slot) => normalizeRecentHex(slot) === currentColor) : -1;
+        const index = matchingIndex >= 0
+          ? matchingIndex
+          : (currentSlotIndex >= 0 ? currentSlotIndex : activeQuickInkIndices[group]);
+        if (matchingIndex < 0 && normalized) {
+          quickInkSlots[group] = slots.map((slot, slotIndex) => slotIndex === index ? normalized : slot);
+        }
+        activeQuickInkIndices[group] = index;
+        editActiveBrush({ color: normalized ?? color }, { ...recentColorPatch(color), quickInkSlots, activeQuickInkIndices });
+      }
+    },
+    selectQuickInkSlot: (index) => {
+      if (!Number.isInteger(index) || index < 0 || index > 2) return;
+      const state = get();
+      const group = quickInkGroupForBrush(state.activeTool);
+      const quickInkSlots = sanitizeQuickInkSlots(state.quickInkSlots);
+      const activeQuickInkIndices = sanitizeQuickInkIndices(state.activeQuickInkIndices);
+      const color = quickInkSlots[group][index];
+      activeQuickInkIndices[group] = index;
+      if (state.activeTool === 'shape') state.setShapeConfig({ color });
+      else if (state.activeTool === 'laser') state.setLaserConfig({ color });
+      else editActiveBrush({ color }, { ...recentColorPatch(color), quickInkSlots, activeQuickInkIndices });
     },
     setActiveSize: (size) => {
       if (!Number.isFinite(size) || size <= 0) return;
@@ -3228,6 +3345,15 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     },
     setLayerVisibility: (id, visible, explicitDocId) => patchLayer(id, { visible }, layerOwner(explicitDocId)),
     setLayerLocked: (id, locked, explicitDocId) => patchLayer(id, { locked }, layerOwner(explicitDocId)),
+    restoreLayerWritable: (id, explicitDocId) => {
+      const docId = explicitDocId === undefined ? layerOwner() : explicitDocId;
+      const state = get();
+      if (docId !== null && !state.documents.some((doc) => doc.id === docId)) return false;
+      const layer = selectDocumentLayers(state, docId).find((item) => item.id === id);
+      if (!layer || layer.system || layer.id === 'base') return false;
+      patchLayer(id, { visible: true, locked: false }, docId);
+      return true;
+    },
     setLayerOpacity: (id, opacity, explicitDocId) => patchLayer(id, { opacity: normalizeLayerOpacity(opacity) }, layerOwner(explicitDocId), id),
     setLayerMode: (layerMode, explicitDocId) => {
       const docId = layerOwner(explicitDocId);

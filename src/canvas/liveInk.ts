@@ -446,6 +446,7 @@ export class LiveInkLayer {
       }
       const geometry = prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
         { isFinal: final, previewLegacyWithV2, modelSamples });
+      if (final) this.v2Modeler = undefined;
       const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
       const pixels = pixelBounds(transform, bounds);
       const tailBounds = useV2 && stroke.points.length ? v2DirtyTailBounds(stroke) : bounds;

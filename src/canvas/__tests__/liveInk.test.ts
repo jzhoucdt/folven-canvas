@@ -60,13 +60,15 @@ function makeStroke(
     smoothing: 0.4,
     ...overrides,
   };
+  const engineVersion = strokeOverrides?.engineVersion ?? 1;
   const stroke: Stroke = {
     id: `stroke-${kind}`,
     targetId: 'board:live-ink-test',
     layerId: 'main',
     brush,
     points,
-    bbox: strokeBounds({ brush, points }),
+    engineVersion,
+    bbox: strokeBounds({ brush, points, engineVersion }),
     pointerType: 'pen',
     pressureGamma: 1,
     cluster_id: null,

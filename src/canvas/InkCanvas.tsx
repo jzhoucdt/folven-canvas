@@ -16,7 +16,7 @@ import { computePointsBBox } from '../engine/spatialIndex';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import { canonicalizeStrokePoint } from '../engine/v2/profiles';
 import { adjustSnappedShape, recognizeShapeWithGuide, snapRecognizedShape } from '../engine/shapeSnap';
-import { AI_AUTHOR_KEY, authorFilterHelper, getIncrementalStrokeChanges, selectDocumentLayers, strokesWithErasePreview, useInkStore } from '../store/useInkStore';
+import { AI_AUTHOR_KEY, authorFilterHelper, getIncrementalStrokeChanges, sanitizeBrushPreset, selectDocumentLayers, strokesWithErasePreview, useInkStore } from '../store/useInkStore';
 import { getCollabRoomClient, registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
 import { resolveMathAutoMode } from '../store/libraryState';
 import { autoLayerIdForBrush, autoLayerIdForStroke, isWritableLayer, resolveManualLayer } from '../store/layers';
@@ -292,11 +292,37 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return resolveManualLayer(layers, activeId)?.id;
   });
   const layerNotice = useInkStore((state) => state.layerNotice?.targetId === targetId ? state.layerNotice : null);
+  const [blockedLayerNotice, setBlockedLayerNotice] = useState<{
+    docId: string | null;
+    layerId: LayerId;
+    layerName: string;
+    locked: boolean;
+    visible: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!layerNotice || useInkStore.getState().layerNotice !== layerNotice) return;
-    notify(layerNotice.text);
+    if (layerNotice.recoverable && layerNotice.layerId) {
+      const layerName = layerNotice.layerName || '当前图层';
+      const locked = Boolean(layerNotice.locked);
+      const visible = layerNotice.visible !== false;
+      const reason = !visible && locked ? '已隐藏并锁定' : locked ? '已锁定' : '已隐藏';
+      notify(`「${layerName}」图层${reason}`);
+      setBlockedLayerNotice({ docId: layerNotice.docId ?? null, layerId: layerNotice.layerId, layerName, locked, visible });
+    } else {
+      notify(layerNotice.text);
+    }
     useInkStore.setState({ layerNotice: null });
   }, [layerNotice, notify]);
+  useEffect(() => {
+    if (!blockedLayerNotice) return;
+    const currentLayer = layers.find((item) => item.id === blockedLayerNotice.layerId);
+    if (currentLayer && isWritableLayer(currentLayer)) {
+      setBlockedLayerNotice(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setBlockedLayerNotice(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [blockedLayerNotice, layers]);
   const storedStrokes = useInkStore((s) => s.strokesByTarget[targetId]) ?? noStrokes;
   const liveNotes = useInkStore((s) => s.notesByTarget[targetId]) ?? emptySelection.notes;
   const liveClips = useInkStore((s) => s.clipsByTarget[targetId]) ?? emptySelection.clips;
@@ -2197,8 +2223,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (temporary === 'undo') return;
     const activeTool = readOnly ? 'pan' : temporary === 'lasso' ? 'select-lasso' : temporary ?? state.activeTool;
     const preset = state.brushSlots.find((slot) => slot.kind === activeTool);
-    const selectedBrush = state.activeBrushPreset.kind === activeTool ? state.activeBrushPreset :
+    const rawSelectedBrush = state.activeBrushPreset.kind === activeTool ? state.activeBrushPreset :
       preset ?? { ...state.activeBrushPreset, kind: activeTool as BrushPreset['kind'] };
+    const selectedBrush = sanitizeBrushPreset(rawSelectedBrush);
     if ((e.pointerType === 'mouse' && e.button === 1) || spaceHeld.current || activeTool === 'pan') {
       pauseFollowingViewport();
       const client = { x: event.clientX, y: event.clientY };
@@ -3431,6 +3458,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     <div className="ink-nib" ref={nib} />
     <div className="lg-control ink-canvas-pill ink-side-pill" ref={sidePill} aria-hidden="true" hidden />
     <div className="lg-control ink-canvas-pill ink-snap-pill" ref={snapPill} aria-hidden="true" hidden />
+    {blockedLayerNotice && <div className="lg-control ink-layer-block-notice" role="status" data-layer-block-notice="true"
+      onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+      <span className="ink-layer-block-notice-text">
+        {`「${blockedLayerNotice.layerName}」图层${!blockedLayerNotice.visible && blockedLayerNotice.locked
+          ? '已隐藏并锁定' : blockedLayerNotice.locked ? '已锁定' : '已隐藏'}，无法书写`}
+      </span>
+      <button type="button" className="ink-layer-block-notice-action" data-layer-restore-btn="true"
+        onClick={() => {
+          const restored = useInkStore.getState().restoreLayerWritable(blockedLayerNotice.layerId, blockedLayerNotice.docId);
+          setBlockedLayerNotice(null);
+          if (restored) notify(`已恢复「${blockedLayerNotice.layerName}」图层`);
+        }}>
+        {!blockedLayerNotice.visible && blockedLayerNotice.locked ? '显示并解锁' : blockedLayerNotice.locked ? '解锁图层' : '显示图层'}
+      </button>
+      <button type="button" className="ink-layer-block-notice-close" aria-label="关闭提示"
+        onClick={() => setBlockedLayerNotice(null)}>×</button>
+    </div>}
     {mathWavePosition && <div className="ink-math-wave-bar" role="status" aria-label="正在识别算式"
       style={{ left: mathWavePosition.x, top: mathWavePosition.y + 5 }} />}
     {mathAnswer && mathPosition && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
