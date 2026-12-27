@@ -348,6 +348,40 @@ describe('static ink tiles', () => {
     expect(ctx.drawImage).toHaveBeenCalled();
   });
 
+  it('preserves a matching mutable tile bitmap and rasterizes only a pure tail append', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    vi.stubGlobal('Worker', undefined);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    ctx.canvas.width = 400;
+    const original = makeStroke();
+    const originalPoints = original.points.map((point) => ({ ...point, x: point.x - 400 }));
+    const first = { ...original, id: 'first', points: originalPoints, bbox: strokeBounds({ ...original, points: originalPoints }) };
+    const initial = [first];
+    const layers = new Set(['main']);
+    const hidden = new Set<string>();
+    const apply = (strokes: Stroke[], inserted: Stroke[] = []) => cache.setContent({ strokes,
+      index: new StrokeSpatialIndex(strokes), order: new Map(strokes.map((stroke, index) => [stroke.id, index])),
+      layers, hidden, darkPaper: false }, { removed: [], inserted });
+    apply(initial);
+    cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+    const bitmap = ctx.drawImage.mock.calls[0][0] as TestOffscreenCanvas;
+    expect(bitmap.width).toBeGreaterThan(0);
+
+    const nextPoints = original.points.map((point) => ({ ...point, x: point.x - 350 }));
+    const appended = { ...original, id: 'appended', points: nextPoints, bbox: strokeBounds({ ...original, points: nextPoints }) };
+    const strokes = [...initial, appended];
+    apply(strokes, [appended]);
+    vi.mocked(drawStroke).mockClear();
+    ctx.drawImage.mockClear();
+
+    cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+
+    expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['appended']);
+    expect(ctx.drawImage.mock.calls.some(([drawn]) => drawn === bitmap)).toBe(true);
+    expect(bitmap.width).toBeGreaterThan(0);
+  });
+
   it('retains overlapping device pixels on an integer pan when placement still matches', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     const cache = new InkTileCache();

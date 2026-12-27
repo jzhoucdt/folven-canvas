@@ -54,10 +54,14 @@ const dropLabels: Record<WorkspaceDropZone, string> = {
 };
 
 function paneDropZone(event: DragEvent<HTMLElement>): WorkspaceDropZone {
-  const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+  const stage = event.currentTarget.querySelector<HTMLElement>('.pdf-scroll-stage');
+  const stageRect = stage?.getBoundingClientRect();
+  const { left, top, width, height } = stageRect && stageRect.width > 0 && stageRect.height > 0
+    ? stageRect
+    : event.currentTarget.getBoundingClientRect();
   if (width <= 0 || height <= 0) return 'center';
-  const x = (event.clientX - left) / width;
-  const y = (event.clientY - top) / height;
+  const x = Math.max(0, Math.min(1, (event.clientX - left) / width));
+  const y = Math.max(0, Math.min(1, (event.clientY - top) / height));
   const edge = Math.min(x, 1 - x, y, 1 - y);
   if (edge >= 0.25) return 'center';
   if (edge === x) return 'left';

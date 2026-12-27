@@ -96,6 +96,8 @@ export function buildEllipticalNibOutline(
   profile: Pick<V2BrushProfile, 'aspect' | 'nibAngleDeg'>,
   brushSize: number,
   flickStrength: number,
+	startCapsuleIndex = 0,
+	endCapsuleIndex?: number,
 ): V2OutlineResult {
   const valid = samples.filter(({ x, y, radius }) =>
     Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(radius) && radius > 0);
@@ -118,8 +120,10 @@ export function buildEllipticalNibOutline(
   if (valid.every(({ x, y }) => x === origin.x && y === origin.y)) {
     const largest = circles.reduce((a, b) => b.radius > a.radius ? b : a);
     appendRing(circlePolygon(largest));
-  } else {
-    for (let index = 1; index < circles.length; index++) {
+	} else {
+		const firstCapsule = Math.max(1, startCapsuleIndex + 1);
+		const lastCapsule = Math.min(circles.length - 1, endCapsuleIndex ?? (circles.length - 1));
+		for (let index = firstCapsule; index <= lastCapsule; index++) {
       const end = circles[index];
 		const pointed = index === circles.length - 1 && flickStrength > 0.45 && end.radius < 0.45 * brushSize;
       appendRing(capsulePolygon(circles[index - 1], end, pointed));

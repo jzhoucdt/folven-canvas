@@ -46,7 +46,7 @@ export type InkRasterResponse = { id: number } & (
   | { kind: 'error' });
 
 const pointStride = 6;
-export const maxCachedRasterStrokes = 4096;
+export const maxCachedRasterStrokes = 16384;
 
 export function trimRasterCache<Value>(
   cache: Map<string, Value>,

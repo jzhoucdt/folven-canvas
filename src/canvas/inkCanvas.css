@@ -60,7 +60,7 @@
 @media (prefers-reduced-motion: reduce) {
   .ink-nib-locate::after { animation-duration: 1ms; }
 }
-.ink-canvas:has(.ink-nib[style*="visibility: visible"]) { cursor: none; }
+.ink-canvas[data-nib-visible="true"] { cursor: none; }
 .ink-canvas .ink-canvas-pill {
   position: absolute;
   transform: translate(-50%, -100%);

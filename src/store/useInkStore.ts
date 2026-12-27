@@ -1603,10 +1603,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       edit.collection === 'docRefsByTarget' ? 'docRefs' : edit.collection === 'pageFramesByTarget' ? 'pageFrames' : 'clips';
     const docId = documentIdForTarget(targetId);
     if (docId && inkDb.syncOps) {
-      for (const { entity } of [...before, ...after]) {
-        const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
-        streamLocalEdits.get(owner)?.add(`${collection}:${entity.id}`);
-      }
+      const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
+      const localEdits = streamLocalEdits.get(owner);
+      for (const { entity } of before) localEdits?.add(`${collection}:${entity.id}`);
+      for (const { entity } of after) localEdits?.add(`${collection}:${entity.id}`);
       const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
       const metadataOnlyIds = new Set(collection === 'strokes' ? after.flatMap(({ entity }) => {
         const previous = previousById.get(entity.id) as Stroke | undefined;
