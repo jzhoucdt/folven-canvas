@@ -1,5 +1,6 @@
 """Runtime capacity settings for the sync server."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from ipaddress import IPv4Network, IPv6Network, ip_network
 import os
@@ -15,6 +16,16 @@ DEFAULT_DB_POOL_SIZE = 8
 # Rooms, session signing, and P2P signaling are local to each process.
 DEFAULT_UVICORN_WORKERS = 1
 
+# Default origin link budget: 3 Mbps = 375 KB/s.
+DEFAULT_ORIGIN_LINK_BYTES_PER_SEC = 375_000
+DEFAULT_ORIGIN_ONLY_BULK_BYTES_PER_SEC = 280_000
+DEFAULT_R2_BULK_BYTES_PER_SEC = 240_000
+DEFAULT_ORIGIN_ONLY_STREAM_BYTES_PER_SEC = 140_000
+DEFAULT_R2_STREAM_BYTES_PER_SEC = 160_000
+DEFAULT_EGRESS_BURST_BYTES = 64 * 1024
+DEFAULT_EGRESS_STREAM_BURST_BYTES = 32 * 1024
+DEFAULT_EGRESS_CHUNK_BYTES = 16 * 1024
+
 
 def positive_int_env(name: str, default: int) -> int:
     try:
@@ -24,6 +35,111 @@ def positive_int_env(name: str, default: int) -> int:
     except ValueError:
         pass
     raise ValueError(f"{name} must be a positive integer")
+
+
+def _non_negative_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+        if value >= 0:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+@dataclass(frozen=True, slots=True)
+class EgressConfig:
+    """In-process egress governance budgets and rate limits."""
+
+    enabled: bool
+    profile: str
+    link_bytes_per_sec: int
+    bulk_bytes_per_sec: int
+    stream_bytes_per_sec: int
+    burst_bytes: int
+    stream_burst_bytes: int
+    chunk_bytes: int
+    shape_local_blobs: bool
+    proxy_max_concurrent: int
+    blob_max_concurrent: int
+    pptx_max_concurrent: int
+    proxy_rate_limit_per_min: int
+    pptx_rate_limit_per_min: int
+    blob_rate_limit_per_min: int
+    share_rate_limit_per_min: int
+    sync_rate_limit_per_min: int
+
+
+def _detect_egress_profile(media_backend: str | None = None) -> str:
+    configured = os.environ.get("INKOS_EGRESS_PROFILE", "auto").strip().lower()
+    if configured in {"r2", "origin_only"}:
+        return configured
+    if media_backend is not None:
+        return "r2" if media_backend != "local" else "origin_only"
+    env_backend = os.environ.get("INKOS_MEDIA_STORAGE_BACKEND", "local").strip().lower()
+    factory = os.environ.get("INKOS_MEDIA_STORAGE_FACTORY", "").strip()
+    if env_backend != "local" or factory:
+        return "r2"
+    return "origin_only"
+
+
+def egress_config(media_backend: str | None = None) -> EgressConfig:
+    """Resolve egress governance limits for the active deployment profile."""
+    enabled = _bool_env("INKOS_EGRESS_ENABLED", True)
+    profile = _detect_egress_profile(media_backend)
+    is_r2 = profile == "r2"
+
+    link_bps = positive_int_env("INKOS_EGRESS_LINK_BYTES_PER_SEC", DEFAULT_ORIGIN_LINK_BYTES_PER_SEC)
+    default_bulk = DEFAULT_R2_BULK_BYTES_PER_SEC if is_r2 else DEFAULT_ORIGIN_ONLY_BULK_BYTES_PER_SEC
+    default_stream = DEFAULT_R2_STREAM_BYTES_PER_SEC if is_r2 else DEFAULT_ORIGIN_ONLY_STREAM_BYTES_PER_SEC
+
+    bulk_bps = _non_negative_int_env("INKOS_EGRESS_BULK_BYTES_PER_SEC", min(default_bulk, link_bps))
+    stream_bps = _non_negative_int_env("INKOS_EGRESS_STREAM_BYTES_PER_SEC", min(default_stream, bulk_bps or default_stream))
+    burst_bytes = positive_int_env(
+        "INKOS_EGRESS_BURST_BYTES",
+        min(DEFAULT_EGRESS_BURST_BYTES, bulk_bps) if bulk_bps > 0 else DEFAULT_EGRESS_BURST_BYTES,
+    )
+    stream_burst_bytes = positive_int_env(
+        "INKOS_EGRESS_STREAM_BURST_BYTES",
+        min(DEFAULT_EGRESS_STREAM_BURST_BYTES, stream_bps) if stream_bps > 0 else DEFAULT_EGRESS_STREAM_BURST_BYTES,
+    )
+    chunk_bytes = positive_int_env("INKOS_EGRESS_CHUNK_BYTES", DEFAULT_EGRESS_CHUNK_BYTES)
+    shape_local_blobs = _bool_env("INKOS_EGRESS_SHAPE_LOCAL_BLOBS", not is_r2)
+
+    return EgressConfig(
+        enabled=enabled,
+        profile=profile,
+        link_bytes_per_sec=link_bps,
+        bulk_bytes_per_sec=bulk_bps,
+        stream_bytes_per_sec=stream_bps,
+        burst_bytes=burst_bytes,
+        stream_burst_bytes=stream_burst_bytes,
+        chunk_bytes=chunk_bytes,
+        shape_local_blobs=shape_local_blobs,
+        proxy_max_concurrent=positive_int_env("INKOS_EGRESS_PROXY_MAX_CONCURRENT", 2),
+        blob_max_concurrent=positive_int_env("INKOS_EGRESS_BLOB_MAX_CONCURRENT", 4),
+        pptx_max_concurrent=positive_int_env("INKOS_EGRESS_PPTX_MAX_CONCURRENT", 2),
+        proxy_rate_limit_per_min=positive_int_env("INKOS_EGRESS_PROXY_RATE_LIMIT_PER_MIN", 60),
+        pptx_rate_limit_per_min=positive_int_env("INKOS_EGRESS_PPTX_RATE_LIMIT_PER_MIN", 15),
+        blob_rate_limit_per_min=positive_int_env("INKOS_EGRESS_BLOB_RATE_LIMIT_PER_MIN", 240),
+        share_rate_limit_per_min=positive_int_env("INKOS_EGRESS_SHARE_RATE_LIMIT_PER_MIN", 180),
+        sync_rate_limit_per_min=positive_int_env("INKOS_EGRESS_SYNC_RATE_LIMIT_PER_MIN", 240),
+    )
 
 
 def baidu_web_stream_proxy_mode() -> str:

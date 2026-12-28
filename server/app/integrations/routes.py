@@ -11,7 +11,8 @@ from .webdav import register_webdav_routes
 
 
 def register_integration_routes(app, db, owner, authenticated, access_guard, *,
-                                baidu_transport=None, webdav_transport=None, sso_cookie_name=None):
+                                baidu_transport=None, webdav_transport=None, sso_cookie_name=None,
+                                egress_governor=None):
     async def integration_user(request: Request) -> str:
         account = await run_in_threadpool(request.app.state.resolve_explicit_owner, request)
         if account is not None:
@@ -50,9 +51,10 @@ def register_integration_routes(app, db, owner, authenticated, access_guard, *,
 
     register_baidu_routes(app, db=db, owner=integration_user, authenticated=integration_user,
                           access_guard=access_guard, transport=baidu_transport,
-                          sso_cookie_name=sso_cookie_name)
+                          sso_cookie_name=sso_cookie_name, egress_governor=egress_governor)
     register_webdav_routes(app, db=db, authenticated=integration_user, access_guard=access_guard,
-                           transport=webdav_transport, sso_cookie_name=sso_cookie_name)
+                           transport=webdav_transport, sso_cookie_name=sso_cookie_name,
+                           egress_governor=egress_governor)
 
 
 def _owner_only():

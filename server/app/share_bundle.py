@@ -113,7 +113,7 @@ def negotiate_share_encoding(accept_encoding: str, requested: str | None = None)
 
 
 def build_share_chunk_response(request: Request, digest: str, data: bytes, encoding: str, *, private=False,
-                               compressed_gzip=False) -> Response:
+                               compressed_gzip=False, stream_wrapper=None) -> Response:
     if encoding == "zstd":
         if compressed_gzip:
             data = gzip.decompress(data)
@@ -126,6 +126,7 @@ def build_share_chunk_response(request: Request, digest: str, data: bytes, encod
     representation = digest if encoding == "identity" else f"{digest}-{encoding}"
     response = build_blob_response(
         request, representation, memory_bytes=data, head_only=request.method == "HEAD",
+        stream_wrapper=stream_wrapper,
     )
     response.headers["Vary"] = _VARY
     if response.status_code in (200, 206):

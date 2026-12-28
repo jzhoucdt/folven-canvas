@@ -128,7 +128,7 @@ class _BaiduClient:
 
 async def _streaming_response(client: _BaiduClient, url: str, filename: str, request: Request,
                               access_token: str, *, download: bool = False, size: int | None = None,
-                              refresh_dlink=None):
+                              refresh_dlink=None, egress_governor=None, slot=None):
     upstream_url = _append_access_token(url, access_token)
     request_headers = {"User-Agent": "pan.baidu.com"}
     if request.headers.get("Range"):
@@ -149,15 +149,16 @@ async def _streaming_response(client: _BaiduClient, url: str, filename: str, req
     except httpx.HTTPError as exc:
         raise BaiduError(502, "Unable to open Baidu Netdisk file stream") from exc
     if upstream.status_code in (401, 403, 410) and refresh_dlink is not None:
-        await upstream.aclose()
         if is_async:
+            await upstream.aclose()
             await upstream_client.aclose()
         else:
+            await run_in_threadpool(upstream.close)
             await run_in_threadpool(upstream_client.close)
         refreshed_url, filename, size = await refresh_dlink()
         return await _streaming_response(
             client, refreshed_url, filename, request, access_token, download=download,
-            size=size,
+            size=size, egress_governor=egress_governor, slot=slot,
         )
 
     headers = {"Cache-Control": "private, max-age=300", "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes")}
@@ -198,6 +199,14 @@ async def _streaming_response(client: _BaiduClient, url: str, filename: str, req
             finally:
                 await run_in_threadpool(upstream.close)
                 await run_in_threadpool(upstream_client.close)
+    if egress_governor is not None:
+        return egress_governor.streaming_response(
+            content(),
+            status_code=upstream.status_code,
+            headers=headers,
+            media_type=media_type,
+            slot=slot,
+        )
     return StreamingResponse(content(), status_code=upstream.status_code, headers=headers, media_type=media_type)
 
 
@@ -206,8 +215,9 @@ def _callback_page():
 
 
 def register_baidu_routes(app, *, db, owner, authenticated, access_guard, transport=None,
-                          sso_cookie_name=None):
+                          sso_cookie_name=None, egress_governor=None):
     client = _BaiduClient(transport)
+    governor = egress_governor if egress_governor is not None else getattr(app.state, "egress_governor", None)
     pending_oauth_states: dict[str, tuple[str, int]] = {}
     oauth_state_lock = threading.Lock()
 
@@ -541,18 +551,27 @@ def register_baidu_routes(app, *, db, owner, authenticated, access_guard, transp
         ):
             return desktop_required()
         await require_allowed(account, request)
-        _record, tokens = await get_credentials(account, request)
-        dlink, filename, size, _content_type, _expires_at = await get_dlink(account, fs_id, tokens)
+        if governor is not None:
+            governor.check_proxy_rate_limit(account)
+        slot = governor.acquire_proxy_slot(account) if governor is not None else None
+        try:
+            _record, tokens = await get_credentials(account, request)
+            dlink, filename, size, _content_type, _expires_at = await get_dlink(account, fs_id, tokens)
 
-        async def refresh_dlink():
-            fresh_dlink, fresh_filename, fresh_size, _fresh_type, _fresh_expiry = await get_dlink(
-                account, fs_id, tokens, force_refresh=True,
-            )
-            return fresh_dlink, fresh_filename, fresh_size
+            async def refresh_dlink():
+                fresh_dlink, fresh_filename, fresh_size, _fresh_type, _fresh_expiry = await get_dlink(
+                    account, fs_id, tokens, force_refresh=True,
+                )
+                return fresh_dlink, fresh_filename, fresh_size
 
-        return await _streaming_response(client, dlink, filename, request,
-                                         tokens["access_token"], download=download, size=size,
-                                         refresh_dlink=refresh_dlink)
+            return await _streaming_response(client, dlink, filename, request,
+                                             tokens["access_token"], download=download, size=size,
+                                             refresh_dlink=refresh_dlink, egress_governor=governor,
+                                             slot=slot)
+        except BaseException:
+            if slot is not None:
+                slot.release()
+            raise
 
     @app.get("/api/integrations/baidu/stream/{fs_id}")
     async def baidu_stream(fs_id: str, request: Request, ticket: str | None = None):

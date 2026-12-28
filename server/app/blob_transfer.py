@@ -109,6 +109,7 @@ def build_blob_response(
     read_range: Callable[[int, int], bytes | None] | None = None,
     head_only: bool = False,
     content_type: str = "application/octet-stream",
+    stream_wrapper: Callable[[Iterator[bytes]], AsyncIterable[bytes]] | None = None,
 ) -> Response:
     if file_path is not None and total_size is None:
         total_size = file_path.stat().st_size
@@ -141,17 +142,30 @@ def build_blob_response(
                 raise HTTPException(404, "Blob not found")
             if len(data) != end - start + 1:
                 raise HTTPException(502, "Invalid storage range response")
+            if stream_wrapper is not None and data:
+                return StreamingResponse(
+                    stream_wrapper(_stream_memory_range(data, 0, len(data) - 1)),
+                    status_code=206, media_type=content_type, headers=headers,
+                )
             return Response(data, status_code=206, media_type=content_type, headers=headers)
         stream = (
             stream_file_range(file_path, start, end) if file_path is not None
             else _stream_memory_range(memory_bytes, start, end)
         )
+        if stream_wrapper is not None:
+            stream = stream_wrapper(stream)
         return StreamingResponse(stream, status_code=206, media_type=content_type, headers=headers)
 
     headers["Content-Length"] = str(total_size)
     if file_path is not None and total_size:
+        stream = stream_file_range(file_path, 0, total_size - 1)
+        if stream_wrapper is not None:
+            stream = stream_wrapper(stream)
+        return StreamingResponse(stream, media_type=content_type, headers=headers)
+    if file_path is None and memory_bytes and stream_wrapper is not None:
         return StreamingResponse(
-            stream_file_range(file_path, 0, total_size - 1), media_type=content_type, headers=headers,
+            stream_wrapper(_stream_memory_range(memory_bytes, 0, total_size - 1)),
+            media_type=content_type, headers=headers,
         )
     return Response(memory_bytes if file_path is None else b"", media_type=content_type, headers=headers)
 
@@ -326,23 +340,26 @@ class BlobTransfer:
         store.delete(key)
         (self.blob_dir / sha256).unlink(missing_ok=True)
 
-    def response(self, digest, request, owner, *, head_only=False):
+    def response(self, digest, request, owner, *, head_only=False, stream_wrapper=None):
         store, key, size, path = self._location(owner, digest)
         if head_only:
             return build_blob_response(request, digest, total_size=size, head_only=True)
         if store.backend == "local":
             if path is not None:
-                return build_blob_response(request, digest, file_path=path, total_size=size)
+                return build_blob_response(
+                    request, digest, file_path=path, total_size=size, stream_wrapper=stream_wrapper,
+                )
             data = self.db.get_blob(owner, digest)
         elif request.headers.getlist("range") and hasattr(store, "get_range"):
             return build_blob_response(
                 request, digest, total_size=size, read_range=lambda start, end: store.get_range(key, start, end),
+                stream_wrapper=stream_wrapper,
             )
         else:
             data = store.get_bytes(key)
         if data is None:
             raise HTTPException(404, "Blob not found")
-        return build_blob_response(request, digest, memory_bytes=data)
+        return build_blob_response(request, digest, memory_bytes=data, stream_wrapper=stream_wrapper)
 
     def download(self, owner, digest, ttl, purpose):
         store, key, size, _ = self._location(owner, digest)

@@ -1867,12 +1867,17 @@ class ShareService:
 
 def register_share_routes(
     app: FastAPI, db: Database, owner, *, resolve_ws_owner, blob_response: Callable, operation_model,
-    hub=None, sync_service=None,
+    hub=None, sync_service=None, egress_governor=None,
 ) -> ShareService:
     from .share_bundle import ShareBundleStore, build_share_chunk_response, negotiate_share_encoding
 
     service = app.state.share_service = ShareService(db, hub, sync_service)
     bundles = ShareBundleStore(service)
+    governor = egress_governor if egress_governor is not None else getattr(app.state, "egress_governor", None)
+
+    def _share_egress_key(request: Request) -> str:
+        viewer = getattr(request.state, "share_viewer", None)
+        return governor.caller_key(request, account=viewer)
 
     # Wrap the send callable so even handled errors and streaming responses carry the headers.
     class SharePrivacyMiddleware:
@@ -2016,19 +2021,25 @@ def register_share_routes(
     @app.get("/api/share/{token}/bootstrap", dependencies=public_access)
     async def share_bootstrap(token: str, request: Request):
         share = await run_in_threadpool(service.authorize_share, request, token=token)
+        if governor is not None:
+            governor.check_share_rate_limit(_share_egress_key(request))
         scope = await run_in_threadpool(service.scope, share, bootstrap=True, viewer=request.state.share_viewer)
         role = await run_in_threadpool(service._role, share, request.state.share_viewer)
         participants = service.hub.participants(share["id"], scope.blob_hashes)
-        return await run_in_threadpool(_share_bootstrap_response, scope, share, participants, role=role)
+        response = await run_in_threadpool(_share_bootstrap_response, scope, share, participants, role=role)
+        return governor.pace_response(response) if governor is not None and isinstance(response, Response) else response
 
     @app.get("/api/share/{token}/skeleton", dependencies=public_access)
     async def share_skeleton(token: str, request: Request):
         share = await run_in_threadpool(service.authorize_share, request, token=token)
+        if governor is not None:
+            governor.check_share_rate_limit(_share_egress_key(request))
         viewer = request.state.share_viewer
         role = await run_in_threadpool(service._role, share, viewer)
-        return await bundles.get_or_build_skeleton(
+        response = await bundles.get_or_build_skeleton(
             share, lambda blob_hashes: service.hub.participants(share["id"], blob_hashes), role=role, viewer=viewer,
         )
+        return governor.pace_response(response) if governor is not None and isinstance(response, Response) else response
 
     @app.get("/api/share/{token}/bundle", dependencies=public_access)
     async def share_bundle(
@@ -2037,11 +2048,14 @@ def register_share_routes(
         encoding: Literal["identity", "gzip", "zstd"] | None = None,
     ):
         share = await run_in_threadpool(service.authorize_share, request, token=token)
+        if governor is not None:
+            governor.check_share_rate_limit(_share_egress_key(request))
         selected = negotiate_share_encoding(",".join(request.headers.getlist("accept-encoding")), encoding)
-        return await run_in_threadpool(
+        response = await run_in_threadpool(
             bundles.manifest, share, since, selected, service.hub.participants(share["id"]),
             request.state.share_viewer,
         )
+        return governor.pace_response(response) if governor is not None and isinstance(response, Response) else response
 
     @app.head("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
     @app.get("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
@@ -2049,12 +2063,28 @@ def register_share_routes(
         token: str, sha256: str, request: Request, encoding: Literal["identity", "gzip", "zstd"] | None = None,
     ):
         share = service.authorize_share(request, token=token)
+        if governor is not None:
+            key = _share_egress_key(request)
+            governor.check_share_rate_limit(key)
+        else:
+            key = None
         viewer = request.state.share_viewer
         selected = negotiate_share_encoding(",".join(request.headers.getlist("accept-encoding")), encoding)
         compressed_gzip = selected == "gzip"
         data = (bundles.chunk_gzip(share, sha256, viewer) if compressed_gzip
                 else bundles.chunk(share, sha256, viewer))
         private = viewer is not None or share.get("link_access") is not None or share["password_hash"] is not None
+        if governor is not None and governor.enabled and request.method != "HEAD":
+            slot = governor.acquire_blob_slot(key)
+            try:
+                response = build_share_chunk_response(
+                    request, sha256, data, selected, private=private, compressed_gzip=compressed_gzip,
+                    stream_wrapper=lambda stream: governor.shape_sync_stream(stream, slot=slot),
+                )
+                return governor.govern_response(response, slot=slot)
+            except BaseException:
+                slot.release()
+                raise
         return build_share_chunk_response(
             request, sha256, data, selected, private=private, compressed_gzip=compressed_gzip,
         )
@@ -2063,6 +2093,11 @@ def register_share_routes(
     @app.get("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
     def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool = False):
         share = service.authorize_share_blob(request, sha256, token=token)
+        if governor is not None:
+            key = _share_egress_key(request)
+            governor.check_share_rate_limit(key)
+        else:
+            key = None
         if redirect and request.method == "GET":
             transfer = getattr(blob_response, "__self__", None)
             download = getattr(transfer, "download", None)
@@ -2075,6 +2110,17 @@ def register_share_routes(
                         signed["url"], status_code=302,
                         headers={"ETag": f'"{sha256}"', "Accept-Ranges": "bytes", "Cache-Control": "private, no-store"},
                     )
+        if governor is not None and governor.should_shape_blobs and request.method != "HEAD":
+            slot = governor.acquire_blob_slot(key)
+            try:
+                response = blob_response(
+                    sha256, request, share["blob_owner"], head_only=False,
+                    stream_wrapper=lambda stream: governor.shape_sync_stream(stream, slot=slot),
+                )
+                return governor.govern_response(response, slot=slot)
+            except BaseException:
+                slot.release()
+                raise
         return blob_response(sha256, request, share["blob_owner"], head_only=request.method == "HEAD")
 
     @app.websocket("/api/share/{token}/ws")

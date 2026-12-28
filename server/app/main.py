@@ -46,7 +46,8 @@ except ModuleNotFoundError as exc:
 
 from . import pptx_converter
 from .ocr_upstream import load_upstream, validate_png_base64
-from .config import API_VERSION, SERVER_VERSION
+from .config import API_VERSION, SERVER_VERSION, egress_config
+from .egress_governor import EgressGovernor
 from .access_guard import (
     AccessError, AccessGuard, AccessTransport, SlidingWindowRateLimiter, configured_max_upload_bytes, raw_user_id,
 )
@@ -535,6 +536,8 @@ def create_app(
         finalize(app, rmtree, blob_dir, ignore_errors=True)
     app.state.blob_dir = blob_dir
     app.state.blob_transfer = blobs
+    egress_governor = EgressGovernor(egress_config(media_backend=blobs.primary.backend))
+    app.state.egress_governor = egress_governor
     app.state.compute_queue = compute_queue
     app.state.media_storage = storage
     app.state.snapshot_dir = db.snapshot_store.root
@@ -787,7 +790,7 @@ def create_app(
     from .integrations.routes import register_integration_routes
     register_integration_routes(app, db, owner, authenticated, access_guard,
                                 baidu_transport=baidu_transport, webdav_transport=webdav_transport,
-                                sso_cookie_name=sso_cookie_name)
+                                sso_cookie_name=sso_cookie_name, egress_governor=egress_governor)
 
     async def internal_actor(request: Request):
         token = bearer_token(request.headers.get("Authorization"))
@@ -1060,75 +1063,96 @@ def create_app(
         engine = pptx_converter.detect_local_engine()
         return {"pptx": engine is not None, "backend": engine.backend if engine else "none"}
 
-    def presentation_pdf(pdf: bytes, upload: pptx_converter.PresentationUpload, backend: str) -> Response:
-        return Response(
-            content=pdf,
+    def presentation_pdf(
+        pdf: bytes, upload: pptx_converter.PresentationUpload, backend: str, *, slot=None,
+    ) -> Response:
+        async def _pdf_chunks():
+            if pdf:
+                yield pdf
+
+        return egress_governor.streaming_response(
+            _pdf_chunks(),
             media_type="application/pdf",
-            headers={"X-InkOS-Converter": backend, "Content-Disposition": upload.content_disposition},
+            headers={
+                "X-InkOS-Converter": backend,
+                "Content-Disposition": upload.content_disposition,
+                "Content-Length": str(len(pdf)),
+            },
+            slot=slot,
         )
 
     @app.post("/api/convert/pptx", dependencies=[Depends(require_ocr_secret)])
     async def convert_presentation(
         request: Request,
-        _account: Annotated[str, Depends(owner)],
+        account: Annotated[str, Depends(owner)],
         filename: str | None = Query(default=None),
     ):
-        upload = await read_presentation_upload(request, filename)
-        timeout_s = pptx_converter.conversion_timeout()
-        upstream_failure = None
-        upstream_url = pptx_converter.upstream_url()
-        if upstream_url:
-            headers = {"Content-Type": upload.content_type, "X-Filename": upload.filename}
-            upstream_secret = pptx_converter.upstream_secret()
-            if upstream_secret:
-                headers["X-InkOS-OCR-Secret"] = upstream_secret
-            try:
-                async with httpx.AsyncClient(timeout=timeout_s, trust_env=False, transport=pptx_transport) as client:
-                    response = await asyncio.wait_for(
-                        client.post(upstream_url, content=upload.data, headers=headers),
-                        timeout=timeout_s,
-                    )
-            except (httpx.TimeoutException, asyncio.TimeoutError):
-                upstream_failure = HTTPException(504, "Upstream presentation conversion timed out")
-            except (httpx.HTTPError, httpx.InvalidURL):
-                upstream_failure = HTTPException(502, "Upstream presentation conversion failed")
-            else:
-                if response.status_code == 200 and response.content.startswith(pptx_converter.PDF_MAGIC):
-                    return presentation_pdf(
-                        response.content, upload, response.headers.get("X-InkOS-Converter") or "upstream",
-                    )
-                if response.status_code in (413, 422):
-                    try:
-                        error = response.json()
-                    except ValueError:
-                        error = {"detail": "Upstream converter rejected the presentation upload"}
-                    return JSONResponse(status_code=response.status_code, content=error)
-                if response.status_code != 501:
+        egress_governor.check_pptx_rate_limit(account)
+        slot = egress_governor.acquire_pptx_slot(account)
+        handed_off = False
+        try:
+            upload = await read_presentation_upload(request, filename)
+            timeout_s = pptx_converter.conversion_timeout()
+            upstream_failure = None
+            upstream_url = pptx_converter.upstream_url()
+            if upstream_url:
+                headers = {"Content-Type": upload.content_type, "X-Filename": upload.filename}
+                upstream_secret = pptx_converter.upstream_secret()
+                if upstream_secret:
+                    headers["X-InkOS-OCR-Secret"] = upstream_secret
+                try:
+                    async with httpx.AsyncClient(timeout=timeout_s, trust_env=False, transport=pptx_transport) as client:
+                        response = await asyncio.wait_for(
+                            client.post(upstream_url, content=upload.data, headers=headers),
+                            timeout=timeout_s,
+                        )
+                except (httpx.TimeoutException, asyncio.TimeoutError):
+                    upstream_failure = HTTPException(504, "Upstream presentation conversion timed out")
+                except (httpx.HTTPError, httpx.InvalidURL):
                     upstream_failure = HTTPException(502, "Upstream presentation conversion failed")
+                else:
+                    if response.status_code == 200 and response.content.startswith(pptx_converter.PDF_MAGIC):
+                        handed_off = True
+                        return presentation_pdf(
+                            response.content, upload, response.headers.get("X-InkOS-Converter") or "upstream",
+                            slot=slot,
+                        )
+                    if response.status_code in (413, 422):
+                        try:
+                            error = response.json()
+                        except ValueError:
+                            error = {"detail": "Upstream converter rejected the presentation upload"}
+                        return JSONResponse(status_code=response.status_code, content=error)
+                    if response.status_code != 501:
+                        upstream_failure = HTTPException(502, "Upstream presentation conversion failed")
 
-        engine = await run_in_threadpool(pptx_converter.detect_local_engine)
-        if engine:
-            try:
-                async with pptx_lock:
-                    pdf = await run_in_threadpool(pptx_converter.convert_local, upload, engine, timeout_s)
-            except subprocess.TimeoutExpired as exc:
-                raise HTTPException(504, "Presentation conversion timed out") from exc
-            except pptx_converter.ConversionError as exc:
-                raise HTTPException(502, "Local presentation conversion failed") from exc
-            return presentation_pdf(pdf, upload, engine.backend)
+            engine = await run_in_threadpool(pptx_converter.detect_local_engine)
+            if engine:
+                try:
+                    async with pptx_lock:
+                        pdf = await run_in_threadpool(pptx_converter.convert_local, upload, engine, timeout_s)
+                except subprocess.TimeoutExpired as exc:
+                    raise HTTPException(504, "Presentation conversion timed out") from exc
+                except pptx_converter.ConversionError as exc:
+                    raise HTTPException(502, "Local presentation conversion failed") from exc
+                handed_off = True
+                return presentation_pdf(pdf, upload, engine.backend, slot=slot)
 
-        if upstream_failure is not None:
-            raise upstream_failure
-        return JSONResponse(
-            status_code=501,
-            content={
-                "detail": (
-                    "PPTX converter is not configured on this server. Install LibreOffice or configure "
-                    "INKOS_PPTX_CONVERTER_URL, or export to PDF directly."
-                ),
-                "code": "pptx_converter_unavailable",
-            },
-        )
+            if upstream_failure is not None:
+                raise upstream_failure
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "detail": (
+                        "PPTX converter is not configured on this server. Install LibreOffice or configure "
+                        "INKOS_PPTX_CONVERTER_URL, or export to PDF directly."
+                    ),
+                    "code": "pptx_converter_unavailable",
+                },
+            )
+        finally:
+            if not handed_off:
+                slot.release()
 
     @app.post("/api/math/eval")
     def math_eval(body: MathEvalRequest, _account: Annotated[str, Depends(resolve_core_ocr_owner)]):
@@ -1188,10 +1212,16 @@ def create_app(
             await access_guard.require(source)
         return source
 
+    def blob_egress_key(request: Request, account: str) -> str:
+        if getattr(request.state, "share_authenticated", False):
+            return egress_governor.caller_key(request, account=getattr(request.state, "share_viewer", None))
+        return egress_governor.user_key(account)
+
     @app.get("/api/blobs/{sha256}/url")
     def blob_url(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)],
                  ttl: Annotated[int, Query(ge=1, le=604800)] = 1800,
                  purpose: Literal["pdf_range", "export", "thumbnail"] = "pdf_range"):
+        egress_governor.check_blob_rate_limit(blob_egress_key(request, account))
         share = getattr(request.state, "share_policy", None)
         if purpose == "export" and share and share.get("link_access") is not None:
             role = share_role(db, share, request.state.share_viewer)
@@ -1201,10 +1231,24 @@ def create_app(
 
     @app.head("/api/blobs/{sha256}")
     def head_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
+        egress_governor.check_blob_rate_limit(blob_egress_key(request, account))
         return blobs.response(sha256, request, account, head_only=True)
 
     @app.get("/api/blobs/{sha256}")
     def get_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
+        key = blob_egress_key(request, account)
+        egress_governor.check_blob_rate_limit(key)
+        if egress_governor.should_shape_blobs:
+            slot = egress_governor.acquire_blob_slot(key)
+            try:
+                response = blobs.response(
+                    sha256, request, account,
+                    stream_wrapper=lambda stream: egress_governor.shape_sync_stream(stream, slot=slot),
+                )
+                return egress_governor.govern_response(response, slot=slot)
+            except BaseException:
+                slot.release()
+                raise
         return blobs.response(sha256, request, account)
 
     @app.post("/api/blobs/uploads")
@@ -1271,6 +1315,7 @@ def create_app(
         account: Annotated[str, Depends(owner)],
         client_request_id: Annotated[str | None, Header(alias="X-Client-Request-Id")] = None,
     ):
+        egress_governor.check_sync_rate_limit(account)
         operations = [
             {"collection": entry.collection} if entry.collection == SNAPSHOT_COLLECTION
             else entry.model_dump(exclude_unset=True, exclude={"cursor"})
@@ -1346,6 +1391,7 @@ def create_app(
         until: Annotated[int | None, Query(ge=0, le=9_007_199_254_740_991)] = None,
         workspaceId: Id | None = None,
     ):
+        egress_governor.check_sync_rate_limit(account)
         source, namespace = workspace_reader(account, workspaceId) if workspaceId else (account, None)
         window = db.read_cursor_window(source)
         # since = 0 表示全新设备/无本地状态，走全量拉取，不算过期；只有携带了
@@ -1404,12 +1450,14 @@ def create_app(
 
     @app.get("/api/sync/bootstrap-metadata")
     def bootstrap_metadata(request: Request, account: Annotated[str, Depends(owner)], encoding: str | None = None):
+        egress_governor.check_sync_rate_limit(account)
         payload = viewer_canvas(account).filter_snapshot(db.read_bootstrap_metadata(account), account)
         return _bootstrap_response(payload, request.headers.get("accept-encoding", ""), encoding)
 
     @app.get("/api/sync/workspace/{workspace_id}")
     def read_workspace(workspace_id: Id, request: Request, account: Annotated[str, Depends(owner)],
                        mode: str = "bundle", encoding: str | None = None):
+        egress_governor.check_sync_rate_limit(account)
         source_owner, _ = workspace_reader(account, workspace_id)
         privacy = viewer_canvas(source_owner, workspace_id)
         if mode == "meta":
@@ -1738,7 +1786,7 @@ def create_app(
 
     share_service = register_share_routes(
         app, db, owner, resolve_ws_owner=resolve_share_ws_owner, blob_response=blobs.response, operation_model=Operation,
-        hub=hub, sync_service=sync,
+        hub=hub, sync_service=sync, egress_governor=egress_governor,
     )
     static_dir_value = os.environ.get("INKOS_STATIC_DIR", "").strip()
     if static_dir_value:

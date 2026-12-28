@@ -326,8 +326,10 @@ async def _iter_upstream(client, response, is_async):
         await _close_upstream(client, response, is_async)
 
 
-def register_webdav_routes(app, *, db, authenticated, access_guard, transport=None, sso_cookie_name=None):
+def register_webdav_routes(app, *, db, authenticated, access_guard, transport=None, sso_cookie_name=None,
+                           egress_governor=None):
     dns_check = transport is None
+    governor = egress_governor if egress_governor is not None else getattr(app.state, "egress_governor", None)
 
     def get_connection(owner: str, conn_id: str):
         record = db.external_drive_get(owner, conn_id)
@@ -506,6 +508,8 @@ def register_webdav_routes(app, *, db, authenticated, access_guard, transport=No
         if not account:
             raise HTTPException(401, "Authentication or stream ticket required")
         await access_guard.require(account)
+        if governor is not None:
+            governor.check_proxy_rate_limit(account)
         record = get_connection(account, conn_id)
         try:
             url = validate_webdav_url(_join_url(record["base_url"], normalized), resolve_dns=dns_check)
@@ -514,28 +518,43 @@ def register_webdav_routes(app, *, db, authenticated, access_guard, transport=No
         headers = {}
         if request.headers.get("range"):
             headers["Range"] = request.headers["range"]
+        slot = governor.acquire_proxy_slot(account) if governor is not None else None
         try:
-            client, response, is_async = await _request(
-                url, "GET", transport=transport, headers=headers, auth=_basic_auth(record),
-                stream_timeout=True,
-            )
-        except ValueError as exc:
-            raise HTTPException(502, "WebDAV target is invalid or non-public") from exc
-        except httpx.HTTPError as exc:
-            raise HTTPException(502, "Unable to stream WebDAV file") from exc
-        if response.status_code not in {200, 206}:
-            status = response.status_code
-            await _close_upstream(client, response, is_async)
-            raise HTTPException(502, f"WebDAV file request failed ({status})")
-        filename = normalized.rsplit("/", 1)[-1]
-        response_headers = {"Cache-Control": "private, no-store", "Accept-Ranges": response.headers.get("Accept-Ranges", "bytes")}
-        for name in ("Content-Range", "Content-Length"):
-            if name in response.headers:
-                response_headers[name] = response.headers[name]
-        if download:
-            response_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
-        content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
-        if not content_type or content_type == "application/octet-stream":
-            content_type = guess_content_type(filename, content_type or None)
-        return StreamingResponse(_iter_upstream(client, response, is_async), status_code=response.status_code,
-                                 media_type=content_type, headers=response_headers)
+            try:
+                client, response, is_async = await _request(
+                    url, "GET", transport=transport, headers=headers, auth=_basic_auth(record),
+                    stream_timeout=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(502, "WebDAV target is invalid or non-public") from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(502, "Unable to stream WebDAV file") from exc
+            if response.status_code not in {200, 206}:
+                status = response.status_code
+                await _close_upstream(client, response, is_async)
+                raise HTTPException(502, f"WebDAV file request failed ({status})")
+            filename = normalized.rsplit("/", 1)[-1]
+            response_headers = {"Cache-Control": "private, no-store", "Accept-Ranges": response.headers.get("Accept-Ranges", "bytes")}
+            for name in ("Content-Range", "Content-Length"):
+                if name in response.headers:
+                    response_headers[name] = response.headers[name]
+            if download:
+                response_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+            if not content_type or content_type == "application/octet-stream":
+                content_type = guess_content_type(filename, content_type or None)
+            upstream_iter = _iter_upstream(client, response, is_async)
+            if governor is not None:
+                return governor.streaming_response(
+                    upstream_iter,
+                    status_code=response.status_code,
+                    media_type=content_type,
+                    headers=response_headers,
+                    slot=slot,
+                )
+            return StreamingResponse(upstream_iter, status_code=response.status_code,
+                                     media_type=content_type, headers=response_headers)
+        except BaseException:
+            if slot is not None:
+                slot.release()
+            raise
