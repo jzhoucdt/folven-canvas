@@ -65,13 +65,13 @@ export function useWorkspaceIndex(ready: boolean): void {
         for (const id of refresh([...Object.keys(state.strokesByTarget), ...Object.keys(previous.strokesByTarget)])) {
           if (state.strokesByTarget[id] === previous.strokesByTarget[id]) continue;
           if (evicted && !state.strokesByTarget[id]) continue;
-          const before = previous.strokesByTarget[id] ?? [];
           const after = state.strokesByTarget[id] ?? [];
           const delta = getIncrementalStrokeChanges(previous.strokesByTarget[id], after);
           if (!delta.changed) continue;
-          if (delta.recorded && delta.removed.length === 0 && delta.inserted.length > 0
-            && delta.inserted.every((stroke) => !stroke.transcription)) continue;
-          if (before.every((stroke) => !stroke.transcription) && after.every((stroke) => !stroke.transcription)) continue;
+          const transcriptionChanged = delta.transcriptionChanged
+            ?? (delta.removed.some((stroke) => Boolean(stroke.transcription))
+              || delta.inserted.some((stroke) => Boolean(stroke.transcription)));
+          if (!transcriptionChanged) continue;
           schedule(id, 'handwriting');
         }
       }

@@ -4,6 +4,10 @@ import { deferDuringWritingFreeze } from '../runtime/writingFreeze';
 import type { CanvasImage, PdfClipCard, StoredWorkspaceSnapshotEntry, WorkspaceSnapshot, WorkspaceSnapshotPayload } from '../types/ink';
 import { normalizePageFrame } from './pageFrames';
 import { sha256Text } from '../utils/sha256';
+import { SNAPSHOT_NDJSON_FORMAT } from '../workers/snapshotStream';
+import {
+  decodeWorkspaceSnapshotInWorker, encodeWorkspaceSnapshotInWorker, hashWorkspaceSnapshotInWorker,
+} from '../workers/snapshotStreamClient';
 
 type SnapshotImage = PdfClipCard | CanvasImage;
 const mediaPrefix = 'snapshot-media:';
@@ -66,7 +70,13 @@ export async function readSnapshotMetadata(ids: readonly string[], db = inkDb, i
   return rows;
 }
 
-export async function encodeStoredWorkspaceSnapshot(snapshot: WorkspaceSnapshot, json: string): Promise<StoredWorkspaceSnapshotEntry> {
+export async function encodeStoredWorkspaceSnapshot(snapshot: WorkspaceSnapshot, json?: string): Promise<StoredWorkspaceSnapshotEntry> {
+  if (json === undefined) {
+    const encodeChunked = () => encodeWorkspaceSnapshotInWorker(snapshot.payload);
+    const encoded = await (Dexie.currentTransaction ? Dexie.waitFor(encodeChunked()) : encodeChunked());
+    const { payload: _, ...metadata } = snapshot;
+    return { ...metadata, payloadFormat: SNAPSHOT_NDJSON_FORMAT, payloadChunks: encoded.chunks };
+  }
   if (json.length < gzipMinSize || typeof CompressionStream !== 'function' || typeof DecompressionStream !== 'function') return snapshot;
   const compress = async () => {
     const stream = new Response(json).body!.pipeThrough(new CompressionStream('gzip'));
@@ -86,6 +96,12 @@ export async function encodeStoredWorkspaceSnapshot(snapshot: WorkspaceSnapshot,
 
 export async function decodeStoredWorkspaceSnapshot(snapshot: Exclude<StoredWorkspaceSnapshotEntry, { cloudOnly: true }>): Promise<WorkspaceSnapshot> {
   if ('payload' in snapshot) return snapshot;
+  if ('payloadChunks' in snapshot) {
+    const { payloadChunks, payloadFormat: _format, ...metadata } = snapshot;
+    const decodeChunked = () => decodeWorkspaceSnapshotInWorker(payloadChunks);
+    const payload = await (Dexie.currentTransaction ? Dexie.waitFor(decodeChunked()) : decodeChunked());
+    return { ...metadata, payload };
+  }
   const { payloadGzip, ...metadata } = snapshot;
   const decompress = async () => {
     if (typeof DecompressionStream === 'function') {
@@ -103,8 +119,8 @@ export async function decodeStoredWorkspaceSnapshot(snapshot: Exclude<StoredWork
   return { ...metadata, payload: JSON.parse(json) as WorkspaceSnapshotPayload };
 }
 
-export function snapshotContentHash(json: string): Promise<string> {
-  const digest = sha256Text(json);
+export function snapshotContentHash(input: string | WorkspaceSnapshotPayload): Promise<string> {
+  const digest = typeof input === 'string' ? sha256Text(input) : hashWorkspaceSnapshotInWorker(input);
   return Dexie.currentTransaction ? Dexie.waitFor(digest) : digest;
 }
 

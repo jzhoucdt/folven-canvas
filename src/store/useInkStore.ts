@@ -23,6 +23,9 @@ import { revertBatch } from '../sync/aclClient';
 import { coalesceSyncOperation, createSyncOperation, createSyncPatchOperation, documentIdForTarget, setActiveSyncAccountResolver, type SyncOperation } from '../sync/syncClient';
 import { isStrokeMetadataOnlyUpdate, strokeMetadataPatchValue } from '../sync/strokeMetadataPatch';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
+import {
+  applyChunkedStrokeChanges, getChunkedStrokeById, getChunkedStrokeIndex, hasChunkedStrokeId, wrapChunkedStrokes,
+} from './chunkedStrokeStore';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary, type LibraryState } from './libraryState';
 import { canEditWorkspaceContent, useCollabStore } from './collabStore';
 import { resolveFocusedContext } from './focusedContext';
@@ -815,30 +818,111 @@ export function selectCanRedo(state: InkStore, targetId?: CanvasTargetId, worksp
   return Boolean((targetId && state.redoByTarget[targetId]?.length) || state.workspaceRedoById[historyWorkspaceId(state, targetId, workspaceId)]?.length);
 }
 
+export interface StrokeMutationDelta {
+  seq: number;
+  branchId: number;
+  targetId: CanvasTargetId;
+  removed: Stroke[];
+  inserted: Stroke[];
+  affectedLayerIds: LayerId[];
+  hasRemovedTranscription: boolean;
+  hasInsertedTranscription: boolean;
+  transcriptionChanged: boolean;
+  appendOnly: boolean;
+}
+
 type IncrementalStrokeChange = {
   previous: WeakRef<readonly Stroke[]>;
   removed: Stroke[];
   inserted: Stroke[];
+  affectedLayerIds: LayerId[];
+  hasRemovedTranscription: boolean;
+  hasInsertedTranscription: boolean;
+  transcriptionChanged: boolean;
 };
 
-type StrokeChanges = Pick<IncrementalStrokeChange, 'removed' | 'inserted'> & { changed: boolean; recorded: boolean };
+type StrokeChanges = Pick<IncrementalStrokeChange, 'removed' | 'inserted'> & {
+  changed: boolean;
+  recorded: boolean;
+  affectedLayerIds?: readonly LayerId[];
+  hasRemovedTranscription?: boolean;
+  hasInsertedTranscription?: boolean;
+  transcriptionChanged?: boolean;
+};
+
+const DELTA_JOURNAL_MAX_ENTRIES = 512;
+let strokeDeltaGlobalSeq = 0;
+let strokeBranchCounter = 0;
 
 const incrementalStrokeChanges = new WeakMap<readonly Stroke[], IncrementalStrokeChange>();
-const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: WeakRef<readonly Stroke[]> }>();
-const strokeIdsBySource = new WeakMap<readonly Stroke[], Set<string>>();
+const strokeRevisionMeta = new WeakMap<readonly Stroke[], { targetId: CanvasTargetId; seq: number; branchId: number }>();
+const targetDeltaJournal = new Map<CanvasTargetId, { branchId: number; latestSeq: number; entries: StrokeMutationDelta[] }>();
 
-function strokeIdsForSource(source: readonly Stroke[]): Set<string> {
-  let ids = strokeIdsBySource.get(source);
-  if (!ids) {
-    ids = new Set();
-    for (const stroke of source) ids.add(stroke.id);
-    strokeIdsBySource.set(source, ids);
+function collectDeltaFlags(removed: readonly Stroke[], inserted: readonly Stroke[]) {
+  const layerIds = new Set<LayerId>();
+  let hasRemovedTranscription = false;
+  let hasInsertedTranscription = false;
+  for (let i = 0; i < removed.length; i += 1) {
+    const stroke = removed[i];
+    if (stroke.layerId) layerIds.add(stroke.layerId);
+    if (stroke.transcription) hasRemovedTranscription = true;
   }
-  return ids;
+  for (let i = 0; i < inserted.length; i += 1) {
+    const stroke = inserted[i];
+    if (stroke.layerId) layerIds.add(stroke.layerId);
+    if (stroke.transcription) hasInsertedTranscription = true;
+  }
+  return {
+    affectedLayerIds: [...layerIds],
+    hasRemovedTranscription,
+    hasInsertedTranscription,
+    transcriptionChanged: hasRemovedTranscription || hasInsertedTranscription,
+  };
 }
 
 export function hasStrokeId(source: readonly Stroke[], id: string): boolean {
-  return strokeIdsForSource(source).has(id);
+  return hasChunkedStrokeId(source, id);
+}
+
+/** Returns the ordered sequence of recorded stroke deltas between `previous` and `current`, if available. */
+export function getStrokeDeltaChain(
+  previous: readonly Stroke[] | undefined,
+  current: readonly Stroke[],
+): readonly StrokeMutationDelta[] | undefined {
+  if (!previous) return undefined;
+  if (previous === current) return [];
+  const prevMeta = strokeRevisionMeta.get(previous);
+  const currMeta = strokeRevisionMeta.get(current);
+  if (prevMeta && currMeta && prevMeta.targetId === currMeta.targetId && prevMeta.branchId === currMeta.branchId && prevMeta.seq < currMeta.seq) {
+    const journal = targetDeltaJournal.get(currMeta.targetId);
+    if (journal && journal.branchId === currMeta.branchId && journal.entries.length > 0) {
+      const firstSeq = journal.entries[0].seq;
+      if (prevMeta.seq + 1 >= firstSeq) {
+        const result: StrokeMutationDelta[] = [];
+        for (let i = 0; i < journal.entries.length; i += 1) {
+          const entry = journal.entries[i];
+          if (entry.seq > prevMeta.seq && entry.seq <= currMeta.seq) result.push(entry);
+        }
+        if (result.length > 0 && result[result.length - 1].seq === currMeta.seq) return result;
+      }
+    }
+  }
+  const direct = incrementalStrokeChanges.get(current);
+  if (direct?.previous.deref() === previous) {
+    return [{
+      seq: currMeta?.seq ?? 0,
+      branchId: currMeta?.branchId ?? 0,
+      targetId: currMeta?.targetId ?? (current[0]?.targetId ?? previous[0]?.targetId ?? ('board:unknown' as CanvasTargetId)),
+      removed: direct.removed,
+      inserted: direct.inserted,
+      affectedLayerIds: direct.affectedLayerIds,
+      hasRemovedTranscription: direct.hasRemovedTranscription,
+      hasInsertedTranscription: direct.hasInsertedTranscription,
+      transcriptionChanged: direct.transcriptionChanged,
+      appendOnly: direct.removed.length === 0 && direct.inserted.length > 0,
+    }];
+  }
+  return undefined;
 }
 
 export function getRecordedStrokeChanges(
@@ -846,12 +930,71 @@ export function getRecordedStrokeChanges(
   current: readonly Stroke[],
 ): StrokeChanges | undefined {
   if (!previous) return undefined;
-  if (previous === current) return { removed: [], inserted: [], changed: false, recorded: false };
+  if (previous === current) {
+    return {
+      removed: [], inserted: [], changed: false, recorded: false,
+      affectedLayerIds: [], hasRemovedTranscription: false, hasInsertedTranscription: false, transcriptionChanged: false,
+    };
+  }
   const recorded = incrementalStrokeChanges.get(current);
-  if (recorded?.previous.deref() === previous) return { ...recorded, changed: true, recorded: true };
-  const run = strokeAppendRuns.get(previous);
-  if (run && strokeAppendRuns.get(current) === run && current.length > previous.length) {
-    return { removed: [], inserted: current.slice(previous.length), changed: true, recorded: true };
+  if (recorded?.previous.deref() === previous) {
+    return {
+      removed: recorded.removed,
+      inserted: recorded.inserted,
+      affectedLayerIds: recorded.affectedLayerIds,
+      hasRemovedTranscription: recorded.hasRemovedTranscription,
+      hasInsertedTranscription: recorded.hasInsertedTranscription,
+      transcriptionChanged: recorded.transcriptionChanged,
+      changed: true,
+      recorded: true,
+    };
+  }
+  const chain = getStrokeDeltaChain(previous, current);
+  if (chain && chain.length > 0) {
+    if (chain.every((entry) => entry.appendOnly)) {
+      const inserted: Stroke[] = [];
+      const layerIds = new Set<LayerId>();
+      let hasInsertedTranscription = false;
+      for (let i = 0; i < chain.length; i += 1) {
+        const entry = chain[i];
+        for (let j = 0; j < entry.inserted.length; j += 1) inserted.push(entry.inserted[j]);
+        for (let j = 0; j < entry.affectedLayerIds.length; j += 1) layerIds.add(entry.affectedLayerIds[j]);
+        if (entry.hasInsertedTranscription) hasInsertedTranscription = true;
+      }
+      return {
+        removed: [],
+        inserted,
+        affectedLayerIds: [...layerIds],
+        hasRemovedTranscription: false,
+        hasInsertedTranscription,
+        transcriptionChanged: hasInsertedTranscription,
+        changed: true,
+        recorded: true,
+      };
+    }
+    const removed: Stroke[] = [];
+    const inserted: Stroke[] = [];
+    const layerIds = new Set<LayerId>();
+    let hasRemovedTranscription = false;
+    let hasInsertedTranscription = false;
+    for (let i = 0; i < chain.length; i += 1) {
+      const entry = chain[i];
+      for (let j = 0; j < entry.removed.length; j += 1) removed.push(entry.removed[j]);
+      for (let j = 0; j < entry.inserted.length; j += 1) inserted.push(entry.inserted[j]);
+      for (let j = 0; j < entry.affectedLayerIds.length; j += 1) layerIds.add(entry.affectedLayerIds[j]);
+      if (entry.hasRemovedTranscription) hasRemovedTranscription = true;
+      if (entry.hasInsertedTranscription) hasInsertedTranscription = true;
+    }
+    return {
+      removed,
+      inserted,
+      affectedLayerIds: [...layerIds],
+      hasRemovedTranscription,
+      hasInsertedTranscription,
+      transcriptionChanged: hasRemovedTranscription || hasInsertedTranscription,
+      changed: removed.length > 0 || inserted.length > 0,
+      recorded: true,
+    };
   }
   return undefined;
 }
@@ -863,42 +1006,67 @@ export function getIncrementalStrokeChanges(
 ): StrokeChanges {
   const recorded = getRecordedStrokeChanges(previous, current);
   if (recorded) return recorded;
-  if (!previous) return { removed: [], inserted: [...current], changed: true, recorded: false };
+  if (!previous) {
+    const inserted = [...current];
+    const flags = collectDeltaFlags([], inserted);
+    return { removed: [], inserted, changed: true, recorded: false, ...flags };
+  }
   const currentById = new Map(current.map((stroke) => [stroke.id, stroke]));
   const previousById = new Map(previous.map((stroke) => [stroke.id, stroke]));
   const removed = previous.filter((stroke) => !currentById.has(stroke.id) || currentById.get(stroke.id) !== stroke);
   const inserted = current.filter((stroke) => !previousById.has(stroke.id) || previousById.get(stroke.id) !== stroke);
-  return { removed, inserted, changed: removed.length > 0 || inserted.length > 0, recorded: false };
+  const flags = collectDeltaFlags(removed, inserted);
+  return { removed, inserted, changed: removed.length > 0 || inserted.length > 0, recorded: false, ...flags };
 }
 
 function recordIncrementalStrokeChange(
-  previous: readonly Stroke[] | undefined, current: readonly Stroke[],
-  removed: readonly Stroke[], inserted: readonly Stroke[],
+  targetId: CanvasTargetId,
+  previous: readonly Stroke[] | undefined,
+  current: readonly Stroke[],
+  removed: readonly Stroke[],
+  inserted: readonly Stroke[],
 ): void {
   if (previous === current) return;
-  const ids = previous ? strokeIdsBySource.get(previous) : new Set<string>();
-  if (ids) {
-    // The set can follow the edit because the cache only owns it for one array at a time.
-    if (previous) strokeIdsBySource.delete(previous);
-    for (const stroke of removed) ids.delete(stroke.id);
-    for (const stroke of inserted) ids.add(stroke.id);
-    strokeIdsBySource.set(current, ids);
-  }
   if (!previous || previous.length - removed.length + inserted.length !== current.length) return;
+  const removedCopy = [...removed];
+  const insertedCopy = [...inserted];
+  const flags = collectDeltaFlags(removedCopy, insertedCopy);
+  const appendOnly = removedCopy.length === 0
+    && insertedCopy.length > 0
+    && insertedCopy.every((stroke, index) => current[previous.length + index] === stroke);
+
   incrementalStrokeChanges.set(current, {
-    previous: new WeakRef(previous), removed: [...removed], inserted: [...inserted],
+    previous: new WeakRef(previous),
+    removed: removedCopy,
+    inserted: insertedCopy,
+    ...flags,
   });
-  if (removed.length || !inserted.length || !inserted.every((stroke, index) => current[previous.length + index] === stroke)) return;
-  // Batched renders can skip array revisions. Continue the run only at its latest revision so a
-  // new append after restoring an older array cannot be mistaken for an append to another branch.
-  const latest = new WeakRef(current);
-  let run = strokeAppendRuns.get(previous);
-  if (run?.latest.deref() === previous) run.latest = latest;
-  else {
-    run = { latest };
-    strokeAppendRuns.set(previous, run);
+
+  const prevMeta = strokeRevisionMeta.get(previous);
+  let journal = targetDeltaJournal.get(targetId);
+  if (!journal || !prevMeta || prevMeta.targetId !== targetId || prevMeta.branchId !== journal.branchId || prevMeta.seq !== journal.latestSeq) {
+    const branchId = ++strokeBranchCounter;
+    const baseSeq = ++strokeDeltaGlobalSeq;
+    strokeRevisionMeta.set(previous, { targetId, seq: baseSeq, branchId });
+    journal = { branchId, latestSeq: baseSeq, entries: [] };
+    targetDeltaJournal.set(targetId, journal);
   }
-  strokeAppendRuns.set(current, run);
+  const seq = ++strokeDeltaGlobalSeq;
+  journal.latestSeq = seq;
+  const entry: StrokeMutationDelta = {
+    seq,
+    branchId: journal.branchId,
+    targetId,
+    removed: removedCopy,
+    inserted: insertedCopy,
+    ...flags,
+    appendOnly,
+  };
+  journal.entries.push(entry);
+  if (journal.entries.length > DELTA_JOURNAL_MAX_ENTRIES) {
+    journal.entries.splice(0, journal.entries.length - DELTA_JOURNAL_MAX_ENTRIES);
+  }
+  strokeRevisionMeta.set(current, { targetId, seq, branchId: journal.branchId });
 }
 let enqueueRecoveredInk: ((targets: Iterable<CanvasTargetId>, workspaces: Iterable<string>) => void) | undefined;
 
@@ -1060,19 +1228,30 @@ function queueChanges<T extends { id: string }>(
   for (const { entity } of inserted) queue.set(entity.id, entity);
 }
 
-function strokeEraseEdit(strokes: readonly Stroke[], replacementFor: (stroke: Stroke) => Stroke[] | undefined): TargetEdit<'strokesByTarget'> {
+function strokeEraseEditByIds(
+  strokes: readonly Stroke[],
+  entries: Iterable<[string, Stroke[] | undefined]>,
+): TargetEdit<'strokesByTarget'> {
+  const matched: { entity: Stroke; index: number; slices: Stroke[] }[] = [];
+  for (const [id, slices] of entries) {
+    if (!slices) continue;
+    const found = getChunkedStrokeById(strokes, id);
+    if (found) matched.push({ entity: found.stroke, index: found.index, slices });
+  }
+  if (!matched.length) return { collection: 'strokesByTarget', removed: [], inserted: [] };
+  matched.sort((a, b) => a.index - b.index);
   const removed: Positioned<Stroke>[] = [];
   const inserted: Positioned<Stroke>[] = [];
-  let next = 0;
-  strokes.forEach((entity, index) => {
-    const slices = replacementFor(entity);
-    if (!slices) {
-      next++;
-      return;
-    }
+  let deltaOffset = 0;
+  for (let i = 0; i < matched.length; i += 1) {
+    const { entity, index, slices } = matched[i];
     removed.push({ entity, index });
-    for (const slice of slices) inserted.push({ entity: slice, index: next++ });
-  });
+    const baseInsertIndex = index + deltaOffset;
+    for (let s = 0; s < slices.length; s += 1) {
+      inserted.push({ entity: slices[s], index: baseInsertIndex + s });
+    }
+    deltaOffset += slices.length - 1;
+  }
   return { collection: 'strokesByTarget', removed, inserted };
 }
 
@@ -1704,8 +1883,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
       const previous = state.strokesByTarget[targetId];
-      const next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
-      recordIncrementalStrokeChange(previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
+      const next = applyChunkedStrokeChanges(previous, removed, inserted);
+      recordIncrementalStrokeChange(targetId, previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
       return {
         strokesByTarget: {
           ...state.strokesByTarget,
@@ -2094,9 +2273,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     if (!canEditWorkspaceContent()) return false;
     const state = get();
     const entries = state[collection][targetId] ?? [];
-    const strokes = collection === 'strokesByTarget' ? state.strokesByTarget[targetId] : undefined;
-    const index = strokes && !hasStrokeId(strokes, id) ? -1 : entries.findIndex((entry) => entry.id === id);
-    const oldEntity = entries[index];
+    const index = collection === 'strokesByTarget'
+      ? getChunkedStrokeIndex(state.strokesByTarget[targetId], id)
+      : entries.findIndex((entry) => entry.id === id);
+    const oldEntity = index >= 0 ? entries[index] : undefined;
     if (oldEntity && !layerWritable(targetId, oldEntity)) return false;
     const nextEntity = change(oldEntity);
     if (oldEntity === nextEntity || (nextEntity && !layerWritable(targetId, nextEntity))) return false;
@@ -2305,7 +2485,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       .filter((link) => link.workspaceId === workspaceId);
     for (const target of targets) {
       const source = strokes.items[target];
-      if (source) strokeIdsForSource(source);
+      if (source) hasChunkedStrokeId(source, '');
     }
     entry.scope = data.scope;
     entry.targets = targets;
@@ -2822,11 +3002,12 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       next.push(row);
     }
     next.push(...inserted.slice(index));
+    const nextChunked = wrapChunkedStrokes(next);
     contentRevision++;
     if (!removed.length && !inserted.length) return true;
     if (entry) (entry.targets ??= new Set()).add(targetId);
-    recordIncrementalStrokeChange(previous, next, removed, inserted);
-    set({ strokesByTarget: { ...state.strokesByTarget, [targetId]: next },
+    recordIncrementalStrokeChange(targetId, previous, nextChunked, removed, inserted);
+    set({ strokesByTarget: { ...state.strokesByTarget, [targetId]: nextChunked },
       ...unaffectedHistory(state, new Set(changes.keys())) });
     invalidateAnchorPreviewCache(targetId);
     return true;
@@ -2946,7 +3127,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       contentRevision++;
       for (const target of changedTargets) {
         const source = content.strokesByTarget[target];
-        if (source) strokeIdsForSource(source);
+        if (source) hasChunkedStrokeId(source, '');
       }
       const linksById = new Map(spatialLinks.map((link) => [link.id, link]));
       for (const link of state.spatialLinks) {
@@ -3616,11 +3797,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
     addStroke: (stroke, explicitId) => insertEntity('strokesByTarget', stroke, autoLayerIdForStroke(stroke), explicitId),
     toggleShapeMaskReveal: (targetId, strokeId) => {
-      const strokes = get().strokesByTarget[targetId] ?? [];
-      const index = strokes.findIndex(({ id }) => id === strokeId);
-      const stroke = strokes[index];
-      if (!stroke?.shape?.maskReveal) return;
-      const entity = { ...stroke, shape: { ...stroke.shape, revealed: !stroke.shape.revealed }, updatedAt: Date.now() };
+      const found = getChunkedStrokeById(get().strokesByTarget[targetId], strokeId);
+      const shape = found?.stroke.shape;
+      if (!found || !shape?.maskReveal) return;
+      const { stroke, index } = found;
+      const entity: Stroke = { ...stroke, shape: { ...shape, revealed: !shape.revealed }, updatedAt: Date.now() };
       commit(targetId, { collection: 'strokesByTarget', removed: [{ entity: stroke, index }], inserted: [{ entity, index }] });
     },
     saveLocalTranscription: (strokes, transcription) => {
@@ -3628,10 +3809,17 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       transcription = sanitizeInkTranscription(transcription);
       const targetId = strokes[0]?.targetId;
       if (!targetId) return false;
+      const source = get().strokesByTarget[targetId];
+      if (!source || source.length === 0) return false;
       const snapshot = new Set(strokes);
-      const removed = (get().strokesByTarget[targetId] ?? []).flatMap((entity, index) =>
-        snapshot.has(entity) ? [{ entity, index }] : []);
+      const removed: Positioned<Stroke>[] = [];
+      for (const stroke of snapshot) {
+        const found = getChunkedStrokeById(source, stroke.id);
+        if (!found || found.stroke !== stroke) return false;
+        removed.push({ entity: found.stroke, index: found.index });
+      }
       if (removed.length !== snapshot.size) return false;
+      removed.sort((a, b) => a.index - b.index);
       const inserted = removed.map(({ entity, index }) => ({ entity: { ...entity, transcription,
         cluster_id: transcription.clusterId, updatedAt: transcription.updatedAt }, index }));
       set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }]));
@@ -3639,21 +3827,32 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return true;
     },
     eraseStrokeIds: (targetId, ids) => {
-      const idSet = new Set(ids);
-      const entries = get().strokesByTarget[targetId] ?? [];
+      const source = get().strokesByTarget[targetId];
+      if (!source || source.length === 0) return;
       const editable = editableStrokeLayers(get(), targetId);
-      const removed = entries.flatMap((entity, index) => idSet.has(entity.id) && editable(entity) ? [{ entity, index }] : []);
+      const seen = new Set<string>();
+      const removed: Positioned<Stroke>[] = [];
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const found = getChunkedStrokeById(source, id);
+        if (found && editable(found.stroke)) removed.push({ entity: found.stroke, index: found.index });
+      }
+      if (!removed.length) return;
+      removed.sort((a, b) => a.index - b.index);
       commit(targetId, { collection: 'strokesByTarget', removed, inserted: [] });
     },
     replaceStrokeWithSlices: (targetId, strokeId, slices) => {
-      const entries = get().strokesByTarget[targetId] ?? [];
-      const index = entries.findIndex((stroke) => stroke.id === strokeId);
-      const original = entries[index];
-      if (!original || !editableStrokeLayers(get(), targetId)(original) || (slices.length === 1 && slices[0] === original)) return;
-      const ids = new Set(entries.filter((stroke) => stroke.id !== strokeId).map((stroke) => stroke.id));
+      const source = get().strokesByTarget[targetId];
+      const found = getChunkedStrokeById(source, strokeId);
+      if (!found) return;
+      const { stroke: original, index } = found;
+      if (!editableStrokeLayers(get(), targetId)(original) || (slices.length === 1 && slices[0] === original)) return;
+      const seenSliceIds = new Set<string>();
       for (const slice of slices) {
-        if (slice.targetId !== targetId || ids.has(slice.id)) return;
-        ids.add(slice.id);
+        if (slice.targetId !== targetId || seenSliceIds.has(slice.id)) return;
+        if (slice.id !== strokeId && hasChunkedStrokeId(source, slice.id)) return;
+        seenSliceIds.add(slice.id);
       }
       commit(targetId, {
         collection: 'strokesByTarget',
@@ -3871,9 +4070,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       commit(targetId, ...edits.map((edit) => ({ ...edit, inserted: [] })), { collection: 'spatialLinks', removed, inserted: [] });
     },
     eraseStrokes: (targetId, replacements) => {
+      const source = get().strokesByTarget[targetId];
+      if (!source || source.length === 0 || replacements.size === 0) return;
       const editable = editableStrokeLayers(get(), targetId);
-      commit(targetId, strokeEraseEdit(get().strokesByTarget[targetId] ?? [], (stroke) => editable(stroke)
-        ? replacements.get(stroke.id)?.map((slice) => slice.layerId === stroke.layerId ? slice : { ...slice, layerId: stroke.layerId }) : undefined));
+      const resolved: [string, Stroke[] | undefined][] = [];
+      for (const [id, slices] of replacements) {
+        const found = getChunkedStrokeById(source, id);
+        if (!found || !editable(found.stroke)) continue;
+        resolved.push([id, slices.map((slice) => slice.layerId === found.stroke.layerId ? slice : { ...slice, layerId: found.stroke.layerId })]);
+      }
+      commit(targetId, strokeEraseEditByIds(source, resolved));
     },
     beginEraseSession: (targetId) => {
       clearErasePreview(targetId);
@@ -3974,8 +4180,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const state = get();
         const beforeSource = state.strokesByTarget[targetId];
         const layers = editableStrokeLayers(state, targetId);
-        const edit = strokeEraseEdit(beforeSource ?? [], (stroke) =>
-          layers(stroke) ? session.replacements.get(stroke) : undefined);
+        const resolved: [string, Stroke[] | undefined][] = [];
+        for (const [originalStroke, slices] of session.replacements) {
+          const found = getChunkedStrokeById(beforeSource, originalStroke.id);
+          if (found && found.stroke === originalStroke && layers(found.stroke)) {
+            resolved.push([originalStroke.id, slices]);
+          }
+        }
+        const edit = strokeEraseEditByIds(beforeSource ?? [], resolved);
         commit(targetId, edit);
         const afterSource = get().strokesByTarget[targetId];
         const activeReplacementCount = session.replacements.size - (session.removedOriginals?.size ?? 0);

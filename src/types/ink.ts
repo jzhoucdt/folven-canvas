@@ -641,10 +641,19 @@ export type CompressedWorkspaceSnapshotEntry = Omit<WorkspaceSnapshot, 'payload'
   payloadGzip: Uint8Array<ArrayBuffer>;
 };
 
-export type WorkspaceSnapshotEntry = WorkspaceSnapshot | CompressedWorkspaceSnapshotEntry | (WorkspaceSnapshotMetadata & {
-  storageSource: 'cloud';
-  cloudOnly: true;
-});
+export type ChunkedWorkspaceSnapshotEntry = Omit<WorkspaceSnapshot, 'payload'> & {
+  payloadFormat: 'ndjson-gzip-v1';
+  payloadChunks: Uint8Array<ArrayBuffer>[];
+};
+
+export type WorkspaceSnapshotEntry =
+  | WorkspaceSnapshot
+  | CompressedWorkspaceSnapshotEntry
+  | ChunkedWorkspaceSnapshotEntry
+  | (WorkspaceSnapshotMetadata & {
+    storageSource: 'cloud';
+    cloudOnly: true;
+  });
 
 export type StoredWorkspaceSnapshotEntry = WorkspaceSnapshotEntry;
 

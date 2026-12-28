@@ -202,8 +202,7 @@ export async function listWorkspaceSnapshots(workspaceId: string): Promise<Works
 async function saveSnapshot(workspaceId: string, kind: SnapshotKind, payload: WorkspaceSnapshotPayload, label = labels[kind]): Promise<WorkspaceSnapshot> {
   const existing = await readWorkspaceSnapshots(workspaceId);
   const dehydratedPayload = await dehydrateSnapshotPayload(stripSnapshotPayload(payload));
-  const serializedPayload = JSON.stringify(dehydratedPayload);
-  const contentHash = kind === 'auto' ? await snapshotContentHash(serializedPayload) : undefined;
+  const contentHash = kind === 'auto' ? await snapshotContentHash(dehydratedPayload) : undefined;
   if (kind === 'auto' && existing[0]) {
     const latestMetadata = await readSnapshotMetadata([existing[0].id]);
     let latestHash = latestMetadata[0]?.contentHash;
@@ -211,7 +210,7 @@ async function saveSnapshot(workspaceId: string, kind: SnapshotKind, payload: Wo
       const latest = await inkDb.workspaceSnapshots.get(existing[0].id);
       if (latest && !latest.cloudOnly) {
         const decoded = await decodeStoredWorkspaceSnapshot(latest);
-        latestHash = await snapshotContentHash(JSON.stringify(decoded.payload));
+        latestHash = await snapshotContentHash(decoded.payload);
         await cacheSnapshotMetadata({ ...snapshotMetadata(latest), mediaHashes: extractSnapshotMediaHashes(decoded.payload), contentHash: latestHash });
       }
     }
@@ -222,7 +221,7 @@ async function saveSnapshot(workspaceId: string, kind: SnapshotKind, payload: Wo
     createdAt: Math.max(Date.now(), (existing[0]?.createdAt ?? -1) + 1),
     summary: summarize(payload, existing[0]?.summary), payload: dehydratedPayload,
   };
-  const stored = await encodeStoredWorkspaceSnapshot(snapshot, serializedPayload);
+  const stored = await encodeStoredWorkspaceSnapshot(snapshot);
   await inkDb.workspaceSnapshots.add(stored);
   await cacheSnapshotMetadata({ ...snapshotMetadata(stored), mediaHashes: extractSnapshotMediaHashes(dehydratedPayload), contentHash });
   await pruneSnapshotIds(excessSnapshotIds([snapshot, ...existing]));
@@ -252,7 +251,7 @@ async function resolveSnapshotContentHashOffLock(entry: SnapshotMetadataRow, db:
   const stored = await db.workspaceSnapshots.get(entry.id);
   if (!stored || stored.cloudOnly) return undefined;
   const decoded = await decodeStoredWorkspaceSnapshot(stored);
-  const latestHash = await snapshotContentHash(JSON.stringify(decoded.payload));
+  const latestHash = await snapshotContentHash(decoded.payload);
   assertActiveSnapshotDb(db);
   await cacheSnapshotMetadata(
     { ...snapshotMetadata(stored), mediaHashes: extractSnapshotMediaHashes(decoded.payload), contentHash: latestHash },
@@ -278,9 +277,8 @@ async function encodeAndCommitSnapshot(
   assertActiveSnapshotDb(db);
   const stripped = stripSnapshotPayload(payload);
   const { payload: dehydratedPayload, mediaBlobs } = await prepareDehydratedSnapshotPayload(stripped);
-  const serializedPayload = JSON.stringify(dehydratedPayload);
   const mediaHashes = extractSnapshotMediaHashes(dehydratedPayload);
-  const contentHash = kind === 'auto' ? await snapshotContentHash(serializedPayload) : undefined;
+  const contentHash = kind === 'auto' ? await snapshotContentHash(dehydratedPayload) : undefined;
   const checkedLatestIds = new Set<string>();
 
   if (kind === 'auto' && contentHash && initialExisting[0]) {
@@ -302,7 +300,7 @@ async function encodeAndCommitSnapshot(
     summary: summarize(payload, initialExisting[0]?.summary),
     payload: dehydratedPayload,
   };
-  const encodedDraft = await encodeStoredWorkspaceSnapshot(draftSnapshot, serializedPayload);
+  const encodedDraft = await encodeStoredWorkspaceSnapshot(draftSnapshot);
 
   for (;;) {
     assertActiveSnapshotDb(db);
@@ -326,7 +324,7 @@ async function encodeAndCommitSnapshot(
       const createdAt = Math.max(Date.now(), (latest?.createdAt ?? -1) + 1);
       const summary = summarize(payload, latest?.summary);
       const finalSnapshot: WorkspaceSnapshot = { ...draftSnapshot, createdAt, summary };
-      const finalStored = 'payloadGzip' in encodedDraft
+      const finalStored = 'payloadGzip' in encodedDraft || 'payloadChunks' in encodedDraft
         ? { ...encodedDraft, createdAt, summary }
         : finalSnapshot;
       await persistSnapshotMediaBlobs(mediaBlobs, db);
@@ -471,7 +469,7 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
       const decoded = await decodeStoredWorkspaceSnapshot(current);
       const payload = await dehydrateSnapshotPayload(decoded.payload);
       const next = { ...decoded, payload: stripSnapshotPayload(payload) };
-      const encoded = await encodeStoredWorkspaceSnapshot(next, JSON.stringify(next.payload));
+      const encoded = await encodeStoredWorkspaceSnapshot(next);
       await db.workspaceSnapshots.put(encoded);
       await db.kv.put({ key: snapshotMetaKey(next.id), value: { ...snapshotMetadata(encoded),
         mediaHashes: extractSnapshotMediaHashes(next.payload) } });
@@ -487,7 +485,7 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
         if (current && !current.cloudOnly) {
           const decoded = await decodeStoredWorkspaceSnapshot(current);
           const next = { ...decoded, ...metadata, summary: metadata.summary ?? current.summary, storageSource: 'cloud' as const };
-          const encoded = await encodeStoredWorkspaceSnapshot(next, JSON.stringify(next.payload));
+          const encoded = await encodeStoredWorkspaceSnapshot(next);
           await db.workspaceSnapshots.put(encoded);
           await db.kv.put({ key: snapshotMetaKey(id), value: { ...snapshotMetadata(encoded),
             mediaHashes: extractSnapshotMediaHashes(next.payload) } });
@@ -547,7 +545,7 @@ export async function loadWorkspaceSnapshot(snapshot: WorkspaceSnapshotEntry): P
     const hydrated = stripSnapshotPayload(await rehydrateSnapshotPayload(remote.payload));
     const cached: WorkspaceSnapshot = { ...remote, summary: remote.summary ?? summarize(remote.payload),
       storageSource: 'cloud', payload: await dehydrateSnapshotPayload(hydrated) };
-    const encoded = await encodeStoredWorkspaceSnapshot(cached, JSON.stringify(cached.payload));
+    const encoded = await encodeStoredWorkspaceSnapshot(cached);
     await inkDb.workspaceSnapshots.put(encoded);
     await inkDb.kv.put({ key: snapshotMetaKey(cached.id), value: { ...snapshotMetadata(encoded),
       mediaHashes: extractSnapshotMediaHashes(cached.payload) } });

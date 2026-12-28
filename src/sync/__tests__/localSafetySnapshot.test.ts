@@ -60,7 +60,9 @@ describe('pre-cloud local safety snapshots', () => {
     const hash = vi.spyOn(hashing, 'sha256Text');
     await expect(verifyPreCloudMergeSafetySnapshot(config)).resolves.toBeUndefined();
     expect(get).toHaveBeenCalledWith(expect.stringMatching(/^local-safety-snapshots:record:/));
-    expect(hash.mock.calls.filter(([input]) => input.startsWith('1\n'))).toHaveLength(2);
+    expect(get).toHaveBeenCalledWith(expect.stringMatching(/^local-safety-snapshots:chunk:/));
+    // Streaming chunked checksum does not call monolithic sha256Text('1\n...') on the main thread.
+    expect(hash.mock.calls.filter(([input]) => input.startsWith('1\n'))).toHaveLength(0);
 
     get.mockClear();
     hash.mockClear();
@@ -105,7 +107,11 @@ describe('pre-cloud local safety snapshots', () => {
     await restoreLocalSafetySnapshot(checkpoint.id);
     const get = vi.spyOn(inkDb.kv, 'get');
     await verifyPreCloudMergeSafetySnapshot(config);
-    expect(get.mock.calls).toEqual([[indexKey], [snapshotKey]]);
+    expect(get.mock.calls).toEqual([
+      [indexKey],
+      [snapshotKey],
+      [`local-safety-snapshots:chunk:${checkpoint.id}:0`],
+    ]);
 
     inkDb.close();
     await inkDb.open();
@@ -142,7 +148,8 @@ describe('pre-cloud local safety snapshots', () => {
       const snapshot = (await createOfflineDetachSafetySnapshot(config))!;
       expect(snapshot.transitionKey).toMatch(/^offline-detach:/);
       expect(snapshot.records.documents).toContainEqual(doc);
-      expect(hash).toHaveBeenCalledTimes(2);
+      // Streaming chunked checkpoints verify via incremental SHA-256 without monolithic sha256Text calls.
+      expect(hash).not.toHaveBeenCalled();
       detachments.add(snapshot.id);
     }
     expect(detachments.size).toBe(3);
