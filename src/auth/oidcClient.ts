@@ -24,6 +24,7 @@ interface OidcCallback {
 }
 
 const pkceKey = 'inkos.oidc.pkce';
+const storageUnavailableMessage = '无法访问浏览器会话存储，请启用 Cookie/存储权限或关闭无痕模式后重试统一身份登录';
 export const oidcCallbackPath = '/auth/oidc/callback';
 
 export function resolveOidcRedirectUri(platform: 'web' | 'tauri'): string {
@@ -56,7 +57,11 @@ export async function startOidcAuthorize(serverUrl: string, redirectUri: string,
     throw new Error('服务器未返回有效的统一身份登录信息');
   }
   if (typeof window !== 'undefined') {
-    window.sessionStorage.setItem(pkceKey, JSON.stringify({ state, codeVerifier, serverUrl: normalizeSyncUrl(serverUrl) }));
+    try {
+      window.sessionStorage.setItem(pkceKey, JSON.stringify({ state, codeVerifier, serverUrl: normalizeSyncUrl(serverUrl) }));
+    } catch {
+      throw new Error(storageUnavailableMessage);
+    }
   }
   return result;
 }
@@ -69,14 +74,23 @@ export function completeOidcCallback(serverUrl: string, payload: OidcCallback, s
 export function consumeOidcRedirect(url: URL, platform: 'web' | 'tauri'): { serverUrl: string; payload: OidcCallback } {
   const redirectUri = resolveOidcRedirectUri(platform);
   const state = url.searchParams.get('state');
-  const stored = window.sessionStorage.getItem(pkceKey);
+  let stored: string | null;
+  try {
+    stored = window.sessionStorage.getItem(pkceKey);
+  } catch {
+    throw new Error(storageUnavailableMessage);
+  }
   const invalid = new Error('统一身份登录已失效，请重新登录');
   if (url.href.split(/[?#]/)[0] !== redirectUri || !stored || !state) throw invalid;
   let pending;
   try { pending = JSON.parse(stored); } catch { throw invalid; }
   if (pending?.state !== state || typeof pending.codeVerifier !== 'string' || !pending.codeVerifier ||
       typeof pending.serverUrl !== 'string') throw invalid;
-  window.sessionStorage.removeItem(pkceKey);
+  try {
+    window.sessionStorage.removeItem(pkceKey);
+  } catch {
+    // Best-effort cleanup after PKCE state has been verified.
+  }
   if (url.searchParams.has('error')) throw new Error('统一身份登录未完成，请重试');
   const code = url.searchParams.get('code');
   if (!code) throw invalid;

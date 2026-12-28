@@ -8,6 +8,13 @@ import { RootErrorBoundary } from './components/ErrorBoundary';
 import { installPenClickFallback } from './lib/penClickFallback';
 import { installDesktopDiagnostics } from './runtime/desktopDiagnostics';
 
+declare global {
+  interface Window {
+    __INKOS_BOOT_SUCCEEDED__?: () => void;
+    __INKOS_SHOW_BOOT_ERROR__?: (error: unknown) => void;
+  }
+}
+
 const root = document.getElementById('root');
 
 const glassLab = import.meta.env.DEV && new URLSearchParams(window.location.search).get('glass-lab') === '1';
@@ -24,4 +31,5 @@ if (root) {
       </RootErrorBoundary>
     </>,
   );
+  window.__INKOS_BOOT_SUCCEEDED__?.();
 }

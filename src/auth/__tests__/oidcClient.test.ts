@@ -118,4 +118,36 @@ describe('OIDC', () => {
     expect(save).toHaveBeenCalledWith({ syncEnabled: true, serverUrl: base, authToken: 'session', accountId: 'account', syncMode: 'cloud' });
     expect(window.location.href).toBe(window.location.origin + '/');
   });
+
+  it('throws a clear user-facing error when sessionStorage is unavailable during authorize or callback', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    await expect(startOidcAuthorize(base, redirectUri)).rejects.toThrow('无法访问浏览器会话存储');
+    setItemSpy.mockRestore();
+
+    const callback = new URL(redirectUri + '?code=code&state=' + authorization.state);
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    expect(() => consumeOidcRedirect(callback, 'web')).toThrow('无法访问浏览器会话存储');
+    getItemSpy.mockRestore();
+  });
+
+  it('still completes verified redirect consumption if sessionStorage.removeItem throws', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    await startOidcAuthorize(base, redirectUri);
+
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Blocked cleanup', 'SecurityError');
+    });
+    const callback = new URL(redirectUri + '?code=code&state=' + authorization.state);
+    const { serverUrl, payload } = consumeOidcRedirect(callback, 'web');
+    expect(serverUrl).toBe(base);
+    expect(payload).toEqual({ code: 'code', state: authorization.state, codeVerifier: authorization.codeVerifier, redirectUri });
+    removeItemSpy.mockRestore();
+  });
 });
