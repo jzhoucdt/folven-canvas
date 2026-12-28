@@ -10,6 +10,7 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInk
 import { resolveBoardCanvasTarget } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
+import { parsePageRange as parseSharedPageRange } from '../utils/pageRange';
 import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
@@ -73,17 +74,13 @@ const fallbackBounds = { minX: 0, minY: 0, maxX: 794, maxY: 1123 };
 
 /** Deduplicate clamped page numbers and return them in reading order. */
 export function parsePageRange(input: string, maxPage: number): number[] {
-  if (!Number.isSafeInteger(maxPage) || maxPage < 1) return [];
-  const clamp = (page: string) => Math.min(maxPage, Math.max(1, Number(page)));
-  const pages = new Set<number>();
-  for (const token of input.split(/[,，]/)) {
-    const match = /^\s*(\d+)\s*(?:[-–]\s*(\d+))?\s*$/.exec(token);
-    if (!match) continue;
-    const start = clamp(match[1]);
-    const end = match[2] ? clamp(match[2]) : start;
-    for (let page = Math.min(start, end); page <= Math.max(start, end); page++) pages.add(page);
-  }
-  return [...pages].sort((a, b) => a - b);
+  return parseSharedPageRange(input, maxPage, {
+    separator: /[,，]/,
+    dash: /[-–]/,
+    bounds: 'clamp',
+    reversed: 'normalize',
+    invalidToken: 'skip',
+  }).pages;
 }
 
 const hasContent = ({ strokes, notes, images, clips, docRefs, pageFrames }: InkSelection) =>

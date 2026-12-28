@@ -1,4 +1,5 @@
 import type { Point } from '../canvas/geometry';
+import { parsePageRange as parseSharedPageRange } from '../utils/pageRange';
 
 export const IMPORT_PAGE_CONFIRM_THRESHOLD = 300;
 const PAGE_FRAME_LONG_EDGE = 792;
@@ -10,17 +11,13 @@ export interface ImportPageSize {
 }
 
 export function parsePageRange(input: string, total: number): number[] {
-  if (!Number.isSafeInteger(total) || total < 1) return [];
-
-  const pages = new Set<number>();
-  for (const part of input.split(',')) {
-    const range = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim());
-    if (!range) continue;
-    const first = Math.max(1, Number(range[1]));
-    const last = Math.min(total, Number(range[2] ?? range[1]));
-    for (let page = first; page <= last; page += 1) pages.add(page);
-  }
-  return [...pages].sort((a, b) => a - b);
+  return parseSharedPageRange(input, total, {
+    separator: ',',
+    dash: /-/,
+    bounds: 'clip',
+    reversed: 'skip',
+    invalidToken: 'skip',
+  }).pages;
 }
 
 export function mergePageSelections(rangePages: Iterable<number>, checkedPages: Iterable<number>): number[] {

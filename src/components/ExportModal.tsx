@@ -5,6 +5,7 @@ import { downloadExport, exportDocuments, type ExportOptions, type FocusedExport
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import type { InkDocument, InkSelection } from '../types/ink';
 import { useInkStore } from '../store/useInkStore';
+import { parsePageRange as parseSharedPageRange } from '../utils/pageRange';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
@@ -22,16 +23,18 @@ const modes: { id: Mode; title: string; desc: string; ext: string; icon: LucideI
 
 /** Parses a page range like "1, 3-5" against `total` pages; returns an error message for invalid input. */
 export function parsePageRange(value: string, total: number): { pages: number[]; error?: string } {
-  const pages = new Set<number>();
-  for (const part of value.split(/[,，\s]+/).filter(Boolean)) {
-    const match = /^(\d+)(?:\s*[-–~]\s*(\d+))?$/.exec(part);
-    if (!match) return { pages: [], error: `无法识别「${part}」` };
-    const start = Number(match[1]), end = Number(match[2] ?? match[1]);
-    if (start < 1 || end < start) return { pages: [], error: `无效范围「${part}」` };
-    if (total > 0 && end > total) return { pages: [], error: `超出总页数 ${total}` };
-    for (let page = start; page <= end; page++) pages.add(page);
-  }
-  return { pages: [...pages].sort((a, b) => a - b) };
+  return parseSharedPageRange(value, total, {
+    separator: /[,，\s]+/,
+    dash: /[-–~]/,
+    bounds: 'strict',
+    reversed: 'error',
+    invalidToken: 'error',
+    messages: {
+      invalidToken: (part) => `无法识别「${part}」`,
+      invalidRange: (part) => `无效范围「${part}」`,
+      outOfBounds: (max) => `超出总页数 ${max}`,
+    },
+  });
 }
 
 interface ExportModalProps {
