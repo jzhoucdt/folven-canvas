@@ -12,7 +12,7 @@ const H_MS = 2;
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 const lerp = (a: number, b: number, amount: number) => a + (b - a) * amount;
 const distance = (a: Pick<StrokePoint, 'x' | 'y'>, b: Pick<StrokePoint, 'x' | 'y'>) => Math.hypot(a.x - b.x, a.y - b.y);
-const isSparseSpan = (length: number, dt: number) => length > 4 || dt > 12;
+const isSparseSpan = (length: number, dt: number) => length > 8 || dt > 12;
 
 function lowerBoundArc(arc: readonly number[] | Float64Array, target: number, low: number, high: number): number {
 	while (low < high) {
