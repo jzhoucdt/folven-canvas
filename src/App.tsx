@@ -9,6 +9,7 @@ import { ErrorRecoveryCard, formatErrorDetails, ModalErrorBoundary, SharedViewEr
 import { JoinCollabModal } from './components/JoinCollabModal';
 import { LogoutConfirmModals, SessionRevokedGate } from './components/LogoutConfirmModals';
 import { OfflineDetachWizardHost, requestOfflineDetachWizard } from './components/OfflineDetachWizardModal';
+import { OcrProgressPill } from './components/OcrProgressPill';
 import { ExitSyncGuardModal } from './components/ExitSyncGuardModal';
 import { CloudAccessNoticeBanner } from './components/CloudAccessNoticeBanner';
 import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } from './components/PdfImportDialog';
@@ -1475,6 +1476,7 @@ export function App({ pathname = typeof window === 'undefined' ? '' : window.loc
     <AccountSessionBoundary>{popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
       switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}</AccountSessionBoundary>
     <WorkspaceExpandOverlay />
+    <OcrProgressPill />
   </>;
 }
 

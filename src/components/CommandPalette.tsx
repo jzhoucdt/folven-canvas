@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Clock, FileCode2, FileText, Folder, Globe, Hash, Image as ImageIcon, Link2, PenTool, Pin, Search, Sparkles, Video, X, Zap, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Clock, FileCode2, FileText, Folder, Globe, Hash, Image as ImageIcon, Link2, LoaderCircle, PenTool, Pin, Search, Sparkles, Video, X, Zap, type LucideIcon } from 'lucide-react';
 import { liveQuery } from 'dexie';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isSearchableFtsQuery, searchFts, type FtsEntry } from '../db/ftsIndex';
@@ -8,11 +8,13 @@ import { focusOrOpenDockResource, openTab, removeRecent, updateDocument } from '
 import { openResourceAnchor } from '../store/spatialLinkNavigation';
 import { formatSpatialAnchorLabel } from '../store/spatialLinks';
 import { useInkStore } from '../store/useInkStore';
+import { useWorkspaceOcrProgress } from '../engine/ocrProgress';
 import { DEFAULT_GLOBAL_CANVAS_TITLE, extractShortLabel, getDockResources, isTopLevelWorkspace, resolveCanvasTargetId, resolveStudyWorkspace, workspaceTargetFilter } from '../store/workspaceModel';
 import type { InkDocument, SpatialLink, WorkspaceResource } from '../types/ink';
 import { LiquidPillButton, LiquidSegmented, LiquidSurface } from '../ui/glass';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { recentDocuments, type LibraryFilter } from './LibraryView';
+import { resolveLibraryWelcomeLocale } from './libraryWelcomeState';
 import type { PresenceState } from './usePresenceTransition';
 
 type Action = { label: string; keywords?: string; run(): void };
@@ -44,6 +46,22 @@ const groupMeta: Record<Group, { label: string; icon: LucideIcon }> = {
   'pdf-text': { label: 'PDF 正文', icon: FileText }, markdown: { label: 'Markdown 笔记', icon: FileCode2 }, handwriting: { label: '手写转录', icon: PenTool },
 };
 const GLASS_BTN_STYLE = { boxShadow: 'inset 0 0.5px 0 var(--lg-rim-top), var(--lg-shadow-sm)' } as const;
+
+function CommandPaletteOcrHint({ selectingDocRef }: { selectingDocRef: boolean }) {
+  const progress = useWorkspaceOcrProgress();
+  const ocrDisabled = useInkStore((state) => state.workspaceSettings.ocrProvider === 'disabled');
+  if (selectingDocRef || ocrDisabled || !progress.active || progress.total <= 1) return null;
+  const language = (typeof document !== 'undefined' ? document.documentElement.lang : '')
+    || (typeof navigator !== 'undefined' ? navigator.language : '');
+  const locale = resolveLibraryWelcomeLocale(language);
+  const label = locale === 'en'
+    ? `Indexing handwriting in background (${progress.completed}/${progress.total}); results update live`
+    : `后台正在识别手写笔迹 (${progress.completed}/${progress.total})，结果将实时更新`;
+  return <div className="ink-spotlight-ocr-hint" role="status" aria-live="polite">
+    <LoaderCircle size={12} strokeWidth={1.7} aria-hidden="true" />
+    <span className="font-mono-tabular">{label}</span>
+  </div>;
+}
 
 function highlightExcerpt(excerpt: string, query: string) {
   const phrase = query.trim().replace(/\s+/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -391,6 +409,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
         </p>}
       </aside>}
     </div>
+    <CommandPaletteOcrHint selectingDocRef={selectingDocRef} />
     </LiquidSurface>
   </div>;
 }

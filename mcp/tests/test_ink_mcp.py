@@ -760,7 +760,7 @@ def test_workspace_vector_annotations_and_compatibility_dispatch(study_db):
     strokes = ink_manage_ai_layer(workspace_id=WORKSPACE, target_id=VIRTUAL_PAGE)["strokes"]
     assert strokes[0]["shape"]["maskReveal"] is True and strokes[0]["shape"]["revealed"] is False
     assert strokes[0]["shape"]["x1"] == 50
-    assert len(TOOLS) == 18 and "ink_write_handwritten_note" not in TOOLS
+    assert len(TOOLS) == 20 and "ink_write_handwritten_note" not in TOOLS
     with pytest.raises(server.RpcError, match="Unknown tool"):
         server.dispatch("tools/call", {"name": "ink_write_handwritten_note", "arguments": {
             "target_id": CANVAS, "content": "Legacy", "x": 10, "y": 10,

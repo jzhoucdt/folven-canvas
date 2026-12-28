@@ -18,7 +18,7 @@ from server.app.services.acl_service import PermissionDeniedError, UserIdentity
 
 
 READ_TOOLS = {
-    "query_elements", "query_spatial", "anchor_to", "extract_content", "query_permissions",
+    "query_elements", "query_spatial", "query_outline", "anchor_to", "extract_content", "query_permissions",
     "workspace_overview",
 }
 
@@ -70,7 +70,7 @@ def test_streamable_http_tools_and_native_image(tmp_path, monkeypatch):
         }, token)
         assert response.json()["result"]["serverInfo"]["name"] == "inkos"
         listed = rpc(client, "tools/list", token=token).json()["result"]["tools"]
-        assert len(listed) == len(TOOLS) == 18
+        assert len(listed) == len(TOOLS) == 20
         assert {tool["name"] for tool in listed} == set(TOOLS)
         stdio = {tool["name"]: tool for tool in dispatch("tools/list", {})["tools"]}
         for tool in listed:
