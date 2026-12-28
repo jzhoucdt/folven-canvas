@@ -313,6 +313,21 @@
   height: 25px;
 }
 
+.study-pane-tab-add-btn {
+  width: auto;
+  gap: 4px;
+  padding-inline: 8px;
+  background: var(--lg-well);
+  color: var(--ink-text-primary);
+  font-size: var(--ink-fs-xs, 11.5px);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.study-pane-tab-add-label {
+  line-height: 1;
+}
+
 .study-dock-tab-close:hover,
 .study-pane-icon-btn:hover {
   background: var(--lg-well-hover);
@@ -368,6 +383,13 @@
     justify-content: flex-end;
     flex-wrap: wrap;
     max-width: 64%;
+  }
+  .study-pane-tab-add-btn {
+    width: 25px;
+    padding-inline: 0;
+  }
+  .study-pane-tab-add-label {
+    display: none;
   }
 }
 

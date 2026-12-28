@@ -1,6 +1,6 @@
 import {
   ChevronLeft, ChevronRight, CircleHelp, Columns2, Download, Expand,
-  FilePlus2, History, Layers, Maximize2, Minimize2, Minus, MoreHorizontal,
+  FilePlus2, FolderPlus, History, Layers, Maximize2, Minimize2, Minus, MoreHorizontal,
   PanelLeftClose, PanelLeftOpen, PanelsTopLeft, Plus, Redo2, ScanSearch, ScanLine, Search, Settings, Share2, SlidersHorizontal, Trash2, Undo2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
@@ -282,7 +282,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
     <WorkspaceTabs />
     {collaborationTabs}
     <IconButton label="新建工作区" title="新建工作区" className="ws-new-workspace" onClick={() => void addBoard()}>
-      <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+      <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.6} />
     </IconButton>
   </>;
 
@@ -342,9 +342,11 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
       data-lg-proximity-target="true">
       {runtimeAdapter.platform !== 'tauri' && window.location.pathname.startsWith('/w/') &&
         <LiquidPillButton size="sm" onClick={() => { window.location.href = buildDesktopDeepLinkUrl(window.location.href); }}>在桌面端打开</LiquidPillButton>}
-      {onAttachResource && <IconButton label="添加资料" title="向当前工作区添加资料" className="ws-desktop-action" onClick={onAttachResource}>
-        <Plus className={icon} strokeWidth={1.5} />
-      </IconButton>}
+      {onAttachResource && <button type="button" aria-label="添加资料" title="向当前工作区添加资料" onClick={onAttachResource}
+        className={`${documentPillClass(false)} ws-desktop-action ws-add-material-pill`}>
+        <FilePlus2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+        <span>添加资料</span>
+      </button>}
       <IconButton label="时光机" title="时光机 — 历史快照" active={timeMachineOpen} className="ws-desktop-action"
         onClick={() => setTimeMachineOpen(!timeMachineOpen)}><History className={icon} strokeWidth={1.5} /></IconButton>
       <IconButton label="搜索 (Ctrl+K / Ctrl+F)" onClick={onCommand}><Search className={icon} strokeWidth={1.5} /></IconButton>

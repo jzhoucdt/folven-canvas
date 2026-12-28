@@ -613,9 +613,9 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
     <header className="workspace-explorer-header">
       <h2>工作区资料</h2>
       {open && !readOnly && <>
-        <button type="button" className="workspace-explorer-pill" title="新建画布" aria-label="新建画布"
+        <button type="button" className="workspace-explorer-pill" title="新建无限画布（自由手写与画布笔记卡）" aria-label="新建画布"
           onClick={() => setEdit({ kind: 'new-canvas', value: DEFAULT_GLOBAL_CANVAS_TITLE })}>画布</button>
-        <button type="button" className="workspace-explorer-pill" title="新建块文档" aria-label="新建块文档"
+        <button type="button" className="workspace-explorer-pill" title="新建块文档（整页结构化文档）" aria-label="新建块文档"
           onClick={() => setEdit({ kind: 'new-blockdoc', value: '块文档' })}>块文档</button>
         <ExplorerCreateMenu key={workspaceId} onEdit={setEdit}
           onAttach={onAttach && (() => run(onAttach))} onImportFolders={onImportFolders} onOpenExternalDrive={onOpenExternalDrive} />

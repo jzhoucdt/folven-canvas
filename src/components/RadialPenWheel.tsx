@@ -51,7 +51,7 @@ export const toolLabels: Record<WheelToolKind, string> = {
   'select-rect': '框选',
   'clip': 'PDF 摘录',
   'pan': '抓手平移',
-  'note': 'Markdown 笔记',
+  'note': '画布笔记卡',
   'laser': '激光笔',
 };
 
@@ -76,9 +76,9 @@ function itemKey(item: WheelItem, index: number): string {
 export const toolTips: Partial<Record<WheelToolKind, string>> = {
   'select-lasso': '自由圈选笔画，选中后可整体移动、缩放或统一改色',
   'select-rect': '拖出矩形框选笔画，选中后可整体移动、缩放或统一改色',
-  'clip': '在 PDF 页面框选区域摘录到伴生笔记区',
+  'clip': '在 PDF 页面框选区域摘录到随页笔记',
   'pan': '拖动平移画布，双指捏合缩放',
-  'note': '在画布上点击放置 Markdown 笔记卡片',
+  'note': '在画布上点击放置支持 Markdown 的画布笔记卡',
 };
 
 type SlotCategory = 'brushes' | 'tools';

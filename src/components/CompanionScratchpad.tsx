@@ -322,9 +322,9 @@ function ScratchpadCanvas({ targetId, collabFocused, paper, initialCamera, saved
 
 /** Edge tab shown when the scratchpad is collapsed. */
 export function ScratchpadExpandTab({ onOpen }: { onOpen(): void }) {
-  return <button type="button" onClick={onOpen} aria-label="展开伴生笔记区" title="展开伴生笔记区"
+  return <button type="button" onClick={onOpen} aria-label="展开随页笔记" title="展开随页笔记"
     className="lg-control absolute! right-1 z-30 flex items-center rounded-full px-2 py-2.5 text-[12px] font-medium whitespace-nowrap text-[var(--ink-text-secondary)]! hover:bg-[var(--lg-control-hover)]! hover:text-[var(--ink-text-primary)]!"
     style={{ top: 'min(20%, calc(50% - 76px))', writingMode: 'vertical-rl' }}>
-    笔记区
+    随页笔记
   </button>;
 }

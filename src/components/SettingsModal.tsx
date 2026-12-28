@@ -42,6 +42,7 @@ import { LifeosAccountLink } from './SuiteControls';
 import { McpTokensSection } from './McpTokensSection';
 import { requestAccountLogout } from './LogoutConfirmModals';
 import { requestOfflineDetachWizard } from './OfflineDetachWizardModal';
+import { rememberedPdfMode, savePdfMode, type PdfImportMode } from './PdfImportDialog';
 import './settingsModal.css';
 
 const accents = [
@@ -171,6 +172,7 @@ function AppearanceSettings() {
   const setPenBoxStyle = useInkStore((state) => state.setPenBoxStyle);
   const handedness = useInkStore((state) => state.workspaceSettings.handedness);
   const setSettings = useInkStore((state) => state.setWorkspaceSettings);
+  const [pdfImportMode, setPdfImportMode] = useState<'ask' | PdfImportMode>(() => rememberedPdfMode() ?? 'ask');
   const accent = theme.accentColor.toUpperCase();
   const active = ['#4F46E5', '#5A4FD8', DEFAULT_ACCENT].includes(accent) ? DEFAULT_ACCENT : accent;
   const custom = !accents.some(({ color }) => color.toUpperCase() === active);
@@ -249,6 +251,19 @@ function AppearanceSettings() {
       <Row label="惯用手" desc="左手模式会将星轨角轮镜像至左下角">
         <LiquidSegmented<typeof handedness> compact ariaLabel="惯用手" value={handedness} onChange={(value) => setSettings({ handedness: value })}
           options={[{ value: 'right', label: '右手' }, { value: 'left', label: '左手' }]} />
+      </Row>
+    </Section>
+    <Section title="PDF 导入">
+      <Row label="默认打开方式" desc="从书架导入 PDF 时的默认打开模式">
+        <LiquidSegmented<'ask' | PdfImportMode> compact ariaLabel="PDF 默认打开方式" value={pdfImportMode}
+          onChange={(mode) => {
+            if (savePdfMode(mode === 'ask' ? undefined : mode)) setPdfImportMode(mode);
+          }}
+          options={[
+            { value: 'ask', label: '每次询问' },
+            { value: 'quick-pdf', label: '仅编辑 PDF' },
+            { value: 'workspace', label: '新建工作区' },
+          ]} />
       </Row>
     </Section>
     <SettingsPaperControls />
@@ -849,7 +864,7 @@ const shortcuts = [
   [['Space', '拖动'], '平移画布'], [['Ctrl', '滚轮'], '缩放画布或文档'],
   [['Ctrl', 'Z'], '撤销'], [['Ctrl', 'Shift', 'Z'], '重做（也可用 Ctrl + Y）'],
   [['Ctrl', 'C'], '复制选中内容'], [['Ctrl', 'V'], '粘贴内容'], [['Ctrl', 'D'], '复制选区'],
-  [['Delete'], '删除选中内容'], [['T'], '添加 Markdown 笔记'], [['='], 'Math Notes 求值'],
+  [['Delete'], '删除选中内容'], [['T'], '添加画布笔记卡'], [['='], 'Math Notes 求值'],
 ] as const;
 
 function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' | 'updater'>) {

@@ -298,7 +298,6 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   }, [libraryReady, settings.syncEnabled, settings.serverUrl, settings.syncMode]);
   const [stylusHudOpen, setStylusHudOpen] = useState(false);
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
-  const [pdfMode, setPdfMode] = useState(rememberedPdfMode);
   const [deleteQuickPdf, setDeleteQuickPdf] = useState(false);
   const [folderImportStatus, setFolderImportStatus] = useState<FolderImportStatus | null>(null);
   const folderImportQueue = useRef<Promise<void>>(Promise.resolve());
@@ -922,8 +921,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     else pdfs.forEach((file) => onImport(file, { mode, folderId: shelfFolderId }));
   }
   function rememberPdfMode(mode?: PdfImportMode) {
-    if (savePdfMode(mode)) setPdfMode(mode);
-    else notify('无法保存 PDF 打开偏好');
+    if (!savePdfMode(mode)) notify('无法保存 PDF 打开偏好');
   }
   const open = () => { void runtimeAdapter.pickPdfFile().then((file) => {
     if (file) {
@@ -1343,7 +1341,6 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       {libraryReady && !doc && <LibraryView filter={filter} onFilter={navigateLibrary} onOpen={open}
         isInitialCloudHydrating={isInitialCloudHydrating}
         onJoinCollab={onJoinCollab} onOpenSharedWorkspace={(workspaceId, serverUrl, token) => { void onJoinLink(token ? { kind: 'share', token, serverUrl } : { kind: 'workspace', workspaceId, serverUrl }); }}
-        onResetPdfMode={pdfMode ? () => rememberPdfMode() : undefined}
         onExport={(documents, folderName) => setExportRequest({ documents, forceZip: Boolean(folderName), folderName })} onSync={() => void runSync()}
         onExportAll={openBackupExport}
         onSettings={() => setModal('settings')} onAbout={() => setModal('about')} onCommand={() => setModal('command')}

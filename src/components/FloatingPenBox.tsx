@@ -23,7 +23,7 @@ const utilities: { tool: InkTool; icon: LucideIcon; label: string }[] = [
   { tool: 'eraser', icon: Eraser, label: '橡皮擦' },
   { tool: 'select-lasso', icon: Lasso, label: '套索选择' },
   { tool: 'select-rect', icon: BoxSelect, label: '框选' },
-  { tool: 'note', icon: Type, label: 'Markdown 笔记 (T)' },
+  { tool: 'note', icon: Type, label: '画布笔记卡 (T)' },
 ];
 
 /** Unified host: the radial pen wheel or the classic capsule dock, per `penBoxStyle`. */

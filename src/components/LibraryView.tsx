@@ -854,9 +854,8 @@ type FolderDropFactory = (folderId: string | null, folderName: string) => {
   onDrop(event: DragEvent<HTMLButtonElement>): void;
 };
 export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, onSync, onCancelSync, syncStatus, syncDiagnostic, syncProgress, onSettings, onCloudAuth, onAbout, onCommand,
-  onAttach, onAttachFiles, onAttachInitialFiles, onAttachFolders, onImportFolders, onResetPdfMode, onJoinCollab, onOpenSharedWorkspace, isInitialCloudHydrating }: {
+  onAttach, onAttachFiles, onAttachInitialFiles, onAttachFolders, onImportFolders, onJoinCollab, onOpenSharedWorkspace, isInitialCloudHydrating }: {
   filter: LibraryFilter; onFilter(filter: LibraryFilter): void; onOpen(): void;
-  onResetPdfMode?(): void;
   onJoinCollab?(): void;
   onOpenSharedWorkspace?(workspaceId: string, serverUrl?: string, token?: string): void;
   onExport(docs: InkDocument[], folderName?: string): void; onSync(): void; syncStatus?: string;
@@ -1349,10 +1348,6 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
             {onJoinCollab && <GlassAction size="md" onClick={onJoinCollab} aria-label="加入协作 / 打开链接" title="加入协作 / 打开链接">
               <Users size={14} strokeWidth={1.5} />加入协作
             </GlassAction>}
-            {onResetPdfMode && <GlassAction size="md" iconOnly onClick={onResetPdfMode}
-              aria-label="重置 PDF 打开方式" title="重置 PDF 打开方式">
-              <RotateCcw size={14} strokeWidth={1.5} />
-            </GlassAction>}
             <GlassAction size="md" bucket="lg-refract-pill-sm" onClick={onOpen} title="导入 PDF、PPTX、DOCX 或 .inkos 备份">
               <FilePlus2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />导入资料
             </GlassAction>
@@ -1389,9 +1384,6 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
                 </button>}
                 {onJoinCollab && <button type="button" data-menu-item onClick={onJoinCollab}>
                   <Users size={15} aria-hidden="true" />加入协作
-                </button>}
-                {onResetPdfMode && <button type="button" data-menu-item onClick={onResetPdfMode}>
-                  <RotateCcw size={15} aria-hidden="true" />重置 PDF 打开方式
                 </button>}
                 <button type="button" data-menu-item aria-pressed={selecting} onClick={toggleSelecting}>
                   <CheckSquare size={15} aria-hidden="true" />{selecting ? '完成多选' : '多选'}

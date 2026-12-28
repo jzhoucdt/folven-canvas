@@ -338,6 +338,7 @@ button:disabled { cursor: default; }
 .ink-about-dialog.ink-dialog { width: min(calc(660px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-dialog-body { min-height: 0; padding: 0 calc(24px * var(--ink-ui-scale)); overflow: auto; overscroll-behavior: contain; }
 .ink-compact-dialog.ink-dialog { width: min(calc(420px * var(--ink-ui-scale)), calc(100vw - 32px)); }
+.ink-pdf-import-dialog.ink-dialog { width: min(calc(640px * var(--ink-ui-scale)), calc(100vw - 32px)); border-radius: 24px; }
 .ink-library-drag-count {
   position: fixed; top: 0; left: 0; z-index: 100; padding: calc(5px * var(--ink-ui-scale)) calc(11px * var(--ink-ui-scale));
   border: 1px solid var(--accent); border-radius: 999px; background: var(--ink-surface);

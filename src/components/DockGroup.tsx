@@ -405,8 +405,14 @@ export const DockGroup = memo(function DockGroup({
             const { left, bottom } = event.currentTarget.getBoundingClientRect();
             setTabMenu(tabMenu ? null : { tab: group.tabs[activeIndex], x: left, y: bottom });
           }}><Ellipsis size={16} strokeWidth={1.5} /></button>}
-        <button ref={addButton} type="button" className="study-pane-icon-btn" title="打开标签" aria-label="打开标签"
-          aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Plus size={16} strokeWidth={1.5} /></button>
+        <button ref={addButton} type="button" className="study-pane-icon-btn study-pane-tab-add-btn" title="打开标签" aria-label="打开标签"
+          aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+          <svg className="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.7" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 6h16M4 10h16v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8z" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M12 13v4m-2-2h4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <span className="study-pane-tab-add-label">打开标签</span>
+        </button>
         <button type="button" className="study-pane-icon-btn" title="向右拆分" aria-label="向右拆分"
           onClick={() => run(() => splitDockGroup(workspaceId, group.id, 'horizontal'))}><Columns2 size={15} strokeWidth={1.5} /></button>
         <button type="button" className="study-pane-icon-btn" title="向下拆分" aria-label="向下拆分"

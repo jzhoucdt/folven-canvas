@@ -43,7 +43,7 @@ export type WheelSlotItem =
 
 const wheelToolTitles: Record<string, string> = {
   eraser: '橡皮擦', 'select-lasso': '自由套索', 'select-rect': '矩形框选', clip: 'PDF 摘录',
-  pan: '抓手平移', note: 'Markdown 笔记', laser: '激光笔',
+  pan: '抓手平移', note: '画布笔记卡', laser: '激光笔',
 };
 
 export function WheelSlotHeader({ item, index, slotCount, darkSurface, brushDetail = false, activeSlot = false, icon, title,
