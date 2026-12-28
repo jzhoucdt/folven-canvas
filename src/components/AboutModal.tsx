@@ -1,5 +1,6 @@
 import { ExternalLink } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { THIRD_PARTY_ATTRIBUTIONS } from '../generated/thirdPartyAttributions';
 import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
 import { APP_VERSION } from '../runtime/appUpdater';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
@@ -8,39 +9,12 @@ import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
 import { InkMark } from './LibraryView';
 
-export const libraries = [
-  ['perfect-freehand', 'Steve Ruiz', 'MIT'],
-  ['rbush', 'Vladimir Agafonkin', 'MIT'],
-  ['pdfjs-dist / PDF.js', 'Mozilla Foundation and contributors', 'Apache-2.0'],
-  ['KaTeX', 'Khan Academy and contributors', 'MIT'],
-  ['marked', 'Christopher Jeffrey and contributors', 'MIT'],
-  ['lucide-react', 'Lucide contributors and Cole Bemis (Feather)', 'ISC / MIT'],
-  ['zustand', 'Poimandres and contributors', 'MIT'],
-  ['Dexie', 'David Fahlander', 'Apache-2.0'],
-  ['JSZip', 'Stuart Knightley and contributors', 'MIT OR GPL-3.0-or-later'],
-  ['pdf-lib', 'Andrew Dillon and contributors', 'MIT'],
-  ['Mammoth', 'Michael Williamson and contributors', 'BSD-2-Clause'],
-  ['React', 'Meta Platforms, Inc. and affiliates', 'MIT'],
-  ['Tailwind CSS', 'Tailwind Labs, Inc.', 'MIT'],
-  ['Vite', 'Evan You and Vite contributors', 'MIT'],
-  ['Vitest', 'Vitest Team and contributors', 'MIT'],
-  ['Tauri 2.0', 'Tauri Programme within The Commons Conservancy and contributors', 'MIT OR Apache-2.0'],
-  ['Plus Jakarta Sans', 'Tokotype', 'OFL-1.1'],
-  ['JetBrains Mono', 'JetBrains', 'OFL-1.1'],
-  ['Inter', 'Rasmus Andersson', 'OFL-1.1'],
-  ['Noto Sans SC', 'Google / Adobe', 'OFL-1.1'],
-  ['Caveat', 'Impallari Type', 'OFL-1.1'],
-  ['PostgreSQL', 'PostgreSQL Global Development Group', 'PostgreSQL License'],
-  ['SQLite', 'D. Richard Hipp and SQLite contributors', 'Public Domain'],
-  ['FastAPI', 'Sebastián Ramírez', 'MIT'],
-  ['Uvicorn', 'Encode OSS', 'BSD-3-Clause'],
-  ['Pix2Text', 'Breezedeus', 'MIT'],
-  ['RapidOCR', 'RapidAI', 'Apache-2.0'],
-  ['ONNX Runtime', 'Microsoft Corporation', 'MIT'],
-  ['SymPy', 'SymPy Development Team', 'BSD-3-Clause'],
-  ['mpmath', 'Fredrik Johansson and contributors', 'BSD-3-Clause'],
-  ['Model Context Protocol SDK', 'Anthropic / MCP contributors', 'MIT'],
-] as const;
+export const libraries = THIRD_PARTY_ATTRIBUTIONS;
+
+export const COPYRIGHT_NOTICE = 'Copyright (C) 2026 Zheyue (Nanjing) Technology Co., Ltd. · 折跃（南京）科技有限公司';
+export const AGPL_LICENSE_URL = 'https://www.gnu.org/licenses/agpl-3.0.html';
+export const THIRD_PARTY_NOTICES_URL = 'https://github.com/jzhoucdt/folven-canvas/blob/main/THIRD_PARTY_NOTICES.md';
+export const CORRESPONDING_SOURCE_URL = 'https://github.com/jzhoucdt/folven-canvas';
 
 export function AboutModal({ onClose, updater }: { onClose(): void; updater?: DesktopUpdaterController }) {
   const [runtime, setRuntime] = useState<RuntimeInfo>();
@@ -78,15 +52,23 @@ export function AboutModal({ onClose, updater }: { onClose(): void; updater?: De
           </div>)}
         </dl>
       </section>
-      <p className="m-0 text-[12px] text-[var(--ink-text-secondary)]">运营主体 · 折跃（南京）科技有限公司</p>
+      <p className="m-0 text-[12px] text-[var(--ink-text-secondary)]">{COPYRIGHT_NOTICE}</p>
       <DesktopUpdaterSection updater={updater} />
       <div className="apple-inset-card px-4 py-3.5">
         <p className="m-0 text-[12px] leading-relaxed text-[var(--ink-text-secondary)]">
           素幅 是自由软件，依据 GNU Affero 通用公共许可证第 3 版（AGPL-3.0-only）发布，不附带任何担保。若你修改本程序并通过网络向用户提供服务，须向这些用户提供对应的完整源代码。
         </p>
-        <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
-          阅读许可证全文<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
-        </a>
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+          <a href={AGPL_LICENSE_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+            阅读 AGPL-3.0 许可证全文<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
+          </a>
+          <a href={THIRD_PARTY_NOTICES_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+            第三方开源声明 (THIRD_PARTY_NOTICES.md)<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
+          </a>
+          <a href={CORRESPONDING_SOURCE_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+            获取对应源代码 (GitHub)<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
+          </a>
+        </div>
       </div>
       <section>
         <h3 className="apple-group-caption">上游开源组件</h3>

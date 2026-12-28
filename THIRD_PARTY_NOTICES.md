@@ -9,7 +9,7 @@
 - 每个生态内按直接包名去重，含开发、测试和条件依赖；不把附带资源、传递依赖或外部服务重复计入。列出开发工具不表示其代码随应用分发。
 - 表中为许可证及归属索引，年份按已核对的声明摘录，不用包作者或发布日期推算。`OR` 表示可选其一，`AND` 表示两者均适用。发行时须核对实际产物及其传递依赖，随附所需的原文；本文件不能代替完整许可包。
 
-## 2. 直接依赖（89 项）
+## 2. 直接依赖（90 项）
 
 ### 2.1 前端运行时（22）
 
@@ -56,9 +56,9 @@
 
 npm 38 包按锁文件主许可统计（合并顺序相反的 `OR`）：MIT × 25、Apache-2.0 × 4、MIT OR Apache-2.0 × 3、OFL-1.1 × 2、ISC、BSD-2-Clause、MIT OR GPL-3.0-or-later、MIT AND Zlib 各 1。除 Biome（按锁文件完整性校验上游发布包）外，均核对过相同版本的本地安装包。
 
-### 2.3 原生端 Rust（16）
+### 2.3 原生端 Rust（17）
 
-按锁文件根包解析，非同名 crate 的最高版本。16 个直接包均核对本地清单：**MIT OR Apache-2.0 × 14、MIT × 2**。归属取自 MIT 文本；`webview2-com` 的发布包未附原文，按其源码提交 `edc2caf8` 的上游 `LICENSE` 核对。
+按锁文件根包解析，非同名 crate 的最高版本。17 个直接包均核对本地清单：**MIT OR Apache-2.0 × 15、MIT × 2**。归属取自 MIT 文本；`webview2-com` 的发布包未附原文，按其源码提交 `edc2caf8` 的上游 `LICENSE` 核对。
 
 | 范围 | crate | 锁定版本（同列顺序） | 许可证 | 版权或来源 |
 | --- | --- | --- | --- | --- |
@@ -70,7 +70,7 @@ npm 38 包按锁文件主许可统计（合并顺序相反的 `OR`）：MIT × 2
 | 非 Android / iOS | `tauri-plugin-updater` | 2.14.1 | Apache-2.0 OR MIT | 2017 - Present Tauri Apps Contributors |
 | Windows | `base64`、`png` | 0.22.1、0.18.1 | MIT OR Apache-2.0 | 2015 Alice Maz；2015 nwin |
 | Windows | `webview2-com` | 0.39.1 | MIT | 2021 Bill Avery（绑定，不含 SDK Loader） |
-| Windows | `windows`、`windows-sys` | 0.62.2、0.60.2 | MIT OR Apache-2.0 | Microsoft Corporation |
+| Windows | `windows`、`windows-core`、`windows-sys` | 0.62.2、0.62.2、0.60.2 | MIT OR Apache-2.0 | Microsoft Corporation |
 | Windows | `tauri-plugin-single-instance` | 2.4.5 | Apache-2.0 OR MIT | 2017 - Present The Tauri Programme in the Commons Conservancy |
 | 构建 | `tauri-build` | 2.8.0 | Apache-2.0 OR MIT | 2017 - Present Tauri Apps Contributors |
 

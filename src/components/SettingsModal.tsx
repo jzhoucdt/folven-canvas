@@ -1,5 +1,5 @@
 import { liveQuery } from 'dexie';
-import { Check, Cpu, Database, Info, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
+import { Check, Cpu, Database, ExternalLink, Info, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { allowsSingleKeyShortcuts } from '../canvas/canvasInteraction';
 import { PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperBackground, resolvePaperLineColor, resolvePaperTone } from '../canvas/paperRenderer';
@@ -31,7 +31,7 @@ import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
-import { libraries } from './AboutModal';
+import { AGPL_LICENSE_URL, COPYRIGHT_NOTICE, CORRESPONDING_SOURCE_URL, libraries, THIRD_PARTY_NOTICES_URL } from './AboutModal';
 import { BetaBadge } from './BetaBadge';
 import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
@@ -870,6 +870,7 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
             <span className="font-mono-tabular text-[11px] font-normal text-[var(--ink-text-muted)]">v{runtime?.version ?? APP_VERSION}</span>
           </div>
           <div className="text-[11.5px] text-[var(--ink-text-muted)]">开源核心版 · GNU AGPL-3.0-only</div>
+          <div className="mt-0.5 text-[11px] text-[var(--ink-text-secondary)]">{COPYRIGHT_NOTICE}</div>
         </div>
       </div>
       <dl className="apple-row settings-metadata">
@@ -885,11 +886,22 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
         本程序是自由软件：你可以依据自由软件基金会发布的 GNU Affero 通用公共许可证第 3 版再发布和/或修改它。本程序不附带任何担保。
         若通过网络向用户提供修改后的版本，须同时向其提供对应源代码。
       </p>
+      <div className="apple-row settings-actions">
+        <a href={AGPL_LICENSE_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+          AGPL-3.0 许可证全文<ExternalLink size={12} strokeWidth={1.5} aria-hidden="true" />
+        </a>
+        <a href={THIRD_PARTY_NOTICES_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+          第三方开源声明 (THIRD_PARTY_NOTICES.md)<ExternalLink size={12} strokeWidth={1.5} aria-hidden="true" />
+        </a>
+        <a href={CORRESPONDING_SOURCE_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+          对应源代码 (GitHub)<ExternalLink size={12} strokeWidth={1.5} aria-hidden="true" />
+        </a>
+      </div>
     </Section>
     <DesktopUpdaterSection updater={updater} />
     <Section title="开源致谢" desc="素幅构建于以下开源项目之上。" aside={onAbout && <LiquidPillButton size="sm" onClick={onAbout}>完整列表</LiquidPillButton>}>
       {libraries.map(([name, author, license]) => <Row key={name} label={name} desc={author}>
-        <span className="font-mono-tabular apple-row-desc">{license}</span>
+        <span className="font-mono-tabular apple-row-desc max-w-[220px] text-right wrap-anywhere">{license}</span>
       </Row>)}
     </Section>
     <Section title="键盘快捷键">
