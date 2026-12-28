@@ -13,6 +13,29 @@ export interface RuntimeInfo {
   };
 }
 
+export interface StylusHardwareStatus {
+  tabletHardwareDetected: boolean;
+  wintabInstalled: boolean;
+  platform: string;
+}
+
+const webStylusHardwareStatus: StylusHardwareStatus = {
+  tabletHardwareDetected: false,
+  wintabInstalled: false,
+  platform: 'web',
+};
+
+export async function detectStylusHardware(): Promise<StylusHardwareStatus> {
+  const nativeWindow = typeof window === 'undefined' ? undefined
+    : (window as Window & { __TAURI_INTERNALS__?: unknown });
+  if (!nativeWindow?.__TAURI_INTERNALS__) return webStylusHardwareStatus;
+  try {
+    return await invoke<StylusHardwareStatus>('detect_stylus_hardware');
+  } catch {
+    return webStylusHardwareStatus;
+  }
+}
+
 export interface WebPaneBounds {
   x: number;
   y: number;

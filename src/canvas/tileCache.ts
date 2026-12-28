@@ -14,11 +14,15 @@ import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
 
 const baseTileSize = 512;
-const pixelBudget = 16_000_000;
-const globalPixelBudget = 48_000_000;
+const pixelBudget = 32_000_000;
+const globalPixelBudget = 64_000_000;
 const maxBitmapSize = 4096;
 const maxBatch = 256;
 const maxTilesPerPaint = 256;
+const maxZoomFallbackStrokes = 512;
+const zoomFallbackMs = 4;
+const minPyramidLevel = -6;
+const maxPyramidLevel = 6;
 // Give the rasterizer room to antialias paths crossing a tile boundary.
 const bitmapGutter = 32;
 const maxQueryPadding = 16;
@@ -33,11 +37,11 @@ function geometryZoomBucket(cameraZoom: number): number {
 
 export function tilePyramidLevel(screenScale: number): number {
   if (!Number.isFinite(screenScale) || screenScale <= 0) return 0;
-  return Math.max(-6, Math.min(6, Math.floor(Math.log2(screenScale) + 0.5)));
+  return Math.max(minPyramidLevel, Math.min(maxPyramidLevel, Math.floor(Math.log2(screenScale) + 0.5)));
 }
 
 export function tileWorldSizeForLevel(level: number): number {
-  return baseTileSize / 2 ** Math.max(-6, Math.min(6, Math.round(level)));
+  return baseTileSize / 2 ** Math.max(minPyramidLevel, Math.min(maxPyramidLevel, Math.round(level)));
 }
 
 function queryPaddingForScale(screenScale: number): number {
@@ -151,6 +155,18 @@ interface TilePlacement {
 interface VisibleTile {
   tile: Tile;
   placement: TilePlacement;
+}
+
+interface TileBlit {
+  bitmap: Bitmap;
+  placement: TilePlacement;
+  covered: BBox;
+  pending?: readonly Stroke[];
+}
+
+interface ZoomFallbackBudget {
+  remaining: number;
+  deadline?: number;
 }
 
 interface PaintedFrame {
@@ -350,14 +366,23 @@ function matchesPlacement(bitmap: Bitmap | undefined, placement: TilePlacement, 
   return bitmap.canvas.width === width && bitmap.canvas.height === height;
 }
 
-function canBlitScaled(bitmap: Bitmap | undefined, placement: TilePlacement, screenScale: number): bitmap is Bitmap {
+function canBlitRegion(bitmap: Bitmap | undefined, placement: TilePlacement, screenScale: number, covered: BBox): bitmap is Bitmap {
   if (!bitmap || bitmap.scale <= 0 || screenScale <= 0) return false;
-  const ratio = bitmap.scale / screenScale;
-  const sx = bitmap.gutter + (placement.left - placement.exactX) * ratio;
-  const sy = bitmap.gutter + (placement.top - placement.exactY) * ratio;
-  const sw = placement.width * ratio;
-  const sh = placement.height * ratio;
-  return sx >= 0 && sy >= 0 && sx + sw <= bitmap.canvas.width && sy + sh <= bitmap.canvas.height;
+  const { sx, sy, sw, sh } = blitSource(bitmap, placement, screenScale, covered);
+  return sx >= 0 && sy >= 0 && sw > 0 && sh > 0 &&
+    sx + sw <= bitmap.canvas.width && sy + sh <= bitmap.canvas.height;
+}
+
+function closestPyramidChildren(tiles: Iterable<Tile>, level: number, size: number) {
+  const byAncestor = new Map<string, { level: number; tiles: Tile[] }>();
+  for (const tile of tiles) {
+    if (tile.stale || !tile.bitmap || tile.level <= level) continue;
+    const key = `${level}:${Math.floor(tile.x / size)}:${Math.floor(tile.y / size)}`;
+    const closest = byAncestor.get(key);
+    if (!closest || tile.level < closest.level) byAncestor.set(key, { level: tile.level, tiles: [tile] });
+    else if (tile.level === closest.level) closest.tiles.push(tile);
+  }
+  return byAncestor;
 }
 
 function intersect(a: BBox, b: BBox): BBox | undefined {
@@ -602,16 +627,16 @@ function viewportInk(content: Content, bounds: BBox, revision: number, old?: Vie
   return { bounds, index, revision, scanned: candidates.length, hit: visible.length };
 }
 
-function blit(ctx: CanvasRenderingContext2D, bitmap: Bitmap, placement: TilePlacement, screenScale: number,
-  region = placementBounds(placement)): void {
-  const { minX: x, minY: y, maxX, maxY } = region;
-  const width = maxX - x, height = maxY - y;
-  const ratio = bitmap.scale === screenScale ? 1 : bitmap.scale / screenScale;
+function blitSource(bitmap: Bitmap, placement: TilePlacement, screenScale: number, { minX: x, minY: y, maxX, maxY }: BBox) {
+  const ratio = bitmap.scale / screenScale;
   const sx = bitmap.gutter + (x - placement.exactX) * ratio;
   const sy = bitmap.gutter + (y - placement.exactY) * ratio;
-  const sw = width * ratio;
-  const sh = height * ratio;
-  ctx.drawImage(bitmap.canvas, sx, sy, sw, sh, x, y, width, height);
+  return { sx, sy, sw: (maxX - x) * ratio, sh: (maxY - y) * ratio };
+}
+
+function blit(ctx: CanvasRenderingContext2D, bitmap: Bitmap, placement: TilePlacement, screenScale: number, region: BBox): void {
+  const { sx, sy, sw, sh } = blitSource(bitmap, placement, screenScale, region);
+  ctx.drawImage(bitmap.canvas, sx, sy, sw, sh, region.minX, region.minY, region.maxX - region.minX, region.maxY - region.minY);
 }
 
 function exposedRegions(viewport: BBox, covered: BBox): BBox[] {
@@ -823,7 +848,7 @@ export class InkTileCache {
     // Include strokes that cover a device pixel whose tile edge rounds beyond its world bounds.
     const padding = queryPaddingForScale(screenScale);
     if (padding > this.queryPadding) this.queryPadding = padding;
-    const maxVisible = (Math.ceil(ctx.canvas.width / tilePixels) + 1) * (Math.ceil(ctx.canvas.height / tilePixels) + 1);
+    const maxVisible = (endX - startX) * (endY - startY);
     const maxTilePixels = Math.ceil(tilePixels) + 2 * bitmapGutter;
     const zoomSettled = camera.zoom === rasterZoom;
     // Transient alpha stays out of worker and bitmap caches.
@@ -869,7 +894,7 @@ export class InkTileCache {
             }
           } else {
             tile.bounds = tileBounds;
-            if (padding > tile.padding && tile.bitmap) tile.stale = true;
+            if (zoomSettled && padding > tile.padding && tile.bitmap) tile.stale = true;
             tile.padding = padding;
           }
         }
@@ -956,7 +981,8 @@ export class InkTileCache {
         tile.stale = false;
       }
     }
-    for (const region of regions) this.paintRegion(ctx, frame, region, this.live);
+    const fallbackBudget = zoomSettled ? undefined : { remaining: maxZoomFallbackStrokes };
+    for (const region of regions) this.paintRegion(ctx, frame, region, this.live, fallbackBudget);
     if (!this.live.length && oldLive.length) for (const tile of this.tiles.values()) releaseSplit(tile);
     this.evict(Math.max(64, Math.min(4096, (endX - startX) * (endY - startY) + 16)));
     touchMountedCache(this);
@@ -1024,6 +1050,7 @@ export class InkTileCache {
 
   private scrollFrame(ctx: CanvasRenderingContext2D, before: PaintedFrame, after: PaintedFrame, viewport: BBox): BBox[] | undefined {
     if (before.screenScale !== after.screenScale || before.width !== after.width || before.height !== after.height || before.focused ||
+      before.zoomSettled !== after.zoomSettled ||
       !after.visible.some(({ tile, placement }) => matchesPlacement(tile.bitmap, placement, after.screenScale, after.zoom, tile.size))) return;
     const dx = after.offsetX - before.offsetX, dy = after.offsetY - before.offsetY;
     if (!Number.isInteger(dx) || !Number.isInteger(dy) || (!dx && !dy)) return;
@@ -1104,7 +1131,10 @@ export class InkTileCache {
     const before = this.live;
     const after = this.prepareOverlay(frame, strokes, liveStroke, before);
     this.live = after;
-    for (const region of this.regions(frame, this.overlayChanges(before, after))) this.paintRegion(ctx, frame, region, after);
+    const fallbackBudget = frame.zoomSettled ? undefined : { remaining: maxZoomFallbackStrokes };
+    for (const region of this.regions(frame, this.overlayChanges(before, after))) {
+      this.paintRegion(ctx, frame, region, after, fallbackBudget);
+    }
     if (!after.length && before.length) for (const tile of this.tiles.values()) releaseSplit(tile);
   }
 
@@ -1148,7 +1178,20 @@ export class InkTileCache {
     }).sort((a, b) => compareStrokes(content, a.stroke, b.stroke));
   }
 
-  private paintRegion(ctx: CanvasRenderingContext2D, frame: PaintedFrame, region: BBox, live: readonly LiveInk[]): void {
+  private parentBlit(tile: Tile, frame: PaintedFrame, covered: BBox): TileBlit | undefined {
+    for (let level = tile.level - 1; level >= minPyramidLevel; level--) {
+      const size = tileWorldSizeForLevel(level);
+      const candidate = this.tiles.get(`${level}:${Math.floor(tile.x / size)}:${Math.floor(tile.y / size)}`);
+      if (!candidate?.bitmap || candidate.stale) continue;
+      const placement = tilePlacement(candidate, frame.screenScale, frame.offsetX, frame.offsetY);
+      if (canBlitRegion(candidate.bitmap, placement, frame.screenScale, covered)) {
+        return { bitmap: candidate.bitmap, placement, covered };
+      }
+    }
+  }
+
+  private paintRegion(ctx: CanvasRenderingContext2D, frame: PaintedFrame, region: BBox, live: readonly LiveInk[],
+    fallbackBudget?: ZoomFallbackBudget): void {
     const { screenScale, zoom, rasterZoom, zoomSettled, focused } = frame;
     const content = this.content!;
     const active = live.filter(({ bounds }) => intersect(pixelBounds(frame, bounds), region));
@@ -1161,48 +1204,46 @@ export class InkTileCache {
     if (!focused && !content.fade) {
       const aboveAllStatic = !top || visible.every(({ tile }) => compareStrokes(content, tile.strokes.at(-1)!, top) <= 0);
       if (aboveAllStatic) {
-        const matched: { bitmap: Bitmap; placement: TilePlacement; covered: BBox; tile: Tile }[] = [];
+        const matched: TileBlit[] = [];
         const missing: { tile: Tile; covered: BBox }[] = [];
+        let pyramidChildren: ReturnType<typeof closestPyramidChildren> | undefined;
         for (const { tile, placement } of visible) {
           const covered = intersect(placementBounds(placement), region)!;
-          if (matchesPlacement(tile.bitmap, placement, screenScale, zoom, tile.size)) {
-            matched.push({ bitmap: tile.bitmap!, placement, covered, tile });
-          } else if (rasterZoom > 0 && (!zoomSettled || Boolean(tile.rasterPending) || this.pending) &&
-            canBlitScaled(tile.bitmap, placement, screenScale)) {
-            matched.push({ bitmap: tile.bitmap, placement, covered, tile });
-          } else {
-            const fallback = [...this.tiles.values()].filter((candidate) => candidate !== tile && candidate.bitmap &&
-              candidate.level !== tile.level);
-            const parent = fallback.filter((candidate) => candidate.size > tile.size &&
-              candidate.x <= tile.x && candidate.y <= tile.y && candidate.x + candidate.size >= tile.x + tile.size &&
-              candidate.y + candidate.size >= tile.y + tile.size).sort((a, b) => a.size - b.size)[0];
-            if (parent?.bitmap) {
-              const parentPlacement = tilePlacement(parent, screenScale, frame.offsetX, frame.offsetY);
-              matched.push({ bitmap: parent.bitmap, placement: parentPlacement, covered, tile });
-            } else {
-              const children = fallback.filter((candidate) => candidate.size < tile.size &&
-                candidate.x >= tile.x && candidate.y >= tile.y && candidate.x + candidate.size <= tile.x + tile.size &&
-                candidate.y + candidate.size <= tile.y + tile.size);
-              let childArea = 0;
-              const childStrokes = new Set<Stroke>();
-              for (const child of children) {
-                if (!child.bitmap) continue;
-                const childPlacement = tilePlacement(child, screenScale, frame.offsetX, frame.offsetY);
-                const childCovered = intersect(covered, placementBounds(childPlacement));
-                if (!childCovered) continue;
-                childArea += (childCovered.maxX - childCovered.minX) * (childCovered.maxY - childCovered.minY);
-                for (const stroke of child.strokes) childStrokes.add(stroke);
-                matched.push({ bitmap: child.bitmap, placement: childPlacement, covered: childCovered, tile });
-              }
-              const targetArea = (covered.maxX - covered.minX) * (covered.maxY - covered.minY);
-              if (childArea < targetArea * .98 && !tile.strokes.every((stroke) => childStrokes.has(stroke))) missing.push({ tile, covered });
+          if (matchesPlacement(tile.bitmap, placement, screenScale, zoom, tile.size) && (!tile.stale || tile.pendingDeltaStrokes?.length)) {
+            matched.push({ bitmap: tile.bitmap!, placement, covered, pending: tile.pendingDeltaStrokes });
+            continue;
+          }
+          if (rasterZoom > 0 && (!zoomSettled || Boolean(tile.rasterPending) || this.pending)) {
+            if (!tile.stale && canBlitRegion(tile.bitmap, placement, screenScale, covered)) {
+              matched.push({ bitmap: tile.bitmap, placement, covered });
+              continue;
+            }
+            const parent = this.parentBlit(tile, frame, covered);
+            if (parent) {
+              matched.push(parent);
+              continue;
+            }
+            pyramidChildren ??= closestPyramidChildren(this.tiles.values(), tile.level, tile.size);
+            const children: TileBlit[] = [];
+            let childArea = 0;
+            for (const child of pyramidChildren.get(tile.key)?.tiles ?? []) {
+              const childPlacement = tilePlacement(child, screenScale, frame.offsetX, frame.offsetY);
+              const childCovered = intersect(covered, placementBounds(childPlacement));
+              if (!childCovered || !canBlitRegion(child.bitmap, childPlacement, screenScale, childCovered)) continue;
+              childArea += (childCovered.maxX - childCovered.minX) * (childCovered.maxY - childCovered.minY);
+              children.push({ bitmap: child.bitmap, placement: childPlacement, covered: childCovered });
+            }
+            const targetArea = (covered.maxX - covered.minX) * (covered.maxY - covered.minY);
+            if (childArea >= targetArea * .98) {
+              matched.push(...children);
+              continue;
             }
           }
+          missing.push({ tile, covered });
         }
-        if (matched.length || !missing.length) {
-          for (const { bitmap, placement, covered, tile } of matched) {
+        if (!zoomSettled || matched.length || !missing.length) {
+          for (const { bitmap, placement, covered, pending } of matched) {
             blit(ctx, bitmap, placement, screenScale, covered);
-            const pending = tile.pendingDeltaStrokes;
             if (!pending?.length) continue;
             ctx.save();
             ctx.beginPath();
@@ -1216,24 +1257,7 @@ export class InkTileCache {
             ctx.restore();
             ctx.resetTransform();
           }
-          if (missing.length) {
-            const strokes = missing.length === 1 ? missing[0].tile.strokes :
-              [...new Set(missing.flatMap(({ tile }) => tile.strokes))].sort((a, b) => compareStrokes(content, a, b));
-            const missingBounds = worldBounds(frame, missing.map(({ covered }) => covered).reduce(combineBounds));
-            ctx.save();
-            ctx.beginPath();
-            for (const { covered } of missing) {
-              ctx.rect(covered.minX, covered.minY, covered.maxX - covered.minX, covered.maxY - covered.minY);
-            }
-            ctx.clip();
-            ctx.setTransform(screenScale, 0, 0, screenScale, frame.offsetX, frame.offsetY);
-            const drawLimit = !zoomSettled && !canRasterizeInWorker() ? 512 : strokes.length;
-            for (const stroke of strokes.slice(0, drawLimit)) {
-              if (drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, missingBounds))) this.countDraw();
-            }
-            ctx.restore();
-            ctx.resetTransform();
-          }
+          if (missing.length) this.paintMissingTiles(ctx, frame, region, missing, fallbackBudget);
           if (top) this.drawLive(ctx, frame, region, active);
           return;
         }
@@ -1267,6 +1291,46 @@ export class InkTileCache {
     }
     batch?.flush();
     if (clipped) ctx.restore();
+    ctx.resetTransform();
+  }
+
+  private paintMissingTiles(ctx: CanvasRenderingContext2D, frame: PaintedFrame, region: BBox,
+    missing: readonly { tile: Tile; covered: BBox }[], budget?: ZoomFallbackBudget): void {
+    if (budget) budget.deadline ??= performance.now() + zoomFallbackMs;
+    const deadline = budget?.deadline ?? Infinity;
+    if (budget && (!budget.remaining || performance.now() >= deadline)) return;
+    const content = this.content!;
+    const { screenScale, zoom, zoomSettled } = frame;
+    const missingBounds = worldBounds(frame, missing.map(({ covered }) => covered).reduce(combineBounds));
+    const partial = region.minX > 0 || region.minY > 0 || region.maxX < frame.width || region.maxY < frame.height;
+    const strokesPerTile = budget ? Math.ceil(budget.remaining / missing.length) : undefined;
+    const compare = (a: Stroke, b: Stroke) => compareStrokes(content, a, b);
+    const strokes = budget && partial ?
+      frame.ink.index.search(missingBounds).slice(0, budget.remaining).map(({ stroke }) => stroke).sort(compare) :
+      missing.length === 1 ? missing[0].tile.strokes :
+        [...new Set(missing.flatMap(({ tile }) =>
+          strokesPerTile === undefined ? tile.strokes : tile.strokes.slice(0, strokesPerTile)))].sort(compare);
+    ctx.save();
+    ctx.beginPath();
+    for (const { covered } of missing) {
+      ctx.rect(covered.minX, covered.minY, covered.maxX - covered.minX, covered.maxY - covered.minY);
+    }
+    ctx.clip();
+    ctx.setTransform(screenScale, 0, 0, screenScale, frame.offsetX, frame.offsetY);
+    const batch = zoom < .25 || (!zoomSettled && zoom < .5) ? createOverviewStrokeBatch(ctx, zoom, content.darkPaper) : undefined;
+    const drawLimit = Math.min(strokes.length, budget?.remaining ?? strokes.length);
+    for (let i = 0; i < drawLimit; i++) {
+      if (budget) {
+        if (performance.now() >= deadline) break;
+        budget.remaining--;
+      }
+      const stroke = strokes[i];
+      const opacity = (content.layerOpacity?.get(layerId(content, stroke)) ?? 1) * (content.strokeOpacity?.(stroke) ?? 1);
+      if (batch?.add(stroke, opacity) ||
+        drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, missingBounds))) this.countDraw();
+    }
+    batch?.flush();
+    ctx.restore();
     ctx.resetTransform();
   }
 

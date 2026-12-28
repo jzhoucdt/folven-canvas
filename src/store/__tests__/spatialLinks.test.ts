@@ -7,7 +7,7 @@ import {
   getEffectiveSpatialLinks, getSpatialLinksForTarget, hasSpatialLinkReferences, layoutSpatialBadges, linksForTarget,
   reconcileSpatialLinksAfterTargetEdit, resolveSpatialLinkJump,
 } from '../spatialLinks';
-import { invalidateAnchorPreviewCache, renderSpatialAnchorPreview } from '../spatialLinkPreview';
+import { getSpatialLinkPreviewCacheBytes, invalidateAnchorPreviewCache, MAX_PREVIEW_CACHE_BYTES, renderSpatialAnchorPreview } from '../spatialLinkPreview';
 import { promoteLegacyDocumentScratchpads, resolveStudyWorkspace, switchLayoutPreset } from '../workspaceModel';
 
 const root: InkDocument = {
@@ -253,5 +253,48 @@ describe('spatial anchor previews', () => {
     await second;
     for (let index = 0; index < 40; index++) await renderSpatialAnchorPreview(anchor, { ...options, padding: 5 + index });
     expect(renderSpatialAnchorPreview(anchor, options)).not.toBe(second);
+  });
+
+  it('evicts least recently used raster previews until cached PNG bytes fit the 24 MiB limit', async () => {
+    vi.stubGlobal('CanvasRenderingContext2D', function () {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    const payload = btoa('x'.repeat(1536 * 1024));
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(`data:image/png;base64,${payload}`);
+    const frame = document.createElement('section');
+    Object.assign(frame.dataset, { pdfDocId: root.id, pdfPageId: '2', pdfPageWidth: '200', pdfPageHeight: '300' });
+    const raster = document.createElement('canvas');
+    raster.className = 'pdf-page-raster';
+    raster.width = 400;
+    raster.height = 600;
+    frame.append(raster);
+    document.body.append(frame);
+    const firstOptions = { documents: [root], padding: 4 };
+    const first = renderSpatialAnchorPreview(anchor, firstOptions);
+    await first;
+    for (let index = 0; index < 30; index++) {
+      await renderSpatialAnchorPreview(anchor, { documents: [root], padding: 10 + index });
+    }
+    expect(getSpatialLinkPreviewCacheBytes()).toBeLessThanOrEqual(MAX_PREVIEW_CACHE_BYTES);
+    expect(renderSpatialAnchorPreview(anchor, firstOptions)).not.toBe(first);
+    invalidateAnchorPreviewCache();
+    expect(getSpatialLinkPreviewCacheBytes()).toBe(0);
+  });
+
+  it('revokes blob URLs when cache entries are invalidated', async () => {
+    vi.stubGlobal('CanvasRenderingContext2D', function () {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('blob:preview');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const frame = document.createElement('section');
+    Object.assign(frame.dataset, { pdfDocId: root.id, pdfPageId: '2', pdfPageWidth: '200', pdfPageHeight: '300' });
+    const raster = document.createElement('canvas');
+    raster.className = 'pdf-page-raster';
+    raster.width = 400;
+    raster.height = 600;
+    frame.append(raster);
+    document.body.append(frame);
+    await renderSpatialAnchorPreview(anchor, { documents: [root] });
+    invalidateAnchorPreviewCache(anchor.targetId);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
   });
 });

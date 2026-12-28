@@ -37,11 +37,18 @@ function makeStroke(length = 2): Stroke {
   return { ...stroke, bbox: strokeBounds(stroke) };
 }
 
+function makeStrokeAt(id: string, x: number, y: number): Stroke {
+  const base = makeStroke();
+  const points = base.points.map((point) => ({ ...point, x: point.x - 500 + x, y }));
+  return { ...base, id, points, bbox: strokeBounds({ ...base, points }) };
+}
+
 function makeContext() {
   return {
     canvas: { width: 800, height: 600 },
     clearRect: vi.fn(), resetTransform: vi.fn(), save: vi.fn(), restore: vi.fn(),
     beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), setTransform: vi.fn(),
+    moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
     drawImage: vi.fn<(canvas: TestOffscreenCanvas, sx: number, sy: number, sw: number, sh: number,
       dx: number, dy: number, dw: number, dh: number) => void>(),
   };
@@ -93,6 +100,23 @@ describe('power-of-two tile pyramid', () => {
 
     expect(cache.renderStats().visibleTiles).toBeLessThanOrEqual(36);
     if (zoom >= 2) expect(cache.renderStats().canRasterize).toBe(true);
+    cache.clear();
+  });
+
+  it.each([[2560, 1440, .94], [3840, 2160, 1]])('keeps a %s×%s viewport rasterizable at 150%% DPR', (width, height, zoom) => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const dpr = 1.5;
+    ctx.canvas.width = width * dpr;
+    ctx.canvas.height = height * dpr;
+    setContent(cache, [makeStrokeAt('hidpi', 100, 100)]);
+
+    cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: -15, y: -15, zoom }, dpr, zoom, vi.fn());
+
+    expect(cache.renderStats().canRasterize).toBe(true);
+    expect(ctx.drawImage).toHaveBeenCalledOnce();
+    expect(ctx.drawImage.mock.calls[0][0].context.setTransform.mock.calls[0]?.[0]).toBe(zoom * dpr);
     cache.clear();
   });
 });
@@ -810,6 +834,7 @@ describe('static ink tiles', () => {
     for (const zoom of [.85, .65, .45, .3, .25]) {
       ctx.drawImage.mockClear();
       vi.mocked(drawStroke).mockClear();
+      ctx.canvas.width = ctx.canvas.height = Math.floor(512 * zoom);
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom }, 1, 1, vi.fn());
 
       expect(drawStroke).not.toHaveBeenCalled();
@@ -831,6 +856,151 @@ describe('static ink tiles', () => {
     expect(settledSmallBitmap).not.toBe(settledBitmap);
     expect([sw, sh]).toEqual([dw, dh]);
     expect(settledSmallBitmap.context.setTransform.mock.calls[0].slice(0, 4)).toEqual([.25, 0, 0, .25]);
+    cache.clear();
+  });
+
+  it('limits missing tile draws to an overview batch during zoom even when the raster worker is available', () => {
+    const worker = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const base = makeStrokeAt('overview', 100, 100);
+    setContent(cache, Array.from({ length: 1200 }, (_, i) => ({ ...base, id: `overview-${i}` })));
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .4 }, 1, 1, vi.fn());
+
+      expect(cache.renderStats().drawStrokeCalls).toBe(512);
+      expect(ctx.moveTo).toHaveBeenCalledTimes(512);
+      expect(ctx.stroke).toHaveBeenCalledOnce();
+      expect(drawStroke).not.toHaveBeenCalled();
+
+      let elapsed = 0;
+      clock.mockImplementation(() => elapsed);
+      ctx.moveTo.mockImplementation(() => { elapsed++; });
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .39 }, 1, 1, vi.fn());
+      expect(cache.renderStats().drawStrokeCalls).toBe(4);
+    } finally {
+      worker.mockRestore();
+      clock.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it.each(['parent', 'child'])('rejects an out-of-bounds %s bitmap crop', (fallback) => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const pastZoom = fallback === 'parent' ? .5 : 2;
+    ctx.canvas.width = ctx.canvas.height = Math.round(256 * pastZoom);
+    const stroke = makeStrokeAt('cropped', 100, 100);
+    setContent(cache, [stroke]);
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: pastZoom }, 1, pastZoom, vi.fn());
+      expect(ctx.drawImage).toHaveBeenCalledOnce();
+      Object.assign(ctx.drawImage.mock.calls[0][0], { width: 40 });
+      ctx.drawImage.mockClear();
+      vi.mocked(drawStroke).mockClear();
+      ctx.canvas.width = ctx.canvas.height = 256;
+
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, pastZoom, vi.fn());
+
+      expect(ctx.drawImage).not.toHaveBeenCalled();
+      expect(vi.mocked(drawStroke).mock.calls.map(([, drawn]) => drawn)).toEqual([stroke]);
+    } finally {
+      clock.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it('draws the latest ink instead of blitting a stale parent', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const before = makeStrokeAt('original', 100, 100);
+    const added = makeStrokeAt('added', 100, 150);
+    const index = new StrokeSpatialIndex([before]);
+    const order = new Map([[before.id, 0]]);
+    const content = { strokes: [before], index, order, layers: new Set(['main']), hidden: new Set<string>(), darkPaper: false };
+    cache.setContent(content);
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .5 }, 1, .5, vi.fn());
+      expect(ctx.drawImage).toHaveBeenCalledOnce();
+      index.insert(added);
+      order.set(added.id, 1);
+      cache.setContent({ ...content, strokes: [before, added] }, { inserted: [added], removed: [] });
+      ctx.drawImage.mockClear();
+      vi.mocked(drawStroke).mockClear();
+
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, .5, vi.fn());
+
+      expect(ctx.drawImage).not.toHaveBeenCalled();
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke)).toEqual([before, added]);
+    } finally {
+      clock.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it.each([true, false])('blits only the nearest child level when coverage is complete (%s)', (complete) => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const strokes = Array.from({ length: 16 }, (_, i) =>
+      makeStrokeAt(`child-${i}`, 40 + (i % 4) * 128, 40 + Math.floor(i / 4) * 128));
+    const paint = (zoom: number, settled: number) =>
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom }, 1, settled, vi.fn());
+    setContent(cache, strokes);
+    try {
+      ctx.canvas.width = ctx.canvas.height = 2048;
+      paint(4, 4);
+      expect(ctx.drawImage).toHaveBeenCalledTimes(16);
+      ctx.drawImage.mockClear();
+      ctx.canvas.width = 1024;
+      ctx.canvas.height = complete ? 1024 : 512;
+      paint(2, 2);
+      expect(ctx.drawImage).toHaveBeenCalledTimes(complete ? 4 : 2);
+      const nearest = ctx.drawImage.mock.calls.map(([bitmap]) => bitmap);
+      ctx.drawImage.mockClear();
+      vi.mocked(drawStroke).mockClear();
+      ctx.canvas.width = ctx.canvas.height = 512;
+
+      paint(1, 2);
+
+      if (complete) {
+        expect(ctx.drawImage.mock.calls.map(([bitmap]) => bitmap)).toEqual(nearest);
+        expect(drawStroke).not.toHaveBeenCalled();
+      } else {
+        expect(ctx.drawImage).not.toHaveBeenCalled();
+        expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke)).toEqual(strokes);
+      }
+    } finally {
+      clock.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it('draws settled ink at exact resolution when viewport size prevents rasterization', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const stroke = makeStrokeAt('sharp', 100, 100);
+    setContent(cache, [stroke]);
+    cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .5 }, 1, .5, vi.fn());
+    expect(ctx.drawImage).toHaveBeenCalledOnce();
+    ctx.drawImage.mockClear();
+    ctx.setTransform.mockClear();
+    vi.mocked(drawStroke).mockClear();
+    ctx.canvas.width = ctx.canvas.height = 8192;
+
+    cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+
+    expect(cache.renderStats().canRasterize).toBe(false);
+    expect(ctx.drawImage).not.toHaveBeenCalled();
+    expect(ctx.setTransform).toHaveBeenCalledWith(1, 0, 0, 1, 0, 0);
+    expect(vi.mocked(drawStroke).mock.calls.map(([, drawn]) => drawn)).toEqual([stroke]);
     cache.clear();
   });
 
@@ -859,6 +1029,7 @@ describe('static ink tiles', () => {
 
     ctx.drawImage.mockClear();
     vi.mocked(drawStroke).mockClear();
+    ctx.canvas.width = ctx.canvas.height = 128;
     cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .25 }, 1, 1, vi.fn());
     expect(drawStroke).not.toHaveBeenCalled();
     expect(ctx.drawImage.mock.calls[0][0]).toBe(fullZoomBitmap);
@@ -905,8 +1076,9 @@ describe('static ink tiles', () => {
     }
     expect(drawStroke).not.toHaveBeenCalled();
 
-    // Continuous unsettled zoom-out below 0.75 -> reuses scaled tile bitmaps with 0 stroke draws.
+    // The zoomed viewport stays within the four warmed tiles' combined coverage.
     for (const zoom of [.9, .75, .65, .5, .35, .25]) {
+      ctx.canvas.width = ctx.canvas.height = Math.floor(1024 * zoom * 1.25);
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom }, 1.25, 1, vi.fn());
       expect(cache.renderStats().drawStrokeCalls).toBe(0);
     }
@@ -965,7 +1137,7 @@ describe('static ink tiles', () => {
     };
 
     const visibleCaches = Array.from({ length: 4 }, () => new InkTileCache());
-    const offscreenCache = new InkTileCache();
+    const offscreenCaches = [new InkTileCache(), new InkTileCache()];
     const cleanups: (() => void)[] = [];
     try {
       for (const cache of visibleCaches) {
@@ -974,18 +1146,19 @@ describe('static ink tiles', () => {
       }
       const expectedFullBytes = visibleCaches[0].stats().bytes;
       expect(expectedFullBytes).toBeGreaterThan(0);
-      expect(expectedFullBytes / 4).toBeLessThanOrEqual(16_000_000);
+      expect(expectedFullBytes / 4).toBeLessThanOrEqual(32_000_000);
 
-      // Mount offscreen cache AFTER all visible caches and mark it offscreen.
-      cleanups.push(registerTileCache(offscreenCache, vi.fn(), true));
-      fillCache(offscreenCache);
-
-      // Oversized offscreen viewports skip raster allocation when even the local budget is exceeded.
-      expect(offscreenCache.stats().bytes).toBe(0);
-      expect(offscreenCache.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
-      for (const cache of visibleCaches) {
-        expect(cache.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
+      for (const cache of offscreenCaches) {
+        cleanups.push(registerTileCache(cache, vi.fn(), true));
+        fillCache(cache);
       }
+      expect(offscreenCaches[0].stats().bytes).toBeLessThan(expectedFullBytes);
+      expect(offscreenCaches[1].stats().bytes).toBe(expectedFullBytes);
+      for (const cache of visibleCaches) {
+        expect(cache.stats().bytes).toBe(expectedFullBytes);
+      }
+      const totalBytes = [...visibleCaches, ...offscreenCaches].reduce((sum, cache) => sum + cache.stats().bytes, 0);
+      expect(totalBytes / 4).toBeLessThanOrEqual(64_000_000);
     } finally {
       for (const cleanup of cleanups) cleanup();
     }
@@ -1026,19 +1199,19 @@ describe('static ink tiles', () => {
       });
       const fullBytes = caches[0].stats().bytes;
       expect(fullBytes).toBeGreaterThan(0);
-      expect(fullBytes / 4).toBeLessThanOrEqual(16_000_000);
+      expect(fullBytes / 4).toBeLessThanOrEqual(32_000_000);
 
       // Re-use the earliest-mounted cache (caches[0]) so caches[1] becomes the LRU visible cache.
       clock += 100;
       caches[0].paint(contexts[0] as unknown as CanvasRenderingContext2D, { x: -100, y: -100, zoom: 1 }, 5, 1, vi.fn());
 
-      // Mount and paint the 5th visible cache, exceeding globalPixelBudget.
+      // A fifth visible cache still fits the shared pixel budget.
       clock += 100;
       cleanups.push(registerTileCache(caches[4], vi.fn(), false));
       fillCache(caches[4]);
 
       for (const cache of caches) {
-        expect(cache.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
+        expect(cache.stats().bytes).toBe(fullBytes);
       }
     } finally {
       now.mockRestore();
@@ -1097,14 +1270,14 @@ describe('static ink tiles', () => {
       setTileCacheVisibility(offscreenNewer, true);
       setTileCacheVisibility(offscreenOlder, true);
 
-      // Painting a 5th cache pushes total above globalPixelBudget and must evict offscreenOlder first.
+      // Five caches fit within the shared pixel budget.
       clock += 100;
       cleanups.push(registerTileCache(visible[2], vi.fn(), false));
       fillCache(visible[2]);
 
-      expect(offscreenOlder.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
-      expect(offscreenNewer.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
-      for (const cache of visible) expect(cache.stats().bytes / 4).toBeLessThanOrEqual(16_000_000);
+      expect(offscreenOlder.stats().bytes).toBe(fullBytes);
+      expect(offscreenNewer.stats().bytes).toBe(fullBytes);
+      for (const cache of visible) expect(cache.stats().bytes).toBe(fullBytes);
     } finally {
       now.mockRestore();
       for (const cleanup of cleanups) cleanup();

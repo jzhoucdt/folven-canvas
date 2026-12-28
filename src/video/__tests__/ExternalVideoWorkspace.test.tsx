@@ -307,7 +307,7 @@ describe('External video playback', () => {
     first.unmount();
     expect(video.isConnected).toBe(false);
     expect(video.src).toBe(url);
-    await advance(4_000);
+    await advance(0);
     const second = show(baidu, 'p1');
     expect(second.container.querySelector('video')).toBe(video);
     expect(video.src).toBe(url);

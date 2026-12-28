@@ -41,10 +41,14 @@ import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } f
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { detectStylusHardware } from '../runtime/adapter';
+import { canShowStylusHint, coolDownStylusHint, permanentlyDismissStylusHint, readStylusHintPreference,
+  shouldOfferWindowsInkHint, STYLUS_ALLOW_HINT_STORAGE_KEY, StylusHintTracker, WINDOWS_INK_HINT } from './stylusHint';
 import { pulseGlassMotion } from '../ui/glass/glassEngine';
 import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
+import { canvasBackingDpr } from './canvasBackingDpr';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
 import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
@@ -336,6 +340,38 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     locked: boolean;
     visible: boolean;
   } | null>(null);
+  const [stylusHardware, setStylusHardware] = useState({ tabletHardwareDetected: false, wintabInstalled: false, platform: 'web' });
+  const [stylusHint, setStylusHint] = useState<'ink-hint' | 'allow-hint' | null>(null);
+  const stylusHintTracker = useRef(new StylusHintTracker());
+  const stylusHintPreference = useRef(readStylusHintPreference(localStorage));
+  const allowHintPreference = useRef(readStylusHintPreference(localStorage, STYLUS_ALLOW_HINT_STORAGE_KEY));
+  const showStylusHint = useCallback((kind: 'ink-hint' | 'allow-hint') => {
+    const preference = kind === 'allow-hint' ? allowHintPreference.current : stylusHintPreference.current;
+    if (!canShowStylusHint(preference) || (kind === 'ink-hint' && stylusHintTracker.current.penSeen) ||
+      (kind === 'ink-hint' && !shouldOfferWindowsInkHint(stylusHardware.platform, stylusHardware.tabletHardwareDetected,
+        stylusHardware.wintabInstalled, stylusHintTracker.current.penSeen))) return;
+    setStylusHint(kind);
+  }, [stylusHardware]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void detectStylusHardware().then((status) => {
+      if (!active) return;
+      setStylusHardware((current) => current.platform === status.platform &&
+        current.tabletHardwareDetected === status.tabletHardwareDetected && current.wintabInstalled === status.wintabInstalled
+        ? current : status);
+    });
+    return () => { active = false; };
+  }, []);
+  const observeStylusStroke = useCallback((pointerType: string) => {
+    const settings = useInkStore.getState().stylusSettings;
+    const triggered = stylusHintTracker.current.observedStroke(pointerType, settings.allowMouseAndTouchDraw);
+    if (pointerType === 'pen') setStylusHint(null);
+    else if (triggered) showStylusHint(triggered);
+  }, [showStylusHint, stylusHardware]);
+  useEffect(() => {
+    if (stylusHintTracker.current.mouseStrokes >= 5) showStylusHint('ink-hint');
+  }, [showStylusHint, stylusHardware]);
   useEffect(() => {
     if (!layerNotice || useInkStore.getState().layerNotice !== layerNotice) return;
     if (layerNotice.recoverable && layerNotice.layerId) {
@@ -977,7 +1013,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     // Worker 回填合并到一次命令式重绘，笔迹与帧通知都不触发 React reconciliation。
     staticFrame.current = requestAnimationFrame(() => {
       staticFrame.current = 0;
-      if (!offscreenRef.current) repaintStatic.current?.();
+      if (!offscreenRef.current) repaintStatic.current?.(liveCamera.current);
     });
   }, []);
   useLayoutEffect(() => {
@@ -1152,11 +1188,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (cameraSettleTimer.current !== null) clearTimeout(cameraSettleTimer.current);
       cameraSettleTimer.current = window.setTimeout(() => {
         cameraSettleTimer.current = null;
+        const rasterChanged = rasterZoom.current !== liveCamera.current.zoom;
         rasterZoom.current = liveCamera.current.zoom;
         commitPendingCameraRef.current();
+        if (rasterChanged) tilesReady();
       }, 120);
     });
-  }, [flushCameraFrame]);
+  }, [flushCameraFrame, tilesReady]);
 
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
   proxyBlocked.current = finite || hasSelection || Boolean(noteId || crop || pickingLinkTarget ||
@@ -1265,7 +1303,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       for (const shape of active) clearMaskShapePeek(shape);
     }
   }, []);
-  const paintForeground = useCallback((live: readonly Stroke[], cameraOverride = committedCamera.current) => {
+  const paintForeground = useCallback((live: readonly Stroke[], cameraOverride = liveCamera.current) => {
     const canvas = liveCanvas.current;
     const current = gesture.current;
     if (canvas && live.length) {
@@ -1293,7 +1331,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return live;
   }, [authorOpacity, darkPaper, index, layerOpacity, layerOrder, layers, liveLayer, previewLegacyWithV2, resolveLayer, viewport.dpr, viewport.height, viewport.width, visibleLayers]);
 
-  const paintStatic = useCallback((live: readonly Stroke[], maskOnly = false, cameraOverride = committedCamera.current) => {
+  const paintStatic = useCallback((live: readonly Stroke[], maskOnly = false, cameraOverride = liveCamera.current) => {
     if (offscreenRef.current) return;
     const overlay = paintForeground(live, cameraOverride);
     const current = gesture.current;
@@ -1345,7 +1383,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreen) return;
     const ctx = selectionCanvas.current?.getContext('2d');
     if (!ctx) return;
-    const { x, y, zoom: z } = committedCamera.current;
+    const { x, y, zoom: z } = liveCamera.current;
     const { width, height, dpr } = viewport;
     const worldVisible: BBox = {
       minX: -x / z, minY: -y / z,
@@ -1431,7 +1469,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const magnetic = current?.kind === 'draw' || current?.kind === 'shape' ? current.magnetic : undefined;
     const opacity = magnetic?.expiresAt === undefined ? 1 : Math.max(0, Math.min(1, (magnetic.expiresAt - now) / holdGuideFade));
     const feedback = magneticSnapEnabled && opacity > 0 ? magnetic : undefined;
-    const camera = committedCamera.current;
+    const camera = liveCamera.current;
     const pill = snapPill.current;
     if (pill) {
       const label = feedback?.guide.label;
@@ -1607,12 +1645,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const element = root.current!;
     const resize = () => {
       const { clientWidth: width, clientHeight: height } = element;
-      const pixelBudget = finite ? 6_000_000 : 16_000_000;
-      const canvasCount = stack.filter((entry) => entry.kind === 'ink').length + 2 + Number(!!paper) + Number(hasSelection);
-      const aggregateBudget = finite ? 16_000_000 : 32_000_000;
-      const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(pixelBudget / Math.max(1, width * height)),
-        Math.sqrt(aggregateBudget / Math.max(1, width * height * canvasCount)),
-        8192 / Math.max(1, width, height));
+      const canvasCount = stack.filter((entry) => entry.kind === 'ink').length + Number(!!paper) + Number(hasSelection) + 1;
+      const dpr = canvasBackingDpr(width, height, window.devicePixelRatio || 1, finite, canvasCount);
       setViewport((before) => before.width === width && before.height === height && before.dpr === dpr ? before : { width, height, dpr });
     };
     const observer = new ResizeObserver(resize);
@@ -1644,8 +1678,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreen) return;
     const ctx = paperCanvas.current?.getContext('2d');
     if (!ctx) return;
-    if (artboard && getArtboardBounds(artboard)) renderArtboard(ctx, artboard, camera, paper, viewport.dpr);
-    else if (paper) renderPaper(ctx, paper, camera, viewport.dpr);
+    if (artboard && getArtboardBounds(artboard)) renderArtboard(ctx, artboard, liveCamera.current, paper, viewport.dpr);
+    else if (paper) renderPaper(ctx, paper, liveCamera.current, viewport.dpr);
     else ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   }, [paper, artboard, camera.x, camera.y, zoom, viewport, offscreen]);
 
@@ -1656,17 +1690,19 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [stack, bandContent]);
 
   useLayoutEffect(() => {
+    if (pendingCamera.current) return;
     if (zoom / rasterZoom.current > 2 || rasterZoom.current / zoom > 4) rasterZoom.current = zoom;
     if (zoom === rasterZoom.current) return;
     const timer = window.setTimeout(() => {
-      rasterZoom.current = zoom;
+      if (pendingCamera.current) return;
+      rasterZoom.current = liveCamera.current.zoom;
       tilesReady();
     }, 125);
     return () => clearTimeout(timer);
   }, [zoom, tilesReady]);
 
   useLayoutEffect(() => {
-    repaintStatic.current = (camera) => paintStatic(liveStrokes(), false, camera);
+    repaintStatic.current = (nextCamera = liveCamera.current) => paintStatic(liveStrokes(), false, nextCamera);
     return () => {
       repaintStatic.current = undefined;
       cancelAnimationFrame(staticFrame.current);
@@ -1676,7 +1712,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   useLayoutEffect(() => {
     repaintMaskPeeks.current = () => {
-      paintStatic(liveStrokes(), true);
+      paintStatic(liveStrokes(), true, liveCamera.current);
       if (hasSelection && [...maskPeeks.current.keys()].some((id) => selectedIds.has(id))) paintSelection();
     };
     return () => { repaintMaskPeeks.current = undefined; };
@@ -1703,7 +1739,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       for (const entry of stack) if (entry.kind === 'ink') entry.cache.clear();
       return;
     }
-    paintStatic(liveStrokes());
+    paintStatic(liveStrokes(), false, liveCamera.current);
     cancelAnimationFrame(activeFrame.current);
     activeFrame.current = 0;
     activeDirty.current = false;
@@ -1723,7 +1759,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         removed: changes.flatMap(({ removed }) => removed), inserted: changes.flatMap(({ inserted }) => inserted),
       };
       if (!delta.removed.length && !delta.inserted.length) return;
-      const live = paintForeground(liveStrokes());
+      const camera = liveCamera.current;
+      const live = paintForeground(liveStrokes(), camera);
       const current = gesture.current;
       for (const entry of stack) {
         if (entry.kind !== 'ink') continue;
@@ -1733,7 +1770,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           ? staticCanvases.current.get(entry.id)?.getContext('2d') : null;
         if (!ctx) continue;
         paintWithMaskPeeks(entry.ids, (peeking) => {
-          entry.cache.paint(ctx, committedCamera.current, viewport.dpr, peeking ? -1 : rasterZoom.current, tilesReady,
+          entry.cache.paint(ctx, camera, viewport.dpr, peeking ? -1 : rasterZoom.current, tilesReady,
             live.filter((stroke) => entry.ids.has(resolveLayer(stroke))), hasSelection ? selectedIds : undefined,
             current?.kind === 'draw' ? current.stroke : undefined, dirty);
         });
@@ -2424,6 +2461,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         }
         const stroke = { ...current.stroke, bbox };
         if (state.addStroke(stroke, stroke.layerId) !== false) {
+          observeStylusStroke(stroke.pointerType ?? '');
           sync?.machine.recordLocalStroke(stroke.id);
           pendingStrokes.current.push(stroke);
           onUserInteract?.(liveCamera.current);
@@ -2433,6 +2471,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     } else if (current.kind === 'shape') {
       setWriting(false);
       if (strokeComplete && current.distance >= 3 && state.addStroke(current.stroke, current.stroke.layerId) !== false) {
+        observeStylusStroke(current.stroke.pointerType ?? '');
         sync?.machine.recordLocalStroke(current.stroke.id);
         pendingStrokes.current.push(current.stroke);
         onUserInteract?.(liveCamera.current);
@@ -2969,6 +3008,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     if (!hasSelection && e.pointerType === 'mouse' && !settings.allowMouseAndTouchDraw && e.button !== 1 && !spaceHeld.current &&
       (brushKinds.has(tool) || tool === 'shape')) {
+      if (stylusHintTracker.current.blockedMouseAttempt()) showStylusHint('allow-hint');
       if (lastCanvasPointer.current?.maskId) {
         root.current!.focus({ preventScroll: true });
         setActiveTarget(targetId);
@@ -3523,6 +3563,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return groups;
   }, [objects, objectPreview, imageLayer, noteLayer, camera.x, camera.y, zoom, viewport.width, viewport.height,
     selectedIds, noteId, crop, pickingLinkTarget, finite]);
+  const objectCamera = pendingCamera.current ? liveCamera.current : camera;
+  const worldTransform = `translate(${objectCamera.x}px, ${objectCamera.y}px) scale(${objectCamera.zoom})`;
   const layerElements = useMemo(() => stack.flatMap((entry, index) => {
     if (entry.kind === 'ink') {
       const singleLayerId = entry.singleLayerId;
@@ -3547,7 +3589,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const pdf = entry.kind === 'pdf';
     const key = `${entry.kind}:${entry.id}`;
     return [<div key={key} className={`ink-object-world ink-object-world-${position}`}
-      data-layer-id={entry.id} style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${zoom})` }}>
+      data-layer-id={entry.id} style={{ transform: worldTransform }}>
       {pdf && pageFramesByLayer.has(entry.id) && <div className="ink-object-layer" style={{ opacity: layerOpacity.get(entry.id) }}>
         {pageFramesByLayer.get(entry.id)!.map(({ frame, priority }) => <PageFrameCard key={frame.id} frame={frame} zoom={zoom}
           rasterPriority={priority} selected={hasSelection && selectedIds.has(frame.id)} snapshotSource={snapshotSources.get(frame.docId)} />)}
@@ -3562,7 +3604,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         onDocRefOpen={openDocRef} onImageUpdate={updateImage}
         onClipSource={onClipSource} />
     </div>];
-  }), [stack, firstInk, lastInk, layerOpacity, visibleLayers, darkPaper, canvasProps, canEdit, camera.x, camera.y, zoom,
+  }), [stack, firstInk, lastInk, layerOpacity, visibleLayers, darkPaper, canvasProps, canEdit, worldTransform, zoom,
     pageFramesByLayer, hasSelection, selectedIds, snapshotSources, objectsByLayer, readOnly, paper, disabled, tool, crop, noteId,
     finishNote, updateNote, deleteNote, updateClip, updateDocRef, openDocRef, updateImage, onClipSource]);
   const cropCorners = crop && objectCorners(crop.image).map((p) => screen(p, camera));
@@ -3604,6 +3646,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }}
     onPointerDownCapture={(e) => {
       trackZoomPointer(e);
+      if (e.pointerType === 'pen') {
+        stylusHintTracker.current.penSeen = true;
+        stylusHintTracker.current.resetBlockedAttempts();
+        setStylusHint(null);
+      }
       resetNibLocate(nibLocate.current);
       resetMaskHover();
       if (isOtherLassoActive(lassoOwner)) {
@@ -3720,20 +3767,45 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     {paper && <canvas ref={paperCanvas} className="ink-paper-canvas" {...canvasProps} />}
     {layerElements}
     {!finite && linkContext?.resources.some((item) => item.blockDoc?.quoteCards.length) &&
-      <div className="ink-object-world" style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${zoom})` }}>
+      <div className="ink-object-world" style={{ transform: worldTransform }}>
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest} />
       </div>}
     {roomConnected && <CollabOverlay targetId={targetId} camera={camera} />}
+    {stylusHint && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-stylus-hint" role="status">
+      <span>{stylusHint === 'ink-hint' ? WINDOWS_INK_HINT : `鼠标绘制已关闭。${WINDOWS_INK_HINT}`}</span>
+      {stylusHint === 'allow-hint' && <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
+        useInkStore.getState().setStylusSettings({ allowMouseAndTouchDraw: true });
+        setStylusHint(null);
+      }}>允许鼠标绘制</button>}
+      <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
+        permanentlyDismissStylusHint();
+        stylusHintPreference.current = readStylusHintPreference(localStorage);
+        setStylusHint(null);
+      }}>不再提醒</button>
+      <button type="button" aria-label="暂不处理" title="暂不处理" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
+        const key = stylusHint === 'allow-hint' ? STYLUS_ALLOW_HINT_STORAGE_KEY : undefined;
+        coolDownStylusHint(Date.now(), localStorage, key);
+        if (key) allowHintPreference.current = readStylusHintPreference(localStorage, key);
+        else stylusHintPreference.current = readStylusHintPreference(localStorage);
+        setStylusHint(null);
+      }}>暂不处理</button>
+      <button type="button" aria-label="关闭" title="关闭" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
+        const key = stylusHint === 'allow-hint' ? STYLUS_ALLOW_HINT_STORAGE_KEY : undefined;
+        coolDownStylusHint(Date.now(), localStorage, key);
+        if (key) allowHintPreference.current = readStylusHintPreference(localStorage, key);
+        else stylusHintPreference.current = readStylusHintPreference(localStorage);
+        setStylusHint(null);
+      }}>×</button>
+    </LiquidSurface>}
     {hasSelection && <canvas ref={selectionCanvas} className="ink-static-canvas ink-selected-strokes" {...canvasProps} />}
     {focus?.bbox && <div key={focus.nonce} className="ink-search-focus" aria-hidden="true" style={{
       left: camera.x + focus.bbox.minX * zoom - 3, top: camera.y + focus.bbox.minY * zoom - 3,
       width: (focus.bbox.maxX - focus.bbox.minX) * zoom + 6, height: (focus.bbox.maxY - focus.bbox.minY) * zoom + 6,
     }} onAnimationEnd={() => clearSearchFocus(focus.nonce)} />}
-    {linkContext && !finite && viewport.width > 0 && <div className="ink-object-world"
-      style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${zoom})` }}>
+    {linkContext && !finite && viewport.width > 0 && <div className="ink-object-world" style={{ transform: worldTransform }}>
       <SpatialLinkLayer targetId={targetId} workspaceId={linkContext.workspaceId}
         resources={linkContext.resources} allDocs={linkContext.allDocs} frameWidth={viewport.width} frameHeight={viewport.height}
-        zoom={zoom} worldSpace worldBounds={linkWorldBounds} getLiveZoom={getLiveZoom} hideClipLinks
+        zoom={zoom} worldSpace viewportCull worldBounds={linkWorldBounds} getLiveZoom={getLiveZoom} hideClipLinks
         onBadgeClick={jumpToLink} previewTransforms={anchorPreview} editable={!editsBlocked} />
     </div>}
     {pickingLinkTarget && <div className="ink-link-pick-overlay" data-link-pick-target={targetId}

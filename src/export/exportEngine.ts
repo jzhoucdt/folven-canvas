@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { dataUrl, selectionPng } from '../canvas/clipboard';
+import { dataUrl, renderBoardCoverPng, selectionPng } from '../canvas/clipboard';
 import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
 import { getArtboardBounds } from '../canvas/paperRenderer';
@@ -115,7 +115,7 @@ export async function captureBoardCover(document: InkDocument): Promise<string |
   const { width, height } = area(bounds);
   const scale = 320 / Math.max(width, height);
   const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale);
-  return dataUrl(await selectionPng(content, { bounds, padding: 0, scale, paper, layers, pageFramePreview }));
+  return dataUrl(await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview }));
 }
 
 const toBlob = (bytes: Uint8Array, type: string) => new Blob([new Uint8Array(bytes)], { type });

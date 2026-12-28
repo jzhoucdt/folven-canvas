@@ -1,9 +1,10 @@
 import katexCss from 'katex/dist/katex.min.css?raw';
-import { getSelectionBounds, type Point } from './geometry';
+import { getSelectionBounds, objectCorners, type Point } from './geometry';
 import { groupLayerContent, visibleLayerContent } from './layerContent';
 import { escapeHtml, renderMarkdown } from './markdown';
 import { isDarkPaper, renderPaper } from './paperRenderer';
-import { drawStroke } from './strokeRenderer';
+import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
+import { computePointsBBox } from '../engine/spatialIndex';
 import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
 import { resolveEntityImageUrl } from '../sync/clipBlobStorage';
@@ -190,7 +191,34 @@ function printNoteFallback(context: CanvasRenderingContext2D, content: string, w
   }
 }
 
-export async function selectionPng(selection: InkSelection, options: SelectionRenderOptions = {}): Promise<Blob> {
+export function selectionPng(selection: InkSelection, options: SelectionRenderOptions = {}): Promise<Blob> {
+  return renderPng(selection, options);
+}
+
+export function renderBoardCoverPng(selection: InkSelection,
+  options: Pick<SelectionRenderOptions, 'paper' | 'layers' | 'pageFramePreview'> & { bounds: BBox; scale: number }): Promise<Blob> {
+  const { bounds, scale } = options;
+  const { strokes, images, clips } = selection;
+  const strokeLimit = 4000;
+  const sampled = strokes.length <= strokeLimit ? strokes : Array.from({ length: strokeLimit }, (_, index) =>
+    strokes[Math.round(index * (strokes.length - 1) / (strokeLimit - 1))]);
+  const candidates: { item: CanvasImage | PdfClipCard; area: number }[] = [];
+  for (const objects of [images, clips]) {
+    for (const item of objects) {
+      if (Math.max(item.width, item.height) * scale < 4) continue;
+      const box = computePointsBBox(objectCorners(item));
+      const width = Math.min(bounds.maxX, box.maxX) - Math.max(bounds.minX, box.minX);
+      const height = Math.min(bounds.maxY, box.maxY) - Math.max(bounds.minY, box.minY);
+      if (width > 0 && height > 0) candidates.push({ item, area: width * height });
+    }
+  }
+  candidates.sort((a, b) => b.area - a.area);
+  const visibleImages = new Set(candidates.slice(0, 16).map(({ item }) => item));
+  return renderPng({ ...selection, strokes: sampled, images: images.filter((item) => visibleImages.has(item)),
+    clips: clips.filter((item) => visibleImages.has(item)) }, { ...options, padding: 0 }, scale);
+}
+
+async function renderPng(selection: InkSelection, options: SelectionRenderOptions, coverScale?: number): Promise<Blob> {
   const bounds = options.bounds ?? selectionBounds(selection, options.layers);
   if (!bounds) throw new Error('No objects selected');
   const padding = options.padding ?? 6;
@@ -228,7 +256,7 @@ export async function selectionPng(selection: InkSelection, options: SelectionRe
     context.scale(scale, scale);
     context.translate(x, y);
     const groups = options.layers ? groupLayerContent(selection, options.layers) : [{ content: selection, opacity: options.opacity ?? 1 }];
-    await paintSelection(context, groups, dark, options);
+    await paintSelection(context, groups, dark, options, coverScale);
     return await canvasBlob(canvas);
   } finally {
     canvas.width = 0;
@@ -270,7 +298,8 @@ type PaintAssets = {
 };
 
 async function paintSelection(context: CanvasRenderingContext2D, groups: readonly PaintGroup[], dark: boolean,
-  { drawStroke: paintStroke, docRefCover, pageFramePreview, resolveImageSource, previewLegacyWithV2 }: CopyOptions) {
+  { drawStroke: paintStroke, docRefCover, pageFramePreview, resolveImageSource, previewLegacyWithV2 }: CopyOptions,
+  coverScale?: number) {
   const colors = dark ? { surface: '#17181B', header: '#1D1E22', text: '#ECEDEF', border: '#34363D' }
     : { surface: '#FFFFFF', header: '#F6F6F8', text: '#16171A', border: '#D5D7DE' };
   const releases: Array<() => void> = [];
@@ -434,6 +463,16 @@ async function paintSelection(context: CanvasRenderingContext2D, groups: readonl
     drawFrame(frame, assets[groupIndex].pages[frameIndex], opacity);
   }
 
+  const overview = coverScale === undefined ? undefined : createOverviewStrokeBatch(context, coverScale, dark);
+  const drawStrokes = (strokes: readonly Stroke[], opacity: number, mask: boolean) => {
+    for (const stroke of strokes) {
+      if (Boolean(stroke.shape?.maskReveal) !== mask || overview?.add(stroke, opacity)) continue;
+      if (paintStroke) paintStroke(context, stroke, dark);
+      else drawStroke(context, stroke, dark, !overview, undefined, opacity, false, false, previewLegacyWithV2);
+    }
+    overview?.flush();
+  };
+
   for (const [groupIndex, { content, opacity }] of groups.entries()) {
     const objects = [...content.images, ...content.clips];
     for (const [index, object] of objects.entries()) {
@@ -441,18 +480,12 @@ async function paintSelection(context: CanvasRenderingContext2D, groups: readonl
       if (image || 'sourcePage' in object) drawObject(object, image, opacity);
     }
     for (const [index, card] of (content.docRefs ?? []).entries()) drawCard(card, assets[groupIndex].covers[index], opacity);
-    for (const stroke of content.strokes.filter(({ shape }) => !shape?.maskReveal)) {
-      if (paintStroke) paintStroke(context, stroke, dark);
-      else drawStroke(context, stroke, dark, true, undefined, opacity, false, false, previewLegacyWithV2);
-    }
+    drawStrokes(content.strokes, opacity, false);
     for (const [index, note] of content.notes.entries()) drawNote(note, assets[groupIndex].notes[index], opacity);
   }
 
   for (const { content, opacity } of groups) {
-    for (const stroke of content.strokes.filter(({ shape }) => shape?.maskReveal)) {
-      if (paintStroke) paintStroke(context, stroke, dark);
-      else drawStroke(context, stroke, dark, true, undefined, opacity, false, false, previewLegacyWithV2);
-    }
+    drawStrokes(content.strokes, opacity, true);
   }
 }
 function textFromSelection(selection: InkSelection) {

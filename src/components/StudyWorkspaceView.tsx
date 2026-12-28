@@ -139,7 +139,7 @@ export interface StudyWorkspaceCallbacks {
   registerFit(fit: (() => void) | null): void;
 }
 
-type BytesSource = PdfSource & { bytes: Uint8Array };
+type BytesSource = PdfSource & { bytes?: Uint8Array };
 type RangeSource = Omit<PdfSource, 'bytes'> & { rangeTransport: NonNullable<PdfSource['rangeTransport']> };
 
 interface ResourceBlob {
@@ -341,7 +341,7 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
             onClipSource={onClipSource} virtualPages={doc.virtualPages} hiddenPages={doc.hiddenPages}
             onVirtualPagesChange={readOnly ? undefined : changeVirtualPages} resolveClipTarget={resolveClipTarget}
             thumbnailConcurrency={thumbnailConcurrency} />
-            : <DocxWorkspace key={docId} source={'bytes' in blob.source ? blob.source : null} zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
+            : <DocxWorkspace key={docId} source={'bytes' in blob.source && blob.source.bytes ? { ...blob.source, bytes: blob.source.bytes } as PdfSource & { bytes: Uint8Array } : null} zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
                readOnly={readOnly || previewing} paneId={paneId} embeddedInMultiPane isFocusedPane={isFocused} onPageChange={changePage}
               registerFit={fit} readingState={doc.readingState} onReadingStateChange={reading}
                onPageCount={readOnly ? undefined : changePageCount}
@@ -725,6 +725,15 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
         const blob = (await inkDb.blobs.get(hash))?.blob;
         signal.throwIfAborted();
         if (blob) {
+          if (resource.kind === 'pdf' && typeof globalThis.Blob === 'function' && blob instanceof globalThis.Blob) {
+            const { createLocalPdfRangeSource } = await import('../sync/pdfBlobSource');
+            const localRange = createLocalPdfRangeSource(blob);
+            if (localRange) {
+              updateBlob(docId, { source: { ...source, rangeTransport: localRange.rangeTransport,
+                fallbackDownload: localRange.fallbackDownload }, loading: false });
+              return;
+            }
+          }
           const bytes = new Uint8Array(await blob.arrayBuffer());
           signal.throwIfAborted();
           const room = useCollabStore.getState();

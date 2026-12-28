@@ -450,6 +450,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       }
     }
     if (video !== player.current) return;
+    video.preload = 'auto';
     void video.play().then(() => { pausedAtRef.current = null; }).catch(() => {
       if (video === player.current) {
         if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) clearLoading();
@@ -604,7 +605,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (!entry.src) {
       entry.src = url;
       showLoading('buffering');
-      entry.video.preload = 'auto';
+      entry.video.preload = 'metadata';
       entry.video.src = url;
       setHasSource(true);
       return;
@@ -612,7 +613,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     // Warm the new source in parallel so renewal keeps the current decoder playing.
     const next = createVideoElement(container.ownerDocument);
     next.setAttribute('aria-hidden', 'true');
-    next.preload = 'auto';
+    // Standby renewal only needs metadata until it becomes the active decoder.
+    next.preload = 'metadata';
     standby.current = next;
     container.append(next);
     next.src = url;
@@ -683,6 +685,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     previous.remove();
     clearVideoElementSource(previous);
     setPlaying(!next.paused);
+    next.preload = next.paused ? 'metadata' : 'auto';
     setError('');
     setTime(next.currentTime);
     setDuration(Number.isFinite(next.duration) ? next.duration : 0);
@@ -784,6 +787,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         setPlaying(true);
         break;
       case 'pause':
+        target.preload = 'metadata';
         pausedAtRef.current = Date.now();
         playbackIntended.current = false;
         window.clearTimeout(stallTimer.current);

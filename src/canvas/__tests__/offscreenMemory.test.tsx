@@ -225,8 +225,7 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       selectionByTarget: { [targetId]: [] },
     }, true);
 
-    // Viewport 2000x1000 at DPR 3 with paper + 1 static ink + live + active = 4 canvases.
-    // Aggregate budget = 32,000,000 px. The static canvas dimensions verify that selection participates in DPR budgeting.
+    // The static canvas dimensions verify that selection participates in the 64M aggregate budget.
     setupDomEnv(2000, 1000, 3);
     vi.spyOn(strokeRenderer, 'drawStroke').mockImplementation(() => {});
     vi.spyOn(paperRenderer, 'renderPaper').mockImplementation(() => {});
@@ -245,8 +244,10 @@ describe('InkCanvas offscreen and unmount memory release', () => {
 
       const staticCanvases = mount.querySelectorAll<HTMLCanvasElement>('.ink-static-canvas:not(.ink-selected-strokes)');
       const staticCanvas = staticCanvases[0]!;
-      const baseCanvasCount = staticCanvases.length + 2 + 1; // static(s) + live + active + paper
-      const expectedWithoutSelection = Math.round(2000 * Math.sqrt(32_000_000 / (2000 * 1000 * baseCanvasCount)));
+      const baseCanvasCount = staticCanvases.length + 1 + 1; // static ink, one scratch buffer, paper
+      const expectedWidth = (count: number) => Math.round(2000 * Math.min(3,
+        Math.sqrt(16_000_000 / 2_000_000), Math.sqrt(64_000_000 / (2_000_000 * count))));
+      const expectedWithoutSelection = expectedWidth(baseCanvasCount);
       expect(staticCanvas.width).toBe(expectedWithoutSelection);
 
       act(() => {
@@ -255,7 +256,7 @@ describe('InkCanvas offscreen and unmount memory release', () => {
 
       const selectionCanvas = mount.querySelector<HTMLCanvasElement>('.ink-selected-strokes')!;
       expect(selectionCanvas).toBeTruthy();
-      const expectedWithSelection = Math.round(2000 * Math.sqrt(32_000_000 / (2000 * 1000 * (baseCanvasCount + 1))));
+      const expectedWithSelection = expectedWidth(baseCanvasCount + 1);
       expect(expectedWithSelection).toBeLessThan(expectedWithoutSelection);
       expect(staticCanvas.width).toBe(expectedWithSelection);
       expect(selectionCanvas.width).toBe(expectedWithSelection);
