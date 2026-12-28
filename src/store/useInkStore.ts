@@ -778,11 +778,259 @@ const settingsKey = 'settings';
 const persistenceDelayMs = 600;
 /** Keep interactive history bounded so long drawing sessions cannot retain unbounded entity graphs. */
 export const MAX_HISTORY_BATCHES = 200;
+/** Global ceiling on total undo/redo batches retained across all targets and workspaces. */
+export const MAX_GLOBAL_HISTORY_BATCHES = 400;
+/** Global weighted point-and-entity cost budget across all retained undo/redo stacks. */
+export const MAX_GLOBAL_HISTORY_COST = 40_000;
+/** Minimum recent batches preserved on the active target even when dense strokes exceed the cost budget. */
+export const MIN_ACTIVE_TARGET_HISTORY_BATCHES = 10;
+
+const IMAGE_HISTORY_COST = 200;
+const CLIP_HISTORY_COST = 200;
+const NOTE_HISTORY_COST = 25;
+const DOC_REF_HISTORY_COST = 15;
+const PAGE_FRAME_HISTORY_COST = 15;
+const METADATA_HISTORY_COST = 10;
+
 let historySeq = 0;
 const batchSeq = new WeakMap<TargetBatchEdit[], number>();
+const batchCostCache = new WeakMap<TargetBatchEdit[], number>();
+
+export function getHistoryBatchCost(batch: TargetBatchEdit[]): number {
+  const cached = batchCostCache.get(batch);
+  if (cached !== undefined) return cached;
+  let cost = 0;
+  for (const edit of batch) {
+    switch (edit.collection) {
+      case 'strokesByTarget':
+        for (const { entity } of edit.removed) cost += Math.max(1, entity.points.length);
+        for (const { entity } of edit.inserted) cost += Math.max(1, entity.points.length);
+        break;
+      case 'imagesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * IMAGE_HISTORY_COST;
+        break;
+      case 'clipsByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * CLIP_HISTORY_COST;
+        break;
+      case 'notesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * NOTE_HISTORY_COST;
+        break;
+      case 'docRefsByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * DOC_REF_HISTORY_COST;
+        break;
+      case 'pageFramesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * PAGE_FRAME_HISTORY_COST;
+        break;
+      case 'spatialLinks':
+        cost += (edit.removed.length + edit.inserted.length) * METADATA_HISTORY_COST;
+        break;
+      case 'layers':
+      case 'selection':
+      case 'workspace':
+      case 'pdfPages':
+        cost += METADATA_HISTORY_COST;
+        break;
+    }
+  }
+  const normalized = Math.max(1, cost);
+  batchCostCache.set(batch, normalized);
+  return normalized;
+}
 
 function boundedHistory<T>(history: readonly T[]): T[] {
   return history.length > MAX_HISTORY_BATCHES ? history.slice(-MAX_HISTORY_BATCHES) : [...history];
+}
+
+function withHistoryEntry<K extends string>(
+  history: Record<K, TargetBatchEdit[][]>,
+  key: K,
+  batches: TargetBatchEdit[][],
+): Record<K, TargetBatchEdit[][]> {
+  if (batches.length > 0) return { ...history, [key]: batches };
+  if (!(key in history)) return history;
+  const next = { ...history };
+  delete next[key];
+  return next;
+}
+
+function deleteHistoryKey<K extends string>(history: Record<K, TargetBatchEdit[][]>, key: K): void {
+  if (key in history) delete history[key];
+}
+
+function stackMaxSeq(stack: readonly TargetBatchEdit[][] | undefined): number {
+  if (!stack?.length) return 0;
+  let max = 0;
+  for (const batch of stack) {
+    const seq = batchSeq.get(batch) ?? 0;
+    if (seq > max) max = seq;
+  }
+  return max;
+}
+
+type HistoryMaps = {
+  undoByTarget: ByTarget<TargetBatchEdit[]>;
+  redoByTarget: ByTarget<TargetBatchEdit[]>;
+  workspaceUndoById: Record<string, TargetBatchEdit[][]>;
+  workspaceRedoById: Record<string, TargetBatchEdit[][]>;
+};
+
+function enforceGlobalHistoryBudget(
+  maps: HistoryMaps,
+  active: { targetId?: CanvasTargetId; workspaceId?: string },
+): HistoryMaps {
+  let undoByTarget = maps.undoByTarget;
+  let redoByTarget = maps.redoByTarget;
+  let workspaceUndoById = maps.workspaceUndoById;
+  let workspaceRedoById = maps.workspaceRedoById;
+
+  let clonedUndoTarget = false;
+  let clonedRedoTarget = false;
+  let clonedUndoWorkspace = false;
+  let clonedRedoWorkspace = false;
+
+  const ensureUndoTarget = () => {
+    if (!clonedUndoTarget) {
+      undoByTarget = { ...undoByTarget };
+      clonedUndoTarget = true;
+    }
+    return undoByTarget;
+  };
+  const ensureRedoTarget = () => {
+    if (!clonedRedoTarget) {
+      redoByTarget = { ...redoByTarget };
+      clonedRedoTarget = true;
+    }
+    return redoByTarget;
+  };
+  const ensureUndoWorkspace = () => {
+    if (!clonedUndoWorkspace) {
+      workspaceUndoById = { ...workspaceUndoById };
+      clonedUndoWorkspace = true;
+    }
+    return workspaceUndoById;
+  };
+  const ensureRedoWorkspace = () => {
+    if (!clonedRedoWorkspace) {
+      workspaceRedoById = { ...workspaceRedoById };
+      clonedRedoWorkspace = true;
+    }
+    return workspaceRedoById;
+  };
+
+  let totalBatches = 0;
+  let totalCost = 0;
+
+  const measureMap = <K extends string>(map: Record<K, TargetBatchEdit[][]>, ensure: () => Record<K, TargetBatchEdit[][]>) => {
+    for (const key of Object.keys(map) as K[]) {
+      const stack = map[key];
+      if (!stack || stack.length === 0) {
+        delete ensure()[key];
+        continue;
+      }
+      totalBatches += stack.length;
+      for (const batch of stack) totalCost += getHistoryBatchCost(batch);
+    }
+  };
+
+  measureMap(undoByTarget, ensureUndoTarget);
+  measureMap(redoByTarget, ensureRedoTarget);
+  measureMap(workspaceUndoById, ensureUndoWorkspace);
+  measureMap(workspaceRedoById, ensureRedoWorkspace);
+
+  const isOverBudget = () => totalBatches > MAX_GLOBAL_HISTORY_BATCHES || totalCost > MAX_GLOBAL_HISTORY_COST;
+  if (!isOverBudget()) {
+    return { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById };
+  }
+
+  const trimStack = <K extends string>(
+    map: Record<K, TargetBatchEdit[][]>,
+    ensure: () => Record<K, TargetBatchEdit[][]>,
+    key: K,
+    minRemaining: number,
+  ) => {
+    const stack = map[key];
+    if (!stack || stack.length <= minRemaining || !isOverBudget()) return;
+    let start = 0;
+    const maxDrop = stack.length - minRemaining;
+    while (start < maxDrop && isOverBudget()) {
+      totalBatches -= 1;
+      totalCost -= getHistoryBatchCost(stack[start]);
+      start += 1;
+    }
+    if (start === 0) return;
+    const targetMap = ensure();
+    if (start >= stack.length) delete targetMap[key];
+    else targetMap[key] = stack.slice(start);
+  };
+
+  const targetRecency = (target: CanvasTargetId) =>
+    Math.max(stackMaxSeq(undoByTarget[target]), stackMaxSeq(redoByTarget[target]));
+  const workspaceRecency = (workspaceId: string) =>
+    Math.max(stackMaxSeq(workspaceUndoById[workspaceId]), stackMaxSeq(workspaceRedoById[workspaceId]));
+
+  // Phase 1: Evict inactive redo stacks in LRU order before trimming undo stacks.
+  const inactiveRedoTargets = (Object.keys(redoByTarget) as CanvasTargetId[])
+    .filter((target) => target !== active.targetId)
+    .sort((a, b) => targetRecency(a) - targetRecency(b));
+  for (const target of inactiveRedoTargets) {
+    if (!isOverBudget()) break;
+    trimStack(redoByTarget, ensureRedoTarget, target, 0);
+  }
+
+  if (isOverBudget()) {
+    const inactiveRedoWorkspaces = Object.keys(workspaceRedoById)
+      .filter((id) => id !== active.workspaceId)
+      .sort((a, b) => workspaceRecency(a) - workspaceRecency(b));
+    for (const id of inactiveRedoWorkspaces) {
+      if (!isOverBudget()) break;
+      trimStack(workspaceRedoById, ensureRedoWorkspace, id, 0);
+    }
+  }
+
+  // Phase 2: Evict inactive undo stacks in LRU order.
+  if (isOverBudget()) {
+    const inactiveUndoTargets = (Object.keys(undoByTarget) as CanvasTargetId[])
+      .filter((target) => target !== active.targetId)
+      .sort((a, b) => targetRecency(a) - targetRecency(b));
+    for (const target of inactiveUndoTargets) {
+      if (!isOverBudget()) break;
+      trimStack(undoByTarget, ensureUndoTarget, target, 0);
+    }
+  }
+
+  if (isOverBudget()) {
+    const inactiveUndoWorkspaces = Object.keys(workspaceUndoById)
+      .filter((id) => id !== active.workspaceId)
+      .sort((a, b) => workspaceRecency(a) - workspaceRecency(b));
+    for (const id of inactiveUndoWorkspaces) {
+      if (!isOverBudget()) break;
+      trimStack(workspaceUndoById, ensureUndoWorkspace, id, 0);
+    }
+  }
+
+  // Phase 3: Trim active redo stacks while preserving a combined undo+redo floor on the active target/workspace.
+  if (isOverBudget() && active.targetId && redoByTarget[active.targetId]?.length) {
+    const activeUndoCount = undoByTarget[active.targetId]?.length ?? 0;
+    const minActiveRedo = Math.max(0, MIN_ACTIVE_TARGET_HISTORY_BATCHES - activeUndoCount);
+    trimStack(redoByTarget, ensureRedoTarget, active.targetId, minActiveRedo);
+  }
+
+  if (isOverBudget() && active.workspaceId && workspaceRedoById[active.workspaceId]?.length) {
+    const activeWorkspaceUndoCount = workspaceUndoById[active.workspaceId]?.length ?? 0;
+    const minActiveWorkspaceRedo = Math.max(0, MIN_ACTIVE_TARGET_HISTORY_BATCHES - activeWorkspaceUndoCount);
+    trimStack(workspaceRedoById, ensureRedoWorkspace, active.workspaceId, minActiveWorkspaceRedo);
+  }
+
+  // Phase 4: Trim active undo stacks down to the guaranteed floor.
+  if (isOverBudget() && active.targetId && undoByTarget[active.targetId]?.length) {
+    trimStack(undoByTarget, ensureUndoTarget, active.targetId, MIN_ACTIVE_TARGET_HISTORY_BATCHES);
+  }
+
+  if (isOverBudget() && active.workspaceId && workspaceUndoById[active.workspaceId]?.length) {
+    trimStack(workspaceUndoById, ensureUndoWorkspace, active.workspaceId, MIN_ACTIVE_TARGET_HISTORY_BATCHES);
+  }
+
+  return { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById };
 }
 
 function mapHistoryBatches(history: Record<string, TargetBatchEdit[][]>, map: (edit: TargetBatchEdit, key: string) => TargetBatchEdit) {
@@ -1916,22 +2164,26 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function targetHistoryPatch(targetId: CanvasTargetId, batch: TargetBatchEdit[]): Partial<InkStore> {
     const state = get();
-    const { undoByTarget, redoByTarget, workspaceRedoById } = state;
-    const redo: ByTarget<TargetBatchEdit[]> = { ...redoByTarget, [targetId]: [] };
-    const workspaceRedo = { ...workspaceRedoById, [historyWorkspaceId(state, targetId)]: [] };
+    const { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById } = state;
+    const activeWorkspaceId = historyWorkspaceId(state, targetId);
+    const redo: ByTarget<TargetBatchEdit[]> = { ...redoByTarget };
+    const workspaceRedo = { ...workspaceRedoById };
+    deleteHistoryKey(redo, targetId);
+    deleteHistoryKey(workspaceRedo, activeWorkspaceId);
     for (const edit of batch) {
       const target = editTarget(edit);
       if (target) {
-        redo[target] = [];
-        workspaceRedo[historyWorkspaceId(state, target)] = [];
+        deleteHistoryKey(redo, target);
+        deleteHistoryKey(workspaceRedo, historyWorkspaceId(state, target));
       }
     }
     batchSeq.set(batch, ++historySeq);
-    return {
+    return enforceGlobalHistoryBudget({
       undoByTarget: { ...undoByTarget, [targetId]: boundedHistory([...(undoByTarget[targetId] ?? []), batch]) },
       redoByTarget: redo,
+      workspaceUndoById,
       workspaceRedoById: workspaceRedo,
-    };
+    }, { targetId, workspaceId: activeWorkspaceId });
   }
 
   function commit(targetId: CanvasTargetId, ...edits: TargetBatchEdit[]): void {
@@ -1947,7 +2199,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   function workspaceHistoryPatch(workspaceId: string, batch: TargetBatchEdit[]): Partial<InkStore> {
-    const { documents, redoByTarget, workspaceUndoById, workspaceRedoById } = get();
+    const { documents, undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById } = get();
     const stack = workspaceUndoById[workspaceId] ?? [];
     const previous = stack.at(-1);
     const edit = batch.length === 1 ? batch[0] : undefined;
@@ -1960,13 +2212,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     batchSeq.set(entry, seq);
     const redo = { ...redoByTarget };
     for (const target of Object.keys(redo) as CanvasTargetId[]) {
-      if (workspaceIdForTarget(documents, target) === workspaceId) redo[target] = [];
+      if (workspaceIdForTarget(documents, target) === workspaceId) delete redo[target];
     }
-    return {
-      workspaceUndoById: { ...workspaceUndoById, [workspaceId]: boundedHistory([...(coalesce ? stack.slice(0, -1) : stack), entry]) },
-      workspaceRedoById: { ...workspaceRedoById, [workspaceId]: [] },
+    const workspaceRedo = { ...workspaceRedoById };
+    deleteHistoryKey(workspaceRedo, workspaceId);
+    return enforceGlobalHistoryBudget({
+      undoByTarget,
       redoByTarget: redo,
-    };
+      workspaceUndoById: { ...workspaceUndoById, [workspaceId]: boundedHistory([...(coalesce ? stack.slice(0, -1) : stack), entry]) },
+      workspaceRedoById: workspaceRedo,
+    }, { workspaceId });
   }
 
   function commitWorkspace(workspaceId: string, batch: TargetBatchEdit[]): void {
@@ -2001,7 +2256,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const destination = useTarget ? destinationTarget : destinationWorkspace;
       const key = useTarget ? targetId! : workspaceId;
       const destinationHistory: Record<string, TargetBatchEdit[][]> = state[destination];
-      const remaining = { ...state[source], [key]: (useTarget ? targetStack : workspaceStack).slice(0, -1) };
+      const nextSourceStack = (useTarget ? targetStack : workspaceStack).slice(0, -1);
+      const remaining = withHistoryEntry(state[source] as Record<string, TargetBatchEdit[][]>, key, nextSourceStack);
       const edit = batch.length === 1 ? batch[0] : undefined;
       if (edit?.collection === 'selection' && sameSelection(state.selectionByTarget[edit.targetId] ?? [],
         editableSelectionIds(state, edit.targetId, reverse ? edit.beforeIds : edit.afterIds))) {
@@ -2010,10 +2266,17 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       // Replaying a batch interrupts an opacity drag while preserving the batch's original order.
       historySeq++;
-      set({
-        ...applyBatch(useTarget ? targetId : undefined, batch, reverse),
+      const nextMaps: HistoryMaps = {
+        undoByTarget: state.undoByTarget,
+        redoByTarget: state.redoByTarget,
+        workspaceUndoById: state.workspaceUndoById,
+        workspaceRedoById: state.workspaceRedoById,
         [source]: remaining,
         [destination]: { ...destinationHistory, [key]: boundedHistory([...(destinationHistory[key] ?? []), batch]) },
+      };
+      set({
+        ...applyBatch(useTarget ? targetId : undefined, batch, reverse),
+        ...enforceGlobalHistoryBudget(nextMaps, { targetId, workspaceId }),
       });
       schedulePersistence();
       recordEdits(useTarget ? targetId : undefined, batch);
@@ -2298,7 +2561,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         .map(([key, batches]) => [key, batches.filter((batch) => batch.every((edit) => {
           const target = editTarget(edit);
           return !target || unchanged(target);
-        }))]));
+        }))])
+        .filter(([, batches]) => (batches as TargetBatchEdit[][]).length > 0));
     }
     const workspaceLinks = mergePendingRows(data.spatialLinks, remote?.spatialLinks.size
       ? new Map([...remote.spatialLinks, ...pendingEntities.spatialLinks]) : pendingEntities.spatialLinks)
@@ -2524,7 +2788,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           const target = editTarget(edit);
           return (!target || !remove(target)) && (edit.collection !== 'spatialLinks'
             || [...edit.inserted, ...edit.removed].every(({ entity }) => entity.workspaceId !== workspaceId));
-        }))]));
+        }))])
+        .filter(([, batches]) => (batches as TargetBatchEdit[][]).length > 0));
     }
     const removedSessions = new Map<CanvasTargetId, EraseSession>();
     for (const [target, session] of eraseSessions) {
@@ -2791,8 +3056,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return Object.fromEntries(Object.entries(history).map(([target, batches]) => {
         const unaffected = batches.filter((batch) => batch.every((edit) =>
           !('inserted' in edit) || [...edit.inserted, ...edit.removed].every(({ entity }) => !changedEntityIds.has(entity.id))));
-        return [target, unaffected];
-      }));
+        return [target, unaffected] as const;
+      }).filter(([, batches]) => batches.length > 0));
     }
     return { undoByTarget: validHistory(state.undoByTarget), redoByTarget: validHistory(state.redoByTarget),
       workspaceUndoById: validHistory(state.workspaceUndoById), workspaceRedoById: validHistory(state.workspaceRedoById) };
