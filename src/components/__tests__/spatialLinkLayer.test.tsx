@@ -153,7 +153,9 @@ describe('spatial link badges', () => {
       expect(getComputedStyle(actions).position).toBe('absolute');
       expect(getComputedStyle(actions).left).toBe('100%');
       expect(element.querySelector('.spatial-badge-label')?.textContent).toBe(name);
-      expect(parseFloat(element.style.width)).toBeGreaterThanOrEqual(18 + 10 + 3 + name.length * 13.2);
+      expect(element.style.width).toBe('');
+      expect(getComputedStyle(element).width).toBe('max-content');
+      expect(getComputedStyle(element).maxWidth).toBe('144px');
 
       act(() => {
         pointer('pointerdown', 130, 160);
@@ -164,6 +166,33 @@ describe('spatial link badges', () => {
     } finally {
       style.remove();
     }
+  });
+
+  it.each([0.25, 2])('uses world-space placement and converts a %sx drag with live zoom', (zoom) => {
+    const liveZoom = vi.fn(() => zoom);
+    act(() => root.render(<div className="ink-object-world" style={{ transform: `translate(12px, 8px) scale(${zoom})` }}>
+      <SpatialLinkLayer targetId={targetId} workspaceId="study" resources={workspaceResources} allDocs={docs}
+        frameWidth={800} frameHeight={600} zoom={zoom} viewportCull worldSpace worldBounds={{ minX: 0, minY: 0, maxX: 300, maxY: 300 }}
+        getLiveZoom={liveZoom} onBadgeClick={jump} />
+    </div>));
+    const element = badge();
+    expect(parseFloat(element.style.left)).toBe(94);
+    act(() => {
+      pointer('pointerdown', 100, 100, element);
+      pointer('pointermove', 105, 100, document.body);
+      pointer('pointerup', 105, 100, document.body);
+    });
+    expect(liveZoom).toHaveBeenCalled();
+    expect(useInkStore.getState().spatialLinks[0].from.badgeOffset?.dx).toBe(5 / zoom);
+  });
+
+  it('culls world-space badges against overscanned world bounds', () => {
+    act(() => root.render(<SpatialLinkLayer targetId={targetId} workspaceId="study" resources={workspaceResources}
+      allDocs={docs} frameWidth={800} frameHeight={600} viewportCull worldSpace
+      worldBounds={{ minX: 0, minY: 0, maxX: 100, maxY: 120 }} />));
+    expect(badge()).not.toBeNull();
+    act(() => useInkStore.setState({ spatialLinks: [{ ...link, from: { ...link.from, bbox: { minX: 900, minY: 900, maxX: 930, maxY: 930 } } }] }));
+    expect(badge()).toBeNull();
   });
 
   it('renames a double-clicked badge without following the link', () => {

@@ -3,7 +3,7 @@ import type { Stroke } from '../types/ink';
 import { prepareStrokeGeometry } from './inkGeometry';
 import type { GeometryRequest, GeometryResponse, PreparedStrokeGeometry, PrepareStrokeOptions } from './inkGeometry';
 
-export { prepareStrokeGeometry } from './inkGeometry';
+export { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } from './inkGeometry';
 export type { PreparedStrokeGeometry } from './inkGeometry';
 
 type ResolveRequest = (response?: GeometryResponse) => void;

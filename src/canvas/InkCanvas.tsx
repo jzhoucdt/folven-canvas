@@ -37,7 +37,7 @@ import { openDocumentReference } from '../store/spatialLinkNavigation';
 import { DOC_REF_MIME } from '../store/docRefCards';
 import { computeTargetStrokeDiff } from '../store/timeMachine';
 import { collectWorkspaceDocIds, targetBelongsToWorkspace } from '../store/workspaceModel';
-import { prepareStrokeGeometry } from '../workers/inkGeometry';
+import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } from '../workers/inkGeometry';
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
@@ -80,6 +80,7 @@ import { detectStylusButton, isPenContact, resolveStylusButtonAction, shouldFini
   updateHeldStylusButton } from './stylusButtons';
 import type { HeldStylusButton } from './stylusButtons';
 import { InkTileCache, registerTileCache, setTileCacheVisibility } from './tileCache';
+import { cullCanvasObjects } from './objectCulling';
 import { CanvasPaneOffscreenContext } from './canvasPaneVisibility';
 import { beginSelectionWheelEdit, computeWheelZoomScale, endSelectionWheelEdit, getLastPointerState, normalizeWheelDelta,
   resolveZoomAnchor, ROUTED_WHEEL_EVENT, type PointerPosition, type WheelInput } from './wheelRouter';
@@ -101,16 +102,26 @@ type SelectionProxy = NonNullable<ReturnType<typeof rasterizeSelectionProxy>> & 
 };
 const preparedGeometryCache = new WeakMap<Stroke, Map<string, ReturnType<typeof prepareStrokeGeometry>>>();
 
-function cachedPreparedGeometry(stroke: Stroke, zoom: number, previewLegacyWithV2: boolean) {
-  const key = `${zoom}:${previewLegacyWithV2}`;
+export function cachedPreparedGeometry(stroke: Stroke, zoom: number, previewLegacyWithV2: boolean) {
+  const sharedBucket = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
+  const bucket = sharedBucket === 1 ? 1 : geometryZoomBucket(sharedBucket);
+  const key = `${bucket}:${previewLegacyWithV2}`;
   let byVariant = preparedGeometryCache.get(stroke);
   if (!byVariant) { byVariant = new Map(); preparedGeometryCache.set(stroke, byVariant); }
   let geometry = byVariant.get(key);
   if (!geometry) {
-    geometry = prepareStrokeGeometry(stroke, zoom, { previewLegacyWithV2 });
+    geometry = prepareStrokeGeometry(stroke, bucket, { previewLegacyWithV2 });
+    if (byVariant.size >= 2) byVariant.delete(byVariant.keys().next().value!);
+    byVariant.set(key, geometry);
+  } else {
+    byVariant.delete(key);
     byVariant.set(key, geometry);
   }
   return geometry;
+}
+
+export function cachedPreparedGeometryVariantCount(stroke: Stroke): number {
+  return preparedGeometryCache.get(stroke)?.size ?? 0;
 }
 
 interface Props {
@@ -542,7 +553,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const holdTimer = useRef(0);
   const activeFrame = useRef(0);
   const staticFrame = useRef(0);
-  const repaintStatic = useRef<(() => void) | undefined>(undefined);
+  const repaintStatic = useRef<((camera?: Camera) => void) | undefined>(undefined);
   const maskHover = useRef<{ stroke: Stroke; pointerId: number } | null>(null);
   const maskPeeks = useRef(new Map<string, MaskPeek>());
   const maskPeekFrame = useRef(0);
@@ -577,6 +588,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     animateMaskPeeks();
   }, [animateMaskPeeks]);
   const cameraFrame = useRef(0);
+  const cameraSettleTimer = useRef<number | null>(null);
+  const lastZoomReport = useRef(Number.NEGATIVE_INFINITY);
+  const reportedZoom = useRef<number | undefined>(undefined);
   const pendingCamera = useRef<{ camera: Camera; originChanged: boolean; zoomChanged: boolean; userInitiated: boolean } | null>(null);
   const transformFrame = useRef(0);
   const pendingTransform = useRef<SelectionTransform | null>(null);
@@ -596,6 +610,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (pendingCamera.current) {
       pendingCamera.current = null;
       if (resetLive) liveCamera.current = committedCamera.current;
+    }
+    if (cameraSettleTimer.current !== null) {
+      clearTimeout(cameraSettleTimer.current);
+      cameraSettleTimer.current = null;
     }
   }, []);
   const cancelTransformFrame = useCallback(() => {
@@ -634,6 +652,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     committedCamera.current = { x: camera.x, y: camera.y, zoom };
   }, [camera.x, camera.y, zoom]);
   const [viewport, setViewport] = useState({ width: 0, height: 0, dpr: 1 });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const paperRef = useRef(paper);
+  paperRef.current = paper;
+  const artboardRef = useRef(artboard);
+  artboardRef.current = artboard;
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
+  const proxyBlocked = useRef(true);
   const rasterZoom = useRef(zoom);
   const selectionIds = useInkStore((s) => s.selectionByTarget[targetId] ?? noSelectionIds);
   const setSelectionIds = useCallback((next: string[] | ((previous: string[]) => string[]), options?: SelectionOptions) => {
@@ -989,6 +1016,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     zeroDomCanvas(paperCanvas.current);
     for (const canvas of staticCanvases.current.values()) zeroDomCanvas(canvas);
     zeroDomCanvas(liveCanvas.current);
+    liveLayer.clear(liveCanvas.current);
     zeroDomCanvas(activeCanvas.current);
     zeroDomCanvas(selectionCanvas.current);
     selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
@@ -1046,7 +1074,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (zoomChanged && includeLocalState) setLocalZoom(next.zoom);
       if (userInitiated) onCameraChange?.(next);
     }
-    if (zoomChanged) onZoomChange?.(next.zoom);
+    if (zoomChanged && reportedZoom.current !== next.zoom) onZoomChange?.(next.zoom);
+    reportedZoom.current = undefined;
   }, [finite, onCameraChange, onOriginChange, onZoomChange]);
   const commitPendingCameraRef = useRef(commitPendingCamera);
   commitPendingCameraRef.current = commitPendingCamera;
@@ -1055,6 +1084,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (cameraFrame.current) {
       cancelAnimationFrame(cameraFrame.current);
       cameraFrame.current = 0;
+    }
+    if (cameraSettleTimer.current !== null) {
+      clearTimeout(cameraSettleTimer.current);
+      cameraSettleTimer.current = null;
     }
     commitPendingCameraRef.current(includeLocalState);
   }, []);
@@ -1084,11 +1117,50 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreenRef.current || cameraFrame.current) return;
     cameraFrame.current = requestAnimationFrame(() => {
       cameraFrame.current = 0;
-      if (!offscreenRef.current) commitPendingCameraRef.current();
+      if (offscreenRef.current) return;
+      const continuous = !proxyBlocked.current;
+      if (!continuous) {
+        commitPendingCameraRef.current();
+        return;
+      }
+      const live = liveCamera.current;
+      const dpr = viewportRef.current.dpr;
+      const paperContext = paperCanvas.current?.getContext('2d');
+      if (paperContext) {
+        const currentArtboard = artboardRef.current;
+        const currentPaper = paperRef.current;
+        if (currentArtboard && getArtboardBounds(currentArtboard)) renderArtboard(paperContext, currentArtboard, live, currentPaper, dpr);
+        else if (currentPaper) renderPaper(paperContext, currentPaper, live, dpr);
+      }
+      for (const element of root.current?.querySelectorAll<HTMLElement>('.ink-object-world') ?? []) {
+        element.style.transform = `translate(${live.x}px, ${live.y}px) scale(${live.zoom})`;
+      }
+      const collab = root.current?.querySelector<HTMLElement>('.collab-overlay');
+      collab?.querySelector<SVGGElement>('.collab-ink > g')?.setAttribute('transform',
+        `translate(${live.x} ${live.y}) scale(${live.zoom})`);
+      for (const cursor of collab?.querySelectorAll<HTMLElement>('.collab-cursor') ?? []) {
+        const x = Number(cursor.dataset.worldX), y = Number(cursor.dataset.worldY);
+        cursor.style.transform = `translate(${live.x + x * live.zoom}px, ${live.y + y * live.zoom}px)`;
+      }
+      repaintStatic.current?.(live);
+      const now = performance.now();
+      if (pendingCamera.current?.zoomChanged && now - lastZoomReport.current >= 100) {
+        lastZoomReport.current = now;
+        reportedZoom.current = live.zoom;
+        onZoomChangeRef.current?.(live.zoom);
+      }
+      if (cameraSettleTimer.current !== null) clearTimeout(cameraSettleTimer.current);
+      cameraSettleTimer.current = window.setTimeout(() => {
+        cameraSettleTimer.current = null;
+        rasterZoom.current = liveCamera.current.zoom;
+        commitPendingCameraRef.current();
+      }, 120);
     });
   }, [flushCameraFrame]);
 
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
+  proxyBlocked.current = finite || hasSelection || Boolean(noteId || crop || pickingLinkTarget ||
+    gesture.current?.kind === 'transform' || gesture.current?.kind === 'selection-outside');
   const followCamera = useCollabStore((state) => !finite && state.workspaceId === workspaceId &&
     state.followedViewport?.activeTargetId === targetId ? state.followedViewport : null);
   const measuredViewport = viewport.width > 0 && viewport.height > 0;
@@ -1193,9 +1265,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       for (const shape of active) clearMaskShapePeek(shape);
     }
   }, []);
-  const paintForeground = useCallback((live: readonly Stroke[]) => {
+  const paintForeground = useCallback((live: readonly Stroke[], cameraOverride = committedCamera.current) => {
     const canvas = liveCanvas.current;
     const current = gesture.current;
+    if (canvas && live.length) {
+      const width = Math.round(viewport.width * viewport.dpr);
+      const height = Math.round(viewport.height * viewport.dpr);
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+    }
     if (canvas && live.length === 1 && !live[0].shape) {
       const stroke = live[0];
       const layer = resolveLayer(stroke);
@@ -1207,16 +1285,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const higherInk = layers.some(({ id }) => isAbove(id) && (inkLayerCounts.current?.counts.get(id) ?? 0) > 0);
       const occluded = higherInk && index.queryViewport(strokeBounds(tail.length ? { ...stroke, points: stroke.points.concat(tail) } : stroke))
         .some((other) => isAbove(resolveLayer(other)));
-      if (!occluded && liveLayer.paint(canvas, stroke, tail, committedCamera.current, viewport.dpr, darkPaper,
+      if (!occluded && liveLayer.paint(canvas, stroke, tail, cameraOverride, viewport.dpr, darkPaper,
         (layerOpacity.get(layer) ?? 1) * authorOpacity(stroke), final, previewLegacyWithV2)) return noStrokes;
     }
     liveLayer.clear(canvas);
+    if (!live.length) zeroDomCanvas(canvas);
     return live;
-  }, [authorOpacity, darkPaper, index, layerOpacity, layerOrder, layers, liveLayer, previewLegacyWithV2, resolveLayer, viewport.dpr, visibleLayers]);
+  }, [authorOpacity, darkPaper, index, layerOpacity, layerOrder, layers, liveLayer, previewLegacyWithV2, resolveLayer, viewport.dpr, viewport.height, viewport.width, visibleLayers]);
 
-  const paintStatic = useCallback((live: readonly Stroke[], maskOnly = false) => {
+  const paintStatic = useCallback((live: readonly Stroke[], maskOnly = false, cameraOverride = committedCamera.current) => {
     if (offscreenRef.current) return;
-    const overlay = paintForeground(live);
+    const overlay = paintForeground(live, cameraOverride);
     const current = gesture.current;
     const liveStroke = current?.kind === 'draw' ? current.stroke : undefined;
     for (const entry of stack) {
@@ -1233,7 +1312,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         for (const peek of invalidate) peek.invalidateTiles = false;
       }
       paintWithMaskPeeks(entry.ids, (peeking) => {
-        entry.cache.paint(ctx, committedCamera.current, viewport.dpr, peeking ? -1 : rasterZoom.current, tilesReady,
+        entry.cache.paint(ctx, cameraOverride, viewport.dpr, peeking ? -1 : rasterZoom.current, tilesReady,
           overlay.filter((stroke) => entry.ids.has(resolveLayer(stroke))), hasSelection ? selectedIds : undefined, liveStroke,
           [...affected.map(({ stroke }) => stroke.bbox), ...(tileContent.fade?.bounds ?? [])]);
       });
@@ -1372,16 +1451,29 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         pill.style.opacity = String(opacity);
       }
     }
+    const answer = mathAnswerRef.current;
+    const answerPreview = !editingMath && answer?.kind === 'resolved' ? answer.strokes : noStrokes;
+    const foreground = Boolean(current?.kind === 'select' || feedback || answerPreview.length || laserTrails.current.length);
+    const showShape = current?.kind === 'shape' && current.distance > 0 && authorVisible(current.stroke);
+    const active = foreground || showShape || current?.kind === 'draw';
+    if (!active) {
+      paintedFeedback.current = false;
+      zeroDomCanvas(canvas);
+      paintLaserTrails(null, laserTrails.current, now, 1);
+      return;
+    }
+    if (canvas) {
+      const width = Math.round(viewport.width * viewport.dpr);
+      const height = Math.round(viewport.height * viewport.dpr);
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+    }
     const ctx = canvas?.getContext('2d') ?? null;
     if (!canvas || !ctx) {
       paintLaserTrails(null, laserTrails.current, now, 1);
       return;
     }
-    const answer = mathAnswerRef.current;
-    const answerPreview = !editingMath && answer?.kind === 'resolved' ? answer.strokes : noStrokes;
-    const foreground = Boolean(current?.kind === 'select' || feedback || answerPreview.length || laserTrails.current.length);
     ctx.canvas.style.zIndex = foreground ? '1' : '';
-    const showShape = current?.kind === 'shape' && current.distance > 0 && authorVisible(current.stroke);
     const hadFeedback = paintedFeedback.current;
     paintedFeedback.current = foreground || showShape;
     if (!hadFeedback && !paintedFeedback.current) return;
@@ -1439,7 +1531,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [authorVisible, authorOpacity, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, resolveLayer, tool, viewport.dpr, viewport.width]);
+  }, [authorVisible, authorOpacity, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, resolveLayer, tool, viewport.dpr, viewport.height, viewport.width]);
 
   const liveStrokes = useCallback((): Stroke[] => {
     const current = gesture.current;
@@ -1517,7 +1609,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const { clientWidth: width, clientHeight: height } = element;
       const pixelBudget = finite ? 6_000_000 : 16_000_000;
       const canvasCount = stack.filter((entry) => entry.kind === 'ink').length + 2 + Number(!!paper) + Number(hasSelection);
-      const aggregateBudget = finite ? 24_000_000 : 64_000_000;
+      const aggregateBudget = finite ? 16_000_000 : 32_000_000;
       const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(pixelBudget / Math.max(1, width * height)),
         Math.sqrt(aggregateBudget / Math.max(1, width * height * canvasCount)),
         8192 / Math.max(1, width, height));
@@ -1574,7 +1666,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [zoom, tilesReady]);
 
   useLayoutEffect(() => {
-    repaintStatic.current = () => paintStatic(liveStrokes());
+    repaintStatic.current = (camera) => paintStatic(liveStrokes(), false, camera);
     return () => {
       repaintStatic.current = undefined;
       cancelAnimationFrame(staticFrame.current);
@@ -1605,6 +1697,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     if (offscreen) {
       liveLayer.clear(liveCanvas.current);
+      zeroDomCanvas(liveCanvas.current);
+      zeroDomCanvas(activeCanvas.current);
+      zeroDomCanvas(selectionCanvas.current);
       for (const entry of stack) if (entry.kind === 'ink') entry.cache.clear();
       return;
     }
@@ -1758,6 +1853,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(() => {
     resetMaskHover();
   }, [camera.x, camera.y, zoom, crop, editsBlocked, layers, offscreen, pickingLinkTarget, resetMaskHover, strokes, tool]);
+  useLayoutEffect(() => { flushCameraFrame(); }, [finite, flushCameraFrame, tool]);
 
   useLayoutEffect(() => {
     if (disabled) return;
@@ -3401,12 +3497,32 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       groups.set(key, next);
       return next;
     };
-    for (const item of objects.notes) group('notes', noteLayer(item)).notes.push(objectPreview?.notes.find(({ id }) => id === item.id) ?? item);
-    for (const item of objects.clips) group('pdf', imageLayer(item)).clips.push(objectPreview?.clips.find(({ id }) => id === item.id) ?? item);
-    for (const item of objects.docRefs) group('cards', imageLayer(item)).docRefs.push(objectPreview?.docRefs?.find(({ id }) => id === item.id) ?? item);
-    for (const item of objects.images) group('cards', imageLayer(item)).images.push(objectPreview?.images.find(({ id }) => id === item.id) ?? item);
+    const view = { minX: -camera.x / zoom, minY: -camera.y / zoom,
+      maxX: (viewport.width - camera.x) / zoom, maxY: (viewport.height - camera.y) / zoom };
+    const overscanX = view.maxX - view.minX;
+    const overscanY = view.maxY - view.minY;
+    const visibleBounds = { minX: view.minX - overscanX * .5, minY: view.minY - overscanY * .5,
+      maxX: view.maxX + overscanX * .5, maxY: view.maxY + overscanY * .5 };
+    const noteKeep = new Set(selectedIds);
+    if (noteId) noteKeep.add(noteId);
+    const cardKeep = new Set(selectedIds);
+    if (crop) cardKeep.add(crop.image.id);
+    const keepObjectsMounted = pickingLinkTarget || finite || viewport.width <= 0 || viewport.height <= 0;
+    for (const item of cullCanvasObjects(objects.notes, visibleBounds, noteKeep, keepObjectsMounted || objects.notes.length <= 64)) {
+      group('notes', noteLayer(item)).notes.push(objectPreview?.notes.find(({ id }) => id === item.id) ?? item);
+    }
+    for (const item of cullCanvasObjects(objects.clips, visibleBounds, cardKeep, keepObjectsMounted || objects.clips.length <= 64)) {
+      group('pdf', imageLayer(item)).clips.push(objectPreview?.clips.find(({ id }) => id === item.id) ?? item);
+    }
+    for (const item of cullCanvasObjects(objects.docRefs, visibleBounds, selectedIds, keepObjectsMounted || objects.docRefs.length <= 64)) {
+      group('cards', imageLayer(item)).docRefs.push(objectPreview?.docRefs?.find(({ id }) => id === item.id) ?? item);
+    }
+    for (const item of cullCanvasObjects(objects.images, visibleBounds, cardKeep, keepObjectsMounted || objects.images.length <= 64)) {
+      group('cards', imageLayer(item)).images.push(objectPreview?.images.find(({ id }) => id === item.id) ?? item);
+    }
     return groups;
-  }, [objects, objectPreview, imageLayer, noteLayer]);
+  }, [objects, objectPreview, imageLayer, noteLayer, camera.x, camera.y, zoom, viewport.width, viewport.height,
+    selectedIds, noteId, crop, pickingLinkTarget, finite]);
   const layerElements = useMemo(() => stack.flatMap((entry, index) => {
     if (entry.kind === 'ink') {
       const singleLayerId = entry.singleLayerId;
@@ -3421,8 +3537,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         else staticCanvases.current.delete(entry.id);
       }} className="ink-static-canvas" data-layer-id={entry.highlighter ? 'tool:highlighter' : undefined}
       style={canvasStyle} {...canvasProps} />,
-      ...(index === lastInk ? [<canvas key="live" ref={liveCanvas} className="ink-live-canvas" {...canvasProps} />,
-        <canvas key="active" ref={activeCanvas} className="ink-active-canvas" {...canvasProps} />] : [])];
+      ...(index === lastInk ? [<canvas key="live" ref={liveCanvas} className="ink-live-canvas"
+        style={{ width: canvasWidth ? `${viewport.width}px` : undefined, height: canvasHeight ? `${viewport.height}px` : undefined }} />,
+        <canvas key="active" ref={activeCanvas} className="ink-active-canvas"
+          style={{ width: canvasWidth ? `${viewport.width}px` : undefined, height: canvasHeight ? `${viewport.height}px` : undefined }} />] : [])];
     }
     const position = index < firstInk ? 'under' : index > lastInk ? 'over' : 'between';
     const writable = canEdit(entry.id);
@@ -3466,6 +3584,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     minX: camera.x + bbox.minX * zoom, minY: camera.y + bbox.minY * zoom,
     maxX: camera.x + bbox.maxX * zoom, maxY: camera.y + bbox.maxY * zoom,
   }), [camera.x, camera.y, zoom]);
+  const getLiveZoom = useCallback(() => liveCamera.current.zoom, []);
+  const linkWorldBounds = useMemo(() => {
+    const minX = -camera.x / zoom, minY = -camera.y / zoom;
+    const width = viewport.width / zoom, height = viewport.height / zoom;
+    return { minX: minX - width * .5, minY: minY - height * .5,
+      maxX: minX + width * 1.5, maxY: minY + height * 1.5 };
+  }, [camera.x, camera.y, zoom, viewport.width, viewport.height]);
   const jumpToLink = useCallback<NonNullable<React.ComponentProps<typeof SpatialLinkLayer>['onBadgeClick']>>(
     (link, remoteAnchor) => linkContext?.jumpToLink(link, remoteAnchor, targetId), [linkContext, targetId]);
   const linkableSelection = selection.pageFrames.length ? { ...selection, pageFrames: noPageFrames } : selection;
@@ -3486,6 +3611,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         e.stopPropagation();
         return;
       }
+      flushCameraFrame();
       flushWheelTransform();
       if (e.target instanceof Element && e.target.closest('.ink-math-answer')) return;
       if ((e.pointerType === 'touch' && palm.penActive) || (pointerId.current !== null && pointerId.current !== e.pointerId)) {
@@ -3603,10 +3729,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       left: camera.x + focus.bbox.minX * zoom - 3, top: camera.y + focus.bbox.minY * zoom - 3,
       width: (focus.bbox.maxX - focus.bbox.minX) * zoom + 6, height: (focus.bbox.maxY - focus.bbox.minY) * zoom + 6,
     }} onAnimationEnd={() => clearSearchFocus(focus.nonce)} />}
-    {linkContext && !finite && viewport.width > 0 && <SpatialLinkLayer targetId={targetId} workspaceId={linkContext.workspaceId}
-      resources={linkContext.resources} allDocs={linkContext.allDocs} frameWidth={viewport.width} frameHeight={viewport.height}
-      zoom={zoom} project={projectLinkBBox} viewportCull hideClipLinks
-      onBadgeClick={jumpToLink} previewTransforms={anchorPreview} editable={!editsBlocked} />}
+    {linkContext && !finite && viewport.width > 0 && <div className="ink-object-world"
+      style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${zoom})` }}>
+      <SpatialLinkLayer targetId={targetId} workspaceId={linkContext.workspaceId}
+        resources={linkContext.resources} allDocs={linkContext.allDocs} frameWidth={viewport.width} frameHeight={viewport.height}
+        zoom={zoom} worldSpace worldBounds={linkWorldBounds} getLiveZoom={getLiveZoom} hideClipLinks
+        onBadgeClick={jumpToLink} previewTransforms={anchorPreview} editable={!editsBlocked} />
+    </div>}
     {pickingLinkTarget && <div className="ink-link-pick-overlay" data-link-pick-target={targetId}
       aria-label={reboxMode ? '重框选关联范围' : '选择关联目标区域'}
       onPointerDown={(e) => {
