@@ -50,7 +50,7 @@
 .ink-object-world { transform-origin: 0 0; }
 .ink-selection-focus .ink-object:not([data-selected="true"]) {
   filter: grayscale(0.85) opacity(0.36);
-  transition: filter 150ms ease;
+  transition: filter var(--dur-fast) var(--ease-out);
 }
 .ink-nib {
   position: absolute;
@@ -74,7 +74,7 @@
   opacity: 0;
   pointer-events: none;
 }
-.ink-nib-locate::after { animation: ink-nib-locate 350ms ease-out; }
+.ink-nib-locate::after { animation: ink-nib-locate var(--dur-slow) var(--ease-out); }
 @keyframes ink-nib-locate {
   0% { transform: scale(0.72); opacity: 0.65; }
   100% { transform: scale(2.2); opacity: 0; }
@@ -175,7 +175,7 @@
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, transparent, rgb(66 165 193 / 65%), rgb(147 121 210 / 70%), rgb(211 163 109 / 65%), transparent);
-  animation: ink-math-wave 900ms ease-in-out infinite;
+  animation: ink-math-wave calc(var(--dur-slow) * 2.5) var(--ease-in-out) infinite;
 }
 @keyframes ink-math-wave {
   from { transform: translateX(-100%); }
@@ -218,7 +218,7 @@
   color: var(--text-secondary);
   font-size: 14px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .ink-math-answer button:is(.ink-math-accept, .ink-math-compute) {
   background: var(--lg-prominent-bg);
@@ -391,7 +391,7 @@
   aspect-ratio: var(--ink-lift-ratio, 1);
   pointer-events: none;
   transform: translate3d(-10000px, -10000px, 0) translate(-50%, -50%);
-  animation: ink-lift-pop 220ms cubic-bezier(.2, .85, .28, 1.2) both;
+  animation: ink-lift-pop var(--dur-med) var(--ease-spring) both;
   isolation: isolate;
 }
 .ink-lift-ghost::before {
@@ -403,7 +403,7 @@
   background: conic-gradient(from var(--ink-lift-phase, 0deg), #f6b8d0, #c9b6f8, #9cd8f8, #f7d4a8, #f6b8d0);
   filter: blur(13px);
   opacity: .42;
-  animation: ink-lift-flow 4s linear infinite;
+  animation: ink-lift-flow calc(var(--dur-slow) * 11) linear infinite;
 }
 .ink-lift-ghost img {
   display: block;
@@ -479,7 +479,7 @@
   place-items: center;
   cursor: grab;
   color: var(--text-secondary);
-  transition: color 120ms ease, border-color 120ms ease;
+  transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 .ink-canvas .ink-rotate-handle:hover {
   color: var(--text-primary);
@@ -502,7 +502,7 @@
   border-radius: 999px;
   color: var(--fv-ink-primary);
   pointer-events: auto;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 .ink-selection-actions.is-transforming {
   opacity: 0;
@@ -528,7 +528,7 @@
   background: transparent;
   color: inherit;
   cursor: pointer;
-  transition: all 100ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .ink-selection-actions button:not(:where(.lg-select-trigger)):is(:hover, :focus-visible) {
   background: var(--fv-accent-soft);
@@ -670,14 +670,14 @@ html[data-optical-tier="satin"] .ink-selection-brush-kind-menu { --brush-menu-op
   border: 2px solid var(--accent);
   background: var(--accent-soft);
   border-radius: 4px;
-  animation: ink-search-pulse .75s ease-in-out 2;
+  animation: ink-search-pulse calc(var(--dur-slow) * 2) var(--ease-in-out) 2;
 }
 @keyframes ink-search-pulse {
   0%, 100% { opacity: .3; }
   40% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ink-search-focus { animation: ink-search-pulse 2s step-end; }
+  .ink-search-focus { animation: ink-search-pulse calc(var(--dur-slow) * 5.5) step-end; }
 }
 .ink-canvas .ink-doc-ref-settings {
   position: absolute;

@@ -48,11 +48,10 @@ html.is-kbd-nav select:focus-visible {
 .lg-modal {
   isolation: isolate;
   color: var(--ink-text-primary);
-  transition:
-    opacity 200ms var(--ease-settling),
-    transform 220ms var(--ease-fluid),
-    background-color 160ms ease,
-    box-shadow 180ms ease;
+  transition: opacity var(--dur-med) var(--ease-settling),
+    transform var(--dur-med) var(--ease-fluid),
+    background-color var(--dur-med) var(--ease-out),
+    box-shadow var(--dur-med) var(--ease-out);
 }
 
 /* ── Tier 1: Detached Floating Liquid Glass Sidebar ───────────────────────── */
@@ -186,7 +185,7 @@ html.is-kbd-nav select:focus-visible {
     rgba(255, 255, 255, 0.11),
     transparent 65%
   );
-  transition: opacity 180ms ease;
+  transition: opacity var(--dur-med) var(--ease-out);
   z-index: 3;
 }
 html.dark .lg-control::after,
@@ -212,7 +211,7 @@ html.dark .lg-lens::after,
   pointer-events: none;
   z-index: -1;
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 .ink-dialog.lg-modal > .lg-refract-backdrop,
 .settings-rail > .lg-refract-backdrop {
@@ -368,7 +367,7 @@ html[data-ink-lock="writing"] .lg-lens::after {
   border-radius: var(--r-pill);
   -webkit-backdrop-filter: blur(6px) saturate(145%);
   backdrop-filter: blur(6px) saturate(145%);
-  transition: background 150ms ease, box-shadow 170ms ease, opacity 150ms ease;
+  transition: background var(--dur-fast) var(--ease-out), box-shadow var(--dur-med) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
 .lg-sel-lens.is-liquid-open { will-change: transform, width, height; }
 
@@ -490,7 +489,7 @@ html.dark .lg-sel-lens-tab.is-liquid-open,
     0 0.5px 1px rgba(0, 0, 0, 0.05);
   pointer-events: none;
   z-index: 1;
-  transition: background 140ms ease, box-shadow 160ms ease;
+  transition: background var(--dur-fast) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
 }
 .lg-segmented-lens.is-liquid-open { will-change: transform, width, height; }
 html.dark .lg-segmented-lens,
@@ -527,7 +526,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
   color: var(--ink-text-secondary);
   cursor: pointer;
   white-space: nowrap;
-  transition: color 150ms ease;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 .lg-segmented button:hover { color: var(--ink-text-primary); }
 .lg-segmented button[aria-checked="true"],
@@ -565,7 +564,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
   box-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.36),
     0 1px 3px rgba(0, 0, 0, 0.12);
-  transition: transform 180ms var(--ease-snappy), background-color 150ms ease, box-shadow 160ms ease;
+  transition: transform var(--dur-med) var(--ease-snappy), background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
 }
 .glass-primary-btn::before {
   background: linear-gradient(
@@ -584,7 +583,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
   pointer-events: none;
   opacity: 0;
   background: radial-gradient(76px circle at var(--mx, 35%) var(--my, 20%), rgba(255, 255, 255, 0.22), transparent 68%);
-  transition: opacity 150ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 .glass-primary-btn:hover {
   background: rgba(var(--accent-rgb), 0.94);
@@ -620,7 +619,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
   background: rgba(120, 120, 128, 0.22);
   cursor: pointer;
   overflow: visible;
-  transition: background-color 200ms var(--ease-fluid);
+  transition: background-color var(--dur-med) var(--ease-fluid);
   flex-shrink: 0;
 }
 html.dark .lg-switch {
@@ -665,10 +664,9 @@ html.is-kbd-nav .lg-switch:has(> .lg-switch-input:focus-visible) {
     0 1.5px 4px rgba(0, 0, 0, 0.18),
     0 0.5px 1px rgba(0, 0, 0, 0.10);
   transform: translate3d(var(--switch-thumb-x, var(--switch-track-thumb-x, 0px)), 0, 0) scale(1);
-  transition:
-    transform 230ms var(--ease-fluid),
-    background 140ms ease,
-    box-shadow 160ms ease;
+  transition: transform var(--dur-med) var(--ease-fluid),
+    background var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-med) var(--ease-out);
   z-index: 2;
 }
 .lg-switch-thumb::before {
@@ -684,7 +682,7 @@ html.is-kbd-nav .lg-switch:has(> .lg-switch-input:focus-visible) {
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 /* Pressed / Toggling -> 100% clear RGB-refracting + 1.06x magnifying crystal droplet! */
 .lg-switch:is(:active, .is-liquid-open, :has(> .lg-switch-input.is-liquid-open)) .lg-switch-thumb {
@@ -753,10 +751,9 @@ html.dark .lg-slider-track,
   box-shadow:
     0 1.5px 5px rgba(0, 0, 0, 0.18),
     0 0.5px 1.5px rgba(0, 0, 0, 0.10);
-  transition:
-    transform 220ms var(--ease-fluid),
-    background 140ms ease,
-    box-shadow 160ms ease;
+  transition: transform var(--dur-med) var(--ease-fluid),
+    background var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-med) var(--ease-out);
 }
 .lg-slider-thumb::before {
   content: "";
@@ -771,7 +768,7 @@ html.dark .lg-slider-track,
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 /* Active drag -> Blooms into 100% clear RGB-dispersed magnifying water droplet over track! */
 .lg-glass-slider.is-liquid-open .lg-slider-thumb {
@@ -971,7 +968,7 @@ html.is-kbd-nav :is(.ink-dialog-close-btn, .ink-glass-input):focus-visible {
 .lg-select-chevron {
   flex: none;
   color: var(--ink-text-secondary);
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--dur-med) var(--ease-settling);
 }
 
 .lg-select-trigger[aria-expanded="true"] .lg-select-chevron { transform: rotate(180deg); }
@@ -1005,7 +1002,7 @@ html[data-optical-tier="satin"] [data-glass-tone="dark"] .lg-select-trigger {
   box-shadow: inset 0 0.5px 0 var(--lg-rim-top), var(--lg-shadow-compass);
   font-size: 12.5px;
   transform-origin: center top;
-  animation: lg-select-open 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: lg-select-open var(--dur-med) var(--ease-settling) backwards;
 }
 
 .lg-select-portal-host[data-placement="top"] .lg-select-menu { transform-origin: center bottom; }
@@ -1041,7 +1038,7 @@ html[data-optical-tier="satin"] [data-glass-tone="dark"] .lg-select-trigger {
   font: inherit;
   text-align: start;
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .lg-select-option[data-highlighted] {

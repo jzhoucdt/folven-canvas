@@ -1,4 +1,5 @@
 import { enterWritingFreeze, exitWritingFreeze } from '../../runtime/writingFreeze';
+import { prefersReducedMotion, subscribeReducedMotion } from '../../utils/reducedMotion';
 
 export const SPRINGS = {
   SNAPPY: { omega: 28, zeta: 0.78 }, SLIDE: { omega: 23, zeta: 0.72 }, DRAG: { omega: 36, zeta: 0.88 },
@@ -390,6 +391,7 @@ export function mountSpringLens(container: HTMLElement, options: {
   const axis = options.axis || 'x';
   const trackPointer = options.trackPointer !== false;
   const position = { x: { x: 0, v: 0 }, y: { x: 0, v: 0 }, w: { x: 0, v: 0 }, h: { x: 0, v: 0 } };
+  const baseSize = { w: 0, h: 0 };
   let target: { x: number; y: number; w: number; h: number } | null = null;
   let frame = 0;
   let lastTime = 0;
@@ -400,16 +402,41 @@ export function mountSpringLens(container: HTMLElement, options: {
   let pointerStart = { x: 0, y: 0 };
   let lastDragItem: HTMLElement | null = null;
   let suppressClick = false;
+  lens.style.transformOrigin = '0 0';
   const activeSelector = options.activeSelector || '[aria-pressed="true"], [aria-checked="true"], [aria-current="page"], .is-active';
   const getActive = () => container.querySelector<HTMLElement>(activeSelector);
   const getItems = () => [...container.querySelectorAll<HTMLElement>(options.itemSelector || 'button:not(:disabled)')];
   const setOpen = (open: boolean) => lens.classList.toggle('is-liquid-open', open);
   const cancelFrame = () => { if (frame) cancelAnimationFrame(frame); frame = 0; };
+  const applyBaseSize = (box: { w: number; h: number }) => {
+    baseSize.w = box.w;
+    baseSize.h = box.h;
+    lens.style.width = `${box.w}px`;
+    lens.style.height = `${box.h}px`;
+  };
+  const applyTransform = (x: number, y: number, w: number, h: number) => {
+    const sx = baseSize.w > 0 ? w / baseSize.w : 1;
+    const sy = baseSize.h > 0 ? h / baseSize.h : 1;
+    lens.style.transform = `translate3d(${x}px, ${y}px, 0) scale3d(${sx}, ${sy}, 1)`;
+  };
+  const snapToBox = (box: { x: number; y: number; w: number; h: number }) => {
+    for (const key of ['x', 'y', 'w', 'h'] as const) { position[key].x = box[key]; position[key].v = 0; }
+    cancelFrame();
+    lastTime = 0;
+    applyBaseSize(box);
+    applyTransform(box.x, box.y, box.w, box.h);
+    setOpen(false);
+  };
   const paint = (now: number) => {
     frame = 0;
     if (!target) return;
-    const active = getActive();
-    if (active && !dragging) target = measureRelativeBox(container, active);
+    if (prefersReducedMotion()) {
+      for (const key of ['x', 'y', 'w', 'h'] as const) { position[key].x = target[key]; position[key].v = 0; }
+      lastTime = 0;
+      applyTransform(target.x, target.y, target.w, target.h);
+      setOpen(false);
+      return;
+    }
     const dt = lastTime ? Math.min(0.04, Math.max(0.004, (now - lastTime) / 1000)) : 1 / 60;
     lastTime = now;
     const omega = dragging ? SPRINGS.DRAG.omega : pressed ? SPRINGS.PRESS.omega : SPRINGS.SLIDE.omega;
@@ -422,9 +449,7 @@ export function mountSpringLens(container: HTMLElement, options: {
       w: stepSpring(position.w, target.w * (dragging ? 1 + travelW : pressed ? 1.04 : 1), omega, zeta, dt),
       h: stepSpring(position.h, target.h * (dragging ? 1 + travelH : pressed ? 1.04 : 1), omega, zeta, dt),
     };
-    lens.style.width = `${position.w.x}px`;
-    lens.style.height = `${position.h.x}px`;
-    lens.style.transform = `translate3d(${position.x.x}px, ${position.y.x}px, 0)`;
+    applyTransform(position.x.x, position.y.x, position.w.x, position.h.x);
     const moving = next.x || next.y || next.w || next.h;
     if (moving) {
       setOpen(true);
@@ -438,14 +463,14 @@ export function mountSpringLens(container: HTMLElement, options: {
     const active = getActive();
     if (!active) return;
     target = measureRelativeBox(container, active);
-    if (!animate) {
-      for (const key of ['x', 'y', 'w', 'h'] as const) { position[key].x = target[key]; position[key].v = 0; }
-      cancelFrame();
-      lens.style.width = `${target.w}px`;
-      lens.style.height = `${target.h}px`;
-      lens.style.transform = `translate3d(${target.x}px, ${target.y}px, 0)`;
-      setOpen(false);
-    } else if (!frame) frame = requestAnimationFrame(paint);
+    if (!animate || prefersReducedMotion()) {
+      snapToBox(target);
+    } else {
+      if ((baseSize.w <= 0 || baseSize.h <= 0) && target.w > 0 && target.h > 0) {
+        applyBaseSize(target);
+      }
+      if (!frame) frame = requestAnimationFrame(paint);
+    }
   };
   const setLiquidPreview = (open: boolean) => setOpen(open);
   const onClick = () => sync(true);
@@ -464,6 +489,11 @@ export function mountSpringLens(container: HTMLElement, options: {
     dragging = false;
     pressed = true;
     suppressClick = false;
+    if (!target) {
+      const active = getActive();
+      if (active) target = measureRelativeBox(container, active);
+    }
+    if (prefersReducedMotion()) return;
     setOpen(true);
     if (!frame) frame = requestAnimationFrame(paint);
     pressTimer = setTimeout(() => { if (pointerId !== null) setOpen(true); }, 90);
@@ -476,13 +506,17 @@ export function mountSpringLens(container: HTMLElement, options: {
       dragging = true;
       suppressClick = true;
       if (pressTimer) clearTimeout(pressTimer);
-      setOpen(true);
+      if (!prefersReducedMotion()) setOpen(true);
     }
     if (!dragging) return;
     const box = measureRelativeBox(container, item);
     target = box;
     if (lastDragItem !== item) options.onDragSelect?.(item);
     lastDragItem = item;
+    if (prefersReducedMotion()) {
+      snapToBox(box);
+      return;
+    }
     if (!frame) frame = requestAnimationFrame(paint);
   };
   const onPointerUp = (event: PointerEvent) => {
@@ -494,10 +528,15 @@ export function mountSpringLens(container: HTMLElement, options: {
       dragging = false;
       sync(true);
       setTimeout(() => { suppressClick = false; }, 0);
+    } else if (prefersReducedMotion()) {
+      setOpen(false);
     } else {
       setTimeout(() => setOpen(false), 120);
     }
   };
+  const unsubscribeReducedMotion = subscribeReducedMotion((reduced) => {
+    if (reduced) sync(false);
+  });
   const onClickCapture = (event: MouseEvent) => { if (suppressClick) { event.preventDefault(); event.stopPropagation(); } };
   const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => sync(true)) : null;
   const mutations = typeof MutationObserver !== 'undefined' ? new MutationObserver(() => sync(true)) : null;
@@ -517,6 +556,7 @@ export function mountSpringLens(container: HTMLElement, options: {
     setLiquidPreview,
     destroy() {
       cancelFrame();
+      unsubscribeReducedMotion();
       if (pressTimer) clearTimeout(pressTimer);
       observer?.disconnect();
       mutations?.disconnect();

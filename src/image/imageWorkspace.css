@@ -22,6 +22,11 @@
 
 .image-viewport[data-tool="pan"] { cursor: grab; }
 .image-viewport[data-tool="pan"]:active { cursor: grabbing; }
+.image-plane {
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
 .image-plane, .image-plane img, .image-plane svg {
   position: absolute;
   inset: 0;
@@ -36,12 +41,13 @@
   stroke-linecap: round;
   stroke-linejoin: round;
   fill: none;
+  vector-effect: non-scaling-stroke;
 }
 
-.image-pin { stroke: white; stroke-width: 2; fill: var(--danger); }
-.image-highlight { fill: var(--warn); fill-opacity: 0.28; stroke: var(--warn); }
-.image-region { fill: rgba(var(--accent-rgb), 0.15); stroke: var(--info); stroke-width: 2; }
-.image-region.is-pulsing { animation: image-region-pulse 600ms ease-in-out 3; }
+.image-pin { stroke: white; stroke-width: 2; fill: var(--danger); vector-effect: non-scaling-stroke; }
+.image-highlight { fill: var(--warn); fill-opacity: 0.28; stroke: var(--warn); vector-effect: non-scaling-stroke; }
+.image-region { fill: rgba(var(--accent-rgb), 0.15); stroke: var(--info); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.image-region.is-pulsing { animation: image-region-pulse var(--dur-slow) var(--ease-in-out) 3; }
 @keyframes image-region-pulse { 50% { fill-opacity: 0.2; stroke-width: 5; } }
 @media (prefers-reduced-motion: reduce) {
   .image-region.is-pulsing { animation: none; }

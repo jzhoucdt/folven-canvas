@@ -12,7 +12,7 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   opacity: 1;
-  transition: opacity 220ms ease, transform 220ms ease;
+  transition: opacity var(--dur-med) var(--ease-out), transform var(--dur-med) var(--ease-out);
 }
 
 .share-hydration-pill.is-fading {
@@ -28,7 +28,7 @@
 }
 
 .share-hydration-pill:not(.is-synced) .share-hydration-icon svg {
-  animation: share-hydration-spin 1.15s linear infinite;
+  animation: share-hydration-spin calc(var(--dur-slow) * 3) linear infinite;
 }
 
 .share-hydration-pill.is-synced .share-hydration-icon { color: #269b68; }
@@ -46,11 +46,13 @@
 
 .share-hydration-track > span {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: inherit;
   background: var(--shared-accent);
   box-shadow: 0 0 7px color-mix(in srgb, var(--shared-accent) 55%, transparent);
-  transition: width 180ms ease-out;
+  transform-origin: left;
+  transition: transform var(--dur-med) var(--ease-out);
 }
 
 @keyframes share-hydration-spin { to { transform: rotate(360deg); } }

@@ -65,13 +65,13 @@ function boxRect(box: BBox, size: Size) {
     width: (box.maxX - box.minX) * size.width, height: (box.maxY - box.minY) * size.height };
 }
 
-function mark(kind: Tool, points: Point[], size: Size) {
+function mark(kind: Tool, points: Point[], size: Size, scale: number) {
   if (!points.length) return null;
   const { width, height } = size;
-  if (kind === 'pin') return <circle className="image-pin" cx={points[0].x * width} cy={points[0].y * height} r={6} />;
-  if (kind === 'ink') return <polyline className="image-ink"
+  if (kind === 'pin') return <circle className="image-pin" cx={points[0].x * width} cy={points[0].y * height} r={6 / Math.max(0.01, scale)} vectorEffect="non-scaling-stroke" />;
+  if (kind === 'ink') return <polyline className="image-ink" vectorEffect="non-scaling-stroke"
     points={points.map(({ x, y }) => `${x * width},${y * height}`).join(' ')} />;
-  return <rect className={kind === 'region' ? 'image-region' : 'image-highlight'} {...boxRect(bounds(points), size)} />;
+  return <rect className={kind === 'region' ? 'image-region' : 'image-highlight'} vectorEffect="non-scaling-stroke" {...boxRect(bounds(points), size)} />;
 }
 
 export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCanvasCenter }: ResourcePaneProps) {
@@ -224,18 +224,19 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     changeAnnotations((items) => [...items, { id: randomUuid(), kind, points }]);
   }
 
-  const display = current && size ? { width: size.width * current.scale, height: size.height * current.scale } : undefined;
+  const naturalSize = size ? { width: size.width, height: size.height } : undefined;
   return <section className="image-workspace" aria-label={resource.label}>
     <div className="image-viewport" data-tool={readOnly ? 'pan' : tool} ref={surface}
       onPointerDown={start} onPointerMove={move} onPointerUp={finish} onPointerCancel={cancel} onLostPointerCapture={cancel}>
-      {url && <div className="image-plane" style={{ ...display, visibility: display ? 'visible' : 'hidden',
-        transform: current && `translate(${current.x}px, ${current.y}px)` }}>
+      {url && <div className="image-plane" style={{ ...naturalSize, visibility: current && size ? 'visible' : 'hidden',
+        transformOrigin: '0 0',
+        transform: current && `translate3d(${current.x}px, ${current.y}px, 0) scale(${current.scale})` }}>
         <img src={url} alt={resource.label} draggable={false} onError={() => setError('无法解码此图片')}
           onLoad={({ currentTarget }) => setSize({ width: currentTarget.naturalWidth, height: currentTarget.naturalHeight })} />
-        {display && <svg width="100%" height="100%" aria-hidden="true">
-          {annotations.map(({ id, kind, points }) => <g key={id} data-annotation={kind}>{mark(kind, points, display)}</g>)}
-          {draft && mark(draft.tool, draft.points, display)}
-          {pulse && <rect className="image-region is-pulsing" {...boxRect(pulse, display)} />}
+        {current && size && <svg width="100%" height="100%" viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden="true">
+          {annotations.map(({ id, kind, points }) => <g key={id} data-annotation={kind}>{mark(kind, points, size, current.scale)}</g>)}
+          {draft && mark(draft.tool, draft.points, size, current.scale)}
+          {pulse && <rect className="image-region is-pulsing" vectorEffect="non-scaling-stroke" {...boxRect(pulse, size)} />}
         </svg>}
       </div>}
     </div>

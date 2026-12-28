@@ -68,7 +68,7 @@
   height: 100%;
   background: var(--info);
   transform-origin: left;
-  transition: transform 320ms var(--ease-settling, ease-out);
+  transition: transform var(--dur-slow) var(--ease-settling, var(--ease-out));
 }
 
 @media (prefers-reduced-motion: reduce) {

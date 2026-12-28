@@ -49,7 +49,7 @@
   line-height: 1.25;
   text-align: start;
   cursor: pointer;
-  transition: background-color 140ms ease, color 160ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-med) var(--ease-out);
 }
 
 .settings-tab-btn:hover:not([aria-selected="true"]) { background: var(--lg-well-bg); }

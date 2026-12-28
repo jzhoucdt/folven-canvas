@@ -24,7 +24,7 @@ html.dark .lib-empty.fv-welcome { background: #161719; }
   border: 1.5px solid var(--fv-border-hair);
   border-top-color: var(--ink-text-muted);
   border-radius: 50%;
-  animation: fv-welcome-spin 850ms linear infinite;
+  animation: fv-welcome-spin calc(var(--dur-slow) * 2.5) linear infinite;
 }
 @keyframes fv-welcome-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .fv-welcome-spinner { animation: none; } }

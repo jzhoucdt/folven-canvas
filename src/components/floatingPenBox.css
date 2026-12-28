@@ -3,7 +3,7 @@
   position: absolute;
   z-index: 40;
   width: max-content;
-  transition: opacity 200ms ease;
+  transition: opacity var(--dur-med) var(--ease-out);
 }
 :root { --pen-dock-inset: max(20px, env(safe-area-inset-bottom)); }
 .ink-pen-bottom { left: 50%; bottom: var(--pen-dock-inset); transform: translateX(-50%); }
@@ -48,7 +48,7 @@
   border-radius: 50%;
   background: var(--accent);
   box-shadow: 0 0 0 0 var(--accent-ring);
-  animation: ink-selection-pulse 1.8s ease-out 2;
+  animation: ink-selection-pulse calc(var(--dur-slow) * 5) var(--ease-out) 2;
 }
 @keyframes ink-selection-pulse {
   0% { box-shadow: 0 0 0 0 var(--accent-ring); }
@@ -90,7 +90,7 @@
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .ink-color-row-trigger:hover, .ink-color-row-trigger.is-open { background: var(--accent); color: #fff; }
 

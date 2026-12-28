@@ -60,21 +60,34 @@ function drag(element: HTMLElement, x = 270, y = 150, endX = 510, endY = 270) {
   fireEvent.pointerUp(element, { pointerId: 1, clientX: endX, clientY: endY });
 }
 
+function parseScale(transform: string): number {
+  const match = transform.match(/scale\(([^)]+)\)/);
+  return match ? Number(match[1]) : Number.NaN;
+}
+
 describe('image resource', () => {
   it('zooms around the pointer, pans, fits, resets to original pixels and revokes its object URL', async () => {
     const { surface, plane, image, unmount } = await show();
-    expect(plane.style.width).toBe('960px');
+    expect(plane.style.width).toBe('4000px');
+    expect(plane.style.height).toBe('2000px');
+    expect(plane.style.transformOrigin).toBe('0 0');
+    expect(parseScale(plane.style.transform)).toBeCloseTo(0.24);
     fireEvent.wheel(surface, { clientX: 500, clientY: 240, deltaY: -120 });
-    expect(parseFloat(plane.style.width)).toBeGreaterThan(960);
+    expect(plane.style.width).toBe('4000px');
+    expect(plane.style.height).toBe('2000px');
+    expect(parseScale(plane.style.transform)).toBeGreaterThan(0.24);
     fireEvent.click(screen.getByLabelText('原始大小 (100%)'));
     expect(plane.style.width).toBe('4000px');
+    expect(parseScale(plane.style.transform)).toBeCloseTo(1);
     fireEvent.click(screen.getByLabelText('缩小'));
-    expect(plane.style.width).toBe('3200px');
+    expect(plane.style.width).toBe('4000px');
+    expect(parseScale(plane.style.transform)).toBeCloseTo(0.8);
     fireEvent.click(screen.getByLabelText('放大'));
     expect(plane.style.width).toBe('4000px');
+    expect(parseScale(plane.style.transform)).toBeCloseTo(1);
     fireEvent.click(screen.getByLabelText('适应窗口'));
     drag(image);
-    expect(plane.style.transform).toBe('translate(260px, 130px)');
+    expect(plane.style.transform).toBe('translate3d(260px, 130px, 0) scale(0.24)');
     unmount();
     expect(revoke).toHaveBeenCalledWith('blob:map');
   });
@@ -105,10 +118,12 @@ describe('image resource', () => {
       kind: 'image-region', resourceId: resource.id, bbox: { minX: 0.25, minY: 0.25, maxX: 0.5, maxY: 0.5 },
     } });
     await act(async () => { expect(await openResourceAnchor(workspaceId, link.to)).toBe(true); });
-    expect(plane.style.width).toBe('3040px');
+    expect(plane.style.width).toBe('4000px');
+    expect(parseScale(plane.style.transform)).toBeCloseTo(0.76);
     const rect = container.querySelector('.image-region.is-pulsing')!;
-    expect(rect.getAttribute('width')).toBe('760');
-    expect(rect.getAttribute('height')).toBe('380');
+    expect(rect.getAttribute('width')).toBe('1000');
+    expect(rect.getAttribute('height')).toBe('500');
+    expect(rect.getAttribute('vector-effect')).toBe('non-scaling-stroke');
     vi.useFakeTimers();
     try {
       act(() => dispatchResourceJump(workspaceId, 'p0', link.to));

@@ -76,7 +76,7 @@
   border-radius: 9px;
   box-shadow: inset 0 0 12px color-mix(in srgb, var(--collab-color) 24%, transparent),
     0 0 8px color-mix(in srgb, var(--collab-color) 38%, transparent);
-  transition: border-color 180ms ease, box-shadow 180ms ease;
+  transition: border-color var(--dur-med) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
 }
 
 .study-pane-grid {
@@ -232,7 +232,7 @@
   border-radius: 999px;
   color: var(--ink-text-secondary);
   user-select: none;
-  transition: background-color 160ms ease, color 160ms ease;
+  transition: background-color var(--dur-med) var(--ease-out), color var(--dur-med) var(--ease-out);
 }
 
 .study-dock-tab:hover { background: var(--lg-well-bg); }
@@ -301,7 +301,7 @@
 .study-dock-tab-close {
   width: 18px;
   height: 20px;
-  transition: opacity 160ms ease, background-color 160ms ease, color 160ms ease;
+  transition: opacity var(--dur-med) var(--ease-out), background-color var(--dur-med) var(--ease-out), color var(--dur-med) var(--ease-out);
 }
 
 .study-dock-tab-popout { opacity: 0.45; }
@@ -428,7 +428,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--lg-outer-border));
   border-radius: 16px;
   background: color-mix(in srgb, var(--accent) 7%, var(--lg-control-bg));
-  animation: study-drop-appear 180ms var(--ease-fluid) both;
+  animation: study-drop-appear var(--dur-med) var(--ease-fluid) both;
 }
 
 .study-dock-body > .study-pane-drop-preview[data-dock-zone='left'] { right: calc(50% + var(--dock-preview-gap)); }
@@ -517,12 +517,13 @@
 }
 
 .dock-divider-pill {
-  width: 3px;
-  height: 34px;
+  width: 4.5px;
+  height: 76px;
   max-width: 65%;
   max-height: 65%;
   background: color-mix(in srgb, var(--ink-text-primary) 24%, var(--lg-control-bg));
-  transition: width 200ms var(--ease-fluid), height 200ms var(--ease-fluid), opacity 150ms ease;
+  transform: scale3d(0.667, 0.447, 1);
+  transition: transform var(--dur-med) var(--ease-fluid), opacity var(--dur-fast) var(--ease-out);
 }
 
 .dock-divider-ratio {
@@ -532,15 +533,15 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: opacity 150ms ease, transform 200ms var(--ease-fluid);
-  transform: translateX(-3px);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-med) var(--ease-fluid);
+  transform: translate3d(-3px, 0, 0);
 }
 
-.study-dock-divider[data-dock-direction='vertical'] .dock-divider-pill { width: 34px; height: 3px; }
+.study-dock-divider[data-dock-direction='vertical'] .dock-divider-pill { width: 76px; height: 4.5px; transform: scale3d(0.447, 0.667, 1); }
 .study-dock-divider[data-dock-direction='vertical'] .dock-divider-ratio {
   inset-inline-start: auto;
   bottom: calc(100% + 5px);
-  transform: translateY(3px);
+  transform: translate3d(0, 3px, 0);
 }
 
 .study-dock-divider[data-dock-direction='vertical'][data-left-edge="true"] {
@@ -569,20 +570,21 @@
   opacity: 1;
 }
 
-.study-dock-divider:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-pill { width: 4.5px; height: 76px; }
-.study-dock-divider[data-dock-direction='vertical']:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-pill { width: 76px; height: 4.5px; }
+.study-dock-divider:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-pill { transform: scale3d(1, 1, 1); }
+.study-dock-divider[data-dock-direction='vertical']:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-pill { transform: scale3d(1, 1, 1); }
 .study-dock-divider:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-ratio { transform: none; }
 .study-workspace[data-sidebar-open="true"] .study-dock-divider[data-dock-direction='vertical'][data-left-edge="true"]:is(:hover, :focus-visible, .is-dragging, .is-dial-coupled) .dock-divider-ratio {
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .rpw-root[data-default-sidebar-dock="true"] {
-    transition: opacity 120ms ease, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), left 200ms var(--ease-settling);
+    transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-med) var(--ease-settling);
   }
 
   .study-pane-grid.is-equalizing :is(.study-dock-frame, .study-dock-divider) {
-    transition: top 220ms var(--ease-fluid), left 220ms var(--ease-fluid), width 220ms var(--ease-fluid), height 220ms var(--ease-fluid);
+    transform-origin: 0 0;
+    transition: transform var(--dur-med) var(--ease-fluid);
   }
 }
 
@@ -679,22 +681,22 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .study-dock-frame[data-left-edge="true"] {
-    --sidebar-avoidance-motion: 300ms cubic-bezier(0.22, 1, 0.36, 1);
+    --sidebar-avoidance-motion: var(--dur-slow) var(--ease-settling);
   }
   .study-dock-frame[data-left-edge="true"] .study-pane-header {
-    transition: inset-inline-start var(--sidebar-avoidance-motion);
+    transition: transform var(--sidebar-avoidance-motion);
   }
   .study-dock-frame[data-left-edge="true"] .study-pane > .companion-notes-header {
-    transition: inset-inline-start var(--sidebar-avoidance-motion), max-width var(--sidebar-avoidance-motion);
+    transition: transform var(--sidebar-avoidance-motion);
   }
   .study-dock-frame[data-left-edge="true"] .study-pane .pdf-scroll-stage {
-    transition: margin-inline-start var(--sidebar-avoidance-motion);
+    transition: transform var(--sidebar-avoidance-motion);
   }
   .study-dock-frame[data-left-edge="true"] .study-pane .pdf-empty {
-    transition: padding-inline-start var(--sidebar-avoidance-motion);
+    transition: transform var(--sidebar-avoidance-motion);
   }
   .study-dock-frame[data-left-edge="true"] .study-pane .pdf-clip-mode-banner {
-    transition: left var(--sidebar-avoidance-motion), max-width var(--sidebar-avoidance-motion);
+    transition: transform var(--sidebar-avoidance-motion);
   }
 }
 
@@ -737,7 +739,7 @@
   white-space: normal;
   transform: none;
   pointer-events: auto;
-  animation: study-toast-in 200ms var(--ease-fluid);
+  animation: study-toast-in var(--dur-med) var(--ease-fluid);
 }
 
 .study-stage-overlays > .spatial-link-guidance-bar > svg { flex: none; color: var(--accent); }
@@ -771,7 +773,7 @@
   border-radius: 50%;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .study-sync-spinner { animation: study-sync-spin .95s linear infinite; }
+  .study-sync-spinner { animation: study-sync-spin calc(var(--dur-slow) * 2.5) linear infinite; }
 }
 @keyframes study-sync-spin { to { transform: rotate(1turn); } }
 .study-stage-overlays > .spatial-link-toast.lg-control { padding-inline-end: 5px; }
@@ -824,7 +826,7 @@
   color: var(--ink-text-muted);
   cursor: pointer;
   flex: 0 0 auto;
-  transition: background-color 100ms ease, color 100ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
 .study-pptx-toast-dismiss:hover { background: var(--lg-well-hover); color: var(--ink-text-primary); }
@@ -846,7 +848,7 @@
   font-weight: 500;
   color: var(--ink-text-primary);
   white-space: nowrap;
-  animation: study-toast-in 220ms ease;
+  animation: study-toast-in var(--dur-med) var(--ease-out);
 }
 
 .study-handoff-accept {
@@ -860,7 +862,7 @@
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .study-handoff-accept:hover { background: var(--accent-hover); }
@@ -875,7 +877,7 @@
   color: var(--ink-text-secondary);
   font-size: 11.5px;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 
 .study-handoff-dismiss:hover { border-color: var(--ink-text-secondary); color: var(--ink-text-primary); }

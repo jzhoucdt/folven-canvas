@@ -70,7 +70,7 @@ describe('safe return to offline pre-flight', () => {
       totalBytes: 118 * 1024 * 1024, currentLabel: '研究笔记' }));
     expect(screen.getByText('正在下载 1 / 5 · 42.5 MB / 118 MB')).toBeTruthy();
     expect(screen.getByText('研究笔记')).toBeTruthy();
-    expect(screen.getByRole<HTMLProgressElement>('progressbar').value).toBeCloseTo(42.5 / 118 * 100);
+    expect(Number(screen.getByRole('progressbar').getAttribute('aria-valuenow'))).toBeCloseTo(42.5 / 118 * 100);
     expect(screen.getByRole('button', { name: '取消' })).toBeTruthy();
     await act(async () => { finish(); });
     expect(onClose).toHaveBeenCalledOnce();

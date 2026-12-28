@@ -130,7 +130,7 @@
   gap: 1px;
   background: var(--orb-slot);
   box-shadow: inset 0 .75px 0 var(--orb-slot-rim), 0 0 0 .5px var(--orb-edge), 0 2px 5px #2b45660a;
-  transition: box-shadow .18s, background-color .18s, color .18s;
+  transition: box-shadow var(--dur-med), background-color var(--dur-med), color var(--dur-med);
   -webkit-touch-callout: none;
 }
 .rpw-root .orb-slot[aria-pressed="true"] {
@@ -144,7 +144,7 @@
   width: 32px;
   height: 32px;
   padding: 1.5px;
-  transition: transform .18s, box-shadow .18s;
+  transition: transform var(--dur-med), box-shadow var(--dur-med);
 }
 .rpw-root .orb-lens:where(:not(.orb-primary)) {
   --ambient: 0 4px 12px color-mix(in srgb, var(--pigment) 22%, transparent);
@@ -183,7 +183,7 @@
   inset: 0;
   opacity: 0;
   transform-origin: var(--orb-origin);
-  transition: transform 220ms var(--orb-spring), opacity 220ms var(--orb-spring);
+  transition: transform var(--dur-med) var(--orb-spring), opacity var(--dur-med) var(--orb-spring);
 }
 .orb-island { transform: scale(.92); }
 .orb-expanded { transform: scale(.94); }
@@ -197,7 +197,7 @@
   --orb-lens-scale: 1;
   opacity: 0;
   transform: translate(-50%, -50%) scale(.90);
-  transition: transform 220ms var(--orb-spring), opacity 220ms var(--orb-spring);
+  transition: transform var(--dur-med) var(--orb-spring), opacity var(--dur-med) var(--orb-spring);
   transition-delay: 0ms;
 }
 .rpw-root .orb-expanded .orb-lens.is-chosen { --orb-lens-scale: 1.1; }
@@ -231,7 +231,7 @@
   inset: 0;
   pointer-events: none;
   transform-origin: var(--orb-origin);
-  animation: orb-subarc-reveal 220ms var(--orb-spring);
+  animation: orb-subarc-reveal var(--dur-med) var(--orb-spring);
 }
 @keyframes orb-subarc-reveal {
   from { opacity: 0; transform: scale(.94); }
@@ -247,7 +247,7 @@
   font-weight: 600;
   line-height: 11px;
   white-space: nowrap;
-  transition: color 140ms ease, box-shadow 140ms ease, transform 140ms var(--orb-spring);
+  transition: color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--orb-spring);
 }
 .orb-subarc-options { position: absolute; inset: 0; pointer-events: none; }
 .orb-subarc-option { pointer-events: auto; }
@@ -266,8 +266,8 @@
   line-height: 10px;
   white-space: nowrap;
   pointer-events: auto;
-  transition: transform 180ms var(--orb-spring), opacity 180ms var(--orb-spring),
-    color 180ms var(--orb-spring), box-shadow 180ms var(--orb-spring), background-color 180ms var(--orb-spring);
+  transition: transform var(--dur-med) var(--orb-spring), opacity var(--dur-med) var(--orb-spring),
+    color var(--dur-med) var(--orb-spring), box-shadow var(--dur-med) var(--orb-spring), background-color var(--dur-med) var(--orb-spring);
 }
 .rpw-root .orb-outer-bead > svg { display: block; flex: none; }
 .rpw-root .orb-outer-bead:hover { transform: translate(-50%, -50%) scale(1.06); }
@@ -308,7 +308,7 @@
   color: var(--ink-text-primary);
   font-size: var(--ink-fs-xs);
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .rpw-slot-pill:hover, .rpw-tool-done:hover {
   background: var(--accent-soft);
@@ -414,7 +414,7 @@
   place-items: center;
   color: var(--ink-text-secondary);
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 .dark .rpw-slot-stepper button,
 [data-glass-tone="dark"] .rpw-slot-stepper button {
@@ -437,7 +437,7 @@
   white-space: nowrap;
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.56), 0 1px 2px rgba(20, 24, 32, 0.05);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 .rpw-done-pill:hover { background: rgba(var(--accent-rgb), 0.20); transform: translateY(-0.5px); }
 .dark .rpw-done-pill,
@@ -477,7 +477,7 @@
   color: var(--ink-text-primary);
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.86), 0 1px 2px rgba(20, 24, 32, 0.04);
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 .dark .rpw-slot-tile,
 [data-glass-tone="dark"] .rpw-slot-tile {
@@ -583,7 +583,7 @@
   border-radius: 50%;
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.52), 0 1px 2px rgba(20, 24, 32, 0.12);
   cursor: pointer;
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 .rpw-neon-swatch:hover { transform: scale(1.12); }
 .rpw-neon-swatch[aria-pressed='true'] {
@@ -619,7 +619,7 @@
   font-weight: 500;
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.8);
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .dark .rpw-shape-options button,
 [data-glass-tone="dark"] .rpw-shape-options button,
@@ -729,7 +729,7 @@
   border-radius: 999px;
   background: rgba(120, 120, 128, 0.26);
   box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.14);
-  transition: background-color 160ms ease;
+  transition: background-color var(--dur-med) var(--ease-out);
 }
 .dark .rpw-mask-switch > span,
 [data-glass-tone="dark"] .rpw-mask-switch > span {
@@ -745,7 +745,7 @@
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1.5px 3.5px rgba(0, 0, 0, 0.22), inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
-  transition: transform 180ms var(--ease-snappy, ease);
+  transition: transform var(--dur-med) var(--ease-snappy, var(--ease-out));
 }
 .rpw-mask-switch[aria-checked='true'] > span {
   background: #34C759;

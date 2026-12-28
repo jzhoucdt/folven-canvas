@@ -1,4 +1,5 @@
 import { createContext } from 'react';
+import { prefersReducedMotion } from '../utils/reducedMotion';
 
 export const STROKE_FADE_MS = 400;
 
@@ -8,6 +9,7 @@ export type WorkspaceSyncUiState =
   | { phase: 'FADE_IN_NEW'; newStrokeIds: ReadonlySet<string>; startedAt: number };
 
 export function strokeFadeOpacity(startedAt: number, now: number): number {
+  if (prefersReducedMotion()) return 1;
   const progress = Math.max(0, Math.min(1, (now - startedAt) / STROKE_FADE_MS));
   return 1 - (1 - progress) ** 3;
 }

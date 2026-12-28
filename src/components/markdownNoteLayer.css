@@ -35,7 +35,7 @@
   border-radius: 8px;
   font-size: 15px;
   line-height: 1.55;
-  transition: outline-color 140ms ease, box-shadow 140ms ease;
+  transition: outline-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .ink-note[data-note-paper-tone='light'] {
@@ -74,7 +74,7 @@
   border-radius: var(--r-pill);
   color: var(--ink-text-secondary);
   white-space: nowrap;
-  transition: box-shadow 140ms ease;
+  transition: box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .ink-note-toolbar button {
@@ -90,7 +90,7 @@
   background: transparent;
   color: inherit;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
 .ink-note-toolbar button:hover {
@@ -313,7 +313,7 @@
   transform: translate(-50%, -50%);
   border-radius: 999px;
   background: var(--accent-ring);
-  transition: background-color 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .ink-note > .ink-note-live-preview {
@@ -332,7 +332,7 @@
   font-size: 14px;
   line-height: 1.5;
   pointer-events: auto;
-  transition: box-shadow 140ms ease;
+  transition: box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .ink-note > .ink-note-live-preview.is-below {
@@ -421,7 +421,7 @@ html[data-optical-tier='satin'] .ink-note > :is(.ink-note-toolbar, .ink-note-liv
 .dark .ink-image-state::before {
   background: linear-gradient(105deg, transparent 25%, rgb(255 255 255 / 9%) 48%, transparent 70%);
 }
-.ink-image-state.is-loading::before { animation: ink-image-shimmer 1.8s ease-in-out infinite; }
+.ink-image-state.is-loading::before { animation: ink-image-shimmer calc(var(--dur-slow) * 5) var(--ease-in-out) infinite; }
 .ink-image-state > :not(button) { position: relative; }
 .ink-image-state.is-error {
   color: var(--ink-text-secondary);
@@ -567,7 +567,7 @@ html[data-optical-tier='satin'] .ink-note > :is(.ink-note-toolbar, .ink-note-liv
   transform: translate(-50%, -50%);
   border-radius: 999px;
   background: var(--accent-ring);
-  transition: background-color 140ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .ink-doc-ref-preview-grip:is(:hover, :focus-visible, :active)::after {

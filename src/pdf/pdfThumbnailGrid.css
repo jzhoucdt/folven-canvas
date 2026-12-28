@@ -66,7 +66,7 @@ html.dark .pdf-thumbnail-panel {
   border-radius: 18px;
   background: var(--pdf-lt-card-hover-bg);
   box-shadow: var(--pdf-lt-card-shadow);
-  animation: pdf-light-table-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: pdf-light-table-in var(--dur-med) var(--ease-out);
 }
 
 .pdf-thumbnail-header, .pdf-lt-heading, .pdf-lt-header-tools, .pdf-lt-zoom,
@@ -187,7 +187,7 @@ html.dark .pdf-thumbnail-scroll::-webkit-scrollbar-thumb { background: rgb(194 2
   inset-inline: 16px;
   display: grid;
   column-gap: 12px;
-  animation: pdf-light-table-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: pdf-light-table-in var(--dur-med) var(--ease-out);
 }
 
 .pdf-thumbnail-cell {
@@ -195,7 +195,7 @@ html.dark .pdf-thumbnail-scroll::-webkit-scrollbar-thumb { background: rgb(194 2
   min-width: 0;
   min-height: 0;
   margin-block: 6px;
-  transition: transform 180ms var(--ease-fluid);
+  transition: transform var(--dur-med) var(--ease-fluid);
 }
 .pdf-thumbnail-jump.lg-surface {
   display: flex;
@@ -210,7 +210,7 @@ html.dark .pdf-thumbnail-scroll::-webkit-scrollbar-thumb { background: rgb(194 2
   color: var(--ink-text-primary);
   box-shadow: var(--pdf-lt-card-shadow);
   cursor: pointer;
-  transition: background-color 160ms ease, border-color 150ms ease, box-shadow 180ms ease;
+  transition: background-color var(--dur-med) var(--ease-out), border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
 }
 .pdf-thumbnail-jump[draggable='true'] { cursor: grab; }
 .pdf-thumbnail-jump.lg-surface[aria-current] {
@@ -285,7 +285,7 @@ html.dark .pdf-thumbnail-scroll::-webkit-scrollbar-thumb { background: rgb(194 2
   backdrop-filter: blur(8px);
   color: #fff;
   pointer-events: none;
-  transition: background-color 150ms ease, border-color 150ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 .pdf-lt-check-circle svg { opacity: 0; }
 .pdf-thumbnail-cell:hover .pdf-lt-check-circle { border-color: rgb(30 41 59 / 55%); }
@@ -303,7 +303,7 @@ html.dark .pdf-thumbnail-scroll::-webkit-scrollbar-thumb { background: rgb(194 2
   left: 12px;
   display: flex;
   gap: 4px;
-  transition: opacity 150ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 .pdf-lt-quick-actions .lg-control { width: 26px; height: 26px; }
 .pdf-thumbnail-delete:hover { color: var(--danger); }

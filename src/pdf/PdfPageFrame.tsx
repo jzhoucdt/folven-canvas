@@ -791,7 +791,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
             <div aria-hidden="true" className={`pdf-anchor-rect pointer-events-none absolute rounded-[3px] border transition-colors ${hovered
               ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--accent-ring)] border-dashed'}`}
               style={{ left: margin + rect.minX * zoom, top: rect.minY * zoom, width: (rect.maxX - rect.minX) * zoom, height: (rect.maxY - rect.minY) * zoom }} />
-            <button type="button" className="pdf-anchor-badge group/anchor ink-glass absolute flex h-5 items-center gap-0.5 rounded-full border border-[var(--accent-ring)] px-1.5 text-[var(--accent)] transition-all hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+            <button type="button" className="pdf-anchor-badge group/anchor ink-glass absolute flex h-5 items-center gap-0.5 rounded-full border border-[var(--accent-ring)] px-1.5 text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
               style={{ left: badge.left, top: badge.top, boxShadow: 'var(--ink-shadow-sm)' }} aria-label={label} title={label}
               data-clip-id={clip.id}
               onPointerDown={(event) => event.stopPropagation()}

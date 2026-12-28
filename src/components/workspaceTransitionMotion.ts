@@ -1,3 +1,7 @@
+import { prefersReducedMotion } from '../utils/reducedMotion';
+
+export { prefersReducedMotion };
+
 export interface RectLike {
   left: number;
   top: number;
@@ -15,10 +19,6 @@ export interface WorkspaceExpandPayload {
 
 export const WORKSPACE_EXPAND_DURATION_MS = 260;
 export const WORKSPACE_EXPAND_SAFETY_TIMEOUT_MS = 460;
-
-export function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false);
-}
 
 function isValidRect({ left, top, width, height }: RectLike): boolean {
   return Number.isFinite(left) && Number.isFinite(top) && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;

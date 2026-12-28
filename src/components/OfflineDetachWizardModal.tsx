@@ -164,7 +164,9 @@ export function OfflineDetachWizardModal({ onClose, onComplete, beforeDetach }: 
       <span><CloudDownload size={15} strokeWidth={1.5} aria-hidden="true" />{progress
         ? `正在下载 ${progress.completed} / ${progress.total} · ${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`
         : wipe ? '正在清空这台设备上的本地数据…' : '正在准备本机数据…'}</span>
-      <progress aria-label="离线下载进度" max={100} value={percent} />
+      <div className="fv-offline-detach-progress" role="progressbar" aria-label="离线下载进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+        <span className="fv-offline-detach-progress-fill" style={{ transform: `scaleX(${Math.max(0, Math.min(100, percent)) / 100})` }} />
+      </div>
       {progress?.currentLabel && <small>{progress.currentLabel}</small>}
     </div>}
     {error && <p className="fv-offline-detach-error" role="alert">{error}</p>}

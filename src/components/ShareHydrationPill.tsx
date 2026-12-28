@@ -33,7 +33,7 @@ export function ShareHydrationPill() {
     </span>
     <span className="share-hydration-label">{synced ? '已同步' : `正在同步画布 · ${percent}%`}</span>
     {!synced && <span className="share-hydration-track" aria-hidden="true">
-      <span style={{ width: `${percent}%` }} />
+      <span style={{ transform: `scaleX(${percent / 100})` }} />
     </span>}
   </LiquidSurface>;
 }

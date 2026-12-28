@@ -147,14 +147,14 @@ html.is-kbd-nav :focus-visible { outline: 2.5px solid var(--accent-ring); outlin
   0%, 100% { transform: translateY(1px); opacity: 0.55; }
   50% { transform: translateY(-2px); opacity: 1; }
 }
-.animate-sync-arrow { animation: subtleUploadBounce 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.animate-sync-arrow { animation: subtleUploadBounce calc(var(--dur-slow) * 4) var(--ease-out) infinite; }
 
 @keyframes highlightPulse {
   0% { box-shadow: 0 0 0 0 var(--accent-ring); }
   50% { box-shadow: 0 0 0 6px var(--accent-soft); }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
-.animate-jump-highlight { animation: highlightPulse 1.6s cubic-bezier(0.16, 1, 0.3, 1) 2; }
+.animate-jump-highlight { animation: highlightPulse calc(var(--dur-slow) * 4.5) var(--ease-out) 2; }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-sync-arrow, .animate-jump-highlight { animation-duration: 0.01ms; animation-iteration-count: 1; }
@@ -311,7 +311,7 @@ button:disabled { cursor: default; }
   height: calc(12px * var(--ink-ui-scale));
   border-radius: 50%;
   background: var(--text-muted);
-  transition: transform 140ms ease;
+  transition: transform var(--dur-fast) var(--ease-out);
 }
 .ink-switch:checked { border-color: var(--accent); background: var(--accent); }
 .ink-switch:checked::after { transform: translateX(calc(14px * var(--ink-ui-scale))); background: var(--on-accent); }

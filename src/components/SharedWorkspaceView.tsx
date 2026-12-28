@@ -510,7 +510,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
       {joining && showStage1Progress && !joinedId && <div className="shared-stage1-progress" role="status" aria-live="polite">
         <span>正在加载工作区 · {Math.max(0, Math.min(100, Math.round(stage1Progress.percent)))}%</span>
         <span className="shared-stage1-track" aria-hidden="true">
-          <span style={{ width: `${Math.max(0, Math.min(100, stage1Progress.percent))}%` }} />
+          <span style={{ transform: `scaleX(${Math.max(0, Math.min(100, stage1Progress.percent)) / 100})` }} />
         </span>
       </div>}
     </form>

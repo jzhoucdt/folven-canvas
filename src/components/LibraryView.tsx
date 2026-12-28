@@ -729,7 +729,7 @@ function DocumentCard({ doc, view, selecting, selected, syncEnabled, cloudOnly, 
         </div>}
         {resourcePreview}
         {progress !== null && <div className="mt-2 h-[3px] w-full overflow-hidden rounded-full bg-[var(--ink-subtle)]">
-          <div className="h-full rounded-full bg-[var(--accent)] transition-all duration-300" style={{ width: `${progress}%` }} />
+          <div className="h-full w-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-[var(--dur-slow)]" style={{ transform: `scaleX(${Math.max(0, Math.min(100, progress)) / 100})` }} />
         </div>}
         {doc.tags.length > 0 && <div className="mt-2 flex flex-wrap gap-1">
           {doc.tags.slice(0, 4).map((tag) => <span key={tag} className="lib-card-meta-pill px-1.5 py-px text-[10.5px]">#{tag}</span>)}

@@ -31,7 +31,7 @@ describe('ShareHydrationPill', () => {
     await act(() => useCollabStore.getState().setHydration({ phase: 'hydrating', percent: 42, loadedBytes: 42,
       totalBytes: 100, loadedTargets: 1, totalTargets: 2 }));
     expect(host.textContent).toContain('正在同步画布 · 42%');
-    expect(host.querySelector('.share-hydration-track > span')?.getAttribute('style')).toContain('42%');
+    expect(host.querySelector('.share-hydration-track > span')?.getAttribute('style')).toContain('scaleX(0.42)');
 
     await act(() => useCollabStore.getState().setHydration({ phase: 'synced', percent: 100, loadedBytes: 100,
       totalBytes: 100, loadedTargets: 2, totalTargets: 2 }));

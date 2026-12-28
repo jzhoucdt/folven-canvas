@@ -24,6 +24,7 @@ import { resolveMathAutoMode } from '../store/libraryState';
 import { autoLayerIdForBrush, autoLayerIdForStroke, isWritableLayer, resolveManualLayer } from '../store/layers';
 import { documentIdForTarget } from '../sync/syncClient';
 import { strokeFadeOpacity, WorkspaceSyncContext } from '../sync/workspaceSyncUiState';
+import { prefersReducedMotion } from '../utils/reducedMotion';
 import { MarkdownNoteLayer } from '../components/MarkdownNoteLayer';
 import { SpatialLinkLayer } from '../components/SpatialLinkLayer';
 import { regionAroundPoint, useSpatialLinkContext } from '../components/spatialLinkContext';
@@ -599,6 +600,18 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const maskPeekFrame = useRef(0);
   const repaintMaskPeeks = useRef<(() => void) | undefined>(undefined);
   const animateMaskPeeks = useCallback(() => {
+    if (prefersReducedMotion()) {
+      if (maskPeekFrame.current) {
+        cancelAnimationFrame(maskPeekFrame.current);
+        maskPeekFrame.current = 0;
+      }
+      for (const peek of maskPeeks.current.values()) peek.opacity = peek.target;
+      repaintMaskPeeks.current?.();
+      for (const [id, peek] of maskPeeks.current) if (peek.opacity === 1 && peek.target === 1) {
+        maskPeeks.current.delete(id);
+      }
+      return;
+    }
     if (maskPeekFrame.current) return;
     const frame = (now: number) => {
       maskPeekFrame.current = 0;
@@ -1476,6 +1489,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(paintSelection, [paintSelection]);
   useLayoutEffect(() => {
     if (!fade || offscreen) return;
+    if (prefersReducedMotion()) {
+      repaintStatic.current?.();
+      if (hasSelection) paintSelection();
+      return;
+    }
     let frame = requestAnimationFrame(repaint);
     function repaint() {
       repaintStatic.current?.();

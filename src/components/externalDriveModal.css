@@ -271,7 +271,7 @@
 .external-drive-progress { display: grid; gap: 4px; padding-block-end: 8px; color: var(--ink-text-secondary); }
 .external-drive-progress svg { display: inline; margin-inline-end: 6px; vertical-align: middle; }
 .external-drive-progress progress { display: block; width: 100%; height: 5px; accent-color: var(--accent); }
-.external-drive-spinner { animation: external-drive-spin 850ms linear infinite; }
+.external-drive-spinner { animation: external-drive-spin calc(var(--dur-slow) * 2.5) linear infinite; }
 @keyframes external-drive-spin { to { transform: rotate(360deg); } }
 
 .external-drive-settings-row { flex-wrap: wrap; }

@@ -131,7 +131,7 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
     {unreadable ? <span className="transfer-queue-error">PDF 无法打开</span> : <>
       <div className="transfer-queue-track" role="progressbar" aria-label={name} aria-valuetext={telemetry}
         aria-valuenow={item.totalBytes > 0 || item.status === 'done' ? percent : undefined}>
-        <span className="transfer-queue-fill" style={{ width: `${percent}%` }} />
+        <span className="transfer-queue-fill" style={{ transform: `scaleX(${Math.max(0, Math.min(100, percent)) / 100})` }} />
       </div>
       <div className="transfer-queue-telemetry font-mono-tabular">
         <span>{telemetry}</span>

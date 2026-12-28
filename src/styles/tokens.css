@@ -289,6 +289,9 @@
 @media (prefers-reduced-motion: reduce) {
   :root {
     --ease-spring: var(--ease-out);
+    --ease-snappy: var(--ease-out);
+    --ease-fluid: var(--ease-out);
+    --ease-settling: var(--ease-out);
     --dur-fast: 1ms;
     --dur-med: 1ms;
     --dur-slow: 1ms;

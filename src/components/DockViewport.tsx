@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, t
 import { ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { resizeSplit, type DockNode, type DockSplitNode, type DockTabGroupNode } from '../store/dockLayout';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { prefersReducedMotion } from '../utils/reducedMotion';
 
 const splitDetents = [33, 50, 67];
 const detentTolerance = 1e-6;
@@ -100,6 +101,8 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
   const drag = useRef<ResizeDrag | null>(null);
   const frameRequest = useRef(0);
   const equalizeTimer = useRef<number | undefined>(undefined);
+  const equalizeFrame = useRef(0);
+  const pendingFlip = useRef<Map<HTMLElement, DOMRect> | null>(null);
   const dialTimer = useRef<number | undefined>(undefined);
   const pendingDialSizes = useRef(new WeakMap<DockSplitNode, number[]>());
   const [live, setLive] = useState<ResizeDrag | null>(null);
@@ -111,8 +114,55 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
   const groupViews = useMemo(() => new Map(layout.groups.map(({ group, isLowerPane }) => [group.id, renderGroup(group, isLowerPane)])),
     [layout, renderGroup]);
 
+  const clearFlipStyles = () => {
+    const rootEl = viewport.current;
+    if (!rootEl) return;
+    for (const el of rootEl.querySelectorAll<HTMLElement>(':scope > .study-dock-frame, :scope > .study-dock-divider')) {
+      el.style.transition = '';
+      el.style.transform = '';
+      el.style.transformOrigin = '';
+    }
+  };
+
+  useLayoutEffect(() => {
+    const snapshots = pendingFlip.current;
+    if (!equalizing || !snapshots) return;
+    pendingFlip.current = null;
+    if (prefersReducedMotion()) {
+      clearFlipStyles();
+      setEqualizing(false);
+      return;
+    }
+    const animated: HTMLElement[] = [];
+    for (const [el, first] of snapshots) {
+      if (!el.isConnected) continue;
+      const last = el.getBoundingClientRect();
+      const dx = first.left - last.left;
+      const dy = first.top - last.top;
+      const isDivider = el.classList.contains('study-dock-divider');
+      const sx = !isDivider && last.width > 0 ? first.width / last.width : 1;
+      const sy = !isDivider && last.height > 0 ? first.height / last.height : 1;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.002 && Math.abs(sy - 1) < 0.002) continue;
+      el.style.transition = 'none';
+      el.style.transformOrigin = '0 0';
+      el.style.transform = isDivider ? `translate3d(${dx}px, ${dy}px, 0)` : `translate3d(${dx}px, ${dy}px, 0) scale3d(${sx}, ${sy}, 1)`;
+      animated.push(el);
+    }
+    if (!animated.length) return;
+    cancelAnimationFrame(equalizeFrame.current);
+    equalizeFrame.current = requestAnimationFrame(() => {
+      equalizeFrame.current = 0;
+      for (const el of animated) {
+        if (!el.isConnected) continue;
+        el.style.transition = '';
+        el.style.transform = 'translate3d(0, 0, 0) scale3d(1, 1, 1)';
+      }
+    });
+  }, [equalizing, groups, dividers]);
+
   useLayoutEffect(() => () => {
     cancelAnimationFrame(frameRequest.current);
+    cancelAnimationFrame(equalizeFrame.current);
     window.clearTimeout(equalizeTimer.current);
     window.clearTimeout(dialTimer.current);
   }, []);
@@ -125,6 +175,10 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
     if (pixels <= 0 || extent <= 0) return;
     event.preventDefault();
     window.clearTimeout(equalizeTimer.current);
+    cancelAnimationFrame(equalizeFrame.current);
+    equalizeFrame.current = 0;
+    pendingFlip.current = null;
+    clearFlipStyles();
     setEqualizing(false);
     event.currentTarget.setPointerCapture?.(event.pointerId);
     drag.current = {
@@ -170,9 +224,19 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
     if (drag.current) return;
     const sizes = resizedSizes(split, index, (split.sizes[index + 1] - split.sizes[index]) / 2);
     if (sizes === split.sizes) return;
-    setEqualizing(true);
-    window.clearTimeout(equalizeTimer.current);
-    equalizeTimer.current = window.setTimeout(() => setEqualizing(false), 300);
+    if (!prefersReducedMotion() && viewport.current) {
+      const snapshots = new Map<HTMLElement, DOMRect>();
+      for (const el of viewport.current.querySelectorAll<HTMLElement>(':scope > .study-dock-frame, :scope > .study-dock-divider')) {
+        snapshots.set(el, el.getBoundingClientRect());
+      }
+      pendingFlip.current = snapshots;
+      setEqualizing(true);
+      window.clearTimeout(equalizeTimer.current);
+      equalizeTimer.current = window.setTimeout(() => {
+        clearFlipStyles();
+        setEqualizing(false);
+      }, 300);
+    }
     onResize(split.id, index, sizes);
   }
 

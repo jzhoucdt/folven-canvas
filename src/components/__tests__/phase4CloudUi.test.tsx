@@ -133,7 +133,7 @@ it.each([[79, 'normal'], [80, 'warning'], [95, 'critical']] as const)('renders t
   const view = render(<CloudStorageManager />);
   await screen.findByText('云端空间');
   expect(view.container.querySelector(`[data-level="${level}"]`)).toBeTruthy();
-  expect(view.container.querySelector<HTMLElement>('.cloud-storage-dailyos')?.style.width).toBe(`${used - 70}%`);
+  expect(view.container.querySelector<HTMLElement>('.cloud-storage-dailyos')?.style.transform).toBe(`translateX(70%) scaleX(${(used - 70) / 100})`);
   expect(screen.getByRole('combobox', { name: '按需缓存容量上限' })).toBeTruthy();
   expect(screen.getByRole('combobox', { name: '按需缓存保留天数' })).toBeTruthy();
   await act(async () => undefined);

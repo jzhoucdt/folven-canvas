@@ -170,7 +170,7 @@
 .ws-primary-app-switcher:empty,
 .ws-system-status:empty { display: none; }
 
-.ws-ctx-delta { animation: ws-context-enter 180ms var(--ease-settling); }
+.ws-ctx-delta { animation: ws-context-enter var(--dur-med) var(--ease-settling); }
 
 @keyframes ws-context-enter {
   from { opacity: 0; translate: 0 3px; }
@@ -420,7 +420,7 @@ html.dark .zen-exit-pill.lg-control {
 .ink-launch-overlay .ink-launch-crest.lg-lens::after {
   inset: 0;
   background: linear-gradient(110deg, transparent 34%, var(--lg-rim-echo) 50%, transparent 66%);
-  animation: lgWaveSweep 1.3s ease-in-out both;
+  animation: lgWaveSweep calc(var(--dur-slow) * 3.5) var(--ease-in-out) both;
 }
 .ink-launch-title {
   margin: 0;
@@ -449,7 +449,7 @@ html.dark .zen-exit-pill.lg-control {
 }
 .ink-loading-dot.is-amber { background: var(--warn); }
 .ink-loading-dot.is-emerald { background: var(--ok); }
-.ink-loading-dot.is-pulsing { animation: lgPulseBreath 1.8s ease-in-out infinite; }
+.ink-loading-dot.is-pulsing { animation: lgPulseBreath calc(var(--dur-slow) * 5) var(--ease-in-out) infinite; }
 
 .ink-workspace-activity {
   position: fixed;
@@ -478,7 +478,7 @@ html.dark .zen-exit-pill.lg-control {
 .ink-folder-import-pill > :is([role="status"], [role="alert"]) { min-width: 0; overflow-wrap: anywhere; }
 .ink-folder-import-pill > .lg-pill-button { flex: none; pointer-events: auto; }
 .ink-activity-percent { flex: none; font-variant-numeric: tabular-nums; }
-.ink-pptx-shelf-pill > svg { flex: none; animation: ink-pptx-page 1.8s var(--ease-settling) infinite; }
+.ink-pptx-shelf-pill > svg { flex: none; animation: ink-pptx-page calc(var(--dur-slow) * 5) var(--ease-settling) infinite; }
 
 .ink-launch-progress-track,
 .ink-activity-progress-track,
@@ -507,7 +507,7 @@ html.dark .zen-exit-pill.lg-control {
   height: 100%;
   border-radius: inherit;
   background: var(--ink-progress-fill);
-  animation: lgWaveSweep 1.65s ease-in-out infinite;
+  animation: lgWaveSweep calc(var(--dur-slow) * 4.5) var(--ease-in-out) infinite;
 }
 
 @keyframes ink-pptx-page {
@@ -674,7 +674,7 @@ html.dark .zen-exit-pill.lg-control {
   color: var(--ink-text-secondary);
   font-size: 13px;
   text-align: left;
-  transition: background-color 140ms ease, color 160ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-med) var(--ease-out);
 }
 
 .lib-nav-item:hover { background: var(--lg-well-bg); }
@@ -710,7 +710,7 @@ html.dark .zen-exit-pill.lg-control {
   gap: 3px;
   opacity: 0;
   transform: translateY(-50%);
-  transition: opacity 140ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
   pointer-events: none;
 }
 .lib-nav-trailing > button { pointer-events: none; }
@@ -918,7 +918,7 @@ html.dark .zen-exit-pill.lg-control {
   border-radius: 20px;
   background: var(--lib-card-bg);
   box-shadow: var(--lib-card-shadow);
-  transition: transform 180ms var(--ease-fluid), background-color 160ms ease, border-color 150ms ease, box-shadow 180ms ease;
+  transition: transform var(--dur-med) var(--ease-fluid), background-color var(--dur-med) var(--ease-out), border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
 }
 @media (hover: hover) {
   .lib-card:hover { z-index: 1; }
@@ -1102,7 +1102,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
     width: min(252px, calc(100% - 28px));
     transform: translateX(calc(-100% - 20px));
     visibility: hidden;
-    transition: transform 200ms var(--ease-fluid), visibility 200ms;
+    transition: transform var(--dur-med) var(--ease-fluid), visibility var(--dur-med);
   }
   .lib-sidebar.lg-surface.is-open { transform: none; visibility: visible; }
   .lib-sidebar-scrim {
@@ -1232,7 +1232,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   place-items: center;
   padding: 16px;
   background: var(--lg-scrim);
-  animation: ink-spotlight-scrim-in 160ms ease;
+  animation: ink-spotlight-scrim-in var(--dur-med) var(--ease-out);
 }
 @keyframes ink-spotlight-scrim-in {
   from { background: transparent; }
@@ -1250,7 +1250,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   padding: 0;
   border-radius: var(--r-modal, 22px);
   overflow: hidden;
-  animation: ink-spotlight-panel-in 200ms var(--ease-snappy);
+  animation: ink-spotlight-panel-in var(--dur-med) var(--ease-snappy);
 }
 @media (prefers-reduced-motion: reduce) {
   .ink-spotlight-scrim,
@@ -1396,7 +1396,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   border: 1px solid var(--ink-border);
   background: rgba(255, 255, 255, 0.5);
   color: var(--ink-text-secondary);
-  transition: all 140ms ease;
+  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 .scratchpad-page-pin:hover {
   border-color: var(--accent);

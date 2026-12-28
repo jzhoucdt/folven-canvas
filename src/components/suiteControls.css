@@ -10,7 +10,7 @@
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
-  transition: background 150ms ease;
+  transition: background var(--dur-fast) var(--ease-out);
 }
 .fv-suite-trigger:hover, .fv-suite-trigger[aria-expanded='true'] { background: var(--ink-subtle); }
 .fv-suite-trigger > svg { color: var(--ink-text-muted); }

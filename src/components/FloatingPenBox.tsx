@@ -202,7 +202,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
   }
 
   const sep = <div className={vertical ? 'my-0.5 h-px w-5 shrink-0 bg-[var(--ink-border)]' : 'mx-0.5 h-5 w-px shrink-0 bg-[var(--ink-border)]'} />;
-  const toolClass = (active: boolean) => `relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all duration-150 ${active
+  const toolClass = (active: boolean) => `relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors duration-[var(--dur-fast)] ${active
     ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent-ring)]'
     : 'text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)] hover:text-[var(--ink-text-primary)]'}`;
   const smallClass = (active = false) => `flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-35 ${active

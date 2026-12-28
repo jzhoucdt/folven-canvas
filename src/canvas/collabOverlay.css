@@ -18,7 +18,7 @@
 }
 
 .collab-stroke[data-cancelled='true'] {
-  transition: opacity 100ms ease-out;
+  transition: opacity var(--dur-fast) var(--ease-out);
   opacity: 0;
 }
 
@@ -28,7 +28,7 @@
   left: 0;
   display: flex;
   align-items: flex-start;
-  transition: transform 60ms linear;
+  transition: transform var(--dur-fast) linear;
 }
 
 .collab-cursor .collaborator-avatar {
@@ -39,7 +39,7 @@
 }
 
 .collab-cursor[data-active='true'] svg {
-  animation: collab-cursor-pulse 700ms ease-in-out infinite alternate;
+  animation: collab-cursor-pulse calc(var(--dur-slow) * 2) var(--ease-in-out) infinite alternate;
 }
 
 .collab-cursor-name {
@@ -61,7 +61,7 @@
 }
 
 .collab-laser {
-  animation: collab-laser-fade 1800ms ease-out both;
+  animation: collab-laser-fade 1800ms var(--ease-out) both;
 }
 
 @keyframes collab-cursor-pulse {

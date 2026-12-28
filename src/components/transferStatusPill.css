@@ -32,7 +32,7 @@
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+  transition: background-color var(--dur-med) var(--ease-out), color var(--dur-med) var(--ease-out), border-color var(--dur-med) var(--ease-out);
 }
 
 .transfer-pill[data-transfer-state="idle"] {
@@ -141,14 +141,14 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
 }
 
 .dynamic-status-pill[data-transfer-state="active"] .transfer-pill-ring-value {
-  transition: stroke-dashoffset 220ms ease;
+  transition: stroke-dashoffset var(--dur-med) var(--ease-out);
 }
 
 .dynamic-status-pill[data-transfer-state="syncing"] .transfer-pill-ring {
   opacity: 0.84;
   isolation: isolate;
   will-change: transform;
-  animation: transfer-ring-spin 1.5s linear infinite;
+  animation: transfer-ring-spin calc(var(--dur-slow) * 4) linear infinite;
 }
 
 .dynamic-status-pill[data-transfer-state="error"] .transfer-pill-ring {
@@ -194,7 +194,7 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
   background: var(--lg-popover-satin-bg, var(--lg-surface-bg));
   color: var(--ink-text-primary);
   box-shadow: var(--lg-shadow-md);
-  animation: transfer-popover-arrive 170ms var(--ease-settling, ease-out) backwards;
+  animation: transfer-popover-arrive var(--dur-med) var(--ease-settling, var(--ease-out)) backwards;
 }
 
 :is(.dark, [data-glass-tone="dark"]) .ink-popover-panel.transfer-queue-panel.lg-control,
@@ -368,10 +368,12 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
 
 .transfer-queue-fill {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: inherit;
   background: var(--transfer-blue, var(--info, #007AFF));
-  transition: width 220ms ease;
+  transform-origin: left;
+  transition: transform var(--dur-med) var(--ease-out);
 }
 
 .transfer-queue-row[data-transfer-channel="range"] .transfer-queue-fill {
@@ -567,7 +569,7 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
 }
 
 .sync-panel-status[data-status="syncing"] svg {
-  animation: sync-panel-spin 1.6s linear infinite;
+  animation: sync-panel-spin calc(var(--dur-slow) * 4.5) linear infinite;
 }
 
 @keyframes sync-panel-spin {

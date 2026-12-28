@@ -15,7 +15,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "lint": "tsc --noEmit && biome lint src",
+    "lint": "tsc --noEmit && biome lint src && node scripts/lint-motion.mjs",
+    "lint:motion": "node scripts/lint-motion.mjs",
     "test": "vitest run",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
