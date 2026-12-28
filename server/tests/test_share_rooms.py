@@ -939,7 +939,7 @@ def test_viewport_extensions_and_avatar_url_sanitization(room_client):
 
 def test_presentation_state_lifecycle_and_late_joiner(room_client):
     client, _ = room_client
-    token = create_share(client)["token"]
+    token = create_share(client, permission="edit")["token"]
     url = f"/api/share/{token}/ws"
     with client.websocket_connect(f"{url}?clientId=host&nickname=Host") as host:
         welcome(host)
@@ -967,7 +967,7 @@ def test_presentation_state_lifecycle_and_late_joiner(room_client):
 
 def test_presenter_disconnect_ends_presentation(room_client):
     client, _ = room_client
-    token = create_share(client)["token"]
+    token = create_share(client, permission="edit")["token"]
     url = f"/api/share/{token}/ws"
     with client.websocket_connect(f"{url}?clientId=host") as host:
         welcome(host)
@@ -987,6 +987,142 @@ def test_presenter_disconnect_ends_presentation(room_client):
             # Listener remains to observe the presenter's automatic end.
             presenter.close()
             assert listener.receive_json() == {"type": "presentation_state", "active": False, "presenterClientId": None}
+
+
+def test_presentation_state_rejects_read_only_guest(room_client):
+    client, _ = room_client
+    created = create_share(client, permission="view")
+    share_id, token = created["share"]["id"], created["token"]
+    owner_url = f"/api/shares/{share_id}/ws?nickname=Host&token=owner-token"
+    guest_url = f"/api/share/{token}/ws?clientId=c_guest&nickname=Guest"
+    with client.websocket_connect(owner_url) as owner:
+        host = welcome(owner)
+        with client.websocket_connect(guest_url) as guest:
+            joined = welcome(guest)
+            assert joined["permission"] == "view"
+            assert owner.receive_json()["type"] == "presence"
+
+            # Read-only guest cannot start presentation.
+            guest.send_json({"type": "presentation_state", "active": True})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "This share is read-only",
+            }
+
+            # Owner can still start presentation on a read-only share.
+            owner.send_json({"type": "presentation_state", "active": True})
+            started_owner = owner.receive_json()
+            started_guest = guest.receive_json()
+            assert started_owner == started_guest
+            assert started_owner["type"] == "presentation_state"
+            assert started_owner["active"] is True
+            assert started_owner["presenterClientId"] == host["clientId"]
+
+            # Read-only guest cannot hijack or stop the owner's presentation.
+            guest.send_json({"type": "presentation_state", "active": True})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "This share is read-only",
+            }
+            guest.send_json({"type": "presentation_state", "active": False})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "Only the presenter or owner can stop presentation",
+            }
+
+            # Presenter remains the owner for late joiners.
+            with client.websocket_connect(f"/api/share/{token}/ws?clientId=c_late") as late:
+                entered = welcome(late)
+                assert entered["presentationMode"] is True
+                assert entered["presenterClientId"] == host["clientId"]
+                assert owner.receive_json()["type"] == guest.receive_json()["type"] == "presence"
+
+
+def test_presentation_state_blocks_non_owner_displacement_and_allows_owner_takeover(room_client):
+    client, _ = room_client
+    created = create_share(client, permission="edit")
+    share_id, token = created["share"]["id"], created["token"]
+    owner_url = f"/api/shares/{share_id}/ws?nickname=Host&token=owner-token"
+    ed1_url = f"/api/share/{token}/ws?clientId=c_ed1&nickname=Editor1"
+    ed2_url = f"/api/share/{token}/ws?clientId=c_ed2&nickname=Editor2"
+    with client.websocket_connect(owner_url) as owner:
+        host = welcome(owner)
+        with client.websocket_connect(ed1_url) as ed1:
+            welcome(ed1)
+            assert owner.receive_json()["type"] == "presence"
+            with client.websocket_connect(ed2_url) as ed2:
+                welcome(ed2)
+                assert owner.receive_json()["type"] == ed1.receive_json()["type"] == "presence"
+
+                # Owner starts presentation; editor cannot displace owner.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["active"] is True
+                    assert event["presenterClientId"] == host["clientId"]
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                assert ed1.receive_json() == {
+                    "type": "error", "code": "forbidden", "detail": "Another participant is already presenting",
+                }
+
+                # Active presenter (owner) can re-send active=True idempotently.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == host["clientId"]
+
+                # Owner stops presentation so an editor can start presenting.
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
+
+                # Editor1 starts presentation and can re-send active=True idempotently.
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                # Editor2 cannot displace Editor1.
+                ed2.send_json({"type": "presentation_state", "active": True})
+                assert ed2.receive_json() == {
+                    "type": "error", "code": "forbidden", "detail": "Another participant is already presenting",
+                }
+
+                # Owner can take over presentation from Editor1.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["active"] is True
+                    assert event["presenterClientId"] == host["clientId"]
+
+                # Owner stops, Editor1 starts again, and Owner stops Editor1's presentation.
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
 
 
 def assert_closed(socket, code):

@@ -1554,6 +1554,12 @@ class ShareService:
             return
         if isinstance(parsed, PresentationState):
             if parsed.active:
+                if _viewer_config(room.share, peer.role)["permission"] != "edit" and peer.role != "owner":
+                    self._socket_error(peer, "forbidden", "This share is read-only")
+                    return
+                if room.presentation_mode and room.presenter_client_id and room.presenter_client_id != peer.client_id and peer.role != "owner":
+                    self._socket_error(peer, "forbidden", "Another participant is already presenting")
+                    return
                 room.presentation_mode = True
                 room.presenter_client_id = peer.client_id
                 if peer.following_client_id:
