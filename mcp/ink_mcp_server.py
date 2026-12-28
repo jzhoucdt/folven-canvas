@@ -149,9 +149,19 @@ class SpatialAnchorInput(ToolArguments):
     badgeOffset: BadgeOffset | None = None
 
 
-def _clusters(db, owner, workspace=None):
-    # Scope after assigning IDs so a colliding saved cluster ID has the same suffix in every tool.
-    clusters = cached_clusters(db, owner)
+def _clusters(db, owner, workspace=None, *, doc_id=None, target_id=None):
+    # Scope after assigning IDs for cached owner reads so colliding saved cluster
+    # IDs keep the same suffix; under an actor (uncached live DB reads), push
+    # down workspace/doc/target filters to avoid loading every workspace's strokes.
+    if db.actor is not None and (doc_id is not None or workspace is not None or target_id is not None):
+        clusters = cached_clusters(
+            db, owner,
+            doc_id=doc_id,
+            doc_ids=None if doc_id is not None else (workspace.doc_ids if workspace is not None else None),
+            target_id=target_id,
+        )
+    else:
+        clusters = cached_clusters(db, owner)
     caller = db.actor.user_id if db.actor else owner
     documents = _document_records(db, owner)
     layers_by_document = {doc_id: {layer.get("id"): layer for layer in doc.get("layers", []) if isinstance(layer, dict)}
@@ -162,6 +172,10 @@ def _clusters(db, owner, workspace=None):
         for stroke in cluster.strokes)]
     if workspace is not None:
         clusters = [cluster for cluster in clusters if cluster.doc_id in workspace.doc_ids]
+    if doc_id is not None:
+        clusters = [cluster for cluster in clusters if cluster.doc_id == doc_id]
+    if target_id is not None:
+        clusters = [cluster for cluster in clusters if cluster.target_id == target_id]
     return clusters
 
 
@@ -606,8 +620,7 @@ def ink_render_page_overview(doc_id: Id | None = None, target_id: Id | None = No
     since_ms = None if highlight_since is None else parse_since_timestamp(highlight_since, timezone)
     with database() as (db, owner):
         workspace, doc_id = _check_target(db, owner, doc_id, target_id, workspace_id)
-        clusters = [cluster for cluster in _clusters(db, owner, workspace)
-                    if (cluster.doc_id, cluster.target_id) == (doc_id, target_id)]
+        clusters = _clusters(db, owner, workspace, doc_id=doc_id, target_id=target_id)
         with _render_target(db, owner, workspace, doc_id, target_id, author_filter=author_filter, layer_filter=layer_filter) as (strokes, composite):
             legend = [{"mark": f"[C{number}]", **cluster.summary()}
                       for number, cluster in enumerate(clusters, 1)]

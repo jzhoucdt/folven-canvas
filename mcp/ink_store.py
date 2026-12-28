@@ -555,8 +555,13 @@ def _query_entities(store, owner, collections, doc_id=None, *, doc_ids=None, tar
     if doc_ids is not None:
         pushed.append(f"({store.json_field('payload', 'documentId')}) IN ({', '.join('?' for _ in doc_ids)})")
         pushed_values.extend(doc_ids)
-    cte = _filtered_operations_sql(store, collections, extra_where=" AND ".join(pushed), materialize=False)
     action_field = store.json_field("payload", "action")
+    if target_id is not None:
+        pushed_target = ("(payload::jsonb #>> '{value,targetId}')"
+                         if store.postgres else "json_extract(payload, '$.value.targetId')")
+        pushed.append(f"(({action_field}) = 'delete' OR ({pushed_target}) = ?)")
+        pushed_values.append(target_id)
+    cte = _filtered_operations_sql(store, collections, extra_where=" AND ".join(pushed), materialize=False)
     query = f"""{cte}
         SELECT latest.payload FROM (
             SELECT payload, ROW_NUMBER() OVER (
@@ -760,16 +765,26 @@ def live_entities(store, owner, collections, doc_id=None, *, doc_ids: Iterable[s
     return result
 
 
-def cached_clusters(store, owner):
+def cached_clusters(store, owner, *, doc_id=None, doc_ids=None, target_id=None):
     if store.actor is None:
         if not store.has_table("operations"):
             return []
         state = _read_watermark(store, owner)
         if state is not None:
-            return _load_owner_entry(store, owner, state).clusters
+            clusters = _load_owner_entry(store, owner, state).clusters
+            if doc_id is not None:
+                clusters = [c for c in clusters if c.doc_id == doc_id]
+            elif doc_ids is not None:
+                allowed = set(doc_ids)
+                clusters = [c for c in clusters if c.doc_id in allowed]
+            if target_id is not None:
+                clusters = [c for c in clusters if c.target_id == target_id]
+            return clusters
     # Clusters encode geometry and counts. Build them from the actor-filtered
     # entity view so the owner-wide acceleration cache cannot cross privacy scopes.
-    rows = live_entities(store, owner, ("strokes",))["strokes"]
+    # Push down doc/target scope so rendering a single page does not load every
+    # stroke across all workspaces into memory.
+    rows = live_entities(store, owner, ("strokes",), doc_id, doc_ids=doc_ids, target_id=target_id)["strokes"]
     for _, _, stroke in rows:
         _prepare_stroke(stroke)
     return clusters_for(rows)

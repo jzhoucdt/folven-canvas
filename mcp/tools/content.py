@@ -102,7 +102,10 @@ def _annotation(canvas, operation, item):
     key = item.entityId or uuid4().hex
     box = box_value(item.bbox)
     if box is None and item.clusterId:
-        cluster = find_cluster(cached_clusters(canvas.store, canvas.owner), item.clusterId)
+        cluster = find_cluster(
+            cached_clusters(canvas.store, canvas.owner, doc_id=canvas.doc_id, target_id=canvas.target),
+            item.clusterId,
+        )
         if cluster.target_id != canvas.target:
             raise ValueError("Handwriting cluster belongs to another target")
         box = as_bbox(cluster.bbox)

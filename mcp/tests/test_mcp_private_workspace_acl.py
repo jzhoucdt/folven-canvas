@@ -185,3 +185,23 @@ def test_acl_viewer_can_read_shared_workspace_but_cannot_write(private_db):
         with pytest.raises(PermissionError):
             manage_snapshots("create", workspaceId="shared-board")
 
+
+def test_actor_render_page_scopes_cluster_stroke_query(private_db, monkeypatch):
+    import mcp.ink_store as ink_store
+
+    stroke_queries = []
+    original = ink_store.live_entities
+
+    def spy(store, owner, collections, doc_id=None, **kwargs):
+        if "strokes" in collections:
+            stroke_queries.append((doc_id, kwargs.get("doc_ids"), kwargs.get("target_id")))
+        return original(store, owner, collections, doc_id, **kwargs)
+
+    monkeypatch.setattr(ink_store, "live_entities", spy)
+    with _actor(FOUNDER):
+        rendered = ink_render_page_overview(doc_id="private-a", target_id="board:private-a")
+    assert rendered["workspace_id"] == "private-a"
+    assert stroke_queries, "Expected at least one stroke query during render"
+    assert all(doc_id == "private-a" and target_id == "board:private-a"
+               for doc_id, _, target_id in stroke_queries), f"Unscoped stroke query detected: {stroke_queries}"
+
