@@ -126,7 +126,13 @@ describe('virtual cloud folder contents', () => {
     const view = render(fixture(currentWorkspace, mount, group!.id, [currentWorkspace], attach));
 
     fireEvent.click(await screen.findByRole('button', { name: 'Handout.pdf' }));
-    await waitFor(() => expect(attach).toHaveBeenCalledOnce());
+    await waitFor(() => {
+      expect(attach).toHaveBeenCalledOnce();
+      const saved = useInkStore.getState().documents.find(({ id }) => id === workspace.id);
+      const materialized = saved?.workspace?.resources.find(({ externalOrigin }) => externalOrigin);
+      expect(materialized).toMatchObject({ kind: 'pdf', externalOrigin: { provider: 'baidu', fsId: 'pdf-id', remotePath: documentFile.path } });
+      expect((screen.getByRole('button', { name: 'Handout.pdf' }) as HTMLButtonElement).disabled).toBe(false);
+    });
     const [files, groupId, origins] = attach.mock.calls[0];
     expect(files[0].name).toBe('Handout.pdf');
     expect(groupId).toBe(group!.id);
