@@ -23,6 +23,7 @@ TOOLS = {
     "manage_folder", "manage_workspace", "manage_document", "manage_share",
     "query_elements", "mutate_elements", "batch_edit", "query_spatial", "anchor_to",
     "manage_layers", "manage_annotations", "manage_links", "extract_content", "import_content",
+    "query_outline", "arrange_layout",
     "workspace_overview", "manage_snapshots", "revert_batch", "query_permissions",
 }
 WS = "study"
@@ -33,7 +34,7 @@ HUMAN = {"Authorization": "Bearer teacher-login"}
 
 def test_exact_fastmcp_and_stdio_registries():
     registered = asyncio.run(create_mcp_server().list_tools())
-    assert len(registered) == 18
+    assert len(registered) == 20
     assert {tool.name for tool in registered} == TOOLS
     schemas = {tool["name"]: tool["inputSchema"] for tool in dispatch("tools/list", {})["tools"]}
     assert set(schemas) == TOOLS
