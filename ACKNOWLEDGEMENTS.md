@@ -110,6 +110,8 @@
 3. **渲染不得强制署名或水印**，用户产物上不出现第三方标识。
 4. **算法可替换**：笔锋、索引、渲染各自封装在引擎层，替换上游不牵动 UI 与数据模型。
 
+> **可选云端认证例外说明**：仅当用户主动接入启用了人机验证（`captcha_enabled` 为 `true`）的可选云端认证服务时，前端才会按需从 `o.alicdn.com` 加载阿里云专有脚本 `AliyunCaptcha.js`（详见 [`src/auth/useAliyunCaptcha.ts`](./src/auth/useAliyunCaptcha.ts) 与 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) 第 7 节）。所有本地与离线画布功能均**不会加载也不依赖**该专有脚本。
+
 ---
 
 ## 七、新增依赖时的动作清单

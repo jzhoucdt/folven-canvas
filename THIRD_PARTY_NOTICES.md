@@ -9,7 +9,7 @@
 - 每个生态内按直接包名去重，含开发、测试和条件依赖；不把附带资源、传递依赖或外部服务重复计入。列出开发工具不表示其代码随应用分发。
 - 表中为许可证及归属索引，年份按已核对的声明摘录，不用包作者或发布日期推算。`OR` 表示可选其一，`AND` 表示两者均适用。发行时须核对实际产物及其传递依赖，随附所需的原文；本文件不能代替完整许可包。
 
-## 2. 直接依赖（89 项）
+## 2. 直接依赖（91 项）
 
 ### 2.1 前端运行时（22）
 
@@ -76,13 +76,14 @@ npm 38 包按锁文件主许可统计（合并顺序相反的 `OR`）：MIT × 2
 
 本项目对 Tauri 采用 MIT 分支。三个插件还附有 `LICENSE.spdx`。传递依赖需单独核对，例如 `tauri-utils` 同为双许可，而 `tao` 为 Apache-2.0。
 
-### 2.4 Python（35）
+### 2.4 Python（37）
 
-范围：[服务端](./server/requirements.txt)、[PostgreSQL](./server/requirements-postgres.txt)、[OCR](./server/requirements-ocr.txt)、[MCP](./mcp/requirements.txt)、[MCP HTTP](./mcp/requirements-http.txt) 各有 11、1、18、8、7 条直接声明（不展开 `-r`）。按发行包名去重，不另计 extras。**本地**为符合约束的安装样本（20 包），**上游**为对应 wheel 或源码标签（15 包）；核对版本不等于部署锁定版本。
+范围：[服务端](./server/requirements.txt)、[PostgreSQL](./server/requirements-postgres.txt)、[OCR](./server/requirements-ocr.txt)、[MCP](./mcp/requirements.txt)、[MCP HTTP](./mcp/requirements-http.txt) 各有 13、1、19、8、7 条直接声明（不展开 `-r`）。按发行包名去重，不另计 extras。**本地**为符合约束的安装样本（21 包），**上游**为对应 wheel 或源码标签（16 包）；核对版本不等于部署锁定版本。
 
 | 范围 | 包 | 核对版本 | 许可证 | 版权或来源 |
 | --- | --- | --- | --- | --- |
 | 服务端、MCP、HTTP | `fastapi` | 本地 0.115.6 | MIT | 2018 Sebastián Ramírez |
+| 服务端 | `anyio` | 本地 4.16.0 | MIT | 2018 Alex Grönholm |
 | 服务端、HTTP | `uvicorn` | 本地 0.34.0 | BSD-3-Clause | 2017–present Encode OSS Ltd |
 | 服务端 | `wsproto` | 本地 1.3.2 | MIT | 2017 Benno Rice and contributors |
 | 服务端、MCP | `pydantic` | 本地 2.14.4 | MIT | 2017–present Pydantic Services Inc. and individual contributors |
@@ -96,7 +97,7 @@ npm 38 包按锁文件主许可统计（合并顺序相反的 `OR`）：MIT × 2
 | PostgreSQL、HTTP | `psycopg[binary,pool]` / `psycopg[binary]` | 本地 3.2.3 | LGPLv3 | 2020 The Psycopg Team；另核对 `psycopg-binary` 与随附库 |
 | HTTP、PostgreSQL 的 pool 扩展 | `psycopg-pool` | 上游 3.2.4 | LGPLv3 | The Psycopg Team |
 | HTTP | `mcp` | 本地 1.30.0 | MIT | 2024 Anthropic, PBC |
-| HTTP | `starlette` | 本地 0.41.3 | BSD-3-Clause | 2018 Encode OSS Ltd |
+| 服务端、HTTP | `starlette` | 本地 0.41.3 | BSD-3-Clause | 2018 Encode OSS Ltd |
 | MCP、OCR | `pillow` | 本地 12.3.0 | MIT-CMU | 1997–2011 Secret Labs AB；1995–2011 Fredrik Lundh and contributors；2010 Jeffrey 'Alex' Clark and contributors |
 | MCP、HTTP | `pypdfium2` | 上游 4.30.0 | (Apache-2.0 OR BSD-3-Clause) AND LicenseRef-PdfiumThirdParty | 2024 geisserml 等；按 wheel 的 `dep5-wheel` 和 `LicenseRef-PdfiumThirdParty.txt` 保留各方声明 |
 | MCP | `tzdata` | 本地 2026.6 | Apache-2.0 | 2020 Paul Ganssle (Google)；2026 Stan Ulbrych |
@@ -109,6 +110,7 @@ npm 38 包按锁文件主许可统计（合并顺序相反的 `OR`）：MIT × 2
 | OCR | `pix2text` | 上游 1.1.7 | MIT | 2022 BreezeDeus |
 | OCR | `cnocr[ort-cpu]`、`cnstd` | 上游 2.3.2、1.2.7 | Apache-2.0 | Breezedeus 等；保留随包第三方声明 |
 | OCR | `optimum[onnxruntime]`、`transformers` | 上游 1.27.0、4.53.3 | Apache-2.0 | Hugging Face 团队及贡献者 |
+| OCR | `huggingface_hub` | 上游 0.36.2 | Apache-2.0 | Hugging Face 团队及贡献者 |
 | OCR | `torch` | 上游 2.8.0 | BSD-3-Clause | Facebook, Inc.、Idiap、Deepmind、NEC、NYU 等；保留含 Caffe2 的完整归属清单 |
 | OCR | `torchvision` | 上游 0.23.0 | BSD-3-Clause | 2016 Soumith Chintala |
 | OCR | `sympy` | 本地 1.14.0 | BSD-3-Clause | 2006–2023 SymPy Development Team；另含 Diofant、PyDy 等声明 |
@@ -216,7 +218,7 @@ Copyright (c) 2013-present Cole Bemis
 - **PDF 写出**：`pdf-lib` 的 `@pdf-lib/standard-fonts` 字体度量数据包为 MIT（2018 Andrew Dillon；原 `afm` 项目 2015–2018 Christopher Brown）。保留各数据集内的 Adobe 版权与商标声明，另核对数据再分发条件。图像处理还使用 `@pdf-lib/upng`（MIT，2017 Photopea）。
 - **DOCX 符号**：Mammoth 使用 `dingbat-to-unicode`（BSD-2-Clause，2021 Michael Williamson）的符号映射表，不是相应的字体文件。
 
-**PDFium WASM**：[渲染工作线程](./src/pdf/pdfium.worker.ts) 通过 `?url&no-inline` 引用 `@embedpdf/pdfium` 的 `pdfium.wasm`。按需加载的二进制文件也属于发行资源。包内 `LICENSE` 是封装层的 MIT 许可；`LICENSE.pdfium` 包含 PDFium 的 BSD 三条款声明和 Apache 2.0 全文。分发时应保留两份文件，并核对该构建所含第三方组件的声明。Python 的 `pypdfium2` 另见[第 2.4 节](#24-python35)。
+**PDFium WASM**：[渲染工作线程](./src/pdf/pdfium.worker.ts) 通过 `?url&no-inline` 引用 `@embedpdf/pdfium` 的 `pdfium.wasm`。按需加载的二进制文件也属于发行资源。包内 `LICENSE` 是封装层的 MIT 许可；`LICENSE.pdfium` 包含 PDFium 的 BSD 三条款声明和 Apache 2.0 全文。分发时应保留两份文件，并核对该构建所含第三方组件的声明。Python 的 `pypdfium2` 另见[第 2.4 节](#24-python37)。
 
 在 2.15.1 的 `dist/pdfium.wasm` 中核对到以下内嵌资源：
 
@@ -244,6 +246,10 @@ Copyright (c) 2013-present Cole Bemis
 | WebView2 SDK Loader | Windows MSVC 构建通过 `webview2-com-sys` 静态链接 `WebView2LoaderStatic.lib`。Copyright (C) Microsoft Corporation. All rights reserved. 分发时须提供对应 SDK 的 `LICENSE.txt`（BSD 三条款型）与适用的 `NOTICE.txt`。 |
 | 系统 WebView | Windows NSIS 使用已有 WebView2 Evergreen Runtime，缺失时默认下载引导程序；未配置固定版运行时。Android 使用平台 WebView。 |
 | Python | Windows [打包配置](./src-tauri/tauri.conf.json) 包含 OCR 工作脚本，解释器由外部环境提供。 |
+| `tslib` 1.11.1 | Microsoft Corporation（Apache-2.0）；通过 [package.json](./package.json) `overrides.pdf-lib.tslib` 锁定版本并随前端产物打包。 |
+| `ring` 0.17.14 | Brian Smith 及贡献者、OpenSSL Project（OpenSSL、ISC 与 MIT 复合许可）；按 [src-tauri/Cargo.lock](./src-tauri/Cargo.lock) 静态链接至桌面端二进制。 |
+| `webpki-roots` 1.0.12 | Mozilla / rustls 贡献者（CDLA-Permissive-2.0）；按 [src-tauri/Cargo.lock](./src-tauri/Cargo.lock) 静态链接至桌面端二进制。 |
+| `AliyunCaptcha.js` | 阿里云专有人机验证脚本（非开源，不随仓库分发）；仅在可选云端认证启用 `captcha_enabled` 时由 [useAliyunCaptcha.ts](./src/auth/useAliyunCaptcha.ts) 从 `o.alicdn.com` 按需加载，离线画布功能不加载也不依赖该脚本。 |
 
 ## 8. 发行前核对
 
@@ -264,6 +270,7 @@ Copyright (c) 2013-present Cole Bemis
 | v1.2 | 2026-12 | 按清单区分直接依赖、随附资源与外部运行时，核对归属和发行要求 |
 | v1.3 | 2026-12 | 补充 PDFium 2.15.1 封装、引擎、WASM 内嵌字体与 CMap 声明；标明 `rapid-latex-ocr` 0.0.9 的元数据与 wheel 许可冲突 |
 | v1.4 | 2026-12 | 补充 Google Ink 项目 Apache-2.0 归属与适配模块声明；校正 npm 及直接依赖数量 |
+| v1.5 | 2026-12 | 补充 `anyio`、`huggingface_hub` 声明并扩展 `starlette` 适用范围至服务端；在第 7 节补充 `tslib` 1.11.1、`ring` 0.17.14、`webpki-roots` 1.0.12 及可选云端认证 `AliyunCaptcha.js` 声明 |
 
 ---
 
