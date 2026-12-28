@@ -16,6 +16,8 @@ import {
 } from '../engine/spatialIndex';
 import { clampMarginPx } from '../pdf/margin';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { pageFrameBitmapKey, previewBitmapCache } from '../pdf/previewBitmapCache';
+import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { revertBatch } from '../sync/aclClient';
 import { coalesceSyncOperation, createSyncOperation, createSyncPatchOperation, documentIdForTarget, setActiveSyncAccountResolver, type SyncOperation } from '../sync/syncClient';
@@ -26,7 +28,7 @@ import { canEditWorkspaceContent, useCollabStore } from './collabStore';
 import { resolveFocusedContext } from './focusedContext';
 import { applyWorkspaceStructureSnapshot, flushLibrary, refreshLibraryFromMultiWindow, updateCanvasSettings, updateDocument, updateDocumentPaper,
   type WorkspaceChildTrashEdit, type WorkspaceStructureSnapshot } from './library';
-import { clipLinkId, createClipSpatialLink, createDocRefSpatialLink, docRefLinkId, getSpatialLinksForTarget, isDocRefSpatialLink,
+import { clipLinkId, createClipSpatialLink, createDocRefSpatialLink, docRefLinkId, getSpatialLinksForTarget, hasSpatialLinkReferences, indexSpatialLinks, isDocRefSpatialLink,
   linksForTarget, reconcileSpatialLinksAfterTargetEdit,
   type SpatialAnchorTransform } from './spatialLinks';
 import { spatialAnchorSelectionId } from '../canvas/selection';
@@ -36,7 +38,7 @@ import { invalidateAnchorPreviewCache } from './spatialLinkPreview';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
 import { isPopoutBatchCommitted, markPopoutBatchCommitted, readPopoutInkCheckpoint, writePopoutInkCheckpoint,
   type CheckpointBatch, type PopoutInkCheckpoint } from './popoutInkCheckpoint';
-import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot } from './timeMachine';
+import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot, scheduleWorkspaceDiskSnapshotSync } from './timeMachine';
 import { adaptToolWheelForCanvasOnly, applyToolSetToWheel, buildToolWheelFromStore, BUILT_IN_TOOL_SETS,
   cloneToolWheel, defaultBrushes, DEFAULT_ERASER, DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS,
   LAST_ACTIVE_TOOL_WHEEL_KEY, wheelSlotTool, type WheelSlotInput } from './toolSets';
@@ -276,7 +278,7 @@ function sameEntity<T extends { id: string }>(a: T | undefined, b: T | undefined
     const y = right.transcription;
     if (x !== y && (!x || !y || x.clusterId !== y.clusterId || x.text !== y.text || x.latex !== y.latex
       || x.source !== y.source || x.updatedAt !== y.updatedAt || x.strokeCount !== y.strokeCount
-      || x.strokeHash !== y.strokeHash || !sameValue(x.bbox, y.bbox))) return false;
+      || x.strokeHash !== y.strokeHash || x.geometryHash !== y.geometryHash || !sameValue(x.bbox, y.bbox))) return false;
     return sameValue(left.snappedShape, right.snappedShape) && sameValue(left.rulerSnap, right.rulerSnap)
       && sameValue(left.shape, right.shape);
   }
@@ -328,7 +330,16 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   hydratedWorkspaceIds: string[];
   hydratingWorkspaceIds: string[];
   persistenceError: string | null;
-  layerNotice: { targetId: CanvasTargetId; text: string } | null;
+  layerNotice: {
+    targetId: CanvasTargetId;
+    text: string;
+    docId?: string | null;
+    layerId?: LayerId;
+    layerName?: string;
+    locked?: boolean;
+    visible?: boolean;
+    recoverable?: boolean;
+  } | null;
   spatialLinks: SpatialLink[];
   linkingDraft: LinkingDraft | null;
   reboxingLink: { linkId: string; side: 'from' | 'to'; targetId: CanvasTargetId } | null;
@@ -392,6 +403,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setBrushSlots(slots: BrushPreset[]): void;
   updateBrushSlot(id: string, patch: Partial<Omit<BrushPreset, 'id'>>): void;
   setActiveColor(color: string): void;
+  selectQuickInkSlot(index: number): void;
   setActiveSize(size: number): void;
   setActiveOpacity(opacity: number): void;
   setEngineeringSubMode(mode: EngineeringSubMode): void;
@@ -419,6 +431,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setCollaborationPolicy(policy: Partial<Pick<InkStore, 'protectOwnerLayer' | 'allowForkExport' | 'isSharedWorkspace' | 'workspaceOwnerUserId'>>): void;
   setLayerVisibility(id: LayerId, visible: boolean, docId?: string): void;
   setLayerLocked(id: LayerId, locked: boolean, docId?: string): void;
+  restoreLayerWritable(id: LayerId, docId?: string | null): boolean;
   setLayerOpacity(id: LayerId, opacity: number, docId?: string): void;
   setLayerMode(mode: LayerMode, docId?: string): void;
   selectLayer(id: LayerId, docId?: string): void;
@@ -543,6 +556,8 @@ const defaultPreferences: InkPreferences = {
   activeTool: 'gel',
   activeBrushPreset: defaultBrushes[0],
   brushSlots: defaultBrushes.map((brush) => ({ ...brush })),
+  quickInkSlots: { writing: ['#202124', '#DC2626', '#2563EB'], highlighter: ['#F5D547', '#9BD77A', '#F4A3B5'] },
+  activeQuickInkIndices: { writing: 2, highlighter: 2 },
   wheelSlots: DEFAULT_WHEEL_SLOTS,
   activeWheelSlotIndex: 0,
   boardPaper: { pattern: 'dot-ruled', tone: 'auto', spacing: 28, opacity: 0.85 },
@@ -565,6 +580,7 @@ const defaultPreferences: InkPreferences = {
     tailEraser: 'eraser',
     holdToSnapEnabled: true,
     holdToSnapDelayMs: 400,
+    previewLegacyWithV2: false,
   },
   themeSettings: { mode: 'light', accentColor: '#5A4FD8', uiScale: 110 },
   penBoxDock: 'bottom',
@@ -575,6 +591,45 @@ const defaultPreferences: InkPreferences = {
 };
 
 export const MAX_RECENT_COLORS = 6;
+export type QuickInkGroup = 'writing' | 'highlighter';
+export const DEFAULT_WRITING_QUICK_INKS = ['#202124', '#DC2626', '#2563EB'] as const;
+export const DEFAULT_HIGHLIGHTER_QUICK_INKS = ['#F5D547', '#9BD77A', '#F4A3B5'] as const;
+
+export function quickInkGroupForBrush(kind: InkTool | BrushKind | undefined): QuickInkGroup {
+  return kind === 'highlighter' ? 'highlighter' : 'writing';
+}
+
+export function sanitizeQuickInkSlots(value: InkPreferences['quickInkSlots']): NonNullable<InkPreferences['quickInkSlots']> {
+  const sanitizeGroup = (colors: unknown, defaults: readonly string[]) => {
+    const normalized = Array.isArray(colors) ? colors.map(normalizeRecentHex).filter((color): color is string => color !== null) : [];
+    const used = new Set<string>();
+    return [0, 1, 2].map((index) => {
+      const candidate = normalized[index];
+      const color = candidate && !used.has(candidate) ? candidate : defaults.find((fallback) => !used.has(fallback))!;
+      used.add(color);
+      return color;
+    });
+  };
+  return {
+    writing: sanitizeGroup(value?.writing, DEFAULT_WRITING_QUICK_INKS),
+    highlighter: sanitizeGroup(value?.highlighter, DEFAULT_HIGHLIGHTER_QUICK_INKS),
+  };
+}
+
+function sanitizeQuickInkIndices(value: InkPreferences['activeQuickInkIndices']): NonNullable<InkPreferences['activeQuickInkIndices']> {
+  const index = (candidate: unknown) => typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 0 && candidate <= 2 ? candidate : 2;
+  return { writing: index(value?.writing), highlighter: index(value?.highlighter) };
+}
+
+export function sanitizeBrushPreset(brush: BrushPreset): BrushPreset {
+  const defaults = defaultBrushes.find(({ kind }) => kind === brush.kind);
+  if (!defaults) return brush;
+  return {
+    ...brush,
+    size: Number.isFinite(brush.size) && brush.size > 0 ? brush.size : defaults.size,
+    opacity: Number.isFinite(brush.opacity) && brush.opacity > 0 ? Math.min(1, brush.opacity) : defaults.opacity,
+  };
+}
 
 /**
  * Normalizes uiScale to one of the allowed discrete values: 100, 110, or 120.
@@ -720,7 +775,7 @@ export function migrateStoredPreferences(stored: Partial<InkPreferences> | undef
 }
 
 const settingsKey = 'settings';
-const persistenceDelayMs = 80;
+const persistenceDelayMs = 600;
 /** Keep interactive history bounded so long drawing sessions cannot retain unbounded entity graphs. */
 export const MAX_HISTORY_BATCHES = 200;
 let historySeq = 0;
@@ -766,17 +821,49 @@ type IncrementalStrokeChange = {
   inserted: Stroke[];
 };
 
-const incrementalStrokeChanges = new WeakMap<object, IncrementalStrokeChange>();
+type StrokeChanges = Pick<IncrementalStrokeChange, 'removed' | 'inserted'> & { changed: boolean; recorded: boolean };
+
+const incrementalStrokeChanges = new WeakMap<readonly Stroke[], IncrementalStrokeChange>();
+const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: WeakRef<readonly Stroke[]> }>();
+const strokeIdsBySource = new WeakMap<readonly Stroke[], Set<string>>();
+
+function strokeIdsForSource(source: readonly Stroke[]): Set<string> {
+  let ids = strokeIdsBySource.get(source);
+  if (!ids) {
+    ids = new Set();
+    for (const stroke of source) ids.add(stroke.id);
+    strokeIdsBySource.set(source, ids);
+  }
+  return ids;
+}
+
+export function hasStrokeId(source: readonly Stroke[], id: string): boolean {
+  return strokeIdsForSource(source).has(id);
+}
+
+export function getRecordedStrokeChanges(
+  previous: readonly Stroke[] | undefined,
+  current: readonly Stroke[],
+): StrokeChanges | undefined {
+  if (!previous) return undefined;
+  if (previous === current) return { removed: [], inserted: [], changed: false, recorded: false };
+  const recorded = incrementalStrokeChanges.get(current);
+  if (recorded?.previous.deref() === previous) return { ...recorded, changed: true, recorded: true };
+  const run = strokeAppendRuns.get(previous);
+  if (run && strokeAppendRuns.get(current) === run && current.length > previous.length) {
+    return { removed: [], inserted: current.slice(previous.length), changed: true, recorded: true };
+  }
+  return undefined;
+}
 
 /** Returns the store-recorded entity delta for an immutable stroke-array update. */
 export function getIncrementalStrokeChanges(
   previous: readonly Stroke[] | undefined,
   current: readonly Stroke[],
-): { removed: Stroke[]; inserted: Stroke[]; changed: boolean; recorded: boolean } {
+): StrokeChanges {
+  const recorded = getRecordedStrokeChanges(previous, current);
+  if (recorded) return recorded;
   if (!previous) return { removed: [], inserted: [...current], changed: true, recorded: false };
-  if (previous === current) return { removed: [], inserted: [], changed: false, recorded: false };
-  const recorded = incrementalStrokeChanges.get(current as object);
-  if (recorded?.previous.deref() === previous) return { ...recorded, changed: true, recorded: true };
   const currentById = new Map(current.map((stroke) => [stroke.id, stroke]));
   const previousById = new Map(previous.map((stroke) => [stroke.id, stroke]));
   const removed = previous.filter((stroke) => !currentById.has(stroke.id) || currentById.get(stroke.id) !== stroke);
@@ -788,10 +875,30 @@ function recordIncrementalStrokeChange(
   previous: readonly Stroke[] | undefined, current: readonly Stroke[],
   removed: readonly Stroke[], inserted: readonly Stroke[],
 ): void {
-  if (!previous || previous === current) return;
-  incrementalStrokeChanges.set(current as object, {
+  if (previous === current) return;
+  const ids = previous ? strokeIdsBySource.get(previous) : new Set<string>();
+  if (ids) {
+    // The set can follow the edit because the cache only owns it for one array at a time.
+    if (previous) strokeIdsBySource.delete(previous);
+    for (const stroke of removed) ids.delete(stroke.id);
+    for (const stroke of inserted) ids.add(stroke.id);
+    strokeIdsBySource.set(current, ids);
+  }
+  if (!previous || previous.length - removed.length + inserted.length !== current.length) return;
+  incrementalStrokeChanges.set(current, {
     previous: new WeakRef(previous), removed: [...removed], inserted: [...inserted],
   });
+  if (removed.length || !inserted.length || !inserted.every((stroke, index) => current[previous.length + index] === stroke)) return;
+  // Batched renders can skip array revisions. Continue the run only at its latest revision so a
+  // new append after restoring an older array cannot be mistaken for an append to another branch.
+  const latest = new WeakRef(current);
+  let run = strokeAppendRuns.get(previous);
+  if (run?.latest.deref() === previous) run.latest = latest;
+  else {
+    run = { latest };
+    strokeAppendRuns.set(previous, run);
+  }
+  strokeAppendRuns.set(current, run);
 }
 let enqueueRecoveredInk: ((targets: Iterable<CanvasTargetId>, workspaces: Iterable<string>) => void) | undefined;
 
@@ -973,12 +1080,18 @@ export function applyChanges<T extends { id: string }>(
   items: T[] | undefined,
   removed: Positioned<T>[],
   inserted: Positioned<T>[],
+  sourceIds?: ReadonlySet<string>,
 ): T[] {
+  const source = items ?? [];
+  if (sourceIds && !removed.length && inserted.length && inserted.every(({ entity, index }, position) =>
+    index === source.length + position && !sourceIds.has(entity.id))) {
+    return source.concat(inserted.map(({ entity }) => entity));
+  }
+
   const replacedIds = new Set<string>();
   for (let position = 0; position < removed.length; position += 1) replacedIds.add(removed[position].entity.id);
   for (let position = 0; position < inserted.length; position += 1) replacedIds.add(inserted[position].entity.id);
 
-  const source = items ?? [];
   const survivors: T[] = [];
   for (let position = 0; position < source.length; position += 1) {
     const item = source[position];
@@ -1071,6 +1184,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   let pendingSettingsMigration = false;
   let pendingToolWheel: WorkspaceToolWheel | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelDeferredPersistence: (() => void) | undefined;
   let workspaceCaches = new WeakMap<typeof inkDb, WorkspaceCache>();
   let flushInFlight: Promise<void> | undefined;
   let contentRevision = 0;
@@ -1264,17 +1378,30 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     return false;
   }
 
-  function schedulePersistence(): void {
+  function cancelScheduledPersistence(): void {
     clearTimeout(timer);
+    timer = undefined;
+    cancelDeferredPersistence?.();
+    cancelDeferredPersistence = undefined;
+  }
+
+  function schedulePersistence(): void {
+    cancelScheduledPersistence();
     if (hasPendingRoomStroke()) {
-      timer = undefined;
       // The existing single writer drains edits made during a write and retries failed batches on the next flush.
       void flushInkOnly().catch(() => undefined);
       return;
     }
     timer = setTimeout(() => {
       timer = undefined;
-      void get().flushPersistence().catch(() => undefined);
+      if (isWritingFrozen() && !hasPendingRoomStroke()) {
+        cancelDeferredPersistence = deferDuringWritingFreeze('ink-persistence', () => {
+          cancelDeferredPersistence = undefined;
+          void get().flushPersistence().catch(() => undefined);
+        });
+      } else {
+        void get().flushPersistence().catch(() => undefined);
+      }
     }, persistenceDelayMs);
   }
 
@@ -1334,9 +1461,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const activeTool = slot && wheelSlotTool(slot);
     if (!activeTool) return;
     const fallback = wheel.brushSlots.find(({ id }) => id === current.id) ?? current;
-    const activeBrushPreset = slot.kind === 'brush' ? slot.preset ?? fallback : activeTool === 'eraser'
+    const rawBrush = slot.kind === 'brush' ? slot.preset ?? fallback : activeTool === 'eraser'
       ? wheel.brushSlots.find(({ kind }) => kind === 'eraser') ?? DEFAULT_ERASER : fallback;
-    return { wheelSlots: wheel.wheelSlots, brushSlots: wheel.brushSlots, activeTool, activeBrushPreset, activeWheelSlotIndex: index };
+    const activeBrushPreset = sanitizeBrushPreset(rawBrush);
+    const group = quickInkGroupForBrush(activeTool === 'eraser' ? activeBrushPreset.kind : activeTool);
+    const slots = sanitizeQuickInkSlots(get().quickInkSlots);
+    const activeQuickInkIndices = sanitizeQuickInkIndices(get().activeQuickInkIndices);
+    const matched = normalizeRecentHex(activeBrushPreset.color);
+    const matchedIndex = matched ? slots[group].findIndex((candidate) => normalizeRecentHex(candidate) === matched) : -1;
+    if (matchedIndex >= 0) activeQuickInkIndices[group] = matchedIndex;
+    return {
+      wheelSlots: wheel.wheelSlots, brushSlots: wheel.brushSlots, activeTool, activeBrushPreset,
+      activeWheelSlotIndex: index, activeQuickInkIndices,
+    };
   }
 
   function activateWheelSlot(index: number, wheel = buildToolWheelFromStore(get())): void {
@@ -1484,7 +1621,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const layer = ensured.find((item) => item.id === id);
     if (!layer || layer.locked || !layer.visible) {
       const message = !layer ? '\u6ca1\u6709\u53ef\u5199\u56fe\u5c42' : layer.locked ? '\u5f53\u524d\u56fe\u5c42\u5df2\u9501\u5b9a' : '\u5f53\u524d\u56fe\u5c42\u5df2\u9690\u85cf';
-      set({ layerNotice: { targetId, text: message } });
+      const recoverable = Boolean(layer && !layer.system && layer.id !== 'base');
+      set({
+        layerNotice: {
+          targetId,
+          text: message,
+          docId,
+          layerId: layer?.id,
+          layerName: layer?.name,
+          locked: layer?.locked,
+          visible: layer?.visible,
+          recoverable,
+        },
+      });
       return null;
     }
     if (ensured !== layers) saveLayers(docId, { layers: ensured });
@@ -1527,10 +1676,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       edit.collection === 'docRefsByTarget' ? 'docRefs' : edit.collection === 'pageFramesByTarget' ? 'pageFrames' : 'clips';
     const docId = documentIdForTarget(targetId);
     if (docId && inkDb.syncOps) {
-      for (const { entity } of [...before, ...after]) {
-        const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
-        streamLocalEdits.get(owner)?.add(`${collection}:${entity.id}`);
-      }
+      const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
+      const localEdits = streamLocalEdits.get(owner);
+      for (const { entity } of before) localEdits?.add(`${collection}:${entity.id}`);
+      for (const { entity } of after) localEdits?.add(`${collection}:${entity.id}`);
       const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
       const metadataOnlyIds = new Set(collection === 'strokes' ? after.flatMap(({ entity }) => {
         const previous = previousById.get(entity.id) as Stroke | undefined;
@@ -1555,7 +1704,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
       const previous = state.strokesByTarget[targetId];
-      const next = applyChanges(previous, removed, inserted);
+      const next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
       recordIncrementalStrokeChange(previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
       return {
         strokesByTarget: {
@@ -1619,7 +1768,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const content: InkCollections = { strokesByTarget, notesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget, imagesByTarget };
     const staged: Partial<InkStore> = {};
     const affectedDocs = new Set<string>();
-    const affectedTargets = new Set<CanvasTargetId>();
+    const changedIdsByTarget = new Map<CanvasTargetId, Set<string>>();
     let links = spatialLinks;
     const ordered = reverse ? [...batch].reverse() : batch;
     for (const edit of ordered) {
@@ -1643,7 +1792,15 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (!editedTarget) continue;
       Object.assign(content, applyEdit(content, editedTarget, edit, reverse));
       if (inkDb.syncOps) affectedDocs.add(documentIdForTarget(editedTarget));
-      affectedTargets.add(editedTarget);
+      let changedIds = changedIdsByTarget.get(editedTarget);
+      if (!changedIds) {
+        changedIds = new Set();
+        changedIdsByTarget.set(editedTarget, changedIds);
+      }
+      if (edit.collection !== 'pageFramesByTarget') {
+        for (const { entity } of edit.removed) changedIds.add(entity.id);
+        for (const { entity } of edit.inserted) changedIds.add(entity.id);
+      }
       if (edit.collection !== 'clipsByTarget' && edit.collection !== 'docRefsByTarget') continue;
       const documents = staged.documents ?? get().documents;
       const ownerDocId = documentIdForTarget(editedTarget);
@@ -1677,14 +1834,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         links = existing ? links.map((entry) => entry === existing ? next : entry) : [...links, next];
       }
     }
-    for (const target of affectedTargets) {
+    for (const [target, changedIds] of changedIdsByTarget) {
       invalidateAnchorPreviewCache(target);
-      if (!links.some(({ from, to }) => from.targetId === target || to.targetId === target)) continue;
-      const result = reconcileSpatialLinksAfterTargetEdit(links, target, content);
-      const removed = new Set(result.deletedIds);
-      for (const link of links) if (removed.has(link.id)) queueSpatialLink(link, true);
+      if (!hasSpatialLinkReferences(links, target, changedIds)) continue;
+      const result = reconcileSpatialLinksAfterTargetEdit(links, target, content, changedIds);
+      if (result.deletedIds.length) {
+        const removed = new Set(result.deletedIds);
+        for (const link of links) if (removed.has(link.id)) queueSpatialLink(link, true);
+      }
       for (const link of result.updated) queueSpatialLink(link);
-      if (removed.size || result.updated.length) links = result.nextLinks;
+      if (result.deletedIds.length || result.updated.length) links = result.nextLinks;
     }
     for (const edit of ordered) {
       if (edit.collection !== 'spatialLinks') continue;
@@ -1933,8 +2092,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     change: (existing: InkEntity<K> | undefined) => InkEntity<K> | undefined,
   ): boolean {
     if (!canEditWorkspaceContent()) return false;
-    const entries = get()[collection][targetId] ?? [];
-    const index = entries.findIndex((entry) => entry.id === id);
+    const state = get();
+    const entries = state[collection][targetId] ?? [];
+    const strokes = collection === 'strokesByTarget' ? state.strokesByTarget[targetId] : undefined;
+    const index = strokes && !hasStrokeId(strokes, id) ? -1 : entries.findIndex((entry) => entry.id === id);
     const oldEntity = entries[index];
     if (oldEntity && !layerWritable(targetId, oldEntity)) return false;
     const nextEntity = change(oldEntity);
@@ -2013,6 +2174,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         if (typeof preferences.workspaceSidebarOpen !== 'boolean') preferences.workspaceSidebarOpen = true;
         preferences.workspaceSidebarWidth = clampWorkspaceSidebarWidth(preferences.workspaceSidebarWidth);
         preferences.recentColors = sanitizeRecentColors(preferences.recentColors);
+        preferences.quickInkSlots = sanitizeQuickInkSlots(preferences.quickInkSlots);
+        preferences.activeQuickInkIndices = sanitizeQuickInkIndices(preferences.activeQuickInkIndices);
+        preferences.brushSlots = preferences.brushSlots.map(sanitizeBrushPreset);
+        preferences.activeBrushPreset = sanitizeBrushPreset(preferences.activeBrushPreset);
         preferences.selectionColors = parseSelectionColors(preferences.selectionColors) ?? [...defaultPreferences.selectionColors];
         preferences.themeSettings.uiScale = normalizeUiScale(preferences.themeSettings.uiScale);
         const wheel = buildToolWheelFromStore({
@@ -2138,6 +2303,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const workspaceLinks = mergePendingRows(data.spatialLinks, remote?.spatialLinks.size
       ? new Map([...remote.spatialLinks, ...pendingEntities.spatialLinks]) : pendingEntities.spatialLinks)
       .filter((link) => link.workspaceId === workspaceId);
+    for (const target of targets) {
+      const source = strokes.items[target];
+      if (source) strokeIdsForSource(source);
+    }
     entry.scope = data.scope;
     entry.targets = targets;
     set({
@@ -2310,6 +2479,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     });
   }
 
+  function otherWorkspaceReferencesDoc(
+    cache: WorkspaceCache, workspaceId: string, docId: string, documents: readonly InkDocument[],
+  ): boolean {
+    return get().hydratedWorkspaceIds.some((otherId) => {
+      if (otherId === workspaceId) return false;
+      const other = cache.entries.get(otherId);
+      return Boolean(other?.scope?.docIds.has(docId) || workspaceContentScope(otherId, documents).docIds.has(docId));
+    });
+  }
+
   async function evictWorkspace(
     workspaceId: string, options?: { deleted?: boolean; documents?: readonly InkDocument[] }, onlyIfOverLimit = false,
   ): Promise<void> {
@@ -2375,6 +2554,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       hydratingWorkspaceIds: state.hydratingWorkspaceIds.filter((id) => id !== workspaceId),
     });
     for (const [target, session] of removedSessions) resetPublishedErasePreview(target, session);
+    const evictedDocIds = new Set(scope.docIds);
+    for (const docId of entry.scope?.docIds ?? []) evictedDocIds.add(docId);
+    for (const docId of evictedDocIds) {
+      if (otherWorkspaceReferencesDoc(cache, workspaceId, docId, state.documents)) continue;
+      previewBitmapCache.invalidate(docId);
+      previewBitmapCache.invalidate(pageFrameBitmapKey(docId));
+    }
     invalidateAnchorPreviewCache();
   }
 
@@ -2571,14 +2757,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       throw error;
     }).finally(() => {
       flushInFlight = undefined;
-      if (!failed && hasPendingInkWork() && !timer) schedulePersistence();
+      if (!failed && hasPendingInkWork() && timer === undefined && !cancelDeferredPersistence) schedulePersistence();
     });
     return flushInFlight;
   }
 
   async function flushPersistence(): Promise<void> {
-    clearTimeout(timer);
-    timer = undefined;
+    cancelScheduledPersistence();
     do {
       await flushInkOnly();
     } while (hasPendingInkWork() || flushInFlight);
@@ -2586,8 +2771,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     await flushLibrary();
 
     while (hasPendingInkWork() || flushInFlight) {
-      clearTimeout(timer);
-      timer = undefined;
+      cancelScheduledPersistence();
       await flushInkOnly();
     }
     set({ persistenceError: null });
@@ -2760,6 +2944,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       : state.spatialLinks;
     if (changedTargets.size || spatialLinks !== state.spatialLinks) {
       contentRevision++;
+      for (const target of changedTargets) {
+        const source = content.strokesByTarget[target];
+        if (source) strokeIdsForSource(source);
+      }
       const linksById = new Map(spatialLinks.map((link) => [link.id, link]));
       for (const link of state.spatialLinks) {
         if (!sameValue(link, linksById.get(link.id))) changedEntityIds.add(link.id);
@@ -2951,6 +3139,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setTimeMachineOpen: (timeMachineOpen) => {
       if (!timeMachineOpen) previewRequest++;
       set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+      if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
       const request = ++previewRequest;
@@ -3042,11 +3231,19 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     toggleZenMode: () => savePreferences({ zenMode: !get().zenMode }),
     setActiveTool: (activeTool) => {
       const patch = activeToolPatch(get(), activeTool);
-      if (patch) savePreferences(patch);
+      if (patch) {
+        const group = activeTool === 'highlighter' ? 'highlighter' : 'writing';
+        const color = patch.activeBrushPreset?.color;
+        const index = color ? sanitizeQuickInkSlots(get().quickInkSlots)[group].findIndex((slot) => normalizeRecentHex(slot) === normalizeRecentHex(color)) : -1;
+        const activeQuickInkIndices = sanitizeQuickInkIndices(get().activeQuickInkIndices);
+        if (index >= 0) activeQuickInkIndices[group] = index;
+        savePreferences({ ...patch, activeQuickInkIndices });
+      }
     },
     setActiveBrushPreset: (preset) => {
       const wheel = buildToolWheelFromStore(get());
-      const brush = typeof preset === 'string' ? wheel.brushSlots.find((slot) => slot.id === preset) : preset;
+      const selected = typeof preset === 'string' ? wheel.brushSlots.find((slot) => slot.id === preset) : preset;
+      const brush = selected && sanitizeBrushPreset(selected);
       if (!brush) return;
       const index = wheel.wheelSlots.findIndex((slot) => slot.kind === 'brush' && slot.brushId === brush.id);
       const slot = wheel.wheelSlots[index];
@@ -3060,6 +3257,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } else savePreferences({ activeBrushPreset: brush, activeTool: brush.kind, activeWheelSlotIndex: -1 });
     },
     setBrushSlots: (brushSlots) => {
+      brushSlots = brushSlots.map(sanitizeBrushPreset);
       const { activeBrushPreset, activeTool, wheelSlots } = get();
       const nextSlots = wheelSlots.map((slot) => {
         const updated = slot.kind === 'brush' && brushSlots.find(({ id }) => id === slot.brushId);
@@ -3078,7 +3276,37 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const { activeTool, setShapeConfig, setLaserConfig } = get();
       if (activeTool === 'shape') setShapeConfig({ color });
       else if (activeTool === 'laser') setLaserConfig({ color });
-      else editActiveBrush({ color }, recentColorPatch(color));
+      else {
+        const state = get();
+        const group = quickInkGroupForBrush(activeTool);
+        const quickInkSlots = sanitizeQuickInkSlots(state.quickInkSlots);
+        const activeQuickInkIndices = sanitizeQuickInkIndices(state.activeQuickInkIndices);
+        const slots = quickInkSlots[group];
+        const normalized = normalizeRecentHex(color);
+        const matchingIndex = normalized ? slots.findIndex((slot) => normalizeRecentHex(slot) === normalized) : -1;
+        const currentColor = normalizeRecentHex(state.activeBrushPreset.color);
+        const currentSlotIndex = currentColor ? slots.findIndex((slot) => normalizeRecentHex(slot) === currentColor) : -1;
+        const index = matchingIndex >= 0
+          ? matchingIndex
+          : (currentSlotIndex >= 0 ? currentSlotIndex : activeQuickInkIndices[group]);
+        if (matchingIndex < 0 && normalized) {
+          quickInkSlots[group] = slots.map((slot, slotIndex) => slotIndex === index ? normalized : slot);
+        }
+        activeQuickInkIndices[group] = index;
+        editActiveBrush({ color: normalized ?? color }, { ...recentColorPatch(color), quickInkSlots, activeQuickInkIndices });
+      }
+    },
+    selectQuickInkSlot: (index) => {
+      if (!Number.isInteger(index) || index < 0 || index > 2) return;
+      const state = get();
+      const group = quickInkGroupForBrush(state.activeTool);
+      const quickInkSlots = sanitizeQuickInkSlots(state.quickInkSlots);
+      const activeQuickInkIndices = sanitizeQuickInkIndices(state.activeQuickInkIndices);
+      const color = quickInkSlots[group][index];
+      activeQuickInkIndices[group] = index;
+      if (state.activeTool === 'shape') state.setShapeConfig({ color });
+      else if (state.activeTool === 'laser') state.setLaserConfig({ color });
+      else editActiveBrush({ color }, { ...recentColorPatch(color), quickInkSlots, activeQuickInkIndices });
     },
     setActiveSize: (size) => {
       if (!Number.isFinite(size) || size <= 0) return;
@@ -3209,6 +3437,15 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     },
     setLayerVisibility: (id, visible, explicitDocId) => patchLayer(id, { visible }, layerOwner(explicitDocId)),
     setLayerLocked: (id, locked, explicitDocId) => patchLayer(id, { locked }, layerOwner(explicitDocId)),
+    restoreLayerWritable: (id, explicitDocId) => {
+      const docId = explicitDocId === undefined ? layerOwner() : explicitDocId;
+      const state = get();
+      if (docId !== null && !state.documents.some((doc) => doc.id === docId)) return false;
+      const layer = selectDocumentLayers(state, docId).find((item) => item.id === id);
+      if (!layer || layer.system || layer.id === 'base') return false;
+      patchLayer(id, { visible: true, locked: false }, docId);
+      return true;
+    },
     setLayerOpacity: (id, opacity, explicitDocId) => patchLayer(id, { opacity: normalizeLayerOpacity(opacity) }, layerOwner(explicitDocId), id),
     setLayerMode: (layerMode, explicitDocId) => {
       const docId = layerOwner(explicitDocId);
@@ -3805,6 +4042,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       await Promise.all(get().hydratedWorkspaceIds.map((id) => loadWorkspace(id, cache, workspaceEntry(cache, id), false)));
     },
   };
+});
+
+useInkStore.subscribe((state, previous) => {
+  if (state.spatialLinks !== previous.spatialLinks) indexSpatialLinks(state.spatialLinks);
 });
 
 setActiveSyncAccountResolver(() => useInkStore.getState().workspaceSettings);

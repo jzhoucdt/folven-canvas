@@ -1,6 +1,6 @@
 import type { StrokePoint } from '../types/ink'
 
-type ScreenSample = Pick<PointerEvent, 'clientX' | 'clientY' | 'timeStamp'>
+type ScreenSample = Pick<PointerEvent, 'clientX' | 'clientY'>
 export type PositionSample = { x: number; y: number; timestamp?: number }
 
 export interface OneEuroOptions {
@@ -12,6 +12,12 @@ export interface OneEuroOptions {
 }
 
 type MotionSample = Pick<PointerEvent, 'type' | 'clientX' | 'clientY' | 'pressure' | 'tiltX' | 'tiltY'>
+type TimedMotionSample = MotionSample & Pick<PointerEvent, 'buttons' | 'timeStamp' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'altKey'>
+
+export interface PointerMotionSample<T extends TimedMotionSample> {
+  event: T
+  timeStamp: number
+}
 
 export function filterCoalescedMicroNoise<T extends MotionSample>(samples: readonly T[]): T[] {
   const kept: T[] = []
@@ -38,20 +44,68 @@ export function appendStrokeContactPoint(
     point.tiltX !== last.tiltX || point.tiltY !== last.tiltY || point.timestamp !== last.timestamp) points.push(point)
 }
 
-/** Validate a raw sample before projecting from screen pixels into target coordinates. */
+/** Validate a raw sample using its immediate neighbors when available. */
 export function isValidCoalescedPoint(
   point: ScreenSample,
   previous?: ScreenSample | null,
-  mainEvent?: ScreenSample | null,
+  following?: ScreenSample | null,
 ): boolean {
-  const { clientX, clientY, timeStamp } = point
+  const { clientX, clientY } = point
   if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false
 
-  const fromPrevious = previous ? Math.hypot(clientX - previous.clientX, clientY - previous.clientY) : 0
-  const fromMain = mainEvent ? Math.hypot(clientX - mainEvent.clientX, clientY - mainEvent.clientY) : 0
-  if (clientX === 0 && clientY === 0 && (fromPrevious > 24 || fromMain > 24)) return false
-  if (previous && fromPrevious > 240 && Math.abs(timeStamp - previous.timeStamp) < 12) return false
-  return !mainEvent || (fromPrevious <= 300 && fromMain <= 300)
+  if (clientX === 0 && clientY === 0) {
+    return (!previous || Math.hypot(previous.clientX, previous.clientY) <= 24) &&
+      (!following || Math.hypot(following.clientX, following.clientY) <= 24)
+  }
+  if (!previous || !following) return true
+  const fromPrevious = Math.hypot(clientX - previous.clientX, clientY - previous.clientY)
+  if (fromPrevious <= 240) return true
+  const fromFollowing = Math.hypot(clientX - following.clientX, clientY - following.clientY)
+  if (fromFollowing <= 240) return true
+  const neighborDistance = Math.hypot(previous.clientX - following.clientX, previous.clientY - following.clientY)
+  return neighborDistance >= Math.min(fromPrevious, fromFollowing) / 2
+}
+
+/** Keep the hardware's sample order and repair the clock without touching the native events. */
+export function readPointerMotion<T extends TimedMotionSample>(
+  event: T,
+  batch: readonly T[],
+  previous?: PointerMotionSample<T> | null,
+): PointerMotionSample<T>[] {
+  const accepted: T[] = []
+  let latest = previous?.event
+  let lastRawTime = previous?.timeStamp ?? -Infinity
+  let compressed = false
+  for (let index = 0; index <= batch.length; index++) {
+    const point = batch[index] ?? event
+    if (latest && point.type === 'pointermove' && point.buttons === latest.buttons &&
+      point.clientX === latest.clientX && point.clientY === latest.clientY &&
+      point.pressure === latest.pressure && point.tiltX === latest.tiltX && point.tiltY === latest.tiltY &&
+      point.shiftKey === latest.shiftKey && point.ctrlKey === latest.ctrlKey &&
+      point.metaKey === latest.metaKey && point.altKey === latest.altKey) continue
+
+    let following: T | undefined = batch[index + 1] ?? (index < batch.length ? event : undefined)
+    if (following && !isValidCoalescedPoint(following, latest)) {
+      following = index < batch.length && isValidCoalescedPoint(event, latest) ? event : undefined
+    }
+    if (!isValidCoalescedPoint(point, latest, following)) continue
+    if (point.timeStamp <= lastRawTime) compressed = true
+    accepted.push(point)
+    latest = point
+    lastRawTime = point.timeStamp
+  }
+
+  let timeStamp = previous?.timeStamp ?? -Infinity
+  const first = previous?.event ?? accepted[0]
+  const last = accepted.at(-1)
+  const longBurst = first && last && (last.timeStamp - first.timeStamp > 32 ||
+    Math.hypot(last.clientX - first.clientX, last.clientY - first.clientY) > 240)
+  const samples = batch.length > 1 && !compressed && !longBurst ? filterCoalescedMicroNoise(accepted) : accepted
+  return samples.map((sample) => {
+    // The stroke codec stores whole milliseconds, so the ordering must survive rounding.
+    timeStamp = Math.max(Number.isFinite(sample.timeStamp) ? sample.timeStamp : 0, timeStamp + 1)
+    return { event: sample, timeStamp }
+  })
 }
 
 export function sampleIntervalMs(previous: PositionSample, point: PositionSample): number {

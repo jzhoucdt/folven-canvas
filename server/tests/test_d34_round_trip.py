@@ -14,7 +14,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 LOCAL = {"syncState", "syncError", "lastOpenedAt", "coverDataUrl", "pinnedOffline", "onDemandCachedAt",
          "sourceLocalOnly", "externalOrigin"}
 SYNCED = {
-    "id": "doc", "kind": "board", "title": "Study", "parentWorkspaceId": None,
+    "id": "doc", "kind": "board", "title": "Study", "description": "Workspace summary", "parentWorkspaceId": None,
     "workspace": {"groups": []}, "toolWheel": {"slots": []}, "folderId": None,
     "tags": ["reading"], "starred": False, "pinned": True, "trashedAt": None,
     "sourceSha256": None, "thumbnailPacks": {"pdfSha256": "a" * 64, "batches": []},
@@ -73,4 +73,4 @@ def test_d34_legacy_document_round_trip(tmp_path, kind):
         assert client.get(path).json() == before
         with db.transaction() as run:
             row = run("SELECT previous_value, author_user_id FROM operations WHERE op_id = 'legacy'").fetchone()
-            assert row["previous_value"] and row["author_user_id"] == "local"
+            assert row["previous_value"] is None and row["author_user_id"] == "local"

@@ -45,6 +45,7 @@ except ModuleNotFoundError as exc:
     from sidecar import ocr_worker
 
 from . import pptx_converter
+from .ocr_upstream import load_upstream, validate_png_base64
 from .config import API_VERSION, SERVER_VERSION, static_cdn_base_url
 from .access_guard import (
     AccessError, AccessGuard, AccessTransport, SlidingWindowRateLimiter, configured_max_upload_bytes, raw_user_id,
@@ -57,7 +58,7 @@ from .collab_canvas import CanvasRuleError, canvas_authorship, canvas_privacy
 from .services.acl_service import AclService, PermissionDeniedError, TreeAclService, UserIdentity
 from .services.collab_policy import can_fork_export, share_role
 from .services.mcp_tokens import register_token_routes, verify_mcp_token
-from .services.sync_service import ConflictError, SyncService, resolve_target
+from .services.sync_service import ConflictError, SyncService, resolve_target, target_identity
 from .blob_transfer import (
     DEFAULT_UPLOAD_TTL_SECONDS,
     MAX_BLOB_BYTES,
@@ -403,7 +404,7 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
-    uploads = GuardedUploads(db, access_guard, upload_store, blob_dir)
+    uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}
     collect = partial(
@@ -412,6 +413,7 @@ def create_app(
         trash_retention_days=int(os.getenv("INKOS_TRASH_RETENTION_DAYS", "30")),
     )
     ocr_lock = asyncio.Lock()
+    ocr_upstream = load_upstream()
     compute_queue = compute_queue or build_compute_queue_from_env()
     pptx_lock = asyncio.Lock()
     pending_operations: dict[str, int] = {}
@@ -476,6 +478,7 @@ def create_app(
                     stop.set()
                     if watcher:
                         await watcher
+                    await share_service.shutdown()
                     await compute_queue.close()
                     await collector
         finally:
@@ -532,6 +535,7 @@ def create_app(
     if temporary_blobs:
         finalize(app, rmtree, blob_dir, ignore_errors=True)
     app.state.blob_dir = blob_dir
+    app.state.blob_transfer = blobs
     app.state.compute_queue = compute_queue
     app.state.media_storage = storage
     app.state.snapshot_dir = db.snapshot_store.root
@@ -554,6 +558,7 @@ def create_app(
             SHARE_TOKEN_HEADER, SHARE_SESSION_HEADER, "X-Client-Request-Id", "Content-Encoding",
             "X-Requested-With",
         ],
+        max_age=7200,
         expose_headers=[
             "X-InkOS-Converter", "X-InkOS-Error-Code", "Content-Disposition", "Accept-Ranges", "Content-Range", "ETag", "Retry-After",
         ],
@@ -985,13 +990,70 @@ def create_app(
 
     @app.post("/api/ocr")
     async def ocr(body: OcrRequest, _account: Annotated[str, Depends(resolve_core_ocr_owner)]):
+        if ocr_upstream is not None:
+            try:
+                validate_png_base64(body.imageBase64)
+            except ValueError as exc:
+                raise HTTPException(422, "Invalid OCR image") from exc
+            fallback = {"clusterId": body.clusterId, "engine": body.engine, "text": "", "latex": None,
+                        "available": False, "detail": "Upstream OCR service unavailable"}
+            if body.evaluate is True:
+                fallback.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
+            try:
+                async with httpx.AsyncClient(timeout=ocr_upstream.timeout, follow_redirects=False,
+                                             trust_env=False) as client:
+                    upstream_response = await client.post(ocr_upstream.ocr_url,
+                        json=body.model_dump(exclude_none=True), headers=ocr_upstream.headers)
+                if upstream_response.status_code != 200:
+                    return fallback
+                data = upstream_response.json()
+                if not isinstance(data, dict) or data.get("available") is not True:
+                    return fallback
+                text = str(data.get("text") or "")
+                latex = data.get("latex")
+                result = {"clusterId": body.clusterId, "engine": body.engine, "text": text,
+                          "latex": latex, "available": True}
+                if body.evaluate is True:
+                    for key in ("evalStatus", "evalError", "evaluated"):
+                        if key in data:
+                            result[key] = data[key]
+                    if "evalStatus" not in data or "evalError" not in data:
+                        try:
+                            evaluated = ocr_worker.evaluate_latex_detailed(str(latex or text))
+                            result.setdefault("evalStatus", evaluated.get("evalStatus", "syntax_error"))
+                            result.setdefault("evalError", evaluated.get("evalError", "未识别到可求值的公式"))
+                            if "evaluated" not in result and "evaluated" in evaluated:
+                                result["evaluated"] = evaluated["evaluated"]
+                        except Exception:
+                            result.setdefault("evalStatus", "syntax_error")
+                            result.setdefault("evalError", "未识别到可求值的公式")
+                return result
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.debug("OCR upstream request failed: %s", exc)
+                return fallback
         # The worker reuses model instances, which it normally calls serially.
         async with ocr_lock:
             return await run_in_threadpool(recognize_ocr, body)
 
     @app.get("/api/ocr/status", dependencies=[Depends(require_ocr_secret)])
-    def ocr_status(_account: Annotated[str, Depends(owner)]):
-        return ocr_worker.get_runtime_status()
+    async def ocr_status(_account: Annotated[str, Depends(owner)]):
+        local_status = ocr_worker.get_runtime_status()
+        if ocr_upstream is None:
+            return local_status
+        upstream = {"configured": True, "reachable": False, "available": False}
+        try:
+            async with httpx.AsyncClient(timeout=min(5.0, ocr_upstream.timeout), follow_redirects=False,
+                                         trust_env=False) as client:
+                response = await client.get(ocr_upstream.status_url, headers=ocr_upstream.headers)
+            if response.status_code == 200:
+                data = response.json()
+                if isinstance(data, dict):
+                    upstream["reachable"] = True
+                    upstream["available"] = data.get("available", True) is True
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            logger.debug("OCR upstream status probe failed: %s", exc)
+            pass
+        return {**local_status, "upstream": upstream}
 
     @app.get("/api/convert/capabilities", dependencies=[Depends(require_ocr_secret)])
     def convert_capabilities(_account: Annotated[str, Depends(owner)]):
@@ -1077,7 +1139,7 @@ def create_app(
     @app.post("/api/blobs/check")
     def check_blobs(body: BlobCheck, account: Annotated[str, Depends(owner)]):
         hashes = list(dict.fromkeys(body.hashes))
-        existing = db.existing_blobs(account, hashes)
+        existing = blobs.existing_blobs(account, hashes)
         return {"present": [key for key in hashes if key in existing], "missing": [key for key in hashes if key not in existing]}
 
     def plan_blob_upload(account, sha256, body, access):
@@ -1141,8 +1203,6 @@ def create_app(
 
     @app.head("/api/blobs/{sha256}")
     def head_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        if not db.existing_blobs(account, [sha256]):
-            raise HTTPException(404, "Blob not found")
         return blobs.response(sha256, request, account, head_only=True)
 
     @app.get("/api/blobs/{sha256}")
@@ -1315,10 +1375,20 @@ def create_app(
                 share = db.current_workspace_share(source, workspaceId, run=run) if workspaceId else None
                 if share and share.get("link_access") is not None:
                     operations = canvas_authorship(db, run, source, workspaceId, operations)
+                target_cache: dict[tuple[str, str], tuple[str, str, str | None]] = {}
+                role_cache: dict[tuple[str, str], str | None] = {}
                 visible = []
                 for op in operations:
-                    kind, key, _ = resolve_target(db, run, op)
-                    if acl.resolve_effective_role(account, kind, key, run=run):
+                    target_key = target_identity(op)
+                    resolved = target_cache.get(target_key)
+                    if resolved is None:
+                        resolved = resolve_target(db, run, op)
+                        target_cache[target_key] = resolved
+                    kind, key, _ = resolved
+                    role_key = (kind, key)
+                    if role_key not in role_cache:
+                        role_cache[role_key] = acl.resolve_effective_role(account, kind, key, run=run)
+                    if role_cache[role_key]:
                         if filtered := privacy.filter_op(op, account):
                             visible.append(filtered)
                 operations = visible
@@ -1332,7 +1402,7 @@ def create_app(
         session_state = db.get_session_state(account)
         if session_state is not None:
             result["sessionState"] = session_state
-        return result
+        return JSONResponse(result)
 
     @app.get("/api/sync/bootstrap-metadata")
     def bootstrap_metadata(request: Request, account: Annotated[str, Depends(owner)], encoding: str | None = None):

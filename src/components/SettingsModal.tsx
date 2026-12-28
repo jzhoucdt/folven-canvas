@@ -12,7 +12,8 @@ import { inkDb } from '../db/inkDb';
 import { clearPdfTextFtsCache } from '../db/pdfTextIndex';
 import type { MathResultFormat } from '../engine/mathNotes';
 import { applyPressureCurve } from '../engine/pressure';
-import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
+import { detectStylusHardware, runtimeAdapter, type RuntimeInfo, type StylusHardwareStatus } from '../runtime/adapter';
+import { hasPenInputBeenSeen, stylusStatusLabel } from '../canvas/stylusHint';
 import { APP_VERSION } from '../runtime/appUpdater';
 import { clearHandwritingFont, restoreHandwritingFont, setHandwritingFont } from '../runtime/handwritingFont';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
@@ -185,7 +186,7 @@ function AppearanceSettings() {
       </Row>
       <Row label="光学效果" desc="可按设备性能调整玻璃效果">
         <LiquidSegmented compact ariaLabel="光学效果" value={tier} onChange={setOpticalTier}
-          options={[{ value: 'full', label: '液态折射' }, { value: 'specular', label: '镜面' }, { value: 'satin', label: '缎面' }]} />
+          options={[{ value: 'specular', label: '微磨砂陶瓷' }, { value: 'full', label: '液态折射' }, { value: 'satin', label: '纯陶瓷' }]} />
       </Row>
       <Row label="界面缩放" desc="调整全局 UI 元素大小">
         <LiquidSegmented compact ariaLabel="界面缩放" value={theme.uiScale} onChange={(uiScale) => setTheme({ uiScale })}
@@ -320,6 +321,15 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
   const settings = useInkStore((state) => state.workspaceSettings);
   const setSettings = useInkStore((state) => state.setWorkspaceSettings);
   const wheelZoomSensitivity = settings.wheelZoomSensitivity ?? 'normal';
+  const [stylusHardware, setStylusHardware] = useState<StylusHardwareStatus>({ tabletHardwareDetected: false, wintabInstalled: false, platform: 'web' });
+  const [penSeen, setPenSeen] = useState(hasPenInputBeenSeen);
+  useEffect(() => {
+    let active = true;
+    void detectStylusHardware().then((status) => { if (active) setStylusHardware(status); });
+    const syncPenInput = () => setPenSeen(hasPenInputBeenSeen());
+    window.addEventListener('pointerdown', syncPenInput, true);
+    return () => { active = false; window.removeEventListener('pointerdown', syncPenInput, true); };
+  }, []);
   return <div className="settings-groups">
     <Section title="滚轮与剪贴板">
       <Row label="滚轮缩放步进" desc="单格滚轮缩放幅度（默认适中约 8%/格）">
@@ -345,6 +355,10 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
     </Section>
     <Section title="笔迹与防误触">
+      <Row label="手写笔状态">
+        <span className="settings-stylus-status" role="status">{stylusStatusLabel(stylusHardware.platform, penSeen,
+          stylusHardware.tabletHardwareDetected, stylusHardware.wintabInstalled)}</span>
+      </Row>
       <Slider label="笔迹平滑（One-Euro）" min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label="防误触（手掌拒绝）" desc="书写时忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
@@ -850,7 +864,11 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
       <div className="apple-row settings-identity">
         <span className="flex h-9 w-9 items-center justify-center rounded-[9px] bg-[var(--accent)] text-white"><PenLine className="h-4 w-4" /></span>
         <div>
-          <div className="font-display text-[15px] font-semibold">素幅 · Folven Canvas <span className="font-mono-tabular text-[11px] font-normal text-[var(--ink-text-muted)]">v{runtime?.version ?? APP_VERSION}</span></div>
+          <div className="font-display inline-flex flex-wrap items-center gap-1.5 text-[15px] font-semibold">
+            <span>素幅 · Folven Canvas</span>
+            <BetaBadge />
+            <span className="font-mono-tabular text-[11px] font-normal text-[var(--ink-text-muted)]">v{runtime?.version ?? APP_VERSION}</span>
+          </div>
           <div className="text-[11.5px] text-[var(--ink-text-muted)]">开源核心版 · GNU AGPL-3.0-only</div>
         </div>
       </div>
@@ -908,9 +926,25 @@ const tabs = [
   { label: '关于与许可证', sub: 'AGPL-3.0 与开源致谢', icon: Info, color: '#8E8E93' },
 ];
 
+const MOBILE_SETTINGS_QUERY = '(width < 40rem)';
+
+function readIsMobileSettings(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia(MOBILE_SETTINGS_QUERY).matches;
+}
+
 export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
   initialTab, externalDriveWorkspace }: SettingsModalProps) {
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
+  const [isMobile, setIsMobile] = useState(readIsMobileSettings);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(MOBILE_SETTINGS_QUERY);
+    setIsMobile(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
+    mql.addEventListener?.('change', onChange);
+    return () => { mql.removeEventListener?.('change', onChange); };
+  }, []);
   const [selected, setSelected] = useState(() => typeof initialTab === 'number' ? Math.max(0, Math.min(tabs.length - 1, initialTab))
     : initialTab ? ({ appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]) : 0);
   useEffect(() => {
@@ -928,7 +962,8 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
     const lens = mountSpringLens(nav.current, {
       lensSelector: ':scope > .lg-sel-lens',
       activeSelector: '[role="tab"][aria-selected="true"]',
-      axis: 'y',
+      axis: isMobile ? 'x' : 'y',
+      trackPointer: !isMobile,
       onDragSelect: (item) => {
         const index = buttons.current.indexOf(item as HTMLButtonElement);
         if (index >= 0) {
@@ -945,11 +980,14 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       lens?.destroy();
       railLens.current = null;
     };
-  }, []);
+  }, [isMobile]);
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
+    if (isMobile) {
+      buttons.current[selected]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+    }
     railLens.current?.sync(true);
-  }, [selected]);
+  }, [selected, isMobile]);
   const contents = [
     <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />, <PerformanceSettings />,
     <SyncSettings onSync={onSync} syncStatus={syncStatus} onCloudAuth={onCloudAuth} externalDriveWorkspace={externalDriveWorkspace}
@@ -960,8 +998,14 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
     <div className="settings-window">
       <aside className="settings-rail">
         <span className="lg-refract-backdrop" data-refract-bucket="sidebar" aria-hidden="true" />
-        <div className="settings-rail-title">设置</div>
-        <nav ref={nav} className="settings-rail-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical" onKeyDown={(event) => {
+        <div className="settings-rail-head">
+          <div className="settings-rail-title">设置</div>
+          {isMobile && <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className="ink-dialog-close-btn">
+            <X size={15} strokeWidth={1.75} />
+          </button>}
+        </div>
+        <nav ref={nav} className="settings-rail-nav" role="tablist" aria-label="设置分类"
+          aria-orientation={isMobile ? 'horizontal' : 'vertical'} onKeyDown={(event) => {
           const change = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
           if (!change && event.key !== 'Home' && event.key !== 'End') return;
           event.preventDefault();
@@ -981,9 +1025,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
             <span>{label}</span>
           </button>)}
         </nav>
-        <footer className="settings-rail-version font-mono-tabular">
+        {!isMobile && <footer className="settings-rail-version font-mono-tabular">
           <span className="inline-flex items-center gap-1 whitespace-nowrap">素幅 <BetaBadge /></span> v{APP_VERSION} · AGPL-3.0
-        </footer>
+        </footer>}
       </aside>
       <div className="settings-content">
         <header className="settings-header">
@@ -991,9 +1035,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
             <h2>{tabs[selected].label}</h2>
             <p className="apple-row-desc">{tabs[selected].sub}</p>
           </div>
-          <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className="ink-dialog-close-btn">
+          {!isMobile && <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className="ink-dialog-close-btn">
             <X size={15} strokeWidth={1.75} />
-          </button>
+          </button>}
         </header>
         <div className="ink-settings-panel" role="tabpanel" ref={panel} tabIndex={0}
           id={`${tabId}-panel`} aria-labelledby={`${tabId}-tab-${selected}`}>

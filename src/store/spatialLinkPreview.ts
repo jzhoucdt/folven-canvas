@@ -27,13 +27,45 @@ export interface SpatialAnchorPreview {
 }
 
 const cacheSize = 40;
+export const MAX_PREVIEW_CACHE_BYTES = 24 * 1024 * 1024;
 const maxPreviewPixels = 2048;
-const cache = new Map<string, { targetId: CanvasTargetId; preview: Promise<SpatialAnchorPreview | null> }>();
+const cache = new Map<string, { targetId: CanvasTargetId; preview: Promise<SpatialAnchorPreview | null>; bytes: number; value?: SpatialAnchorPreview }>();
+let cachedPreviewBytes = 0;
+
+function previewBytes(preview: SpatialAnchorPreview): number {
+  if (preview.dataUrl.startsWith('data:')) {
+    const base64 = preview.dataUrl.slice(preview.dataUrl.indexOf(',') + 1);
+    return Math.max(0, Math.floor(base64.length * 3 / 4) - (base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0));
+  }
+  return preview.dataUrl.length * 2;
+}
+
+function removeCacheEntry(key: string): void {
+  const entry = cache.get(key);
+  if (!entry) return;
+  cachedPreviewBytes -= entry.bytes;
+  if (entry.value?.dataUrl.startsWith('blob:')) URL.revokeObjectURL(entry.value.dataUrl);
+  cache.delete(key);
+}
+
+function enforcePreviewCacheLimits(): void {
+  while (cache.size > cacheSize || cachedPreviewBytes > MAX_PREVIEW_CACHE_BYTES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) return;
+    removeCacheEntry(oldest);
+  }
+}
+
+export function getSpatialLinkPreviewCacheBytes(): number {
+  return cachedPreviewBytes;
+}
 
 export function invalidateAnchorPreviewCache(targetId?: CanvasTargetId): void {
-  if (!targetId) cache.clear();
+  if (!targetId) {
+    for (const key of cache.keys()) removeCacheEntry(key);
+  }
   else for (const [key, entry] of cache) {
-    if (entry.targetId === targetId) cache.delete(key);
+    if (entry.targetId === targetId) removeCacheEntry(key);
   }
 }
 
@@ -268,10 +300,19 @@ export function renderSpatialAnchorPreview(
     return known.preview;
   }
   const preview = renderPreview(anchor, options, padding).catch(() => null).then((result) => {
-    if (!result && cache.get(key)?.preview === preview) cache.delete(key);
+    const entry = cache.get(key);
+    if (!result && entry?.preview === preview) removeCacheEntry(key);
+    else if (result && entry?.preview === preview) {
+      entry.value = result;
+      entry.bytes = previewBytes(result);
+      cachedPreviewBytes += entry.bytes;
+      enforcePreviewCacheLimits();
+    } else if (result?.dataUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(result.dataUrl);
+    }
     return result;
   });
-  cache.set(key, { targetId, preview });
-  if (cache.size > cacheSize) cache.delete(cache.keys().next().value!);
+  cache.set(key, { targetId, preview, bytes: 0 });
+  enforcePreviewCacheLimits();
   return preview;
 }

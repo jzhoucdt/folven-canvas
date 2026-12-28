@@ -203,7 +203,10 @@ def test_resumable_upload_and_account_deduplication(client):
     assert other.json()["status"] == "uploading"
 
 
-def test_late_chunk_after_completion_is_idempotent(client):
+@pytest.mark.parametrize(("method", "suffix", "content"), [
+    ("PUT", "/chunks/1", b"fghij"), ("POST", "/complete", None),
+])
+def test_completed_upload_retry_requires_the_blob_to_exist(client, method, suffix, content):
     contents = b"abcdefghij"
     body = upload_init_body(contents, 5)
     upload_id = init_upload(client, body)["uploadId"]
@@ -212,10 +215,15 @@ def test_late_chunk_after_completion_is_idempotent(client):
     assert client.put(f"{url}/chunks/1", headers=FIRST, content=contents[5:]).status_code == 200
     assert client.post(f"{url}/complete", headers=FIRST).status_code == 200
 
-    late = client.put(f"{url}/chunks/1", headers=FIRST, content=contents[5:])
+    late = client.request(method, url + suffix, headers=FIRST, content=content)
     assert late.status_code == 200
     assert late.json()["status"] == "completed"
     assert late.json()["alreadyExists"] is True
+
+    (client.app.state.blob_dir / body["sha256"]).unlink()
+    assert client.request(method, url + suffix, headers=FIRST, content=content).status_code == 404
+    restarted = init_upload(client, body)
+    assert restarted["status"] == "uploading" and restarted["uploadId"] != upload_id
 
 
 def test_duplicate_sessions_same_blob_are_idempotent_after_first_completion(client):

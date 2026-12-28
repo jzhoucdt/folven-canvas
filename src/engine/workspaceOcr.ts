@@ -8,9 +8,9 @@ import { createLocalOcrProvider, getWorkspaceOcrBackend, isGuestMathAvailable } 
 import { useCollabStore } from '../store/collabStore';
 import { getIncrementalStrokeChanges, useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId, Stroke } from '../types/ink';
-import { hashStrokeIds } from './transcriptionFingerprint';
+import { findReusableClusterTranscription, hashClusterGeometry, hashStrokeIds } from './transcriptionFingerprint';
 
-export const MAX_AUTO_OCR_CLUSTER_STROKES = 120;
+export const MAX_AUTO_OCR_CLUSTER_STROKES = 1000;
 
 const EMPTY_STROKES: readonly Stroke[] = [];
 
@@ -88,8 +88,6 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
       const run = async () => {
         if (controller.signal.aborted || blocked()) return;
         const currentStrokes = latestStrokes.current;
-        if (!currentStrokes.some(({ dirty, transcription, updatedAt }) =>
-          dirty && (!transcription || updatedAt > transcription.updatedAt))) return;
         const roomHeaders = shareToken ? { 'X-InkOS-Share-Token': shareToken, 'X-InkOS-Share-Session': shareSession } : undefined;
         const provider = createLocalOcrProvider({ engine, backendUrl, authToken, shareHeaders: roomHeaders,
           ...(guest ? { mode: 'formula' } : {}) });
@@ -105,20 +103,36 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
           if (controller.signal.aborted || blocked() || (guest && (!roomHeaders || !isGuestMathAvailable(roomHeaders)))) return;
           if (group.length > MAX_AUTO_OCR_CLUSTER_STROKES) continue;
           const ids = group.map(({ id }) => id).sort();
+          const strokeHash = hashStrokeIds(ids);
+          const geometryHash = hashClusterGeometry(group);
           const savedIds = new Set(group.flatMap(({ cluster_id }) => cluster_id ? [cluster_id] : []));
-          if (!group.some(({ dirty, transcription, updatedAt }) => dirty && (!transcription || updatedAt > transcription.updatedAt))) continue;
-          if (group.some(({ transcription }) => transcription?.source === 'cloud-vlm') && group.every(({ transcription }) => transcription)) continue;
+          const needsAttention = group.some(({ dirty, transcription, updatedAt }) =>
+            (dirty && (!transcription || updatedAt > transcription.updatedAt))
+            || Boolean(transcription && (transcription.strokeCount !== ids.length || transcription.strokeHash !== strokeHash
+              || (transcription.geometryHash !== undefined && transcription.geometryHash !== geometryHash))));
+          if (!needsAttention) continue;
           const clusterId = savedIds.size === 1 ? [...savedIds][0] : `ocr:${ids[0]}`;
           try {
+            const reusable = findReusableClusterTranscription(group, strokeHash, geometryHash);
+            const bbox = clusterBox(group);
+            const state = useInkStore.getState();
+            if (reusable) {
+              state.saveLocalTranscription(group, { ...reusable, clusterId: reusable.clusterId, bbox, updatedAt: Date.now(),
+                strokeCount: ids.length, strokeHash, geometryHash });
+              continue;
+            }
+            if (group.some(({ transcription }) => transcription?.source === 'cloud-vlm')
+              && group.every(({ transcription }) => transcription
+                && transcription.strokeCount === ids.length && transcription.strokeHash === strokeHash
+                && (transcription.geometryHash === undefined || transcription.geometryHash === geometryHash))) continue;
             const result = await provider.recognize({ clusterId, strokes: group }, controller.signal);
             if (controller.signal.aborted || blocked()) return;
             if (guest && result.provider === 'heuristic') continue;
             const text = result.text.trim(), latex = result.latex?.trim();
             if (!text && !latex) continue;
-            const bbox = clusterBox(group), updatedAt = Date.now();
-            const state = useInkStore.getState();
+            const updatedAt = Date.now();
             if (!state.saveLocalTranscription(group, { clusterId, text, latex, bbox, updatedAt,
-              strokeCount: ids.length, strokeHash: hashStrokeIds(ids), source: 'local-ocr' })) continue;
+              strokeCount: ids.length, strokeHash, geometryHash, source: 'local-ocr' })) continue;
             const recognized = text || latex || '';
             const content = symbolicCommand.test(recognized) && !trailingEquals.test(recognized) ? `= ${recognized}` : recognized;
             const math = mathAutoEval ? evaluateMathNote(content) : null;

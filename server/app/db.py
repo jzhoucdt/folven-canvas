@@ -73,6 +73,16 @@ WORKSPACE_CHECKPOINT_INTERVAL = 200
 MAX_CACHED_BUNDLE_JSON_BYTES = 48 * 1024 * 1024
 logger = logging.getLogger(__name__)
 _SYNC_READ_BATCH_SIZE = 16
+
+
+def _contains_private_canvas_marker(value):
+    if isinstance(value, dict):
+        if value.get("privateOwnerUserId") is not None or value.get("visibility") == "private":
+            return True
+        return any(_contains_private_canvas_marker(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_contains_private_canvas_marker(child) for child in value)
+    return False
 _SNAPSHOT_METADATA = (
     "doc_id, id, created_at, kind, label, storage_path, byte_size, summary, head_cursor, "
     "ops_namespace, storage_backend, storage_key, checksum_sha256, canvas_private"
@@ -302,6 +312,10 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                 )
             """)
             run("INSERT INTO sync_sequence VALUES (1, 0) ON CONFLICT (id) DO NOTHING")
+            run("""CREATE TABLE IF NOT EXISTS owner_compaction_watermarks (
+                   owner TEXT PRIMARY KEY, compacted_before_cursor BIGINT NOT NULL DEFAULT 0,
+                   updated_at BIGINT NOT NULL DEFAULT 0
+               )""")
             run("""
                 CREATE TABLE IF NOT EXISTS operations (
                     cursor BIGINT PRIMARY KEY, owner TEXT NOT NULL, op_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -499,7 +513,9 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             "previous_value": "TEXT", "ops_namespace": "TEXT DEFAULT 'personal'", "namespace_id": "TEXT",
         })
         run("CREATE INDEX IF NOT EXISTS operations_namespace ON operations(ops_namespace, namespace_id, cursor)")
-        run("CREATE INDEX IF NOT EXISTS operations_batch ON operations(author_user_id, batch_id, cursor)")
+        if not self.postgres:
+            run("DROP INDEX IF EXISTS operations_batch")
+        run("CREATE INDEX IF NOT EXISTS operations_batch_nonnull ON operations(author_user_id, batch_id, cursor) WHERE batch_id IS NOT NULL")
         run("""CREATE TABLE IF NOT EXISTS entity_heads (
             namespace TEXT NOT NULL, namespace_id TEXT NOT NULL, collection TEXT NOT NULL, entity_id TEXT NOT NULL,
             latest_cursor BIGINT NOT NULL, winner_cursor BIGINT NOT NULL, timestamp BIGINT NOT NULL, op_id TEXT NOT NULL,
@@ -943,12 +959,22 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             return stored
 
     def owned_blob(self, owner, sha256):
+        return self.owned_blobs(owner, (sha256,)).get(sha256)
+
+    def owned_blobs(self, owner, hashes):
+        if not hashes:
+            return {}
+        markers = ", ".join("?" for _ in hashes)
         with self.transaction() as run:
-            return run(
-                """SELECT b.size, b.storage_backend, b.storage_key FROM blob_owners o
-                   LEFT JOIN blobs b ON b.sha256 = o.sha256 WHERE o.owner = ? AND o.sha256 = ?""",
-                (owner, sha256),
-            ).fetchone()
+            rows = run(
+                f"""SELECT o.sha256, b.size, b.storage_backend, b.storage_key, length(c.contents) AS content_size
+                    FROM blob_owners o LEFT JOIN blobs b ON b.sha256 = o.sha256
+                    LEFT JOIN blob_contents c ON c.sha256 = o.sha256
+                        AND COALESCE(NULLIF(b.storage_backend, ''), 'local') = 'local'
+                    WHERE o.owner = ? AND o.sha256 IN ({markers})""",
+                (owner, *hashes),
+            )
+            return {row["sha256"]: row for row in rows}
 
     def record_blob_upload(self, owner, sha256, session_id, size, backend, key, content_type,
                            content_md5, upload_id, expires_at):
@@ -1152,6 +1178,14 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                 validate(run, share if share is not None and share["owner"] == (share_owner or owner) else None)
             cursors = []
             cursor = stop - count
+            workspace_owners: dict[str, str | None] = {}
+
+            def resolved_workspace_owner(workspace_id, fallback):
+                if workspace_id not in workspace_owners:
+                    workspace_owners[workspace_id] = self.workspace_owner(run, workspace_id, None)
+                resolved = workspace_owners[workspace_id]
+                return resolved if resolved is not None else fallback
+
             for op in operations:
                 if op["collection"] == SNAPSHOT_COLLECTION and not persist_snapshots:
                     cursors.append(cursor)
@@ -1172,11 +1206,21 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                 if result.rowcount:
                     self._record_head(run, attributes[-2], attributes[-1], op, cursor)
                     collection = op["collection"]
+                    if _contains_private_canvas_marker(op):
+                        private_owner = share_owner or owner
+                        namespace = attributes[-2] or 'personal'
+                        namespace_id = attributes[-1] or owner
+                        if namespace == 'shared':
+                            private_owner = resolved_workspace_owner(namespace_id, private_owner)
+                        run("""INSERT INTO private_canvas_operations
+                               (cursor, owner, document_id, ops_namespace, namespace_id)
+                               VALUES (?, ?, ?, ?, ?) ON CONFLICT (cursor) DO NOTHING""",
+                            (cursor, private_owner, op.get('documentId') or namespace_id, namespace, namespace_id))
                     if op.get('privateOwnerUserId') is not None or (collection in WORKSPACE_COLLECTIONS
-                                                                  and '"visibility": "private"' in payload):
+                                                                  and _contains_private_canvas_marker(op)):
                         private_owner = share_owner or owner
                         if attributes[-2] == 'shared':
-                            private_owner = self.workspace_owner(run, attributes[-1], private_owner)
+                            private_owner = resolved_workspace_owner(attributes[-1], private_owner)
                         run("""INSERT INTO workspace_private_canvas (owner, document_id) VALUES (?, ?)
                                ON CONFLICT (owner, document_id) DO NOTHING""", (private_owner, op['documentId']))
                     if collection in SHARE_ANNOTATIONS:
@@ -1187,7 +1231,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                         # owner, never the collaborating editor's private library.
                         account = owner
                         if attributes[-2] == "shared" and collection not in ("toolPresets", "preferences"):
-                            account = self.workspace_owner(run, attributes[-1], owner)
+                            account = resolved_workspace_owner(attributes[-1], owner)
                         previous, current = self._record_metadata(run, account, op)
                         if current is not None and collection in WORKSPACE_COLLECTIONS and self._membership_changed(
                             run, account, op["entityId"], previous, current,
@@ -1200,7 +1244,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                         target = op["entityId"] if collection in WORKSPACE_COLLECTIONS else op.get("workspaceId") or op["documentId"]
                         if attributes[-2] == "shared":
                             target = attributes[-1]
-                            account = self.workspace_owner(run, target, owner)
+                            account = resolved_workspace_owner(target, owner)
                         media_refs[account][target].update(refs)
                     cursors.append(cursor)
                 else:
@@ -1338,9 +1382,13 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                      ORDER BY e.granted_at, e.id LIMIT 1""", (workspace_id, int(time.time()))).fetchone()
         return row["principal_id"] if row else fallback
 
-    def entity_history(self, run, owner, collection, entity_id, namespace_id=None, *, document_id=None):
+    def entity_history(self, run, owner, collection, entity_id, namespace_id=None, *, document_id=None,
+                       workspace_owner=None):
         """The latest cursor can differ from the LWW winner for out-of-order writes."""
-        personal = self.workspace_owner(run, namespace_id, owner) if namespace_id else owner
+        if namespace_id:
+            personal = workspace_owner if workspace_owner is not None else self.workspace_owner(run, namespace_id, owner)
+        else:
+            personal = owner
         rows = run("""SELECT h.namespace, h.namespace_id, h.timestamp, h.op_id, h.latest_cursor, winner.payload, winner.cursor,
                              winner.author_user_id AS winner_author, winner.author_name AS winner_author_name,
                              latest.author_user_id AS latest_author
@@ -1412,13 +1460,39 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
         """
         with self.transaction() as run:
             head = run("SELECT cursor FROM sync_sequence WHERE id = 1").fetchone()
-            oldest = run(
-                "SELECT MIN(cursor) AS oldest FROM operations WHERE owner = ?", (owner,),
-            ).fetchone()
+            oldest = run("""SELECT MIN(cursor) AS oldest,
+                          COALESCE((SELECT MAX(compacted_before_cursor) FROM owner_compaction_watermarks
+                                    WHERE owner IN (?, '*')), 0) AS watermark
+                          FROM operations WHERE owner = ?""", (owner, owner)).fetchone()
+        min_cursor = int(oldest["oldest"]) if oldest and oldest["oldest"] is not None else 0
+        watermark = int(oldest["watermark"] or 0) if oldest else 0
         return {
-            "oldestRetainedCursor": int(oldest["oldest"]) if oldest and oldest["oldest"] is not None else 0,
+            "oldestRetainedCursor": max(min_cursor, watermark),
             "headCursor": int(head["cursor"]) if head else 0,
         }
+
+    def get_compaction_watermark(self, owner: str, *, run=None) -> int:
+        """Return the effective per-owner and global compaction watermark."""
+        context = nullcontext(run) if run is not None else self.transaction()
+        with context as query:
+            row = query("SELECT MAX(compacted_before_cursor) AS cursor FROM owner_compaction_watermarks "
+                        "WHERE owner IN (?, '*')", (owner,)).fetchone()
+        return int(row["cursor"] or 0) if row else 0
+
+    def set_compaction_watermark(self, owner: str, cursor: int, *, run=None) -> int:
+        """Advance a watermark monotonically and return its resulting value."""
+        context = nullcontext(run) if run is not None else self.transaction(write=True)
+        with context as query:
+            maximum = ("GREATEST(owner_compaction_watermarks.compacted_before_cursor, "
+                       "excluded.compacted_before_cursor)" if self.postgres else
+                       "MAX(owner_compaction_watermarks.compacted_before_cursor, excluded.compacted_before_cursor)")
+            query(f"""INSERT INTO owner_compaction_watermarks(owner, compacted_before_cursor, updated_at)
+                      VALUES (?, ?, ?) ON CONFLICT(owner) DO UPDATE SET
+                      compacted_before_cursor = {maximum}, updated_at = excluded.updated_at""",
+                  (owner, int(cursor), int(time.time() * 1000)))
+            row = query("SELECT compacted_before_cursor FROM owner_compaction_watermarks WHERE owner = ?",
+                        (owner,)).fetchone()
+        return int(row["compacted_before_cursor"])
 
     def read_operations_window(
         self, owner, *, since=None, until=None, collection=None, document_id=None, bbox=None,
@@ -1709,13 +1783,16 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
         document = snapshot_document(owner, workspace_id)
         token = None
         reschedule = False
+        hole_backoff = False
         try:
             if self._closed:
                 return
             with self.transaction(write=True) as run:
                 has_snapshot = run(f"SELECT 1 {_BUNDLE_LOOKUP} LIMIT 1", key).fetchone()
                 threshold = 150 if has_snapshot else 50
-                token = acquire_snapshot_lease(run, document, min_ops=threshold if warmup else 0)
+                token = acquire_snapshot_lease(
+                    run, document, min_ops=threshold if warmup else 0, override_backoff=not warmup,
+                )
             if token is None:
                 return
             with self.transaction(serializable=True) as run:
@@ -1728,27 +1805,32 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                     return
                 head = self._sync_head(run)
                 safe = safe_cursor(run, trigger["last_safe_cursor"], head)
-                if not safe:
-                    return
                 latest = self._latest_workspace_bundle(run, owner, workspace_id)
-                if latest and latest["head_cursor"] > safe:
+                if safe == 0 or (latest and latest["head_cursor"] >= safe):
+                    hole_backoff = bool(warmup and safe < head)
                     return
                 pending = trigger["ops_since_snapshot"]
+                workspace_documents = self._workspace_document_ids(run, owner, workspace_id)
+                documents = self._documents_at_cursor(run, owner, workspace_id, safe) if safe < head else workspace_documents
+                if workspace_id not in documents:
+                    hole_backoff = bool(warmup and safe < head)
+                    return
+                needs_fold = bundle is None or bundle["cursor"] != safe or safe < head
                 if safe < head:
-                    # Preserve counts for the tail on the far side of the hole.
-                    scope, params = self._workspace_operation_filter(owner, workspace_id)
+                    document_field = self._operation_field("documentId")
+                    if self.postgres:
+                        document_filter, ids = f"{document_field} = ANY(?)", workspace_documents
+                        source = "operations"
+                    else:
+                        document_filter, ids = f"{document_field} IN (SELECT value FROM json_each(?))", json.dumps(workspace_documents)
+                        source = "operations INDEXED BY operations_workspace_document"
                     tail = run(
-                        f"""SELECT COUNT(*) AS n FROM operations WHERE owner = ? AND cursor > ?
-                            AND cursor <= ? AND {self._share_annotation_predicate()} AND {scope}""",
-                        (owner, safe, head, *params),
+                        f"""SELECT COUNT(*) AS n FROM {source} WHERE owner = ? AND cursor > ?
+                            AND cursor <= ? AND {self._share_annotation_predicate()} AND {document_filter}""",
+                        (owner, safe, head, ids),
                     ).fetchone()["n"]
                     pending = max(0, pending - tail)
-                if bundle is None or bundle["cursor"] != safe or safe < head:
-                    documents = self._workspace_document_ids(run, owner, workspace_id)
-                    if safe < head:
-                        documents = self._documents_at_cursor(run, owner, workspace_id, safe)
-                    if workspace_id not in documents:
-                        return
+                if needs_fold:
                     winners = self.read_share_annotation_winners_from_snapshot(
                         run, owner, workspace_id, documents, latest=latest, until=safe,
                     )
@@ -1760,6 +1842,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                     lease=(document, token, pending),
                 )
                 reschedule = bool(saved) and safe == head
+                hole_backoff = bool(saved and warmup and safe < head and pending >= threshold)
         except Exception:
             logger.exception("Failed to refresh workspace bundle")
         finally:
@@ -1768,7 +1851,14 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             if token:
                 try:
                     with self.transaction(write=True) as run:
-                        release_snapshot_lease(run, document, token)
+                        if hole_backoff:
+                            run(
+                                """UPDATE snapshot_triggers SET locked_by = 'hole-backoff', locked_until = ?, updated_at = ?
+                                   WHERE doc_id = ? AND ops_namespace = 'personal' AND locked_by = ?""",
+                                (now_ms() + 300_000, now_ms(), document, token),
+                            )
+                        else:
+                            release_snapshot_lease(run, document, token)
                         if reschedule:
                             pending = run(
                                 """SELECT ops_since_snapshot FROM snapshot_triggers

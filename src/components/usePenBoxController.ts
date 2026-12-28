@@ -359,6 +359,19 @@ export function usePenBoxController() {
     if (ref.current.selection) commitSelection({ color: hex });
     else patchActiveTool({ color: hex }, preferredShapeChannel.current);
   }, [commitSelection]);
+  const selectQuickInkSlot = useCallback((index: number, hex: string) => {
+    if (ref.current.selection) {
+      commitSelection({ color: hex });
+      return;
+    }
+    const state = useInkStore.getState();
+    if (state.activeTool === 'shape' || state.activeTool === 'laser') {
+      patchActiveTool({ color: hex }, preferredShapeChannel.current);
+      return;
+    }
+    if (state.clipMode || state.activeTool !== state.activeBrushPreset.kind || state.activeTool === 'eraser') return;
+    state.selectQuickInkSlot(index);
+  }, [commitSelection]);
   const previewColor = useCallback((hex: string | null) => pushDraft('color', hex), [pushDraft]);
 
   const applySize = useCallback((size: number) => {
@@ -419,7 +432,7 @@ export function usePenBoxController() {
     selectionCount: selection?.strokeIds.length ?? 0, display, colorAvailable, attributeAvailable,
     shapeColorChannel: activeShapeChannel, setShapeColorChannel,
     popover, setPopover, togglePopover, colorOpen, openColor, closeAllPopovers,
-    applySlotPreset, applyKind, applyColor, previewColor, applySize, previewSize, applyOpacity, previewOpacity,
+    applySlotPreset, applyKind, applyColor, selectQuickInkSlot, previewColor, applySize, previewSize, applyOpacity, previewOpacity,
     applySmoothing, previewSmoothing, scrub, commitScrub, readWheelBrush, queueWheelPatch, flushWheelPatch,
   };
 }
