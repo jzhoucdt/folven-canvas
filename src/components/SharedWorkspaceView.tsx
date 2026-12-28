@@ -133,22 +133,44 @@ function ShareCard({ title, children, busy = false }: { title: string; children?
   </main>;
 }
 
-function ClosedRoom({ reason, onRetry }: { reason: string | null; onRetry(): void }) {
+function ClosedRoom({ reason, allowForkExport = false, onRetry }: { reason: string | null; allowForkExport?: boolean; onRetry(): void }) {
+  const normalizedReason = reason ? reason.split(':', 1)[0].trim() : null;
   let title = '分享链接已失效';
   let message = '这个房间已关闭。请向房主索取可用的分享链接。';
-  if (reason === 'revoked') {
+  if (normalizedReason === 'room_full') {
+    title = '协作房间已满';
+    message = '当前房间人数已达上限，暂时无法加入。请等待其他成员离开后点击重试。';
+  } else if (normalizedReason === 'member_removed') {
+    title = '您已被移出协作空间';
+    message = allowForkExport
+      ? '房主已将您移出此协作空间，会话已结束。如需继续访问，请联系房主重新邀请；如之前已另存为副本，可在个人书架中继续查看或导出。'
+      : '房主已将您移出此协作空间，会话已结束。如需继续访问或获取内容，请联系房主重新邀请。';
+  } else if (normalizedReason === 'link_closed') {
+    title = '协作链接已关闭';
+    message = '房主已关闭此分享链接或调整了访问范围，当前会话已结束。请联系房主获取新的协作链接。';
+  } else if (normalizedReason === 'forbidden') {
+    title = '暂无访问权限';
+    message = '当前账号暂无访问此协作空间的权限。请确认已登录正确账号，或联系房主开通访问权限。';
+  } else if (normalizedReason === 'payment-required') {
+    title = '需要升级方案';
+    message = '当前协作空间的云端订阅方案未启用或已到期，暂无法继续实时协作。请联系房主检查订阅状态。';
+  } else if (normalizedReason === 'upgrade-required') {
+    title = '需要更新客户端';
+    message = '当前应用版本过旧，无法兼容此协作房间的通信协议。请更新 素幅 到最新版本后再试。';
+  } else if (normalizedReason === 'revoked') {
     title = '房主已停止分享';
     message = '协作房间已关闭。需要继续查看时，请联系房主。';
-  } else if (reason === 'rotated') {
+  } else if (normalizedReason === 'rotated') {
     title = '分享链接已更新';
     message = '房主重置了分享链接，请使用房主提供的新链接。';
-  } else if (reason === 'unauthorized') {
+  } else if (normalizedReason === 'unauthorized') {
     title = '房间验证已失效';
-    message = '请重新验证并进入协作房间。';
+    message = '访问凭据或房间密码已失效，请重新验证并进入协作房间。';
   }
+  const canRetry = normalizedReason === 'room_full' || normalizedReason === 'unauthorized';
   return <ShareCard title={title}>
     <p className="shared-message" role="status">{message}</p>
-    {reason === 'unauthorized' && <LiquidPillButton variant="prominent" size="lg" className="shared-primary" onClick={onRetry}>重新进入</LiquidPillButton>}
+    {canRetry && <LiquidPillButton variant="prominent" size="lg" className="shared-primary" onClick={onRetry}>重新进入</LiquidPillButton>}
   </ShareCard>;
 }
 
@@ -245,7 +267,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   const pageCount = pdf ? listPdfPages(pdf.pageCount, pdf.virtualPages, pdf.hiddenPages).length : 0;
   const displayedPage = pdf && activePdfDocId === pdf.id ? page : pdf?.readingState.page ?? 1;
   const zoom = isDocument ? resourceDoc?.readingState.zoom ?? 1 : canvasZoom;
-  const readOnly = loading || permission === 'view';
+  const readOnly = loading || permission === 'view' || connectionStatus !== 'connected';
   const notice = operationNotice || status || (cooldown > 0 ? mathNotice?.message : undefined)
     || (loading ? '正在载入共享墨迹…' : connectionStatus !== 'connected' ? '正在连接协作房间…' : undefined);
 
@@ -375,7 +397,8 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   async function join(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const name = nickname.trim();
-    if (!info || !name || (info.requiresPassword && !password) || joining || joinRequest.current || cooldown > 0) return;
+    const roomFull = Boolean(info && typeof info.maxParticipants === 'number' && info.maxParticipants > 0 && info.activeCount >= info.maxParticipants);
+    if (!info || roomFull || !name || (info.requiresPassword && !password) || joining || joinRequest.current || cooldown > 0) return;
     const controller = new AbortController();
     const { signal } = controller;
     joinRequest.current = controller;
@@ -453,7 +476,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
     setLoginModalOpen(true);
   }
 
-  if (roomClosed || (closed && joinedId)) return <ClosedRoom reason={roomClosed ? roomClosed.reason : closedReason} onRetry={retry} />;
+  if (roomClosed || (closed && joinedId)) return <ClosedRoom reason={roomClosed ? roomClosed.reason : closedReason} allowForkExport={info?.allow_fork_export === true} onRetry={retry} />;
   const doc = joinedId ? documents.find(({ id }) => id === joinedId) : undefined;
   if (doc) return <CanvasInteractionProvider onOpenPdf={noop}>
     <GuestWorkspace doc={doc} documents={documents} loading={joining && !skeletonEntered} allowedResourceIds={allowedResourceIds}
@@ -484,13 +507,22 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
     </LiquidPillButton>
   </ShareCard> : <ShareCard title="正在打开协作房间" busy><LoaderCircle className="shared-spinner" size={20} strokeWidth={1.5} aria-hidden="true" /></ShareCard>;
 
+  const hasCapacityLimit = typeof info.maxParticipants === 'number' && info.maxParticipants > 0;
+  const isRoomFull = hasCapacityLimit && info.activeCount >= info.maxParticipants!;
+
   return <ShareCard title={info.title} busy={joining}>
     <div className="shared-card-meta">
       <SharePermissionBadge permission={info.permission} />
-      <span className="shared-online"><Users size={14} strokeWidth={1.5} aria-hidden="true" />{info.activeCount} 人在线</span>
+      <span className="shared-online" data-room-full={isRoomFull || undefined}>
+        <Users size={14} strokeWidth={1.5} aria-hidden="true" />
+        {hasCapacityLimit ? `${info.activeCount} / ${info.maxParticipants} 人在线` : `${info.activeCount} 人在线`}
+      </span>
       {info.requiresPassword && <span className="shared-online"><LockKeyhole size={13} strokeWidth={1.5} aria-hidden="true" />密码保护</span>}
     </div>
     <form className="shared-join-form" onSubmit={(event) => void join(event)}>
+      {isRoomFull && <p className="shared-join-issue" role="status">
+        协作房间人数已满（{info.activeCount} / {info.maxParticipants}），暂时无法加入。请等待其他成员离开后刷新重试。
+      </p>}
       <label>昵称
         <input name="nickname" className="ink-glass-input" autoComplete="nickname" value={nickname} maxLength={32} required disabled={joining}
           placeholder="协作者看到的名字" onChange={(event) => setNickname(event.currentTarget.value)} />
@@ -503,10 +535,14 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
       </label>}
       {issue && <p className="shared-join-issue" id="shared-join-issue" role="alert">{issue.message}</p>}
       <LiquidPillButton type="submit" variant="prominent" size="lg" className="shared-primary"
-        disabled={joining || cooldown > 0 || !nickname.trim() || (info.requiresPassword && !password)}>
+        disabled={joining || cooldown > 0 || isRoomFull || !nickname.trim() || (info.requiresPassword && !password)}>
         {joining ? <><LoaderCircle className="shared-spinner" size={15} strokeWidth={1.5} aria-hidden="true" />正在进入…</>
+          : isRoomFull ? '房间已满'
           : cooldown > 0 ? `${cooldown} 秒后可进入` : <>进入协作房间<ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" /></>}
       </LiquidPillButton>
+      {isRoomFull && <LiquidPillButton type="button" size="lg" className="shared-secondary" onClick={retry}>
+        重新检查房间人数
+      </LiquidPillButton>}
       {joining && showStage1Progress && !joinedId && <div className="shared-stage1-progress" role="status" aria-live="polite">
         <span>正在加载工作区 · {Math.max(0, Math.min(100, Math.round(stage1Progress.percent)))}%</span>
         <span className="shared-stage1-track" aria-hidden="true">

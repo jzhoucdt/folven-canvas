@@ -56,6 +56,7 @@ export interface ShareInfo extends ShareState {
   title: string;
   requiresPassword: boolean;
   unlocked: boolean;
+  maxParticipants?: number;
   participants: CollabParticipant[];
 }
 
@@ -352,7 +353,7 @@ export interface CollabEvents {
   presentation_state: { type: 'presentation_state'; active: boolean; presenterClientId: string | null; presenterName?: string;
     presenterColor?: string; presenterAvatarUrl?: string; viewport?: RemoteViewportEvent };
   'room-config': ShareConfig & { type: 'room-config' };
-  'room-closed': { type: 'room-closed'; reason: 'revoked' | 'rotated' };
+  'room-closed': { type: 'room-closed'; reason: 'revoked' | 'rotated' | 'member_removed' | 'link_closed' | 'expired' | string };
   error: { type: 'error'; code: string; opId?: string; detail: string };
   status: { type: 'status'; status: CollabConnectionStatus; reason?: string };
 }
@@ -507,9 +508,12 @@ export class CollabRoomClient {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.resetSocketState();
-      if (terminalCodes[code]) {
+      const closeDetail = typeof reason === 'string' ? reason.trim() : '';
+      if (code === 4429 && closeDetail === 'room_full') {
         this.stopped = true;
-        const closeDetail = typeof reason === 'string' ? reason.trim() : '';
+        this.status('closed', 'room_full');
+      } else if (terminalCodes[code]) {
+        this.stopped = true;
         this.status('closed', code === 4410 && (closeDetail === 'rotated' || closeDetail === 'revoked') ? closeDetail
           : closeDetail ? `${terminalCodes[code]}: ${closeDetail}` : terminalCodes[code]);
       } else if (!this.stopped) {

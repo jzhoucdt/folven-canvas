@@ -425,7 +425,7 @@ def test_password_unlock_sessions_are_scoped_and_invalidated(room_client, monkey
     assert info.json() == {
         "shareId": share_id, "workspaceId": WORKSPACE, "title": "Shared field notes", "permission": "view",
         "allowMathOcr": False, "requiresPassword": True, "unlocked": False,
-        "expiresAt": now + 7200, "activeCount": 0, "participants": [],
+        "expiresAt": now + 7200, "activeCount": 0, "maxParticipants": 32, "participants": [],
     }
     assert_private(info)
     for headers in ({}, OTHER, {SHARE_SESSION: "invalid"}):
@@ -989,10 +989,12 @@ def test_presenter_disconnect_ends_presentation(room_client):
             assert listener.receive_json() == {"type": "presentation_state", "active": False, "presenterClientId": None}
 
 
-def assert_closed(socket, code):
+def assert_closed(socket, code, reason=None):
     with pytest.raises(WebSocketDisconnect) as closed:
         socket.receive_json()
     assert closed.value.code == code
+    if reason is not None:
+        assert closed.value.reason == reason
 
 
 def test_websocket_presence_live_messages_and_persisted_operations(room_client):
@@ -1455,8 +1457,11 @@ def test_room_capacity_frame_limit_and_rejoin(room_client):
             by_count[len(participants)] = peer
         assert set(by_count) == set(range(1, 33))
         last = by_count[32]
+        full_info = client.get(f"/api/share/{token}/info").json()
+        assert full_info["activeCount"] == 32
+        assert full_info["maxParticipants"] == 32
         with client.websocket_connect(path) as extra:
-            assert_closed(extra, 4429)
+            assert_closed(extra, 4429, reason="room_full")
         ping = '{"type":"ping"}'
         last.send_text(ping.ljust(65_536))
         assert last.receive_json() == {"type": "pong"}
@@ -1639,9 +1644,36 @@ def test_participant_async_backpressure_timeout_closes_queue():
             peer.send({"type": "ping"})
         await peer.send_async({"type": "overflow"}, timeout=0.001)
         assert peer.closing
+        assert peer.close_reason == "slow_consumer"
         assert peer.queue.get_nowait() == (None, 4429)
         await peer.send_async({"type": "after-close"})
         assert peer.queue.empty()
+
+    asyncio.run(exercise())
+
+
+def test_slow_consumer_websocket_close_sends_slow_consumer_reason():
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("peer", "Guest", "#123456", "guest")
+        room = share_rooms._Room({"id": "r1", "expires_at": None}, None, cursor=0, peers={"peer": peer})
+        for _ in range(share_rooms._MAX_PENDING_MESSAGES):
+            peer.send({"type": "ping"})
+        peer.send({"type": "overflow"})
+        assert peer.closing
+        assert peer.close_reason == "slow_consumer"
+
+        closed_with = []
+
+        class FakeWebSocket:
+            async def send_text(self, text):
+                pass
+
+            async def close(self, code=1000, reason=None):
+                closed_with.append((code, reason))
+
+        await service._write_socket(FakeWebSocket(), room, peer)
+        assert closed_with == [(4429, "slow_consumer")]
 
     asyncio.run(exercise())
 

@@ -290,4 +290,69 @@ describe('SharedWorkspaceView', () => {
     expect(fetchShareInfo).toHaveBeenLastCalledWith(serverUrl, nextToken, expect.any(AbortSignal), { prepareBundle: true });
     expect(host.querySelector('form')).toBeTruthy();
   });
+
+  it('shows room capacity status and blocks pre-join download when the room is full', async () => {
+    vi.mocked(fetchShareInfo)
+      .mockResolvedValueOnce({ ...roomInfo, activeCount: 32, maxParticipants: 32 })
+      .mockResolvedValueOnce({ ...roomInfo, activeCount: 31, maxParticipants: 32 });
+    await render();
+    expect(host.textContent).toContain('32 / 32 人在线');
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('协作房间人数已满');
+    const submit = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submit.disabled).toBe(true);
+    expect(submit.textContent).toContain('房间已满');
+    await enter();
+    expect(fetchShareSkeletonBundle).not.toHaveBeenCalled();
+
+    const refresh = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.includes('重新检查房间人数'))!;
+    await act(() => refresh.click());
+    expect(fetchShareInfo).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain('31 / 32 人在线');
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+  });
+
+  it('locks editing and hides FloatingPenBox whenever connectionStatus is not connected', async () => {
+    connect.mockImplementation(() => useCollabStore.setState({ connectionStatus: 'connecting' }));
+    serveBootstrap({ ...bootstrap, share: { ...bootstrap.share, permission: 'edit' } });
+    await render();
+    await enter();
+    expect(host.querySelector('[data-testid="study-workspace"]')?.getAttribute('data-readonly')).toBe('true');
+    expect(host.querySelector('[data-testid="pen-box"]')).toBeNull();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('正在连接协作房间');
+
+    await act(() => useCollabStore.setState({ connectionStatus: 'disconnected' }));
+    expect(host.querySelector('[data-testid="study-workspace"]')?.getAttribute('data-readonly')).toBe('true');
+    expect(host.querySelector('[data-testid="pen-box"]')).toBeNull();
+
+    await act(() => useCollabStore.setState({ connectionStatus: 'connected' }));
+    expect(host.querySelector('[data-testid="study-workspace"]')?.getAttribute('data-readonly')).toBe('false');
+    expect(host.querySelector('[data-testid="pen-box"]')).toBeTruthy();
+  });
+
+  it.each([
+    ['room_full', '协作房间已满', true],
+    ['unauthorized', '房间验证已失效', true],
+    ['member_removed', '您已被移出协作空间', false],
+    ['link_closed', '协作链接已关闭', false],
+    ['forbidden', '暂无访问权限', false],
+    ['forbidden: access denied', '暂无访问权限', false],
+    ['payment-required', '需要升级方案', false],
+    ['upgrade-required', '需要更新客户端', false],
+    ['revoked', '房主已停止分享', false],
+    ['rotated', '分享链接已更新', false],
+  ])('renders tailored ClosedRoom copy and retry action for %s', async (reason, expectedTitle, shouldHaveRetry) => {
+    await render();
+    await enter();
+    await act(() => useCollabStore.setState({ connectionStatus: 'closed', closedReason: reason }));
+    expect(host.querySelector('h1')?.textContent).toBe(expectedTitle);
+    expect(host.textContent).not.toContain(workspace.title);
+    const retryBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('重新进入'));
+    if (shouldHaveRetry) {
+      expect(retryBtn).toBeTruthy();
+      await act(() => retryBtn!.click());
+      expect(fetchShareInfo).toHaveBeenCalledTimes(2);
+    } else {
+      expect(retryBtn).toBeUndefined();
+    }
+  });
 });

@@ -91,6 +91,16 @@
   white-space: nowrap;
 }
 
+.shared-online[data-room-full='true'] {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.shared-secondary {
+  width: 100%;
+  min-height: 42px;
+}
+
 .shared-join-form {
   display: grid;
   gap: 16px;

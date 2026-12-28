@@ -673,6 +673,7 @@ class _Participant:
     available_blobs: set[str] = field(default_factory=set)
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=_MAX_PENDING_MESSAGES))
     closing: bool = False
+    close_reason: str | None = None
     compact_strokes: bool = False
     viewport: dict | None = None
     following_client_id: str | None = None
@@ -703,7 +704,7 @@ class _Participant:
     def send(self, message: dict | _EncodedFrame) -> None:
         if not self.closing:
             if self.queue.full():
-                self.close(4429)
+                self.close(4429, reason="slow_consumer")
             else:
                 self.queue.put_nowait((self._prepare_frame(message), None))
 
@@ -713,11 +714,12 @@ class _Participant:
             try:
                 await asyncio.wait_for(self.queue.put((frame, None)), timeout=timeout)
             except TimeoutError:
-                self.close(4429)
+                self.close(4429, reason="slow_consumer")
 
-    def close(self, code: int, message: dict | _EncodedFrame | None = None) -> None:
+    def close(self, code: int, message: dict | _EncodedFrame | None = None, *, reason: str | None = None) -> None:
         if not self.closing:
             self.closing = True
+            self.close_reason = reason
             self.available_blobs.clear()
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -1450,7 +1452,10 @@ class ShareService:
                     return
                 await asyncio.wait_for(websocket.send_text(frame.text), timeout=10)
             if code is not None:
-                await websocket.close(code)
+                if peer.close_reason is not None:
+                    await websocket.close(code, reason=peer.close_reason)
+                else:
+                    await websocket.close(code)
                 return
 
     def _persist(self, room: _Room, peer: _Participant, op: dict) -> int:
@@ -1841,7 +1846,11 @@ class ShareService:
             if peer.closing and writer not in done:
                 await writer
         except HTTPException as exc:
-            await websocket.close({401: 4401, 403: 4403, 404: 4404, 429: 4429}.get(exc.status_code, 4404))
+            code = {401: 4401, 403: 4403, 404: 4404, 429: 4429}.get(exc.status_code, 4404)
+            if exc.status_code == 429 and exc.detail == "Room is full":
+                await websocket.close(code, reason="room_full")
+            else:
+                await websocket.close(code)
         except (WebSocketDisconnect, TimeoutError, OSError):
             pass
         finally:
@@ -2006,7 +2015,7 @@ def register_share_routes(
             "title": scope.workspace.get("title", "") if unlocked or share.get("link_access") is None else "",
             "requiresPassword": share["password_hash"] is not None,
             "unlocked": unlocked,
-            "activeCount": len(participants), "participants": participants,
+            "activeCount": len(participants), "maxParticipants": _MAX_PARTICIPANTS, "participants": participants,
         }
 
     @app.post("/api/share/{token}/unlock", dependencies=public_access)

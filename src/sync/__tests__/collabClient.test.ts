@@ -14,13 +14,13 @@ class RoomSocket {
   bufferedAmount = 0;
   readyState = 0;
   onopen?: () => void;
-  onclose?: (event: { code: number }) => void;
+  onclose?: (event: { code: number; reason?: string }) => void;
   onmessage?: (event: { data: string }) => void;
   readonly frames: Array<Record<string, unknown>> = [];
 
   constructor(readonly url: URL) { RoomSocket.instances.push(this); }
   send(message: string) { this.frames.push(JSON.parse(message)); }
-  close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
+  close(code = 1000, reason = '') { this.readyState = 3; this.onclose?.({ code, reason }); }
   receive(data: object) { this.onmessage?.({ data: JSON.stringify(data) }); }
   open() { this.readyState = RoomSocket.OPEN; this.onopen?.(); }
 }
@@ -377,6 +377,30 @@ describe('room socket', () => {
     expect(RoomSocket.instances).toHaveLength(1);
     const expected = ({ 4402: 'payment-required', 4403: 'forbidden', 4404: 'unavailable', 4410: 'revoked', 4426: 'upgrade-required' } as const)[code as 4402 | 4403 | 4404 | 4410 | 4426];
     expect(status).toHaveBeenCalledWith(expect.objectContaining({ reason: expected }));
+  });
+
+  it('treats close 4429 with room_full as terminal with zero reconnect attempts', () => {
+    vi.useFakeTimers();
+    const { client, socket } = joinedRoom();
+    const status = vi.fn();
+    client.on('status', status);
+    socket.close(4429, 'room_full');
+    vi.advanceTimersByTime(120_000);
+    expect(RoomSocket.instances).toHaveLength(1);
+    expect(status).toHaveBeenCalledWith({ type: 'status', status: 'closed', reason: 'room_full' });
+  });
+
+  it('keeps close 4429 with slow_consumer retryable with backoff', () => {
+    vi.useFakeTimers();
+    const { client, socket } = joinedRoom();
+    const status = vi.fn();
+    client.on('status', status);
+    socket.close(4429, 'slow_consumer');
+    expect(status).toHaveBeenCalledWith({ type: 'status', status: 'connecting', reason: undefined });
+    vi.advanceTimersByTime(4_999);
+    expect(RoomSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(RoomSocket.instances).toHaveLength(2);
   });
 });
 
