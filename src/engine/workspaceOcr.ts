@@ -73,7 +73,7 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
     strokesRevision.current.strokes = strokes;
   }
   const strokesGeneration = strokesRevision.current.value;
-  const { backendUrl, authToken, shareHeaders } = getWorkspaceOcrBackend(settings);
+  const { backendUrl, authToken, trustedServerUrl, shareHeaders } = getWorkspaceOcrBackend(settings);
   const shareToken = shareHeaders?.['X-InkOS-Share-Token'];
   const shareSession = shareHeaders?.['X-InkOS-Share-Session'];
   useEffect(() => {
@@ -91,7 +91,7 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
         if (!currentStrokes.some(({ dirty, transcription, updatedAt }) =>
           dirty && (!transcription || updatedAt > transcription.updatedAt))) return;
         const roomHeaders = shareToken ? { 'X-InkOS-Share-Token': shareToken, 'X-InkOS-Share-Session': shareSession } : undefined;
-        const provider = createLocalOcrProvider({ engine, backendUrl, authToken, shareHeaders: roomHeaders,
+        const provider = createLocalOcrProvider({ engine, backendUrl, authToken, trustedServerUrl, shareHeaders: roomHeaders,
           ...(guest ? { mode: 'formula' } : {}) });
         const eligible = currentStrokes.filter(({ layerId, brush }) => layerId !== 'ai-notes' && !['highlighter', 'eraser'].includes(brush.kind));
         const groups = new Map<string, Stroke[]>();
@@ -146,7 +146,7 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
       unsubscribeFreeze();
       cancelRun?.();
     };
-  }, [authToken, backendUrl, engine, guest, mathAutoEval, ready, shareToken, shareSession, strokesGeneration, targetId, writing, writingSource]);
+  }, [authToken, backendUrl, engine, guest, mathAutoEval, ready, shareToken, shareSession, strokesGeneration, targetId, trustedServerUrl, writing, writingSource]);
 }
 
 export function WorkspaceOcrSubscription({ targetId, writing = false, ready }: {

@@ -620,10 +620,20 @@ export function isObservedSyncRequest(headers?: HeadersInit): boolean {
   return headers instanceof Headers && syncRequestHeaders.has(headers);
 }
 let activeSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string }) | undefined;
+let guestSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string } | undefined) | undefined;
 
 export function setActiveSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string }): () => void {
   activeSyncAccount = resolve;
   return () => { if (activeSyncAccount === resolve) activeSyncAccount = undefined; };
+}
+
+export function setGuestSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string } | undefined): () => void {
+  guestSyncAccount = resolve;
+  return () => { if (guestSyncAccount === resolve) guestSyncAccount = undefined; };
+}
+
+export function getGuestSyncAccount(): { serverUrl: string; authToken: string; accountId?: string } | undefined {
+  return guestSyncAccount?.();
 }
 
 export function abortAuthenticatedSyncRequests(): void {
@@ -679,6 +689,19 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     return token;
   }
 
+  function sharedRequestToken() {
+    if (!trusted || !shareHeaders) return undefined;
+    if (config.authToken?.trim() && config.trustedServerUrl && isSameTrustedOrigin(base, config.trustedServerUrl)) {
+      return config.authToken.trim();
+    }
+    const current = guestSyncAccount?.() ?? activeSyncAccount?.();
+    const currentToken = current?.authToken?.trim();
+    if (currentToken && isSameTrustedOrigin(base, current?.serverUrl.trim() || globalThis.location?.origin || 'http://localhost')) {
+      return currentToken;
+    }
+    return undefined;
+  }
+
   async function request(path: string, init?: RequestInit, sharedBlob = false): Promise<Response> {
     const signal = sessionSignal(init?.signal);
     signal?.throwIfAborted();
@@ -693,6 +716,8 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       headers.set('X-InkOS-Share-Token', shareHeaders['X-InkOS-Share-Token']);
       const session = shareHeaders['X-InkOS-Share-Session'];
       if (session) headers.set('X-InkOS-Share-Session', session);
+      sentToken = sharedRequestToken();
+      if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
     } else {
       sentToken = requestToken();
       if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
@@ -712,7 +737,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       const body: unknown = await response.clone().json().catch(() => undefined);
       const error = responseError(response.status, body, headers.get('X-Client-Request-Id') ?? undefined, notifyQuota,
         response.headers.get('X-InkOS-Error-Code') ?? undefined, response.headers.get('Retry-After'));
-      if (headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
+      if (!shareHeaders && headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
         reportAuthenticatedError(error, sentToken);
       }
       throw error;

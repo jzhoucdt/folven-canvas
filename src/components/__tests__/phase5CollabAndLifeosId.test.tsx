@@ -7,6 +7,7 @@ import { inkDb } from '../../db/inkDb';
 import { parseInkOsLink } from '../../runtime/deepLink';
 import { newDocument } from '../../store/library';
 import { useCloudQuotaNotice } from '../../sync/cloudQuotaNotice';
+import { leaveActiveGuestRoom } from '../../sync/collabBridge';
 import { type WorkspaceSharePolicy } from '../../sync/aclClient';
 import { useInkStore } from '../../store/useInkStore';
 import { CloudAuthModal } from '../CloudAuthModal';
@@ -114,6 +115,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  await leaveActiveGuestRoom();
   await useInkStore.getState().flushPersistence();
   await inkDb.delete();
   vi.unstubAllGlobals();
@@ -304,15 +306,118 @@ describe('Phase 5C collaboration and Cloud ID UI', () => {
     expect(screen.queryByText(/房间密码不正确/)).toBeNull();
   });
 
-  it('opens inline authentication against the exact external share server', async () => {
+  it('opens inline authentication against the exact external share server without leaking the primary bearer token', async () => {
     useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ...config } });
     request.mockResolvedValueOnce(setJsonResponse({ code: 'LOGIN_REQUIRED' }, 401));
     render(<SharedWorkspaceView token="external-link" serverUrl="https://other.example.test" />);
 
     fireEvent.click(await screen.findByRole('button', { name: '登录以继续' }));
     await screen.findByRole('heading', { name: '织野账号 · Folven ID' });
+    const shareInfoCall = request.mock.calls.find(([url]) => String(url).includes('/api/share/external-link/info'));
+    expect(shareInfoCall).toBeTruthy();
+    expect(new Headers(shareInfoCall?.[1]?.headers).has('Authorization')).toBe(false);
+    expect(shareInfoCall?.[1]?.credentials).toBe('omit');
     expect(request.mock.calls.some(([url]) => String(url).startsWith('https://other.example.test/api/'))).toBe(true);
     expect(window.location.pathname).not.toBe('/login');
+  });
+
+  it('retries with the new bearer token after CloudAuthModal sign-in, hydrates the share bundle, and attaches the guest WS token', async () => {
+    const sockets: URL[] = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      onopen?: () => void;
+      onclose?: (event: { code: number }) => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor(url: URL) { sockets.push(url); }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+
+    const sharedWorkspace = newDocument('board', 'Auth Shared Room', 'shared-auth-ws');
+    const shareState = {
+      id: 'share-auth-1', workspaceId: sharedWorkspace.id, permission: 'edit' as const,
+      allowMathOcr: false, hasPassword: false, expiresAt: null, activeCount: 1,
+    };
+    const bootstrap = {
+      share: shareState, cursor: 5, workspace: sharedWorkspace, documents: [sharedWorkspace],
+      strokes: [], notes: [], clips: [], images: [], spatialLinks: [], blobHashes: [], participants: [],
+    };
+    const shareInfo = {
+      ...shareState, shareId: shareState.id, title: sharedWorkspace.title,
+      requiresPassword: false, unlocked: true, participants: [],
+    };
+
+    lifeosApi.loginLifeosId.mockResolvedValueOnce({ token: 'fresh-guest-token' });
+    lifeosApi.fetchLifeosMe.mockResolvedValueOnce({ account_id: 'guest-user-1', display_name: 'Guest Collaborator' });
+
+    request.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (url.includes('/api/share/auth-room-token/info')) {
+        if (auth !== 'Bearer fresh-guest-token') {
+          return new Response(JSON.stringify({ detail: 'Authentication required' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json', 'X-InkOS-Error-Code': 'LOGIN_REQUIRED' },
+          });
+        }
+        return setJsonResponse(shareInfo);
+      }
+      if (url.includes('/api/share/auth-room-token/skeleton')) {
+        expect(auth).toBe('Bearer fresh-guest-token');
+        expect(init?.credentials).toBe('omit');
+        return new Response(null, { status: 404 });
+      }
+      if (url.includes('/api/share/auth-room-token/bundle')) {
+        expect(auth).toBe('Bearer fresh-guest-token');
+        expect(init?.credentials).toBe('omit');
+        return new Response(null, { status: 404 });
+      }
+      if (url.includes('/api/share/auth-room-token/bootstrap')) {
+        expect(auth).toBe('Bearer fresh-guest-token');
+        expect(init?.credentials).toBe('omit');
+        return setJsonResponse(bootstrap);
+      }
+      return setJsonResponse({});
+    });
+
+    render(<SharedWorkspaceView token="auth-room-token" serverUrl={config.serverUrl} />);
+    fireEvent.click(await screen.findByRole('button', { name: '登录以继续' }));
+    await screen.findByRole('heading', { name: '织野账号 · Folven ID' });
+
+    fireEvent.click(screen.getByRole('radio', { name: '邮箱密码' }));
+    fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: 'guest@example.test' } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'secret-pass' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
+
+    await screen.findByRole('heading', { name: 'Auth Shared Room' });
+    fireEvent.change(screen.getByLabelText('昵称'), { target: { value: 'Guest One' } });
+    fireEvent.click(screen.getByRole('button', { name: '进入协作房间' }));
+
+    await waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(1));
+    expect(sockets[0].pathname).toBe('/api/share/auth-room-token/ws');
+    expect(sockets[0].searchParams.get('token')).toBe('fresh-guest-token');
+    expect(request.mock.calls.some(([url, init]) =>
+      String(url).includes('/api/share/auth-room-token/bootstrap')
+      && new Headers(init?.headers).get('Authorization') === 'Bearer fresh-guest-token'
+      && init?.credentials === 'omit',
+    )).toBe(true);
+  });
+
+  it('loads authenticated share info directly when already signed in on the same origin', async () => {
+    useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ...config } });
+    request.mockResolvedValueOnce(setJsonResponse({
+      shareId: 'share-same-1', workspaceId: 'ws-same-1', title: 'Same Origin Room',
+      permission: 'view', allowMathOcr: false, expiresAt: null, activeCount: 2,
+      requiresPassword: false, unlocked: true, participants: [],
+    }));
+    render(<SharedWorkspaceView token="same-origin-token" serverUrl={config.serverUrl} />);
+    await screen.findByRole('heading', { name: 'Same Origin Room' });
+    const infoCall = request.mock.calls.find(([url]) => String(url).includes('/api/share/same-origin-token/info'));
+    expect(new Headers(infoCall?.[1]?.headers).get('Authorization')).toBe(`Bearer ${config.authToken}`);
+    expect(infoCall?.[1]?.credentials).toBe('omit');
   });
 
   it('masks internal dailyos UUIDs in ShareWorkspaceModal collaborator list and shows owner badge', async () => {

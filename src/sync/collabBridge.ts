@@ -1,6 +1,6 @@
 import { liveQuery, type Table } from 'dexie';
 import { inkDb, openGuestInkDb, personalInkDb, type InkOSDB } from '../db/inkDb';
-import { accountCacheBlocked, classifyAuthRevocation, registerAccountDisconnector, registerGuestAccountResolver, revokeAccountSession } from '../db/accountSessionGuard';
+import { accountCacheBlocked, classifyAuthRevocation, getAccountGuardState, registerAccountDisconnector, registerGuestAccountResolver, revokeAccountSession } from '../db/accountSessionGuard';
 import { forEachTargetRow, readWorkspaceDocuments, workspaceContentScope } from '../db/workspaceContent';
 import { handwritingFtsEntries, replaceTargetFts } from '../db/ftsIndex';
 import { bindCollabRoom, useCollabStore } from '../store/collabStore';
@@ -18,7 +18,7 @@ import { CollabHttpError, CollabRoomClient, fetchShareBootstrap, getWorkspaceSha
 import type { ShareTargetChunk } from './shareBundle';
 import { invalidateShareToken, readShareToken } from './collabShareLink';
 import { bindRoomBlobCache, confirmRoomBlobHashes } from './roomBlobCache';
-import { documentIdForTarget, type RemoteOperation, type SyncConfig, type SyncOperation, type SyncVersion } from './syncClient';
+import { documentIdForTarget, setGuestSyncAccountResolver, type RemoteOperation, type SyncConfig, type SyncOperation, type SyncVersion } from './syncClient';
 import { applyRoomOperation, assertWorkspaceSyncAccount, isNewer, isSyncPullCatchingUp, isWorkspaceSyncActive, needsSyncReplay,
   onSyncPullFinished, ownerRoomVersionScope, prepareOwnerRoomOperation, retainRoomNavigation } from './workspaceSync';
 import { compactPendingSyncOps, MAX_PENDING_SYNC_OPS, readLatestPendingSyncOps } from './pendingSyncOps';
@@ -784,6 +784,7 @@ interface GuestRoomOptions {
   serverUrl: string;
   token: string;
   sessionToken?: string;
+  authToken?: string;
   nickname: string;
   bootstrap: ShareBootstrap;
   signal?: AbortSignal;
@@ -820,7 +821,7 @@ export async function mountGuestCollabRoom(options: GuestRoomOptions): Promise<(
 
 export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotReady?(): void }): Promise<PreparedGuestRoom> {
   const mount = guestTransition.then(async () => {
-    const { serverUrl, token, sessionToken, nickname, bootstrap, signal, onSnapshotReady } = options;
+    const { serverUrl, token, sessionToken, authToken, nickname, bootstrap, signal, onSnapshotReady } = options;
     signal?.throwIfAborted();
     await disposeCurrentGuest?.();
     const store = useInkStore;
@@ -833,13 +834,14 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
     const storage = openGuestInkDb();
     const { db } = storage;
     const avatarUrl = useInkStore.getState().workspaceSettings.accountProfile?.avatarUrl;
-    const client = new CollabRoomClient({ mode: 'guest', serverUrl, token, sessionToken, nickname, cursor: bootstrap.cursor, avatarUrl });
+    const client = new CollabRoomClient({ mode: 'guest', serverUrl, token, sessionToken, authToken, nickname, cursor: bootstrap.cursor, avatarUrl });
     let unpin: (() => void) | undefined;
     let detach: (() => void) | undefined;
     let stopCache: (() => void) | undefined;
     let bridge: ReturnType<typeof bindOperationBridge> | undefined;
     let disposal: Promise<void> | undefined;
     let forgetAccount: (() => void) | undefined;
+    let forgetSyncAccount: (() => void) | undefined;
     let unregisterGuest: (() => void) | undefined;
     const lifetime = new AbortController();
     const dispose = () => disposal ??= (async () => {
@@ -857,6 +859,7 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
       }
       await storage.dispose().catch(() => undefined);
       forgetAccount?.();
+      forgetSyncAccount?.();
       unregisterGuest?.();
       guestAccountSettings = undefined;
       if (disposeCurrentGuest === dispose) disposeCurrentGuest = undefined;
@@ -866,8 +869,16 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
     try {
       let canonicalDocs = await writeGuestBootstrap(db, bootstrap, false);
       signal?.throwIfAborted();
-      guestAccountSettings = baseline.hydrated && !accountCacheBlocked() ? baseline.workspaceSettings : undefined;
+      const baselineHasAuth = Boolean(baseline.workspaceSettings.authToken?.trim());
+      guestAccountSettings = !accountCacheBlocked()
+        ? baseline.hydrated || baselineHasAuth
+          ? baseline.workspaceSettings
+          : authToken?.trim()
+            ? { ...store.getInitialState().workspaceSettings, serverUrl, authToken: authToken.trim() }
+            : undefined
+        : undefined;
       forgetAccount = registerGuestAccountResolver(getGuestRoomAccountSettings);
+      forgetSyncAccount = setGuestSyncAccountResolver(() => getAccountGuardState() === 'ready' ? guestAccountSettings : undefined);
       unregisterGuest = registerAccountDisconnector(() => {
         guestAccountSettings = undefined;
         const clean = store.getInitialState();
@@ -901,7 +912,7 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
       await store.getState().hydrateWorkspace(workspace.id, { force: true });
       signal?.throwIfAborted();
       const operationBridge = bindOperationBridge(client, db, workspace.id, Promise.resolve('guest'), undefined, {
-        fetchBootstrap: () => fetchShareBootstrap(serverUrl, token, sessionToken, lifetime.signal),
+        fetchBootstrap: () => fetchShareBootstrap(serverUrl, token, sessionToken, lifetime.signal, authToken),
         async replaceBootstrap(remote) {
           if (remote.workspace.id !== workspace.id || remote.share.id !== bootstrap.share.id) {
             throw new Error('共享工作区数据无效');

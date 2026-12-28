@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { publishRoomViewport } from '../../canvas/collabViewport';
 import { bindCollabRoom, getGuestShareAuthHeaders, useCollabStore } from '../../store/collabStore';
 import {
-  CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
+  CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, fetchShareSkeleton, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
   revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, unlockShare, updateWorkspaceShare, type CollabEvents,
 } from '../collabClient';
 import { createSyncOperation } from '../syncClient';
@@ -98,6 +98,29 @@ describe('share HTTP contract', () => {
     await expect(unlockShare(serverUrl, 'public-token', 'work-room')).rejects.toMatchObject<Partial<CollabHttpError>>({ status: 429, retryAfter: 19 });
   });
 
+  it('attaches bearer auth on guest share routes while keeping credentials omitted and preserves skeleton error codes', async () => {
+    const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>().mockImplementation(async () => Response.json({}));
+    vi.stubGlobal('fetch', fetcher);
+    await fetchShareInfo(serverUrl, 'auth-token', undefined, { prepareBundle: true, authToken: ' guest-bearer ' });
+    await unlockShare(serverUrl, 'auth-token', 'pass', undefined, ' guest-bearer ');
+    await fetchShareBootstrap(serverUrl, 'auth-token', 'session', undefined, ' guest-bearer ');
+    await fetchShareSkeleton(serverUrl, 'auth-token', 'session', undefined, undefined, ' guest-bearer ');
+    expect(fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['info?prepareBundle=true', 'unlock', 'bootstrap', 'skeleton']);
+    for (const [, init] of fetcher.mock.calls) {
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer guest-bearer');
+      expect(init).toMatchObject({ credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' });
+    }
+    fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Authentication required' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json', 'X-InkOS-Error-Code': 'LOGIN_REQUIRED' },
+    }));
+    await expect(fetchShareSkeleton(serverUrl, 'auth-token')).rejects.toMatchObject<Partial<CollabHttpError>>({
+      status: 401,
+      code: 'LOGIN_REQUIRED',
+      detail: 'Authentication required',
+    });
+  });
+
   it('aborts a stalled share request at the deadline', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn((_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
@@ -167,6 +190,16 @@ describe('room socket', () => {
     expect(socket.url.searchParams.get('nickname')).toBe('墨 笔');
     expect(socket.url.searchParams.get('session')).toBe('room session');
     expect(socket.url.searchParams.has('token')).toBe(false);
+
+    const authenticatedGuest = new CollabRoomClient({
+      mode: 'guest', serverUrl, token: 'auth-share', sessionToken: 'room session', authToken: ' guest-ws-token ', nickname: '访客',
+    });
+    authenticatedGuest.connect();
+    const guestSocket = RoomSocket.instances.at(-1)!;
+    expect(guestSocket.url.pathname).toBe('/sync/api/share/auth-share/ws');
+    expect(guestSocket.url.searchParams.get('token')).toBe('guest-ws-token');
+    expect(guestSocket.url.searchParams.get('session')).toBe('room session');
+    authenticatedGuest.disconnect();
     for (const x of [1, 2, 3]) {
       client.sendCursor({ targetId, x, y: 4, tool: 'pen' });
       client.sendViewport({ activeTargetId: targetId, viewport: { x, y: 4, zoom: 2 } });
