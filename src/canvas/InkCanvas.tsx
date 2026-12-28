@@ -140,6 +140,9 @@ interface Props {
   onZoomChange?: (zoom: number) => void;
   finite?: boolean;
   finiteOrigin?: Point;
+  finiteWindow?: { left: number; top: number; width: number; height: number };
+  finitePageBounds?: BBox;
+  onFiniteCanvasCountChange?: (count: number) => void;
   onPan?: (dx: number, dy: number) => void;
   disabled?: boolean;
   offscreen?: boolean;
@@ -293,7 +296,7 @@ export function clampFiniteStrokeBBox(bbox: BBox, pageBounds: BBox, pad: number)
   };
 }
 
-function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOrigin, onOriginChange, onCameraChange, onUserInteract, zoom: zoomProp, onZoomChange, finite = false, finiteOrigin, onPan,
+function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOrigin, onOriginChange, onCameraChange, onUserInteract, zoom: zoomProp, onZoomChange, finite = false, finiteOrigin, finiteWindow, finitePageBounds, onFiniteCanvasCountChange, onPan,
   disabled = false, offscreen: offscreenProp = false, readOnly: readOnlyProp = false, paneId, collabFocused, collabPage, darkPaper: darkPaperOverride, onClipSource, onSpatialAnchorPreview, onCaptureSubstrateRegion }: Props) {
   const paneOffscreen = useContext(CanvasPaneOffscreenContext);
   const sync = useContext(WorkspaceSyncContext);
@@ -936,6 +939,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     [selectedAnchors, transform]);
   useLayoutEffect(() => { onSpatialAnchorPreview?.(anchorPreview); }, [onSpatialAnchorPreview, anchorPreview]);
   const hasSelection = active && Boolean(box) && !editsBlocked && !crop;
+  const finiteCanvasCount = stack.filter((entry) => entry.kind === 'ink').length + Number(!!paper) + Number(hasSelection) + 1;
+  useLayoutEffect(() => {
+    onFiniteCanvasCountChange?.(finiteCanvasCount);
+  }, [finiteCanvasCount, onFiniteCanvasCountChange]);
   const externalBrushDraft = selectionBrushDraft?.patch ?? null;
   const effectiveBrushDraft = useMemo(() => externalBrushDraft || brushDraft
     ? { ...externalBrushDraft, ...brushDraft } : null, [externalBrushDraft, brushDraft]);
@@ -1654,7 +1661,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     window.addEventListener('resize', resize);
     resize();
     return () => { observer.disconnect(); window.removeEventListener('resize', resize); };
-  }, [finite, stack, paper, hasSelection]);
+  }, [finite, stack, paper, hasSelection, finiteWindow?.width, finiteWindow?.height]);
+
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    rootRect.current = element.getBoundingClientRect();
+  }, [finiteOrigin?.x, finiteOrigin?.y, finiteWindow?.left, finiteWindow?.top, finiteWindow?.width, finiteWindow?.height]);
 
   useLayoutEffect(() => {
     const element = root.current;
@@ -2454,7 +2467,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         let bbox = strokeBounds(current.stroke);
         if (finite && viewport.width > 0 && viewport.height > 0) {
           const camera = liveCamera.current;
-          const pageBounds = computePointsBBox([world({ x: 0, y: 0 }, camera), world({ x: viewport.width, y: viewport.height }, camera)]);
+          const pageBounds = finitePageBounds ?? computePointsBBox([world({ x: 0, y: 0 }, camera), world({ x: viewport.width, y: viewport.height }, camera)]);
           const brush = current.stroke.brush;
           const pad = brush.kind === 'engineering' ? brush.size * 4 : maximumStrokeRadius(brush);
           bbox = clampFiniteStrokeBBox(bbox, pageBounds, pad);
@@ -3638,6 +3651,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const linkableSelection = selection.pageFrames.length ? { ...selection, pageFrames: noPageFrames } : selection;
   const linkableBounds = selection.pageFrames.length ? getSpatialSelectionBounds(linkableSelection, selectedAnchors) : box;
   return <div ref={root} className={`ink-canvas${tool === 'pan' ? ' ink-pan' : ''}${isSelect(tool) ? ' ink-select-tool' : ''}${disabled ? ' ink-canvas-disabled' : ''}${hasSelection ? ' ink-selection-focus' : ''}${pickingLinkTarget ? ' ink-link-picking' : ''}`}
+    style={finiteWindow ? { inset: 'auto', left: finiteWindow.left, top: finiteWindow.top, width: finiteWindow.width, height: finiteWindow.height } : undefined}
     data-target-id={targetId} data-time-machine-preview={timeMachinePreview ? (timeMachinePreview.showDiff ? 'diff' : 'snapshot') : undefined}
     tabIndex={disabled ? -1 : 0} aria-label="墨迹画布"
     onPointerEnter={(e) => {

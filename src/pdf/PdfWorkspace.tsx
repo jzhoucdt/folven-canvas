@@ -1164,6 +1164,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
             const rasterPriority = !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
               : isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.FocusedPane;
             return <PdfPageFrame key={orderedPage.id} pdf={loaded.pdf} docId={source.id} sourceSha={source.sha256} pageNumber={pageNumber} orderedPage={orderedPage} frame={frame}
+              scrollViewport={scroll} layoutWidth={layout.width}
               readOnly={readOnly} onReadingStateChange={changePageReadingState} rasterPriority={rasterPriority}
               onMeasure={measure} onPan={pan} onZoomChange={setZoom} onClip={clip} onClipSource={handleClipSource} onPulseEnd={clearPulse}
               onActivate={selectPage} anchors={anchorsByPage.get(orderedPage.id)} onAnchor={openAnchor} pulseRect={pulse?.page === pageNumber ? pulse.bbox : undefined}
