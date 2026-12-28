@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import { OVERLAY_EXIT_MS, usePresenceTransition } from './usePresenceTransition';
 
 interface PopoverProps {
   label: string;
@@ -25,7 +26,9 @@ export function Popover({ label, trigger, children, align = 'start', className =
   const anchor = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const id = useId();
-  useNativeWebPaneOverlayFreeze(open);
+  const visible = open && !disabled;
+  const presence = usePresenceTransition(visible, { exitMs: OVERLAY_EXIT_MS });
+  useNativeWebPaneOverlayFreeze(presence.mounted);
 
   useEffect(() => {
     if (!open) return;
@@ -60,8 +63,9 @@ export function Popover({ label, trigger, children, align = 'start', className =
         }}>
         {trigger}
       </button>
-      {open && !disabled && (
+      {presence.mounted && (
         <div id={id} className={`ink-popover-panel lg-modal lg-popover-glass ink-material-l2 ink-popover-${align}`} role="group" aria-label={label}
+          data-state={presence.state} onTransitionEnd={presence.onTransitionEnd}
           onClick={closeOnSelect ? (event) => {
             if (event.target instanceof Element && event.target.closest('button[data-menu-item]')) { setOpen(false); onClose?.(); }
           } : undefined}>

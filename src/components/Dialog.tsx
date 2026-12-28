@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import { OVERLAY_EXIT_MS, prefersReducedMotion, usePresenceTransition } from './usePresenceTransition';
 
 /** Native modal `<dialog>` with a glass sheet or a two-material surface. */
 export function Dialog({ title, onClose, className = '', children, headless = false, subtitle, twoMaterial = false }: {
@@ -11,22 +12,52 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
   twoMaterial?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const closedRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const titleId = useId();
-  useNativeWebPaneOverlayFreeze(true);
+  const [open, setOpen] = useState(true);
+
+  const finishClose = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    dialog.current?.close();
+    onCloseRef.current();
+  }, []);
+
+  const presence = usePresenceTransition(open, { exitMs: OVERLAY_EXIT_MS, onExited: finishClose });
+  useNativeWebPaneOverlayFreeze(presence.mounted);
+
+  const requestClose = useCallback(() => {
+    if (closedRef.current || !open) return;
+    if (prefersReducedMotion()) {
+      setOpen(false);
+      finishClose();
+      return;
+    }
+    setOpen(false);
+  }, [open, finishClose]);
 
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
-    return () => element?.close();
+    return () => {
+      if (!closedRef.current) {
+        closedRef.current = true;
+        element?.close();
+      }
+    };
   }, []);
 
   return (
     <dialog ref={dialog} className={`ink-dialog ink-material-l3 ${twoMaterial ? 'ink-dialog-two-material' : 'lg-modal'} ${className}`} aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      data-state={presence.state}
+      onTransitionEnd={presence.onTransitionEnd}
+      onCancel={(event) => { event.preventDefault(); requestClose(); }}
       onClick={(event) => {
         if (event.target !== event.currentTarget) return;
         const rect = event.currentTarget.getBoundingClientRect();
-        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) requestClose();
       }}>
       {!twoMaterial && <span className="lg-refract-backdrop" data-refract-bucket="card" aria-hidden="true" />}
       {headless ? <h2 id={titleId} className="sr-only">{title}</h2> :
@@ -35,7 +66,7 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
             <h2 id={titleId} className="font-display m-0 text-[14.5px] font-semibold text-[var(--ink-text-primary)]">{title}</h2>
             {subtitle && <div className="mt-0.5 text-[11.5px] text-[var(--ink-text-muted)]">{subtitle}</div>}
           </div>
-          <button className="ink-dialog-close-btn" type="button" aria-label="关闭" title="关闭" onClick={onClose}>
+          <button className="ink-dialog-close-btn" type="button" aria-label="关闭" title="关闭" onClick={requestClose}>
             <X size={15} strokeWidth={1.75} />
           </button>
         </div>}

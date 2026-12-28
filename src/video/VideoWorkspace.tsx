@@ -15,6 +15,7 @@ import { ExternalDriveError } from '../sync/externalDriveClient';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { OVERLAY_EXIT_MS, usePresenceValue } from '../components/usePresenceTransition';
 import { acquireVideoElement, clearVideoElementSource, createVideoElement, releaseVideoElement } from './videoElementPool';
 import { createExternalVideoRangeSource, createVideoRangeSource } from './videoRangeSource';
 import { readVideoAutoplayPreference, subscribeVideoAutoplayPreference, writeVideoAutoplayPreference } from './videoAutoplayPreference';
@@ -174,6 +175,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   const [desktopRequired, setDesktopRequired] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [resumeToast, setResumeToast] = useState<number | null>(null);
+  const feedbackPresence = usePresenceValue(feedback, { exitMs: OVERLAY_EXIT_MS });
+  const resumeToastPresence = usePresenceValue(resumeToast, { exitMs: OVERLAY_EXIT_MS });
   const [capturing, setCapturing] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [osd, setOsd] = useState<{ message: string; fading: boolean } | null>(null);
@@ -1166,8 +1169,9 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
           setRetry((attempt) => attempt + 1);
         }}>重试</LiquidPillButton>
       </LiquidSurface>}
-      {resumeToast !== null && <LiquidSurface tier="control" className="video-resume-toast" role="status" darkTone>
-        <span>已续播至 {formatMediaTime(resumeToast)}</span>
+      {resumeToastPresence.mounted && resumeToastPresence.value !== null && <LiquidSurface tier="control" className="video-resume-toast" role="status" darkTone
+        data-state={resumeToastPresence.state} onTransitionEnd={resumeToastPresence.onTransitionEnd}>
+        <span>已续播至 {formatMediaTime(resumeToastPresence.value)}</span>
         <button type="button" className="video-resume-restart" onClick={restartFromBeginning}>
           <RotateCcw aria-hidden="true" />
           <span>从头播放</span>
@@ -1181,7 +1185,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       {osd && !error && !desktopRequired && <span className="video-osd" data-fading={osd.fading || undefined} aria-hidden="true">
         {osd.message}
       </span>}
-      {feedback && <span className="video-feedback" role="status">{feedback}</span>}
+      {feedbackPresence.mounted && feedbackPresence.value && <span className="video-feedback" role="status"
+        data-state={feedbackPresence.state} onTransitionEnd={feedbackPresence.onTransitionEnd}>{feedbackPresence.value}</span>}
     </div>
     <LiquidSurface ref={controls} className="video-controls" darkTone
       onPointerEnter={() => setOverlayHovered(true)} onPointerLeave={() => setOverlayHovered(false)}

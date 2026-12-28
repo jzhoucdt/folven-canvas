@@ -42,6 +42,7 @@ import { MarginControl } from './MarginControl';
 import { Popover } from './Popover';
 import { AccountBadge, AppSwitcher, openFolvenAccountSettings } from './SuiteControls';
 import { TransferStatusPill } from './TransferStatusPill';
+import { usePresenceTransition } from './usePresenceTransition';
 import { WindowControls, WindowDragRegion } from './WindowControls';
 import { getWorkspaceDropFiles, hasWorkspaceFileDrag } from './WorkspaceExplorer';
 import { WorkspaceInitMorphCard } from './WorkspaceInitMorphCard';
@@ -990,6 +991,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   const [workspaceFilter, setWorkspaceFilter] = useState<WorkspaceFilter>('all');
   const [moveMenu, setMoveMenu] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebarScrimPresence = usePresenceTransition(sidebarOpen, { exitMs: 200 });
   const folderContextMenuTrigger = useRef<HTMLElement | null>(null);
   const navHostRef = useRef<HTMLDivElement>(null);
   const navLensRef = useRef<HTMLSpanElement>(null);
@@ -1283,7 +1285,8 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
         </GlassAction>}
       </div>
     </LiquidSurface>
-    {sidebarOpen && <div className="lib-sidebar-scrim" aria-hidden="true" onClick={() => setSidebarOpen(false)} />}
+    {sidebarScrimPresence.mounted && <div className="lib-sidebar-scrim" data-state={sidebarScrimPresence.state}
+      onTransitionEnd={sidebarScrimPresence.onTransitionEnd} aria-hidden="true" onClick={() => setSidebarOpen(false)} />}
     <main className="lib-fullbleed-stage" onDragOver={(event) => {
       if (onImportFolders && hasWorkspaceFileDrag(event.dataTransfer)) event.preventDefault();
     }} onDrop={(event) => {

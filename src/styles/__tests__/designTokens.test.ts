@@ -15,7 +15,10 @@ const ROOT_VARS = [
 const TYPE_VARS = ['--fs-2xs', '--fs-xs', '--fs-sm', '--fs-md', '--fs-lg', '--fs-xl', '--fs-2xl'];
 const RADIUS_VARS = ['--radius-xs', '--radius-sm', '--radius-md', '--radius-lg', '--radius-xl', '--radius-full'];
 const SPACE_VARS = ['--space-1', '--space-2', '--space-3', '--space-4', '--space-5', '--space-6'];
-const MOTION_VARS = ['--ease-spring', '--ease-out', '--ease-in-out', '--dur-fast', '--dur-med', '--dur-slow'];
+const MOTION_VARS = [
+  '--ease-spring', '--ease-out', '--ease-in-out', '--dur-fast', '--dur-med', '--dur-slow',
+  '--overlay-enter-dur', '--overlay-exit-dur', '--overlay-enter-ease', '--overlay-exit-ease',
+];
 const resolvedTokensSource = tokensSource.replace("@import '@folven/tokens/core.css';", '') + coreTokensSource;
 
 function blockBody(source: string, selector: string): string {

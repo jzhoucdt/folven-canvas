@@ -11,6 +11,7 @@ import { CompanionScratchpad, ScratchpadExpandTab } from '../components/Companio
 import { computePdfBarDodgeOffset, getPenWheelObstacle, rectsOverlap, subscribePenWheelObstacle, type PenWheelObstacle } from '../components/penWheelGeometryBus';
 import { createScratchpadCameraMemory } from '../components/scratchpadCamera';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
+import { OVERLAY_EXIT_MS, usePresenceValue } from '../components/usePresenceTransition';
 import { indexPdfPageAnchors, resolveAnchorJump, scratchpadPageIdOf, scratchpadTargetId, type ScratchpadAnchor } from '../components/scratchpadAnchors';
 import { inkDb } from '../db/inkDb';
 import { registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
@@ -420,6 +421,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const [pulse, setPulse] = useState<{ page: number; nonce: number; bbox?: BBox } | null>(null);
   const [localHistory, setLocalHistory] = useState<{ undo: LocalPageHistoryEntry[]; redo: LocalPageHistoryEntry[] }>({ undo: [], redo: [] });
   const [toast, setToast] = useState<{ message: string; canUndo: boolean } | null>(null);
+  const toastPresence = usePresenceValue(!organizerOpen && !readOnly ? toast : null, { exitMs: OVERLAY_EXIT_MS });
   const canUndo = !readOnly && (document ? storeCanUndo : localHistory.undo.length > 0);
   const canRedo = !readOnly && (document ? storeCanRedo : localHistory.redo.length > 0);
   const animationFrame = useRef(0);
@@ -1184,9 +1186,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
           })}
         </div>
       </div>
-      {!organizerOpen && !readOnly && toast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-virtual-toast" role="status">
-        <span>{toast.message}</span>
-        {toast.canUndo && <button type="button" onClick={undoPages}>撤销</button>}
+      {toastPresence.mounted && toastPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-virtual-toast" role="status"
+        data-state={toastPresence.state} onTransitionEnd={toastPresence.onTransitionEnd}>
+        <span>{toastPresence.value.message}</span>
+        {toastPresence.value.canUndo && <button type="button" onClick={undoPages}>撤销</button>}
       </LiquidSurface>}
       {showQuickJump && <>
         <div className="pdf-center-cursor" data-scrolling={isScrolling || undefined} aria-hidden={openPageNotes ? undefined : true}>

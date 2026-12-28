@@ -1,6 +1,7 @@
 import { useId } from 'react';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
+import type { PresenceState } from './usePresenceTransition';
 import './versionUpdateBanner.css';
 
 const phaseLabels = {
@@ -39,12 +40,18 @@ export function UpdateInstallControls({ updater }: { updater: DesktopUpdaterCont
   </>;
 }
 
-export function VersionUpdateBanner({ updater, onDismiss }: { updater: DesktopUpdaterController; onDismiss(): void }) {
+export function VersionUpdateBanner({ updater, onDismiss, presenceState = 'open', onPresenceTransitionEnd }: {
+  updater: DesktopUpdaterController;
+  onDismiss(): void;
+  presenceState?: PresenceState;
+  onPresenceTransitionEnd?: (event: { target: EventTarget | null; currentTarget: EventTarget | null }) => void;
+}) {
   const titleId = useId();
   const { available, currentVersion, update, installing, selfHostedBlocked } = updater;
   if (!available || !update) return null;
 
-  return <aside className="ink-version-update-banner lg-modal" aria-labelledby={titleId}>
+  return <aside className="ink-version-update-banner lg-modal" aria-labelledby={titleId}
+    data-state={presenceState} onTransitionEnd={onPresenceTransitionEnd}>
     <span className="lg-refract-backdrop" data-refract-bucket="card" aria-hidden="true" />
     <div className="ink-update-heading">
       <h2 id={titleId} role="status">发现 素幅 新版本</h2>

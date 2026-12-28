@@ -21,6 +21,7 @@ import { StudyWorkspaceView } from './components/StudyWorkspaceView';
 import { StylusHud } from './components/StylusHud';
 import { TopBar } from './components/TopBar';
 import { VersionUpdateBanner } from './components/VersionUpdateBanner';
+import { OVERLAY_EXIT_MS, usePresenceTransition, usePresenceValue } from './components/usePresenceTransition';
 import { WindowControls, WindowDragRegion } from './components/WindowControls';
 import { WorkspaceExpandOverlay } from './components/WorkspaceExpandOverlay';
 import { bindWorkspaceSidebarShortcut, hasWorkspaceFileDrag } from './components/WorkspaceExplorer';
@@ -1184,6 +1185,11 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     return () => window.removeEventListener('keydown', shortcut);
   });
   const clipAvailable = workspace?.resources.some(isDocumentResource) ?? false;
+  const workspaceStatusText = status || (error && (libraryReady || !startupError) ? `无法保存工作区 · ${error}` : '');
+  const workspaceStatusPresence = usePresenceValue(workspaceStatusText, { exitMs: OVERLAY_EXIT_MS });
+  const showUpdateBanner = Boolean(updater.available && updater.showBanner && !modal && !shouldShowCloudAuth && !exportRequest);
+  const updateBannerPresence = usePresenceTransition(showUpdateBanner, { exitMs: OVERLAY_EXIT_MS });
+  const commandPalettePresence = usePresenceTransition(modal === 'command', { exitMs: OVERLAY_EXIT_MS });
   const exitGuard = runtimeAdapter.platform === 'tauri' && <ExitSyncGuardModal {...desktopExit} push={pushOnExit} />;
 
   const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label="云端登录" onClose={closeCloudAuth}>
@@ -1357,12 +1363,14 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
       {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
       {stylusHudOpen && <StylusHud />}
-      {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
-        {status || `无法保存工作区 · ${error}`}
+      {workspaceStatusPresence.mounted && workspaceStatusPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status"
+        data-state={workspaceStatusPresence.state} onTransitionEnd={workspaceStatusPresence.onTransitionEnd}>
+        {workspaceStatusPresence.value}
       </LiquidSurface>}
     </main>
-    {updater.available && updater.showBanner && !modal && !shouldShowCloudAuth && !exportRequest &&
-      <VersionUpdateBanner updater={updater} onDismiss={updater.dismissBanner} />}
+    {updateBannerPresence.mounted &&
+      <VersionUpdateBanner updater={updater} onDismiss={updater.dismissBanner}
+        presenceState={updateBannerPresence.state} onPresenceTransitionEnd={updateBannerPresence.onTransitionEnd} />}
     {(folderImportStatus || (!doc && pptxToast)) && <div className="ink-workspace-activity">
       {folderImportStatus && <LiquidSurface tier="control" bucket="lg-refract-pill-lg" className="ink-folder-import-pill">
         {folderImportStatus.kind === 'scanning' && <span className="ink-loading-dot is-pulsing" aria-hidden="true" />}
@@ -1432,7 +1440,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       </Suspense>
     </ModalErrorBoundary>}
     {modal === 'about' && <AboutModal onClose={() => setModal(null)} updater={updater} />}
-    {modal === 'command' && <CommandPalette activePdf={activeReader?.kind === 'pdf' ? activeReader : undefined} onClose={() => setModal(null)}
+    {commandPalettePresence.mounted && <CommandPalette activePdf={activeReader?.kind === 'pdf' ? activeReader : undefined} onClose={() => setModal(null)}
+      presenceState={commandPalettePresence.state} onPresenceTransitionEnd={commandPalettePresence.onTransitionEnd}
       onFilter={navigateLibrary} onJump={jumpToSearchResult} onInsertDocRef={insertDocRef} actions={[
       { label: '新建工作区', keywords: 'new board 白板 canvas', run: () => void addBoard().catch(() => notify('无法新建工作区')) },
       { label: '打开 PDF / DOCX / .inkos', keywords: 'open import', run: open },

@@ -136,6 +136,23 @@ html.is-kbd-nav select:focus-visible {
   background: var(--lg-scrim);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+  opacity: 1;
+  transition: opacity var(--overlay-enter-dur) var(--overlay-enter-ease);
+}
+@starting-style {
+  .ink-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+.ink-dialog[data-state="closing"]::backdrop {
+  opacity: 0;
+  transition: opacity var(--overlay-exit-dur) var(--overlay-exit-ease);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ink-dialog::backdrop,
+  .ink-dialog[data-state="closing"]::backdrop {
+    transition: none;
+  }
 }
 
 .settings-rail {

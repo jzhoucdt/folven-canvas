@@ -321,7 +321,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
   z-index: 20;
   bottom: 24px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   display: inline-flex;
   align-items: center;
   gap: 12px;
@@ -331,17 +331,32 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
-  animation: pdf-toast-in 240ms ease;
+  opacity: 1;
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
 }
 
-@keyframes pdf-toast-in {
-  from {
+@starting-style {
+  .pdf-virtual-toast {
     opacity: 0;
-    transform: translateX(-50%) translateY(8px);
+    transform: translate3d(-50%, 8px, 0);
   }
-  to {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
+}
+
+.pdf-virtual-toast[data-state="closing"] {
+  opacity: 0;
+  transform: translate3d(-50%, 6px, 0);
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-virtual-toast,
+  .pdf-virtual-toast[data-state="closing"] {
+    transition: none;
   }
 }
 

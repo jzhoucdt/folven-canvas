@@ -6,6 +6,7 @@ import type { RestoreProgress } from '../store/timeMachine';
 import type { InkDocument, WorkspaceSnapshotEntry } from '../types/ink';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import type { PresenceState } from './usePresenceTransition';
 import './timeMachine.css';
 
 interface TimeMachineDrawerProps {
@@ -15,6 +16,8 @@ interface TimeMachineDrawerProps {
   restoring: boolean;
   restoreStatus?: TimeMachineRestoreStatus | null;
   onCancelRestore?(): void;
+  presenceState?: PresenceState;
+  onPresenceTransitionEnd?: (event: { target: EventTarget | null; currentTarget: EventTarget | null }) => void;
 }
 
 export type TimeMachineRestoreStatus =
@@ -58,7 +61,7 @@ function formatHHMM(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreStatus, onCancelRestore }: TimeMachineDrawerProps) {
+export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreStatus, onCancelRestore, presenceState = 'open', onPresenceTransitionEnd }: TimeMachineDrawerProps) {
   useNativeWebPaneOverlayFreeze(true);
   const allSnapshots = useInkStore((s) => s.workspaceSnapshots);
   const snapshots = useMemo(() => allSnapshots
@@ -155,7 +158,7 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
 
   return (
     <div className="tm-drawer-overlay" aria-label="版本时光机">
-      <aside className="tm-drawer lg-modal" data-dial-zone="time-machine" role="dialog" aria-label="版本时光机">
+      <aside className="tm-drawer lg-modal" data-dial-zone="time-machine" data-state={presenceState} onTransitionEnd={onPresenceTransitionEnd} role="dialog" aria-label="版本时光机">
         <span className="lg-refract-backdrop" data-refract-bucket="sidebar" aria-hidden="true" />
         <div className="tm-drawer-header">
           <History size={16} strokeWidth={1.5} aria-hidden="true" className="tm-header-icon" />

@@ -8,6 +8,7 @@ import { useSyncDisplay } from '../sync/syncDisplay';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { SyncPanel } from './SyncPanel';
+import { OVERLAY_EXIT_MS, usePresenceTransition } from './usePresenceTransition';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
 import { classifyNetworkError, formatNetworkError } from '../sync/networkGuard';
 import './transferStatusPill.css';
@@ -168,7 +169,6 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
   const clearJustSynced = useTransferStore((state) => state.clearJustSynced);
   const [open, setOpen] = useState(false);
   const [diagnosticOpen, setDiagnosticOpen] = useState(false);
-  useNativeWebPaneOverlayFreeze(open);
   const anchor = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const popoverId = useId();
@@ -190,6 +190,8 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     };
   }, [items]);
   const visible = Boolean(pdfOpenError) || syncEnabled || queue.length > 0;
+  const popoverPresence = usePresenceTransition(open && visible, { exitMs: OVERLAY_EXIT_MS });
+  useNativeWebPaneOverlayFreeze(popoverPresence.mounted);
 
   useEffect(() => {
     if (justSyncedUntil === null) return;
@@ -335,9 +337,10 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
       {state === 'error' && <span className="transfer-pill-error-dot" aria-hidden="true" />}
       <span className="sr-only">{label}{bytes ? ` · ${bytes}` : ''}{state !== 'active' && title !== label ? ` · ${title}` : ''}</span>
     </button>
-    {open && <LiquidSurface tier="control" bucket="lg-refract-card" id={popoverId}
+    {popoverPresence.mounted && <LiquidSurface tier="control" bucket="lg-refract-card" id={popoverId}
       className="ink-popover-panel ink-popover-end transfer-queue-panel lg-popover-glass"
-      role="group" aria-labelledby={titleId} data-transfer-popover>
+      role="group" aria-labelledby={titleId} data-transfer-popover
+      data-state={popoverPresence.state} onTransitionEnd={popoverPresence.onTransitionEnd}>
       <div className="transfer-queue-header">
         <h2 id={titleId}>{queueTitle}</h2>
         <span className="transfer-queue-summary" role="status">{summary}</span>

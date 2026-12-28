@@ -56,6 +56,7 @@ import { PaneErrorBoundary } from './ErrorBoundary';
 import { PaperSettingsPopover } from './PaperSettingsPopover';
 import { SpatialLinkContext, type SpatialLinkContextValue } from './spatialLinkContext';
 import { TimeMachineDrawer, TimeMachineRestoreFeedback, type TimeMachineRestoreStatus } from './TimeMachineDrawer';
+import { OVERLAY_EXIT_MS, usePresenceTransition, usePresenceValue } from './usePresenceTransition';
 import { captureFolderDrop, extractFolderDrop, sha256Bytes } from '../utils/folderDropImport';
 import { composeWorkspaceCover, createWorkspaceCoverTriggers } from '../export/workspaceCover';
 import type { ImportFolders } from './FolderImportPicker';
@@ -1192,6 +1193,11 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
 
   const lastNav = allowedResourceIds == null ? navHistory.at(-1) : undefined;
   const returnEntry = (lastNav?.destinationWorkspaceId ?? lastNav?.workspaceId) === doc.id ? lastNav : undefined;
+  const timeMachinePresence = usePresenceTransition(timeMachineOpen, { exitMs: OVERLAY_EXIT_MS });
+  const linkToastPresence = usePresenceValue(!readOnly ? linkToast : null, { exitMs: OVERLAY_EXIT_MS });
+  const returnEntryPresence = usePresenceValue(returnEntry, { exitMs: OVERLAY_EXIT_MS });
+  const pptxToastPresence = usePresenceValue(pptxToast, { exitMs: OVERLAY_EXIT_MS });
+  const pendingHandoffPresence = usePresenceValue(pendingHandoff, { exitMs: OVERLAY_EXIT_MS });
   const dockResources = useMemo(() => getDockResources(config).map((resource) => resource.kind === 'companion'
     ? { ...resource, label: '随页笔记' } : resource), [config]);
   const companionId = dockResources.find(({ kind }) => kind === 'companion')?.id;
@@ -1411,7 +1417,8 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
             </div>}
             </div> : <DockViewport root={config.dockRoot} preset={config.dockPreset} renderGroup={renderGroup} onResize={resize} layoutReadOnly={false} />}
         </div>
-        {timeMachineOpen && <TimeMachineDrawer key={doc.id} doc={doc} restoring={restoring}
+        {timeMachinePresence.mounted && <TimeMachineDrawer key={doc.id} doc={doc} restoring={restoring}
+          presenceState={timeMachinePresence.state} onPresenceTransitionEnd={timeMachinePresence.onTransitionEnd}
           restoreStatus={restoreStatus} onCancelRestore={cancelRestore}
           onRestore={(snapshotId) => void restoreSnapshot('workspace', snapshotId)}
           onClose={() => useInkStore.getState().setTimeMachineOpen(false)} />}
@@ -1474,34 +1481,40 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           {linkingDraft.suggestedLabel && <span className="spatial-guidance-source">起点 · {linkingDraft.suggestedLabel}</span>}
           <button type="button" className="spatial-guidance-cancel" onClick={() => useInkStore.getState().cancelLinkingDraft()}>取消</button>
         </LiquidSurface>}
-        {!readOnly && linkToast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill spatial-link-toast" role="status">
+        {linkToastPresence.mounted && linkToastPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill spatial-link-toast" role="status"
+          data-state={linkToastPresence.state} onTransitionEnd={linkToastPresence.onTransitionEnd}>
           <span className="spatial-link-toast-title"><Link2 size={13} strokeWidth={1.5} aria-hidden="true" /> 已建立关联</span>
-          <span className="spatial-link-toast-detail" title={linkToast.text}>{linkToast.text}</span>
+          <span className="spatial-link-toast-detail" title={linkToastPresence.value.text}>{linkToastPresence.value.text}</span>
           <input className="spatial-link-toast-input" placeholder="命名（可选）" value={linkName} aria-label="关联名称"
             onChange={(event) => setLinkName(event.currentTarget.value)}
             onFocus={() => setLinkToast((current) => current && { ...current })}
             onKeyDown={(event) => { if (event.key === 'Enter') commitLinkName(); if (event.key === 'Escape') setLinkToast(null); }} />
           <button type="button" className="spatial-guidance-cancel" onClick={commitLinkName}>{linkName.trim() ? '保存' : '完成'}</button>
         </LiquidSurface>}
-        {returnEntry && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill spatial-nav-return-pill">
-          <button type="button" onClick={goBack} title="返回上一个位置 (Alt+←)" aria-label={`返回 ${returnEntry.label}`}>
-            <ArrowLeft size={13} strokeWidth={1.5} aria-hidden="true" /><span className="sr-only" aria-hidden="true">← </span><span>返回 · {returnEntry.label}</span>
+        {returnEntryPresence.mounted && returnEntryPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill spatial-nav-return-pill"
+          data-state={returnEntryPresence.state} onTransitionEnd={returnEntryPresence.onTransitionEnd}>
+          <button type="button" onClick={goBack} title="返回上一个位置 (Alt+←)" aria-label={`返回 ${returnEntryPresence.value.label}`}>
+            <ArrowLeft size={13} strokeWidth={1.5} aria-hidden="true" /><span className="sr-only" aria-hidden="true">← </span><span>返回 · {returnEntryPresence.value.label}</span>
           </button>
         </LiquidSurface>}
-        {pptxToast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill study-pptx-toast">
-          {pptxToast.kind === 'converting' && <>
-            <span>正在转换「{pptxToast.name}」…</span>
-            <progress value={pptxToast.percent} max={100} aria-label="转换进度" />
+        {pptxToastPresence.mounted && pptxToastPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill study-pptx-toast"
+          data-state={pptxToastPresence.state} onTransitionEnd={pptxToastPresence.onTransitionEnd}>
+          {pptxToastPresence.value.kind === 'converting' && <>
+            <span>正在转换「{pptxToastPresence.value.name}」…</span>
+            <progress value={pptxToastPresence.value.percent} max={100} aria-label="转换进度" />
           </>}
-          {pptxToast.kind === 'error' && <span role="alert" style={{ color: 'var(--ink-text-secondary)' }}>{pptxToast.message}</span>}
+          {pptxToastPresence.value.kind === 'error' && <span role="alert" style={{ color: 'var(--ink-text-secondary)' }}>{pptxToastPresence.value.message}</span>}
           {onDismissPptxToast && <button type="button" className="study-pptx-toast-dismiss" title="关闭" aria-label="关闭"
             onClick={onDismissPptxToast}><X size={12} strokeWidth={1.5} /></button>}
         </LiquidSurface>}
       </div>
-      {pendingHandoff && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-handoff-pill" role="status">
+      {pendingHandoffPresence.mounted && pendingHandoffPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-handoff-pill" role="status"
+        data-state={pendingHandoffPresence.state} onTransitionEnd={pendingHandoffPresence.onTransitionEnd}>
         <span>其他设备正在阅读</span>
         <button type="button" className="study-handoff-accept" onClick={() => {
-          void applyRemoteSessionState(pendingHandoff); dismissHandoff();
+          const target = pendingHandoffPresence.value;
+          if (target) void applyRemoteSessionState(target);
+          dismissHandoff();
         }}>点击接力</button>
         <button type="button" className="study-handoff-dismiss" onClick={dismissHandoff}>忽略</button>
       </LiquidSurface>}

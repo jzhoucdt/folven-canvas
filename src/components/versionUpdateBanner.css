@@ -17,6 +17,34 @@
   gap: 10px;
   padding: 14px 16px;
   border-radius: 20px;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
+}
+
+@starting-style {
+  .ink-version-update-banner.lg-modal {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.98);
+  }
+}
+
+.ink-version-update-banner.lg-modal[data-state="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-version-update-banner.lg-modal,
+  .ink-version-update-banner.lg-modal[data-state="closing"] {
+    transition: none;
+  }
 }
 
 .ink-version-update-banner > :not(button, .lg-refract-backdrop) { grid-column: 1 / -1; }

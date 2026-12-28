@@ -735,9 +735,28 @@
   color: var(--ink-text-primary);
   font-size: 12px;
   white-space: normal;
-  transform: none;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
   pointer-events: auto;
-  animation: study-toast-in 200ms var(--ease-fluid);
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
+}
+
+@starting-style {
+  .study-stage-overlays > .study-stage-pill.lg-control {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+.study-stage-overlays > .study-stage-pill.lg-control[data-state="closing"] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0);
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
 }
 
 .study-stage-overlays > .spatial-link-guidance-bar > svg { flex: none; color: var(--accent); }
@@ -836,7 +855,7 @@
   z-index: 55;
   bottom: 24px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -846,7 +865,26 @@
   font-weight: 500;
   color: var(--ink-text-primary);
   white-space: nowrap;
-  animation: study-toast-in 220ms ease;
+  opacity: 1;
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
+}
+
+@starting-style {
+  .study-handoff-pill {
+    opacity: 0;
+    transform: translate3d(-50%, 8px, 0);
+  }
+}
+
+.study-handoff-pill[data-state="closing"] {
+  opacity: 0;
+  transform: translate3d(-50%, 6px, 0);
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
 }
 
 .study-handoff-accept {
@@ -944,7 +982,10 @@ html.dark .study-handoff-dismiss:is(:hover, :focus-visible) {
 
 @media (prefers-reduced-motion: reduce) {
   .study-pane-drop-preview, .dock-divider-pill, .dock-divider-ratio { animation: none; transition: none; }
-  .study-stage-overlays > .study-stage-pill.lg-control, .study-handoff-pill { animation: none; }
+  .study-stage-overlays > .study-stage-pill.lg-control,
+  .study-stage-overlays > .study-stage-pill.lg-control[data-state="closing"],
+  .study-handoff-pill,
+  .study-handoff-pill[data-state="closing"] { animation: none; transition: none; }
 }
 
 /* ── In-pane loading / download status ─────────────────────────────────── */

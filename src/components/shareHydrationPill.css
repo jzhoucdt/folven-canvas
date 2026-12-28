@@ -12,12 +12,26 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   opacity: 1;
-  transition: opacity 220ms ease, transform 220ms ease;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
 }
 
-.share-hydration-pill.is-fading {
-  transform: translateY(-2px);
+@starting-style {
+  .share-hydration-pill {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+.share-hydration-pill[data-state="closing"] {
+  transform: translate3d(0, -4px, 0);
   opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
 }
 
 .share-hydration-icon {

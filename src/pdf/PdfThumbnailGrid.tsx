@@ -3,6 +3,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { Dialog } from '../components/Dialog';
+import { OVERLAY_EXIT_MS, usePresenceValue } from '../components/usePresenceTransition';
 import { LiquidPillButton, LiquidSelect, LiquidSlider, LiquidSurface, LiquidSwitch } from '../ui/glass';
 import { formatPageRange, mergePageSelections, needsImportConfirm, parsePageRange } from './pageFrameImport';
 import { retainPdfPage } from './pdfPageLifetime';
@@ -145,6 +146,7 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
   onJump, onInsert, onDeleteVirtualPage, onDeletePages, onExport, canUndo = false, canRedo = false, onUndo, onRedo, toast,
   canvasImport, thumbnailPacks }: PdfThumbnailGridProps) {
   const [onlyAnnotated, setOnlyAnnotated] = useState(false);
+  const toastPresence = usePresenceValue(toast, { exitMs: OVERLAY_EXIT_MS });
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [importMode, setImportMode] = useState(false);
   const [range, setRange] = useState('');
@@ -489,9 +491,10 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
         </div>
       </div>
     </div>
-    {toast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-virtual-toast" role="status">
-      <span>{toast.message}</span>
-      {toast.canUndo && canUndo && <button type="button" onClick={() => {
+    {toastPresence.mounted && toastPresence.value && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-virtual-toast" role="status"
+      data-state={toastPresence.state} onTransitionEnd={toastPresence.onTransitionEnd}>
+      <span>{toastPresence.value.message}</span>
+      {toastPresence.value.canUndo && canUndo && <button type="button" onClick={() => {
         scroll.current?.focus({ preventScroll: true });
         onUndo?.();
       }}>撤销</button>}

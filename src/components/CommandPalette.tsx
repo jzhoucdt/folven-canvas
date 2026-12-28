@@ -13,6 +13,7 @@ import type { InkDocument, SpatialLink, WorkspaceResource } from '../types/ink';
 import { LiquidPillButton, LiquidSegmented, LiquidSurface } from '../ui/glass';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { recentDocuments, type LibraryFilter } from './LibraryView';
+import type { PresenceState } from './usePresenceTransition';
 
 type Action = { label: string; keywords?: string; run(): void };
 type Group = '操作' | '最近打开' | '文档' | '文件夹' | '标签' | '工作区资源' | '空间链接' | FtsEntry['source'];
@@ -75,9 +76,11 @@ async function openDocument(doc: InkDocument) {
   await focusOrOpenDockResource(workspace.id, resource.id);
 }
 
-export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: activePdfProp, onInsertDocRef }: {
+export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: activePdfProp, onInsertDocRef, presenceState = 'open', onPresenceTransitionEnd }: {
   onClose(): void; actions: Action[]; onFilter(filter: LibraryFilter): void; onJump(entry: FtsEntry): void; activePdf?: InkDocument;
   onInsertDocRef?(docId: string): void;
+  presenceState?: PresenceState;
+  onPresenceTransitionEnd?: (event: { target: EventTarget | null; currentTarget: EventTarget | null }) => void;
 }) {
   const documents = useInkStore((state) => state.documents);
   const folders = useInkStore((state) => state.folders);
@@ -292,8 +295,9 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
     if (!result.keepOpen) onClose();
     result.run();
   }
-  return <div className="ink-spotlight-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <LiquidSurface tier="modal" role="dialog" aria-modal="true" aria-label={selectingDocRef ? '选择引用文档' : '搜索与命令'} className="ink-command-dialog ink-spotlight-dialog">
+  return <div className="ink-spotlight-scrim" data-state={presenceState} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <LiquidSurface tier="modal" role="dialog" aria-modal="true" aria-label={selectingDocRef ? '选择引用文档' : '搜索与命令'} className="ink-command-dialog ink-spotlight-dialog"
+      data-state={presenceState} onTransitionEnd={onPresenceTransitionEnd}>
     <div ref={searchRowRef} className="ink-spotlight-search">
       {selectingDocRef ? <LiquidPillButton iconOnly variant="subtle" size="sm" aria-label="返回命令"
         className="shrink-0" onClick={() => { setSelectingDocRef(false); setQuery(''); setIndex(0); }}>

@@ -29,11 +29,34 @@
   overflow: hidden;
   border-radius: var(--r-panel, 20px);
   pointer-events: auto;
-  animation: tm-drawer-in 220ms var(--ease-fluid);
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--overlay-enter-dur) var(--overlay-enter-ease),
+    transform var(--overlay-enter-dur) var(--overlay-enter-ease);
 }
 
-@keyframes tm-drawer-in {
-  from { transform: translateX(14px); }
+@starting-style {
+  .tm-drawer.lg-modal {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+}
+
+.tm-drawer.lg-modal[data-state="closing"] {
+  opacity: 0;
+  transform: translate3d(16px, 0, 0);
+  pointer-events: none;
+  transition:
+    opacity var(--overlay-exit-dur) var(--overlay-exit-ease),
+    transform var(--overlay-exit-dur) var(--overlay-exit-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tm-drawer.lg-modal,
+  .tm-drawer.lg-modal[data-state="closing"] {
+    transition: none;
+  }
 }
 
 .tm-drawer > .lg-refract-backdrop {

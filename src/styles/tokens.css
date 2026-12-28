@@ -60,6 +60,10 @@
   --dur-fast: 110ms;
   --dur-med: 200ms;
   --dur-slow: 360ms;
+  --overlay-enter-dur: 200ms;
+  --overlay-exit-dur: 160ms;
+  --overlay-enter-ease: var(--ease-fluid);
+  --overlay-exit-ease: var(--ease-in-out);
 
   /* ── L0 纸面 ───────────────────────────────────────────────────────── */
   --mat-l0-fill: #FFFFFF;
@@ -292,5 +296,9 @@
     --dur-fast: 1ms;
     --dur-med: 1ms;
     --dur-slow: 1ms;
+    --overlay-enter-dur: 1ms;
+    --overlay-exit-dur: 1ms;
+    --overlay-enter-ease: linear;
+    --overlay-exit-ease: linear;
   }
 }
