@@ -124,24 +124,27 @@ def _outline(store, owner, canvas, bbox, cursor, limit, budget_tokens, include_p
     if full is None:
         clusters = _cluster_records(store, owner, canvas)
         elements = []
-        for op in canvas.operations():
-            if op.get("collection") not in {"notes", "clips", "images", "pageFrames"}:
-                continue
-            value = op.get("value", {})
-            raw = value.get("bbox")
-            if not isinstance(raw, dict):
-                continue
-            box = (raw.get("minX", raw.get("x1", raw.get("x", 0))), raw.get("minY", raw.get("y1", raw.get("y", 0))),
-                   raw.get("maxX", raw.get("x2", raw.get("x", 0) + raw.get("width", 0))),
-                   raw.get("maxY", raw.get("y2", raw.get("y", 0) + raw.get("height", 0))))
-            if bbox is not None and not _intersects(box, (bbox["minX"], bbox["minY"], bbox["maxX"], bbox["maxY"])):
-                continue
-            kind = {"pageFrames": "pageFrame"}.get(op["collection"], op["collection"][:-1])
-            snippet = value.get("content") or value.get("text") or value.get("title") or value.get("label") or ""
-            elements.append({"id": op["entityId"], "kind": kind, "bbox": _bbox(box),
-                             "layerId": value.get("layerId") or "default", "createdAt": value.get("createdAt", op.get("timestamp", 0)),
-                             "updatedAt": value.get("updatedAt", op.get("timestamp", 0)),
-                             "snippet": frame_untrusted_text(str(snippet)[:240])})
+        non_strokes = live_entities(store, owner, ("notes", "clips", "images", "pageFrames"),
+                                    doc_id=canvas.doc_id, target_id=canvas.target)
+        for collection in ("notes", "clips", "images", "pageFrames"):
+            for _, timestamp, value in non_strokes.get(collection, ()):
+                if not canvas.visible_to_caller(value):
+                    continue
+                raw = value.get("bbox")
+                if not isinstance(raw, dict):
+                    continue
+                box = (raw.get("minX", raw.get("x1", raw.get("x", 0))), raw.get("minY", raw.get("y1", raw.get("y", 0))),
+                       raw.get("maxX", raw.get("x2", raw.get("x", 0) + raw.get("width", 0))),
+                       raw.get("maxY", raw.get("y2", raw.get("y", 0) + raw.get("height", 0))))
+                if bbox is not None and not _intersects(box, (bbox["minX"], bbox["minY"], bbox["maxX"], bbox["maxY"])):
+                    continue
+                kind = {"pageFrames": "pageFrame"}.get(collection, collection[:-1])
+                snippet = value.get("content") or value.get("text") or value.get("title") or value.get("label") or ""
+                elements.append({"id": value.get("id"), "kind": kind, "bbox": _bbox(box),
+                                 "layerId": value.get("layerId") or "default",
+                                 "createdAt": value.get("createdAt", timestamp),
+                                 "updatedAt": value.get("updatedAt", timestamp),
+                                 "snippet": frame_untrusted_text(str(snippet)[:240])})
         full = {"clusters": clusters, "elements": elements}
         with _CACHE_LOCK:
             _CACHE[cache_key] = full
@@ -225,20 +228,17 @@ def _search(store, owner, query, workspace_id, document_id, limit, cursor):
                 hits.append({"workspaceId": workspace.id, "docId": doc_id, "canvasTargetId": f"board:{doc_id}",
                              "kind": "document", "entityId": doc_id, "bbox": None, "createdAt": doc.get("createdAt", 0),
                              "updatedAt": doc.get("updatedAt", 0), "score": 3, "snippet": frame_untrusted_text(title)})
-            for op in canvas.operations():
-                collection = op.get("collection")
-                if collection not in {"notes", "clips", "spatialLinks"}:
-                    continue
-                entity_doc, timestamp, value = doc_id, op.get("timestamp", 0), op.get("value", {})
-                if op.get("action") != "put":
-                    continue
-                if collection in {"notes", "clips", "spatialLinks"}:
+            entities = live_entities(store, owner, ("notes", "clips"), doc_id=doc_id)
+            for collection in ("notes", "clips"):
+                for entity_doc, timestamp, value in entities.get(collection, ()):
+                    if not canvas.visible_to_caller(value):
+                        continue
                     fields = (value.get(key, "") for key in ("content", "text", "markdown", "title", "label", "name"))
                     combined = " ".join(str(part) for part in fields if part)
                     if needle in _norm(combined):
                         hit = {"workspaceId": workspace.id, "docId": entity_doc,
                                "canvasTargetId": value.get("targetId") or value.get("canvasTargetId") or f"board:{entity_doc}",
-                               "kind": collection[:-1], "entityId": op.get("entityId"), "bbox": value.get("bbox"),
+                               "kind": collection[:-1], "entityId": value.get("id"), "bbox": value.get("bbox"),
                                "createdAt": value.get("createdAt", timestamp), "updatedAt": value.get("updatedAt", timestamp),
                                "score": 2, "snippet": frame_untrusted_text(combined[:240])}
                         hits.append(hit)

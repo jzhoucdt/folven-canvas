@@ -69,8 +69,11 @@ def query_spatial(canvasTargetId: Id, operation: Literal["occupied_rects", "find
                  "preferredSide": request.preferredSide, "margin": request.margin}
                 for request in requests
             ]
-            result = index.find_open_spaces(canvasTargetId, normalized_requests, excludeLayers,
-                                            [box_value(rect) for rect in reserveRects] if reserveRects else None)
+            result = index.find_open_spaces(
+                canvasTargetId, normalized_requests,
+                exclude_layers=excludeLayers,
+                reserve_rects=[box_value(rect) for rect in reserveRects] if reserveRects else None,
+            )
             return {**result, "cursor": canvas.cursor, "coordinateSystem": index.coordinate_system}
         if size is None:
             raise ValueError("find_free_rect requires size")
