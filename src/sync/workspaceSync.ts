@@ -73,6 +73,11 @@ export const METADATA_RECONCILE_VERSION = 1;
 const blobKeyPattern = /^[a-f0-9]{64}$/;
 const activeScopes = new Map<string, { generation: number; accountId?: string }>();
 
+function isContiguousPushAcknowledgement(previousCursor: number, cursors: unknown, pushedCount: number): cursors is number[] {
+  return Array.isArray(cursors) && cursors.length === pushedCount && cursors.every((cursor, index) =>
+    Number.isSafeInteger(cursor) && cursor === previousCursor + index + 1);
+}
+
 async function readPendingSyncOps(): Promise<SyncOperation[]> {
   return readLatestPendingSyncOps();
 }
@@ -842,6 +847,7 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
   share?: { workspaceId: string; signal: AbortSignal },
   onProgress?: (progress: SyncProgress) => void,
   syncSignal?: AbortSignal,
+  initialCursor?: number,
 ): Promise<boolean> {
   const signal = share?.signal ?? syncSignal;
   if (share && !hasForeignAccountCache() && !isWorkspaceSyncActive(inkDb)) await compactPendingSyncOps();
@@ -935,17 +941,20 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
   let triedSessionWithOperations = false;
   let supportsExtendedCollections = true;
   let pushed = false;
+  let needsEchoPull = false;
+  let cursorForNextBatch = initialCursor;
 
-  async function pushBatch(operations: SyncOperation[]): Promise<void> {
+  async function pushBatch(operations: SyncOperation[]): Promise<{ cursors?: number[] }> {
     const inlineSession = !triedSessionWithOperations && isRemoteSessionState(session) ? session : undefined;
     try {
       const response = await client.pushOperations(operations, inlineSession, signal);
       if (inlineSession) sessionAcknowledged = isRemoteSessionState(response.sessionState);
+      return response;
     } catch (error) {
       if (!inlineSession || !isMissingSyncEndpoint(error)) throw error;
-      await client.pushOperations(operations, undefined, signal);
+      return client.pushOperations(operations, undefined, signal);
     }
-    triedSessionWithOperations = true;
+    finally { triedSessionWithOperations = true; }
   }
 
   for (let batch of batches) {
@@ -967,7 +976,21 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
     operations = operations.filter(({ opId }) => allowed.has(opId));
     if (!batch.length) continue;
     try {
-      await pushBatch(operations);
+      const previousCursor = cursorForNextBatch ?? (await readState(scope))?.cursor ?? 0;
+      const response = await pushBatch(operations);
+      const cursors = response.cursors;
+      if (isContiguousPushAcknowledgement(previousCursor, cursors, operations.length)) {
+        const cursor = cursors.at(-1) ?? previousCursor;
+        await inkDb.transaction('rw', inkDb.kv, async () => {
+          const state = (await readState(scope)) ?? { cursor: 0, dirtySnapshots: {}, snapshotDates: {}, seeded: false };
+          state.cursor = Math.max(state.cursor, cursor);
+          await writeState(scope, state);
+        });
+        cursorForNextBatch = cursor;
+        needsEchoPull ||= cursor !== previousCursor + operations.length;
+      } else {
+        needsEchoPull = true;
+      }
     } catch (error) {
       if (isCloudQuotaError(error)) {
         const doc = await inkDb.documents.get(operations[0]?.documentId ?? '');
@@ -998,7 +1021,20 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
       batch = batch.filter(legacyGroup);
       if (!batch.length) continue;
       operations = batch.map(({ operation }) => operation);
-      await pushBatch(operations);
+      const previousCursor = cursorForNextBatch ?? (await readState(scope))?.cursor ?? 0;
+      const response = await pushBatch(operations);
+      if (isContiguousPushAcknowledgement(previousCursor, response.cursors, operations.length)) {
+        const cursor = response.cursors?.at(-1) ?? previousCursor;
+        await inkDb.transaction('rw', inkDb.kv, async () => {
+          const state = (await readState(scope)) ?? { cursor: 0, dirtySnapshots: {}, snapshotDates: {}, seeded: false };
+          state.cursor = Math.max(state.cursor, cursor);
+          await writeState(scope, state);
+        });
+        cursorForNextBatch = cursor;
+        needsEchoPull ||= cursor !== previousCursor + operations.length;
+      } else {
+        needsEchoPull = true;
+      }
     }
     pushed = true;
     opsProcessed += batch.length;
@@ -1055,7 +1091,7 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
       pushed = true;
     }
   }
-  return pushed;
+  return pushed && needsEchoPull;
 }
 
 export async function pushPendingOpsForShare(config: SyncConfig, workspaceId: string, signal: AbortSignal): Promise<void> {
@@ -2091,34 +2127,27 @@ export async function syncWorkspace(
     const legacyScope = accountScope && config.authToken?.trim() ? await scopeFor({ ...config, accountId: undefined }) : undefined;
     await seedEndpoint(scope, accountScope, legacyScope);
     const state = (await readState(scope))!;
-    let bootstrapped;
+    let bootstrapped: { cursor: number; changed: boolean } | undefined;
+    const initialSync = state.cursor === 0 && !state.metadataBootstrapped;
     if (state.needsReplay) {
       bootstrapped = await replayFromServer(client, scope, preview, accountScope, signal, onProgress);
-    } else if (state.cursor === 0 && !state.metadataBootstrapped) {
+    } else if (initialSync) {
       bootstrapped = await bootstrapRemoteMetadata(client, scope, accountScope, signal);
     } else if (state.cursor > 0) {
-      let window;
-      try {
-        window = await client.cursorWindow(signal);
-      } catch (error) {
-        if (!isMissingSyncEndpoint(error)) throw error;
-      }
-      const needsCursorReset = Boolean(window && (window.headCursor - state.cursor > LAGGING_BOOTSTRAP_CURSOR_GAP
-        || state.cursor < window.oldestRetainedCursor || state.cursor > window.headCursor));
       const needsMetadataHeal = (state.metadataReconcileVersion ?? 0) < METADATA_RECONCILE_VERSION;
-      if (!state.metadataBootstrapped || needsCursorReset || needsMetadataHeal) {
-        bootstrapped = await bootstrapRemoteMetadata(client, scope, accountScope, signal, !state.metadataBootstrapped || needsCursorReset);
+      if (!state.metadataBootstrapped || needsMetadataHeal) {
+        bootstrapped = await bootstrapRemoteMetadata(client, scope, accountScope, signal, !state.metadataBootstrapped);
       }
     }
-    const result = bootstrapped ?? await pullRemoteChanges(client, scope, preview, accountScope, true, signal, onProgress);
+    const result = bootstrapped ?? await pullRemoteChanges(client, scope, preview, accountScope, initialSync, signal, onProgress);
     if (bootstrapped || result.changed) {
       preview.hasCommittedChanges = false;
       await onShelfPulled?.();
     }
     preview.finish();
     await processRemoteSessionHandoff();
-    const pushed = await pushLocalChanges(config, client, scope, undefined, onProgress, signal);
-    if (pushed) {
+    const needsCatchupPull = await pushLocalChanges(config, client, scope, undefined, onProgress, signal, result.cursor);
+    if (needsCatchupPull) {
       const afterPush = await pullRemoteChanges(client, scope, preview, accountScope, false, signal, onProgress);
       result.cursor = afterPush.cursor;
       result.changed ||= afterPush.changed;
@@ -2128,6 +2157,8 @@ export async function syncWorkspace(
       }
       preview.finish();
       await processRemoteSessionHandoff();
+    } else if (await readState(scope)) {
+      result.cursor = (await readState(scope))!.cursor;
     }
     onProgress?.({ stage: 'snapshot' });
     await snapshotIfDue(config, client, scope, config.snapshotIntervalMinutes ?? 0, signal);
@@ -2136,9 +2167,9 @@ export async function syncWorkspace(
       const visible = documents.filter((doc) => !doc.parentWorkspaceId && belongsToSyncAccount(doc, accountId));
       for (const { id } of visible) {
         signal.throwIfAborted();
-        await syncWorkspaceDiskSnapshots(config, id);
+        await syncWorkspaceDiskSnapshots(config, id, initialSync);
       }
-    } else await syncWorkspaceDiskSnapshots(config);
+    } else await syncWorkspaceDiskSnapshots(config, undefined, initialSync);
     await options.finishOpenWorkspace?.();
     signal?.throwIfAborted();
     await recordLocalSyncOutcome(scope, { ok: true });

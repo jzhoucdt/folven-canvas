@@ -12,6 +12,7 @@ const H_MS = 2;
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 const lerp = (a: number, b: number, amount: number) => a + (b - a) * amount;
 const distance = (a: Pick<StrokePoint, 'x' | 'y'>, b: Pick<StrokePoint, 'x' | 'y'>) => Math.hypot(a.x - b.x, a.y - b.y);
+const isSparseSpan = (length: number, dt: number) => length > 4 || dt > 12;
 
 function lowerBoundArc(arc: readonly number[] | Float64Array, target: number, low: number, high: number): number {
 	while (low < high) {
@@ -333,6 +334,86 @@ function findCornersRange(
 	return merged;
 }
 
+function splineSpan(points: readonly StrokePoint[], index: number, linear: boolean) {
+	const [before, start, end, after] = [points[index - 2], points[index - 1], points[index], points[index + 1]];
+	if (linear || !before || !after) return undefined;
+	// Alpha = 0.5: the knot intervals are the square roots of chord lengths.
+	const left = Math.sqrt(distance(before, start));
+	const middle = Math.sqrt(distance(start, end));
+	const right = Math.sqrt(distance(end, after));
+	if (Math.min(left, middle, right) < 1e-6) return undefined;
+	const coordinate = (axis: 'x' | 'y') => {
+		const delta = end[axis] - start[axis];
+		const startTangent = ((start[axis] - before[axis]) / left - (end[axis] - before[axis]) / (left + middle)) * middle + delta;
+		const endTangent = ((after[axis] - end[axis]) / right - (after[axis] - start[axis]) / (middle + right)) * middle + delta;
+		const quadratic = 3 * delta - 2 * startTangent - endTangent;
+		const cubic = startTangent + endTangent - 2 * delta;
+		return (t: number) => start[axis] + t * (startTangent + t * (quadratic + t * cubic));
+	};
+	const x = coordinate('x');
+	const y = coordinate('y');
+	return (t: number) => ({ x: x(t), y: y(t) });
+}
+
+function interpolatePoint(start: StrokePoint, end: StrokePoint, t: number, curve?: (t: number) => Pick<StrokePoint, 'x' | 'y'>): StrokePoint {
+	return {
+		...(curve?.(t) ?? { x: lerp(start.x, end.x, t), y: lerp(start.y, end.y, t) }),
+		pressure: lerp(start.pressure, end.pressure, t),
+		tiltX: lerp(start.tiltX, end.tiltX, t),
+		tiltY: lerp(start.tiltY, end.tiltY, t),
+		timestamp: lerp(start.timestamp, end.timestamp, t),
+	};
+}
+
+/** The expanded contact path exists only after encountering a sparse span. */
+class SubdividedPath {
+	readonly ends: number[] = [];
+	readonly durations: number[] = [];
+
+	constructor(
+		readonly points: StrokePoint[],
+		readonly targets: StrokePoint[],
+		readonly arc: number[],
+	) {}
+
+	endOf(rawIndex: number): number {
+		return this.ends[rawIndex] ?? rawIndex;
+	}
+
+	rebuildTail(
+		raw: readonly StrokePoint[], targets: readonly StrokePoint[], arc: readonly number[], corners: ReadonlySet<number>, start: number,
+	): number {
+		const startSample = this.endOf(start - 1) + 1;
+		this.points.length = this.targets.length = this.arc.length = this.durations.length = startSample;
+		for (let index = start; index < raw.length; index++) {
+			if (index > 0) {
+				const dt = normalizedDt(raw[index - 1], raw[index]);
+				const length = arc[index] - arc[index - 1];
+				if (isSparseSpan(length, dt) && !corners.has(index - 1) && !corners.has(index)) {
+					const steps = Math.min(8, Math.max(Math.ceil(length / 4), Math.ceil(dt / 5)));
+					const linear = corners.has(index - 2) || corners.has(index + 1);
+					const rawCurve = splineSpan(raw, index, linear);
+					const targetCurve = splineSpan(targets, index, linear);
+					for (let step = 1; step < steps; step++) {
+						const t = step / steps;
+						this.durations[this.points.length] = dt / steps;
+						this.points.push(interpolatePoint(raw[index - 1], raw[index], t, rawCurve));
+						this.targets.push(interpolatePoint(targets[index - 1], targets[index], t, targetCurve));
+						this.arc.push(lerp(arc[index - 1], arc[index], t));
+					}
+					// Preserve the raw spring clock, including sub-ms steps and clamped raw spans.
+					this.durations[this.points.length] = dt / steps;
+				}
+			}
+			this.ends[index] = this.points.length;
+			this.points.push(raw[index]);
+			this.targets.push(targets[index]);
+			this.arc.push(arc[index]);
+		}
+		return startSample;
+	}
+}
+
 function project(point: Pick<StrokePoint, 'x' | 'y'>, points: readonly StrokePoint[], startIndex: number, maxSegmentIndex: number) {
 	if (points.length === 1) return { index: 0, t: 0, x: points[0].x, y: points[0].y,
 		pressure: points[0].pressure, tiltX: points[0].tiltX, tiltY: points[0].tiltY };
@@ -364,6 +445,7 @@ function advanceSample(
 	brush: BrushPreset,
 	omega: number,
 	checkpoint: ModelerCheckpoint,
+	durations?: readonly number[],
 ): { sample: ModeledSample; next: ModelerCheckpoint } {
 	const raw = canonical[index];
 	let state = { ...checkpoint.state };
@@ -373,7 +455,7 @@ function advanceSample(
 	let dt = 0;
 
 	if (index > 0) {
-		dt = normalizedDt(canonical[index - 1], raw);
+		dt = durations?.[index] ?? normalizedDt(canonical[index - 1], raw);
 		timestamp += dt;
 		const steps = Math.max(1, Math.min(16, Math.ceil(dt / H_MS)));
 		for (let step = 1; step <= steps; step++) {
@@ -398,7 +480,7 @@ function advanceSample(
 	let elapsed = projectionStart < index ? dt : 0;
 	while (projectionStart > segmentIndex) {
 		// Match the spring clock, including its distance-based fallback for identical timestamps.
-		elapsed += normalizedDt(canonical[projectionStart - 1], canonical[projectionStart]);
+		elapsed += durations?.[projectionStart] ?? normalizedDt(canonical[projectionStart - 1], canonical[projectionStart]);
 		if (elapsed > lookbackMs) break;
 		projectionStart--;
 	}
@@ -449,41 +531,8 @@ function advanceSample(
 
 export function modelStrokeV2(points: readonly StrokePoint[], brush: BrushPreset, profile: V2BrushProfile,
 	options: V2BuildOptions = {}): ModeledSample[] {
-	const canonical = points.map(canonicalizeStrokePoint);
-	if (!canonical.length || brush.smoothing === 0) return canonical;
-	const smoothing = Math.min(brush.smoothing, 0.75);
-	const tauMs = smoothingToTauMs(smoothing);
-	const omega = 2 / tauMs;
-	const smoother = new WobbleSmoother(smoothing);
-	smoother.reset(canonical[0]);
-	const targets: StrokePoint[] = [canonical[0]];
-	for (let index = 1; index < canonical.length; index++) {
-		const dt = normalizedDt(canonical[index - 1], canonical[index]);
-		targets.push(smoother.push(canonical[index], dt));
-	}
-	const cumulativeArc = new Float64Array(canonical.length);
-	for (let index = 1; index < canonical.length; index++) {
-		cumulativeArc[index] = cumulativeArc[index - 1] + distance(canonical[index - 1], canonical[index]);
-	}
-	const corners = findCornersRange(canonical, cumulativeArc, profile, options.isFinal !== false, 1);
-	const cornerSet = new Set(corners);
-	const samples: ModeledSample[] = [];
-	let checkpoint: ModelerCheckpoint = {
-		state: { x: targets[0].x, y: targets[0].y, vx: 0, vy: 0 },
-		segmentIndex: 0,
-		speedWindow: [],
-		timestamp: canonical[0].timestamp,
-	};
-	for (let index = 0; index < canonical.length; index++) {
-		const step = advanceSample(index, canonical, targets, cumulativeArc, cornerSet, brush, omega, checkpoint);
-		samples.push(step.sample);
-		checkpoint = step.next;
-	}
-	if (options.isFinal !== false && samples.length) {
-		const catchUp = modelEndSteps(checkpoint.state, canonical.at(-1)!, omega, samples.at(-1)!);
-		for (const extra of catchUp) samples.push(extra);
-	}
-	return options.isFinal !== false ? fairModeledSpans(samples, brush, profile) : samples;
+	if (brush.smoothing === 0) return points.map(canonicalizeStrokePoint);
+	return StrokeModelerV2.modelBatch(points, brush, profile, options.isFinal !== false);
 }
 
 /** Display-only tail extension. It is applied after pressure and exit-speed analysis. */
@@ -506,6 +555,8 @@ export class StrokeModelerV2 {
 	private committed: ModeledSample[] = [];
 	private frozenCorners = new Set<number>();
 	private frozenCount = 0;
+	private hasSparseSpan = false;
+	private subdividedPath?: SubdividedPath;
 	private finished = false;
 	private readonly smoother: WobbleSmoother;
 	private readonly omega: number;
@@ -517,19 +568,40 @@ export class StrokeModelerV2 {
 		this.dirtyTailArc = Math.max(brush.size * 5.5 + 16, 40);
 	}
 
-	private recomputeTail(isFinal: boolean): void {
+	static modelBatch(points: readonly StrokePoint[], brush: BrushPreset, profile: V2BrushProfile, isFinal: boolean): ModeledSample[] {
+		const modeler = new StrokeModelerV2(brush, profile);
+		modeler.appendPoints(points);
+		modeler.recomputeTail(isFinal, false);
+		return modeler.committed;
+	}
+
+	private recomputeTail(isFinal: boolean, incremental = true): void {
 		const totalPoints = this.points.length;
 		if (!totalPoints || this.brush.smoothing === 0) return;
 
 		const highSmoothingBlend = this.brush.smoothing > 0.75 && this.brush.smoothing < 0.999;
-		const startFrom = highSmoothingBlend ? 0 : this.frozenCount;
-		const cornerScanStart = Math.max(1, startFrom);
+		const rawStart = highSmoothingBlend ? 0 : this.frozenCount;
+		const cornerScanStart = Math.max(1, rawStart);
 		const tailCorners = findCornersRange(this.points, this.cumulativeArc, this.profile, isFinal, cornerScanStart);
 		const activeCorners = new Set<number>();
 		if (!highSmoothingBlend) {
-			for (const c of this.frozenCorners) if (c < startFrom) activeCorners.add(c);
+			for (const c of this.frozenCorners) if (c < rawStart) activeCorners.add(c);
 		}
 		for (const c of tailCorners) activeCorners.add(c);
+		// A single chord has no curve context. Keep its established contact cadence and nib dynamics.
+		if (totalPoints > 2 && this.hasSparseSpan) {
+			this.subdividedPath ??= new SubdividedPath(
+				this.points.slice(0, rawStart),
+				this.targets.slice(0, rawStart),
+				this.cumulativeArc.slice(0, rawStart),
+			);
+		}
+		const path = this.subdividedPath;
+		const startFrom = path?.rebuildTail(this.points, this.targets, this.cumulativeArc, activeCorners, rawStart) ?? rawStart;
+		const points = path?.points ?? this.points;
+		const targets = path?.targets ?? this.targets;
+		const arc = path?.arc ?? this.cumulativeArc;
+		const sampleCorners = path ? new Set([...activeCorners].map((corner) => path.endOf(corner))) : activeCorners;
 
 		let checkpoint: ModelerCheckpoint = startFrom === 0
 			? {
@@ -547,26 +619,30 @@ export class StrokeModelerV2 {
 
 		this.committed.length = startFrom;
 		this.checkpoints.length = startFrom;
-		for (let index = startFrom; index < totalPoints; index++) {
+		const checkpoints = incremental ? this.checkpoints : undefined;
+		for (let index = startFrom; index < points.length; index++) {
 			const step = advanceSample(
 				index,
-				this.points,
-				this.targets,
-				this.cumulativeArc,
-				activeCorners,
+				points,
+				targets,
+				arc,
+				sampleCorners,
 				this.brush,
 				this.omega,
 				checkpoint,
+				path?.durations,
 			);
 			this.committed.push(step.sample);
-			this.checkpoints.push(step.next);
+			checkpoints?.push(step.next);
 			checkpoint = step.next;
 		}
 
-		if (!isFinal && !highSmoothingBlend) {
+		if (incremental && !isFinal && !highSmoothingBlend) {
 			const totalArc = this.cumulativeArc[totalPoints - 1];
 			const freezeArcLimit = totalArc - (this.dirtyTailArc + 16);
 			while (this.frozenCount < totalPoints - 2 && this.cumulativeArc[this.frozenCount] < freezeArcLimit) {
+				// A spline also depends on whether its next control point becomes a corner.
+				if (path && this.cumulativeArc[this.frozenCount + 1] > totalArc - 16) break;
 				if (activeCorners.has(this.frozenCount)) this.frozenCorners.add(this.frozenCount);
 				this.frozenCount++;
 			}
@@ -587,6 +663,15 @@ export class StrokeModelerV2 {
 	feedBatch(points: readonly StrokePoint[]): void {
 		if (this.finished) throw new Error('Cannot feed a finished stroke modeler');
 		if (!points.length) return;
+		this.appendPoints(points);
+		if (this.brush.smoothing > 0) {
+			// Re-evaluate the mutable tail once per coalesced batch while retaining
+			// the already frozen prefix.
+			this.recomputeTail(false);
+		}
+	}
+
+	private appendPoints(points: readonly StrokePoint[]): void {
 		for (const point of points) {
 			const raw = canonicalizeStrokePoint(point);
 			if (!this.points.length) {
@@ -599,26 +684,23 @@ export class StrokeModelerV2 {
 			}
 			const previous = this.points[this.points.length - 1];
 			const dt = normalizedDt(previous, raw);
+			const spanDistance = distance(previous, raw);
 			this.points.push(raw);
-			this.cumulativeArc.push(this.cumulativeArc[this.cumulativeArc.length - 1] + distance(previous, raw));
+			this.cumulativeArc.push(this.cumulativeArc[this.cumulativeArc.length - 1] + spanDistance);
 			if (this.brush.smoothing === 0) {
 				this.targets.push(raw);
 				this.committed.push({ ...raw, velocity: { x: 0, y: 0 } });
 			} else {
 				this.targets.push(this.smoother.push(raw, dt));
+				this.hasSparseSpan ||= isSparseSpan(spanDistance, dt);
 			}
-		}
-		if (this.brush.smoothing > 0) {
-			// Re-evaluate the mutable tail once per coalesced batch while retaining
-			// the already frozen prefix.
-			this.recomputeTail(false);
 		}
 	}
 
 	getCommittedSamples(): readonly ModeledSample[] { return this.committed; }
 
-	/** Index of the last contact sample that can no longer change during preview. */
-	getFrozenCount(): number { return this.frozenCount; }
+	/** Number of contact samples that can no longer change during preview. */
+	getFrozenCount(): number { return (this.subdividedPath?.endOf(this.frozenCount - 1) ?? this.frozenCount - 1) + 1; }
 
 	getPreviewSamples(): readonly ModeledSample[] {
 		return this.committed;

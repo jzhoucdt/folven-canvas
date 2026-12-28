@@ -77,9 +77,25 @@ export function objectCorners(object: Positioned | CanvasPageFrame): Point[] {
 }
 
 export function getSelectionBounds({ strokes, notes, clips, images, docRefs = [], pageFrames }: InkSelection): BBox | null {
-  const points = [...strokes.flatMap(({ bbox }) => boxCorners(bbox)),
-    ...[...notes, ...clips, ...images, ...docRefs, ...pageFrames].flatMap(objectCorners)];
-  return points.length ? computePointsBBox(points) : null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const { bbox } of strokes) {
+    minX = Math.min(minX, bbox.minX, bbox.maxX);
+    minY = Math.min(minY, bbox.minY, bbox.maxY);
+    maxX = Math.max(maxX, bbox.minX, bbox.maxX);
+    maxY = Math.max(maxY, bbox.minY, bbox.maxY);
+  }
+  for (const objects of [notes, clips, images, docRefs, pageFrames]) {
+    for (const object of objects) {
+      for (const { x, y } of objectCorners(object)) {
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+  }
+  return strokes.length || notes.length || clips.length || images.length || docRefs.length || pageFrames.length
+    ? { minX, minY, maxX, maxY } : null;
 }
 
 function transformShape(shape: SnappedShape, m: Matrix): SnappedShape {

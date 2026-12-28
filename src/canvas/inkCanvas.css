@@ -11,6 +11,28 @@
 }
 .ink-canvas.ink-pan { cursor: grab; }
 .ink-canvas.ink-pan:active { cursor: grabbing; }
+.ink-stylus-hint {
+  position: absolute;
+  z-index: 8;
+  top: 12px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: max-content;
+  max-width: min(760px, calc(100% - 24px));
+  padding: 9px 12px;
+  color: var(--ink-text-primary);
+  font-size: var(--ink-fs-sm);
+  line-height: 1.45;
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+.ink-stylus-hint > span { flex: 1 1 420px; }
+.ink-stylus-hint > button { flex: none; padding: 4px 8px; border: 0; border-radius: 8px; color: var(--ink-text-secondary); cursor: pointer; }
+.ink-stylus-hint > button:hover { background: var(--lg-well-hover); color: var(--ink-text-primary); }
 .ink-canvas.ink-selection-focus {
   cursor: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M10 2 L10 6 M10 14 L10 18 M2 10 L6 10 M14 10 L18 10" stroke="%2316171A" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M10 2 L10 6 M10 14 L10 18 M2 10 L6 10 M14 10 L18 10" stroke="%23FFF" stroke-width="0.6" fill="none" stroke-linecap="round"/></svg>') 10 10, move;
 }

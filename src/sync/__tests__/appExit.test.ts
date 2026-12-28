@@ -14,6 +14,10 @@ import { assertWorkspaceSyncAccount } from '../workspaceSync';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
+vi.mock('@tauri-apps/api/window', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@tauri-apps/api/window')>(),
+  getCurrentWindow: () => ({ listen }),
+}));
 
 const settings = { ...useInkStore.getInitialState().workspaceSettings, syncEnabled: true, serverUrl: '/sync' };
 const note = createSyncOperation('notes', 'book', 'note', '墨迹');
@@ -44,15 +48,19 @@ afterEach(async () => {
 });
 
 describe('native exit integration', () => {
-  it('detaches app-close-requested before invoking exit_app on a clean close', async () => {
+  it('acknowledges before inspecting state and detaches before exiting on a clean close', async () => {
     const detach = vi.fn();
+    const readState = vi.fn(desktopExit.readState);
     vi.mocked(listen).mockResolvedValue(detach);
-    const guard = createExitSyncGuard({ ...desktopExit, push: sync }, vi.fn());
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('Missing command on an older host')).mockResolvedValueOnce(undefined);
+    const guard = createExitSyncGuard({ ...desktopExit, readState, push: sync }, vi.fn());
     dispose = guard.dispose;
     await vi.waitFor(() => expect(listen).toHaveBeenCalledWith('app-close-requested', expect.any(Function)));
     await vi.mocked(listen).mock.calls[0][1]({ event: 'app-close-requested', id: 1, payload: null });
-    expect(invoke).toHaveBeenCalledWith('exit_app');
-    expect(detach).toHaveBeenCalledBefore(vi.mocked(invoke));
+    expect(invoke).toHaveBeenNthCalledWith(1, 'acknowledge_app_close_request');
+    expect(vi.mocked(invoke)).toHaveBeenCalledBefore(readState);
+    expect(invoke).toHaveBeenNthCalledWith(2, 'exit_app');
+    expect(detach.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(invoke).mock.invocationCallOrder[1]);
   });
 
   it('records the pending count for startup and leaves the actual queue durable', async () => {

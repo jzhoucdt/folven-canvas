@@ -10,7 +10,7 @@ interface PooledVideo {
 }
 
 const retained = new Map<string, PooledVideo>();
-const GRACE_PERIOD_MS = 8_000;
+const GRACE_PERIOD_MS = 2_000;
 
 export function createVideoElement(document: Document): HTMLVideoElement {
   const video = document.createElement('video');

@@ -419,6 +419,7 @@ describe('VideoWorkspace', () => {
     active.volume = 0.6;
     act(() => rotate('https://media.example.test/renewed'));
     const next = container.querySelectorAll('video')[1];
+    expect(next.preload).toBe('metadata');
     fireEvent.loadedMetadata(next);
     expect(active.paused).toBe(false);
     seek(active, 33.25);
@@ -426,6 +427,7 @@ describe('VideoWorkspace', () => {
     expect(container.querySelectorAll('video')).toHaveLength(1);
     expect(container.querySelector('video')).toBe(next);
     expect(next.paused).toBe(false);
+    expect(next.preload).toBe('auto');
     expect(next.currentTime).toBe(33.25);
     expect(next.playbackRate).toBe(1.5);
     expect(next.volume).toBe(0.6);

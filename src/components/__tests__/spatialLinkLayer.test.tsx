@@ -168,6 +168,26 @@ describe('spatial link badges', () => {
     }
   });
 
+  it('places and drags a distant world badge without viewport culling', () => {
+    act(() => useInkStore.setState({ spatialLinks: [{ ...link, from: { ...link.from,
+      bbox: { minX: 6989, minY: 1837, maxX: 7049, maxY: 1867 } } }] }));
+    act(() => root.render(<SpatialLinkLayer targetId={targetId} workspaceId="study" resources={workspaceResources}
+      allDocs={docs} frameWidth={800} frameHeight={600} worldSpace />));
+    const left = Number.parseFloat(badge().style.left);
+    expect(left).toBeGreaterThan(7049);
+    expect(badge().style.top).toBe('1837px');
+
+    Object.assign(badge(), { setPointerCapture: vi.fn() });
+    act(() => {
+      pointer('pointerdown', 130, 160);
+      pointer('pointermove', 146, 169, document.body);
+    });
+    expect(badge().style.left).toBe(`${left + 16}px`);
+    expect(badge().style.top).toBe('1846px');
+    act(() => pointer('pointerup', 146, 169, document.body));
+    expect(useInkStore.getState().spatialLinks[0].from.badgeOffset).toEqual({ dx: 16, dy: 9 });
+  });
+
   it.each([0.25, 2])('uses world-space placement and converts a %sx drag with live zoom', (zoom) => {
     const liveZoom = vi.fn(() => zoom);
     act(() => root.render(<div className="ink-object-world" style={{ transform: `translate(12px, 8px) scale(${zoom})` }}>

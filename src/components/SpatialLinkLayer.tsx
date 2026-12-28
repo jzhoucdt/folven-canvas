@@ -124,10 +124,10 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
   const labels = useMemo(() => targetLinks.map(({ link, remoteAnchor }) => link.label || formatSpatialAnchorLabel(remoteAnchor, resources, allDocs)),
     [targetLinks, resources, allDocs]);
   const badgeWidths = useMemo(() => labels.map((label) => estimateBadgeWidth(label, frameWidth)), [labels, frameWidth]);
-  const layout = useMemo(() => viewportCull
-    ? layoutAnchors.map((anchor, index) => worldSpace
-      ? placeWorldBadge(anchor, badgeWidths[index], worldBounds)
-      : placeViewportBadge(anchor, frameWidth, frameHeight, badgeWidths[index], zoom))
+  const layout = useMemo(() => worldSpace
+    ? layoutAnchors.map((anchor, index) => placeWorldBadge(anchor, badgeWidths[index], worldBounds))
+    : viewportCull
+    ? layoutAnchors.map((anchor, index) => placeViewportBadge(anchor, frameWidth, frameHeight, badgeWidths[index], zoom))
     : layoutSpatialBadges(layoutAnchors, {
       frameWidth, frameHeight, zoom: project ? 1 : zoom, offsetZoom: zoom, margin: project ? 0 : margin,
       badgeWidth: Math.max(0, ...badgeWidths), badgeHeight: BADGE_HEIGHT, repositionZeroMarginBadges: !project,
@@ -242,8 +242,8 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
       const moving = dragPreview?.key === key ? dragPreview : null;
       const editing = editable && editingKey === key;
       const Arrow = arrowForSide(side);
-      const moveLeft = (dx: number) => viewportCull ? pos.left + dx : clamp(pos.left + dx, frameWidth - badgeWidth);
-      const moveTop = (dy: number) => viewportCull ? pos.top + dy : clamp(pos.top + dy, frameHeight - BADGE_HEIGHT);
+      const moveLeft = (dx: number) => worldSpace || viewportCull ? pos.left + dx : clamp(pos.left + dx, frameWidth - badgeWidth);
+      const moveTop = (dy: number) => worldSpace || viewportCull ? pos.top + dy : clamp(pos.top + dy, frameHeight - BADGE_HEIGHT);
       const actionsOnLeft = !worldSpace && pos.left >= BADGE_ACTIONS_WIDTH && pos.left + badgeWidth + BADGE_ACTIONS_WIDTH > frameWidth;
       return <div key={key}
         ref={(el) => { if (el) badgeEls.current.set(key, el); else badgeEls.current.delete(key); }}

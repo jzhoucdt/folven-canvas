@@ -38,7 +38,7 @@ import { invalidateAnchorPreviewCache } from './spatialLinkPreview';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
 import { isPopoutBatchCommitted, markPopoutBatchCommitted, readPopoutInkCheckpoint, writePopoutInkCheckpoint,
   type CheckpointBatch, type PopoutInkCheckpoint } from './popoutInkCheckpoint';
-import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot } from './timeMachine';
+import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot, scheduleWorkspaceDiskSnapshotSync } from './timeMachine';
 import { adaptToolWheelForCanvasOnly, applyToolSetToWheel, buildToolWheelFromStore, BUILT_IN_TOOL_SETS,
   cloneToolWheel, defaultBrushes, DEFAULT_ERASER, DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS,
   LAST_ACTIVE_TOOL_WHEEL_KEY, wheelSlotTool, type WheelSlotInput } from './toolSets';
@@ -3139,6 +3139,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setTimeMachineOpen: (timeMachineOpen) => {
       if (!timeMachineOpen) previewRequest++;
       set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+      if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
       const request = ++previewRequest;

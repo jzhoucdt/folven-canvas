@@ -28,6 +28,31 @@ export type PdfBlobSource =
   | { mode: 'range'; rangeTransport: InkPdfRangeTransport; totalLength: number; channel: 'range';
     fallbackDownload: (signal?: AbortSignal) => Promise<Uint8Array> };
 
+export function createLocalPdfRangeSource(blob: Blob): Extract<PdfBlobSource, { mode: 'range' }> | undefined {
+  if (typeof InkPdfRangeTransport !== 'function') return undefined;
+  if (typeof globalThis.Blob !== 'function' || !(blob instanceof globalThis.Blob) ||
+      typeof blob.slice !== 'function' || typeof blob.arrayBuffer !== 'function') return undefined;
+  try {
+    const rangeTransport = new InkPdfRangeTransport(blob.size, async (begin, end, signal) => {
+      signal.throwIfAborted();
+      const bytes = new Uint8Array(await blob.slice(begin, end).arrayBuffer());
+      signal.throwIfAborted();
+      return bytes;
+    });
+    return {
+      mode: 'range', rangeTransport, totalLength: blob.size, channel: 'range',
+      fallbackDownload: async (signal) => {
+        signal?.throwIfAborted();
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        signal?.throwIfAborted();
+        return bytes;
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function isNetworkFailure(error: unknown): boolean {
   if (error instanceof TypeError) return true;
   return error instanceof Error && /failed to fetch|network|offline|load failed/i.test(error.message);
@@ -59,6 +84,10 @@ export async function openPdfSourceWithWaterfall(sync: SyncConfig, options: Open
   if (cached) {
     roomCache?.markSource('local', name);
     clearZombieDownload(sha256);
+    if (typeof globalThis.Blob === 'function' && cached instanceof globalThis.Blob) {
+      const rangeSource = createLocalPdfRangeSource(cached);
+      if (rangeSource) return rangeSource;
+    }
     return { mode: 'bytes', bytes: new Uint8Array(await cached.arrayBuffer()), channel: 'local' };
   }
 

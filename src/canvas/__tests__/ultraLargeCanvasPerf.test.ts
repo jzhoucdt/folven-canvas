@@ -10,7 +10,9 @@ import { CanvasStrokeIndex } from '../canvasStrokeIndex';
 import { InkTileCache } from '../tileCache';
 import { cullCanvasObjects } from '../objectCulling';
 
-vi.mock('../strokeRenderer', () => ({ drawStroke() {} }));
+vi.mock('../strokeRenderer', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../strokeRenderer')>(), drawStroke() {},
+}));
 
 const layer: LayerMeta = { id: 'main', name: 'Main', visible: true, locked: false, opacity: 1 };
 const layers = [layer];
@@ -97,7 +99,7 @@ function monitorReads<T extends object, K extends keyof T>(item: T, key: K, read
 function canvasContext(canvas: { width: number; height: number }) {
   return {
     canvas, resetTransform: noop, clearRect: noop, setTransform: noop, save: noop,
-    restore: noop, beginPath: noop, rect: noop, clip: noop, drawImage: noop,
+    restore: noop, beginPath: noop, rect: noop, clip: noop, drawImage: noop, moveTo: noop, lineTo: noop, stroke: noop,
   } as unknown as CanvasRenderingContext2D;
 }
 

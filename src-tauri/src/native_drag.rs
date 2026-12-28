@@ -294,6 +294,14 @@ fn cache() -> &'static Mutex<VecDeque<StagedFile>> {
     STAGED.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+fn evict_staged_files(entries: &mut VecDeque<StagedFile>) {
+    while entries.len() > 4 {
+        if let Some(evicted) = entries.pop_front() {
+            let _ = std::fs::remove_file(evicted.path);
+        }
+    }
+}
+
 pub(crate) fn get_staged_file(staged_id: &str) -> Option<(PathBuf, Vec<u8>)> {
     cache()
         .lock()
@@ -322,9 +330,7 @@ fn stage_bytes(bytes: Vec<u8>) -> Result<StagedNativeDrag, String> {
         path: path.clone(),
         png_bytes: bytes,
     });
-    while entries.len() > 4 {
-        entries.pop_front();
-    }
+    evict_staged_files(&mut entries);
     Ok(StagedNativeDrag {
         staged_id: id,
         path: path.to_string_lossy().into_owned(),
@@ -2204,6 +2210,27 @@ mod tests {
         assert!(decode_and_validate_png("").is_err());
         assert!(decode_and_validate_png("%%%bad%%%").is_err());
         assert!(decode_and_validate_png(&encode(b"no png")).is_err());
+    }
+
+    #[test]
+    fn staging_queue_eviction_unlinks_temp_png() {
+        let dir = temp_dir("eviction");
+        fs::create_dir_all(&dir).expect("create test staging directory");
+        let mut entries = VecDeque::new();
+        for index in 0..5 {
+            let path = dir.join(format!("{index}.png"));
+            fs::write(&path, sample_png()).expect("write staged test PNG");
+            entries.push_back(StagedFile { id: index.to_string(), path, png_bytes: sample_png() });
+        }
+        let evicted_path = entries.front().expect("oldest staged file").path.clone();
+        evict_staged_files(&mut entries);
+        assert!(!evicted_path.exists());
+        assert_eq!(entries.len(), 4);
+        for entry in &entries {
+            assert!(entry.path.exists());
+            let _ = std::fs::remove_file(&entry.path);
+        }
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[cfg(windows)]

@@ -800,11 +800,9 @@ it('keeps owner document operations pending during sync catch-up and sends them 
     expect(pathname).toBe('/api/sync/ops');
     if (init?.method === 'POST') {
       pushed = true;
-      return Response.json({ cursors: [101] });
-    }
-    if (pushed) {
       startDelta();
       await deltaRelease;
+      return Response.json({ cursors: [101] });
     }
     return Response.json({ operations: [], cursor: pushed ? 101 : 100, hasMore: false, sessionState: null });
   }));
