@@ -1,6 +1,6 @@
 import { ArrowUpRight, Check, Eye, EyeOff, FileText, GripHorizontal, Image as ImageIcon, Minus, Plus, Trash2 } from 'lucide-react';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
-import { renderMarkdown } from '../canvas/markdown';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent } from 'react';
+import { isMarkdownLoaded, renderMarkdown, subscribeMarkdownLoaded } from '../canvas/markdown';
 import { notePaperSpacing, paperBlockPadding, paperLineStep, paperTextMargin } from '../canvas/notePaper';
 import { isDarkPaper } from '../canvas/paperRenderer';
 import { useInkStore } from '../store/useInkStore';
@@ -138,7 +138,11 @@ const MarkdownContent = memo(function MarkdownContent({ content, paperSpacing, f
   width: number;
 }) {
   const autoEvaluate = useInkStore((state) => state.workspaceSettings.mathAutoEval);
-  const html = useMemo(() => renderMarkdown(content, autoEvaluate), [content, autoEvaluate]);
+  const markdownReady = useSyncExternalStore(subscribeMarkdownLoaded, isMarkdownLoaded, isMarkdownLoaded);
+  const html = useMemo(() => {
+    void markdownReady;
+    return renderMarkdown(content, autoEvaluate);
+  }, [content, autoEvaluate, markdownReady]);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {

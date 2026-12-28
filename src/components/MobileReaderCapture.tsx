@@ -4,7 +4,7 @@ import { BlockDocWorkspace } from '../blocknote/BlockDocWorkspace';
 import { createMediaRefBlock, insertBlockAfter, type CanvasEmbed, type MediaRef } from '../blocknote/blockModel';
 import { canvasAnchor } from '../blocknote/canvasPreview';
 import { mediaAnchor } from '../blocknote/mediaCapture';
-import { renderMarkdown } from '../canvas/markdown';
+import { isMarkdownLoaded, renderMarkdown, subscribeMarkdownLoaded } from '../canvas/markdown';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { addBoard, addResourceToWorkspace, openTab, showLibrary, updateWorkspaceConfig } from '../store/library';
 import { dispatchResourceJump } from '../store/resourceAnchors';
@@ -44,6 +44,7 @@ const resourceTypes = {
 };
 
 function WorkspaceNotes({ doc, documents }: { doc: InkDocument; documents: InkDocument[] }) {
+  useSyncExternalStore(subscribeMarkdownLoaded, isMarkdownLoaded, isMarkdownLoaded);
   const notesByTarget = useInkStore((state) => state.notesByTarget);
   const visible = workspaceTargetFilter(resolveStudyWorkspace(doc, documents));
   const notes = collectWorkspaceTargetIds(doc.id, documents, { notesByTarget })
