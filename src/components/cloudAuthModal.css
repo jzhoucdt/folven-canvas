@@ -60,7 +60,7 @@
 .ink-cloud-auth-code {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+  align-items: center;
   gap: 8px;
 }
 
@@ -126,6 +126,11 @@
   height: 15px;
   margin: 1px 0 0;
   accent-color: var(--accent);
+}
+
+.ink-cloud-auth-terms input[aria-invalid="true"] {
+  border-radius: 3px;
+  box-shadow: 0 0 0 1.5px var(--danger);
 }
 
 .ink-cloud-auth-dialog .ink-dialog-body {

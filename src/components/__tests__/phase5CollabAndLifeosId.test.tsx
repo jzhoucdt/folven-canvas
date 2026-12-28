@@ -257,9 +257,15 @@ describe('Phase 5C collaboration and Cloud ID UI', () => {
     fireEvent.change(screen.getByLabelText('短信验证码'), { target: { value: '123456' } });
     fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'password-1' } });
     fireEvent.change(screen.getByLabelText('确认密码'), { target: { value: 'password-1' } });
-    expect((screen.getByRole('button', { name: '注册账号' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('checkbox'));
-    expect((screen.getByRole('button', { name: '注册账号' }) as HTMLButtonElement).disabled).toBe(false);
+    const registerButton = screen.getByRole('button', { name: '注册账号' }) as HTMLButtonElement;
+    expect(registerButton.disabled).toBe(false);
+    fireEvent.click(registerButton);
+    const termsCheckbox = screen.getByRole('checkbox');
+    expect(termsCheckbox.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(termsCheckbox.getAttribute('aria-describedby')!)?.textContent).toBe('请先同意服务条款和隐私政策');
+    expect(lifeosApi.registerLifeosId).not.toHaveBeenCalled();
+    fireEvent.click(termsCheckbox);
+    expect(termsCheckbox.getAttribute('aria-invalid')).toBeNull();
   });
 
   it('loads shared-with-me cards and detached private draft exports', async () => {

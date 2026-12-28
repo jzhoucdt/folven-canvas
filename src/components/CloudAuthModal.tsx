@@ -16,12 +16,23 @@ import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import { ensurePreCloudMergeSafetySnapshot } from '../sync/localSafetySnapshot';
 import { applyCanonicalOriginMigration, isHostedCloudMode } from '../sync/canonicalOrigin';
 import { classifyNetworkError, formatNetworkError, parseApiJsonResponse, validateIdConfigResponse } from '../sync/networkGuard';
-import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
-import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
+import { FormField, LiquidPillButton, LiquidSegmented, useFieldErrors, type FieldErrorMap } from '../ui/glass';
 import { BrandMark } from './BrandMark';
 import { Dialog } from './Dialog';
 import './cloudAuthModal.css';
 import '@folven/auth/aliyun-shield.css';
+
+type AuthField =
+  | 'identifier'
+  | 'phone'
+  | 'code'
+  | 'email'
+  | 'displayName'
+  | 'password'
+  | 'passwordConfirm'
+  | 'inviteCode'
+  | 'termsAccepted'
+  | 'pat';
 
 const dialString = (value: string) => value.trim().replace(/[\s()-]/g, '');
 const mainlandPhone = /^1\d{10}$/;
@@ -110,7 +121,17 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   const [showTokenLogin, setShowTokenLogin] = useState(false);
   const [busy, setBusy] = useState<'send' | 'submit' | 'oidc'>();
   const [oidcServer, setOidcServer] = useState<string>();
-  const [error, setError] = useState('');
+  const {
+    fieldErrors,
+    formError,
+    setFieldError,
+    setFieldErrors,
+    clearFieldError,
+    clearAllErrors,
+    setFormError,
+    registerField,
+    isPrimaryError,
+  } = useFieldErrors<AuthField>();
   const [sendNotice, setSendNotice] = useState('');
   const [resendAt, setResendAt] = useState(0);
   const [phoneConfig, setPhoneConfig] = useState<{ url: string; value?: PhoneAuthConfig; error?: string }>();
@@ -277,12 +298,12 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
     const controller = new AbortController();
     active.current = controller;
     setBusy(action);
-    setError('');
+    setFormError('');
     setSendNotice('');
     try { await run(controller.signal); }
     catch (reason) {
       if (!controller.signal.aborted) {
-        const showMessage = action === 'send' && !(reason instanceof AliyunCaptchaSdkError) ? setSendNotice : setError;
+        const showMessage = action === 'send' && !(reason instanceof AliyunCaptchaSdkError) ? setSendNotice : setFormError;
         showMessage(errorMessage(reason));
       }
     }
@@ -307,10 +328,10 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       }
     }
     return captcha.open(config, signal, async (param) => {
-      setError('');
+      setFormError('');
       try { await sendSms(param); return true; }
       catch (reason) { if (captchaRequired(reason)) return false; throw reason; }
-    }, () => setError('人机验证未通过，请重试'));
+    }, () => setFormError('人机验证未通过，请重试'));
   }
 
   async function sendFallbackCode(normalizedPhone: string, signal: AbortSignal) {
@@ -336,16 +357,43 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   }
 
   function sendCode() {
-    if (resendAt > Date.now() || !phone.trim()) return;
+    if (resendAt > Date.now()) return;
+    const purpose = tab === 'register' ? 'register' : 'login';
+    const preErrors: FieldErrorMap<AuthField> = {};
+    if (purpose === 'register' && inviteRequired && !inviteCode.trim()) {
+      preErrors.inviteCode = '请输入邀请码';
+    }
+    let normalized = '';
+    if (!phone.trim()) {
+      preErrors.phone = '请输入手机号';
+    } else {
+      try {
+        normalized = normalizePhone(phone);
+      } catch (reason) {
+        preErrors.phone = reason instanceof Error ? reason.message : '请输入有效的手机号或带国际区号的号码';
+      }
+    }
+    if (Object.keys(preErrors).length > 0) {
+      setFormError('');
+      setSendNotice('');
+      setFieldErrors(preErrors, { focusFirst: true, fieldOrder: ['inviteCode', 'phone'] });
+      return;
+    }
+    clearFieldError('inviteCode');
+    clearFieldError('phone');
     void perform('send', async (signal) => {
-      const normalized = normalizePhone(phone);
-      const purpose = tab === 'register' ? 'register' : 'login';
       const config = await loadLifeosConfig();
       signal.throwIfAborted();
       if (purpose === 'register' && requiresInvite(config)) {
-        if (!inviteCode.trim()) throw new Error('请输入邀请码');
+        if (!inviteCode.trim()) {
+          setFieldError('inviteCode', '请输入邀请码', { focus: true });
+          return;
+        }
         const result = await validateInviteCode(url, inviteCode, signal);
-        if (result.valid !== true) throw new Error(result.message || '邀请码无效或已过期');
+        if (result.valid !== true) {
+          setFieldError('inviteCode', result.message || '邀请码无效或已过期', { focus: true });
+          return;
+        }
       }
       const sendSms = async (captchaVerifyParam?: string) => {
         const result = await sendLifeosSmsCode(url, {
@@ -441,6 +489,90 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const validationErrors: FieldErrorMap<AuthField> = {};
+    let fieldOrder: AuthField[] = [];
+    let normalizedPhone = '';
+
+    if (standaloneMode) {
+      if (tab === 'register') {
+        if (!standaloneRegistrationEnabled) {
+          clearAllErrors();
+          setSendNotice('');
+          setFormError('当前服务器已关闭公开注册，请联系管理员。');
+          return;
+        }
+        fieldOrder = ['identifier', 'password', 'passwordConfirm'];
+        if (!identifier.trim()) validationErrors.identifier = '请输入用户名或邮箱';
+        if (!password) validationErrors.password = '请输入密码';
+        else if (password.length < 8) validationErrors.password = '密码至少需要 8 位';
+        if (!passwordConfirm) validationErrors.passwordConfirm = '请再次输入密码';
+        else if (password !== passwordConfirm) validationErrors.passwordConfirm = '两次输入的密码不一致';
+      } else {
+        fieldOrder = ['identifier', 'password'];
+        if (!identifier.trim()) validationErrors.identifier = '请输入用户名或邮箱';
+        if (!password) validationErrors.password = '请输入密码';
+      }
+    } else if (tab === 'register') {
+      if (!registrationEnabled) {
+        clearAllErrors();
+        setSendNotice('');
+        setFormError('当前暂不开放注册');
+        return;
+      }
+      fieldOrder = ['inviteCode', 'phone', 'code', 'password', 'passwordConfirm', 'termsAccepted'];
+      if (inviteRequired && !inviteCode.trim()) validationErrors.inviteCode = '请输入邀请码';
+      if (!phone.trim()) {
+        validationErrors.phone = '请输入手机号';
+      } else {
+        try { normalizedPhone = normalizePhone(phone); }
+        catch (reason) { validationErrors.phone = reason instanceof Error ? reason.message : '请输入有效的手机号或带国际区号的号码'; }
+      }
+      if (!code.trim()) validationErrors.code = '请输入短信验证码';
+      if (!password) validationErrors.password = '请输入密码';
+      if (!passwordConfirm) validationErrors.passwordConfirm = '请再次输入密码';
+      else if (password && password !== passwordConfirm) validationErrors.passwordConfirm = '两次输入的密码不一致';
+      if (!termsAccepted) validationErrors.termsAccepted = '请先同意服务条款和隐私政策';
+    } else if (showTokenLogin) {
+      if (!phonePath || !tokenEnabled) {
+        clearAllErrors();
+        setSendNotice('');
+        setFormError('访问令牌登录暂不可用');
+        return;
+      }
+      fieldOrder = ['pat'];
+      if (!pat.trim()) validationErrors.pat = '请输入个人访问令牌';
+    } else if (loginMode === 'phone-sms') {
+      fieldOrder = ['phone', 'code'];
+      if (!phone.trim()) {
+        validationErrors.phone = '请输入手机号';
+      } else {
+        try { normalizedPhone = normalizePhone(phone); }
+        catch (reason) { validationErrors.phone = reason instanceof Error ? reason.message : '请输入有效的手机号或带国际区号的号码'; }
+      }
+      if (!code.trim()) validationErrors.code = '请输入短信验证码';
+    } else if (loginMode === 'phone-password') {
+      fieldOrder = ['phone', 'password'];
+      if (!phone.trim()) {
+        validationErrors.phone = '请输入手机号';
+      } else {
+        try { normalizedPhone = normalizePhone(phone); }
+        catch (reason) { validationErrors.phone = reason instanceof Error ? reason.message : '请输入有效的手机号或带国际区号的号码'; }
+      }
+      if (!password) validationErrors.password = '请输入密码';
+    } else {
+      fieldOrder = ['email', 'password'];
+      if (!email.trim()) validationErrors.email = '请输入邮箱';
+      if (!password) validationErrors.password = '请输入密码';
+    }
+
+    if (Object.keys(validationErrors).length > 0) {
+      setFormError('');
+      setSendNotice('');
+      setFieldErrors(validationErrors, { focusFirst: true, fieldOrder });
+      return;
+    }
+
+    clearAllErrors();
     void perform('submit', async (signal) => {
       if (!url.trim()) throw new Error('请先在设置中配置同步服务器地址');
       const serverUrl = normalizeSyncUrl(url);
@@ -449,9 +581,6 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       let result: AuthSession;
       if (standaloneMode) {
         if (tab === 'register') {
-          if (!standaloneRegistrationEnabled) throw new Error('当前服务器已关闭公开注册，请联系管理员。');
-          if (password.length < 8) throw new Error('密码至少需要 8 位');
-          if (password !== passwordConfirm) throw new Error('两次输入的密码不一致');
           result = await client.registerPassword(identifier.trim(), password);
         } else {
           result = await client.loginPassword(identifier.trim(), password);
@@ -460,12 +589,8 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
         return;
       }
       if (tab === 'register') {
-        if (!registrationEnabled) throw new Error('当前暂不开放注册');
-        if (inviteRequired && !inviteCode.trim()) throw new Error('请输入邀请码');
-        if (!termsAccepted) throw new Error('请先同意服务条款和隐私政策');
-        if (password !== passwordConfirm) throw new Error('两次输入的密码不一致');
         const payload = {
-          phone: normalizePhone(phone), sms_code: code.trim(),
+          phone: normalizedPhone, sms_code: code.trim(),
           ...(inviteCode.trim() ? { invite_code: inviteCode.trim() } : {}),
           password, ...(displayName.trim() ? { display_name: displayName.trim() } : {}),
           ...(email.trim() ? { email: email.trim() } : {}), terms_accepted: true as const,
@@ -482,21 +607,19 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
         return;
       }
       if (loginMode === 'phone-sms') {
-        const normalized = normalizePhone(phone);
-        try { result = await loginLifeosId(serverUrl, { phone: normalized, sms_code: code.trim() }, signal); }
+        try { result = await loginLifeosId(serverUrl, { phone: normalizedPhone, sms_code: code.trim() }, signal); }
         catch (reason) {
           if (!(reason instanceof SyncHttpError && reason.status === 404 && phonePath && smsMode)) throw reason;
           if (!(await loadPhoneConfig()).smsEnabled) throw reason;
-          result = await client.verifyPhoneCode(phonePath, { phone: normalized, code: code.trim(), ...device });
+          result = await client.verifyPhoneCode(phonePath, { phone: normalizedPhone, code: code.trim(), ...device });
         }
       } else if (loginMode === 'phone-password') {
-        const normalized = normalizePhone(phone);
-        try { result = await loginLifeosId(serverUrl, { phone: normalized, password }, signal); }
+        try { result = await loginLifeosId(serverUrl, { phone: normalizedPhone, password }, signal); }
         catch (reason) {
           if (!(reason instanceof SyncHttpError && reason.status === 404)) throw reason;
           result = fallbackEnabled && phonePath
-            ? await client.fallbackPasswordLogin(phonePath, { phone: normalized, password, ...device })
-            : await client.loginPassword(normalized, password);
+            ? await client.fallbackPasswordLogin(phonePath, { phone: normalizedPhone, password, ...device })
+            : await client.loginPassword(normalizedPhone, password);
         }
       } else {
         const normalizedEmail = email.trim();
@@ -513,22 +636,19 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   function chooseTab(next: 'login' | 'register') {
     setTab(next);
     setShowTokenLogin(false);
-    setError('');
+    clearAllErrors();
     setSendNotice('');
   }
 
   const close = () => { active.current?.abort(); onClose(); };
-  const canSubmit = standaloneMode ? Boolean(identifier.trim() && password && (tab === 'login' || (registrationEnabled && passwordConfirm && password.length >= 8 && password === passwordConfirm)))
-    : showTokenLogin ? tokenEnabled && pat.trim()
-    : tab === 'register' ? registrationEnabled && phone.trim() && code.trim() && password && passwordConfirm && termsAccepted && (!inviteRequired || inviteCode.trim())
-      : loginMode === 'phone-sms' ? phone.trim() && code.trim()
-        : loginMode === 'phone-password' ? phone.trim() && password
-          : email.trim() && password;
+  const submitBlocked = Boolean(busy)
+    || (tab === 'register' && !registrationEnabled)
+    || (tab === 'login' && !standaloneMode && showTokenLogin && (!phonePath || !tokenEnabled));
 
   const dialogTitle = standaloneMode ? (tab === 'register' ? '注册服务器账号' : '登录服务器账号')
     : settings.syncMode === 'self-hosted' ? '服务器账号' : '织野账号 · Folven ID';
   return <Dialog title={dialogTitle} onClose={close} className="ink-compact-dialog ink-cloud-auth-dialog">
-    <form onSubmit={submit}>
+    <form onSubmit={submit} noValidate>
       <div className="ink-cloud-auth-fields">
         {!standaloneMode && <div className="ink-cloud-auth-emblem"><BrandMark variant="folven" size={48} /></div>}
         {oidcServer === url && <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" onClick={beginOidc} disabled={Boolean(busy)}>
@@ -548,112 +668,123 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
           {standaloneMode && <>
             {tab === 'register' && standaloneConfig?.needs_setup && <div className="ink-cloud-auth-message" role="status">首次初始化：请创建第一个账号。</div>}
             {!registrationEnabled && <div className="ink-cloud-auth-message" role="status">当前服务器已关闭公开注册，请联系管理员。</div>}
-            <label className="ink-cloud-auth-field">
-              <span className="apple-row-title">用户名或邮箱</span>
-              <input className="ink-glass-input" type="text" autoComplete="username" value={identifier} disabled={Boolean(busy) || (tab === 'register' && !registrationEnabled)} onChange={(event) => setIdentifier(event.currentTarget.value)} />
-            </label>
-            <label className="ink-cloud-auth-field">
-              <span className="apple-row-title">{tab === 'register' ? '密码（至少 8 位）' : '密码'}</span>
-              <input className="ink-glass-input" type="password" autoComplete={tab === 'register' ? 'new-password' : 'current-password'} value={password} disabled={Boolean(busy) || (tab === 'register' && !registrationEnabled)} onChange={(event) => setPassword(event.currentTarget.value)} />
-            </label>
-            {tab === 'register' && <label className="ink-cloud-auth-field">
-              <span className="apple-row-title">确认密码</span>
-              <input className="ink-glass-input" type="password" autoComplete="new-password" value={passwordConfirm} disabled={Boolean(busy) || !registrationEnabled} onChange={(event) => setPasswordConfirm(event.currentTarget.value)} />
-            </label>}
+            <FormField label="用户名或邮箱" className="ink-cloud-auth-field" error={fieldErrors.identifier} announceError={isPrimaryError('identifier')} required>
+              <input ref={registerField('identifier')} className="ink-glass-input" type="text" autoComplete="username" value={identifier}
+                disabled={Boolean(busy) || (tab === 'register' && !registrationEnabled)}
+                onChange={(event) => { setIdentifier(event.currentTarget.value); clearFieldError('identifier'); }} />
+            </FormField>
+            <FormField label={tab === 'register' ? '密码（至少 8 位）' : '密码'} className="ink-cloud-auth-field" error={fieldErrors.password} announceError={isPrimaryError('password')} required>
+              <input ref={registerField('password')} className="ink-glass-input" type="password" autoComplete={tab === 'register' ? 'new-password' : 'current-password'} value={password}
+                disabled={Boolean(busy) || (tab === 'register' && !registrationEnabled)}
+                onChange={(event) => { setPassword(event.currentTarget.value); clearFieldError('password'); clearFieldError('passwordConfirm'); }} />
+            </FormField>
+            {tab === 'register' && <FormField label="确认密码" className="ink-cloud-auth-field" error={fieldErrors.passwordConfirm} announceError={isPrimaryError('passwordConfirm')} required>
+              <input ref={registerField('passwordConfirm')} className="ink-glass-input" type="password" autoComplete="new-password" value={passwordConfirm}
+                disabled={Boolean(busy) || !registrationEnabled}
+                onChange={(event) => { setPasswordConfirm(event.currentTarget.value); clearFieldError('passwordConfirm'); }} />
+            </FormField>}
           </>}
           {!standaloneMode && <>
           {tab === 'login' && <>
             {!showTokenLogin && <LiquidSegmented<'phone-sms' | 'phone-password' | 'email-password'> stretch compact className="ink-cloud-auth-login-modes" ariaLabel="登录方式" value={loginMode}
-              onChange={(value) => { setLoginMode(value); setError(''); setSendNotice(''); }}
+              onChange={(value) => { setLoginMode(value); clearAllErrors(); setSendNotice(''); }}
               options={[
                 { value: 'phone-sms', label: '手机短信', disabled: Boolean(busy) },
                 { value: 'phone-password', label: '手机密码', disabled: Boolean(busy) },
                 { value: 'email-password', label: '邮箱密码', disabled: Boolean(busy) },
               ]} />}
-            {showTokenLogin ? <label className="ink-cloud-auth-field">
-              <span className="apple-row-title">个人访问令牌</span>
-              <input className="ink-glass-input" type="password" autoComplete="off" value={pat} disabled={Boolean(busy)} onChange={(event) => setPat(event.currentTarget.value)} />
-            </label> : loginMode === 'phone-sms' ? <>
-            <label className="ink-cloud-auth-field">
-              <span className="apple-row-title">手机号</span>
-              <input className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)} onChange={(event) => setPhone(event.currentTarget.value)} />
-            </label>
-            <div className="ink-cloud-auth-code">
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">短信验证码</span>
-                <input className="ink-glass-input" inputMode="numeric" autoComplete="one-time-code" value={code} disabled={Boolean(busy)} onChange={(event) => setCode(event.currentTarget.value)} />
-              </label>
-              <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" disabled={!phone.trim() || seconds > 0 || Boolean(busy)} onClick={sendCode}>
-                {seconds > 0 ? `${seconds} 秒后重发` : busy === 'send' ? '正在请求…' : '获取验证码'}
-              </LiquidPillButton>
-            </div>
+            {showTokenLogin ? <FormField label="个人访问令牌" className="ink-cloud-auth-field" error={fieldErrors.pat} announceError={isPrimaryError('pat')} required>
+              <input ref={registerField('pat')} className="ink-glass-input" type="password" autoComplete="off" value={pat} disabled={Boolean(busy)}
+                onChange={(event) => { setPat(event.currentTarget.value); clearFieldError('pat'); }} />
+            </FormField> : loginMode === 'phone-sms' ? <>
+            <FormField label="手机号" className="ink-cloud-auth-field" error={fieldErrors.phone} announceError={isPrimaryError('phone')} required>
+              <input ref={registerField('phone')} className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)}
+                onChange={(event) => { setPhone(event.currentTarget.value); clearFieldError('phone'); }} />
+            </FormField>
+            <FormField label="短信验证码" className="ink-cloud-auth-field" error={fieldErrors.code} announceError={isPrimaryError('code')} required>
+              {(fieldProps) => (
+                <div className="ink-cloud-auth-code">
+                  <input {...fieldProps} ref={registerField('code')} className="ink-glass-input" inputMode="numeric" autoComplete="one-time-code" value={code} disabled={Boolean(busy)}
+                    onChange={(event) => { setCode(event.currentTarget.value); clearFieldError('code'); }} />
+                  <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" disabled={seconds > 0 || Boolean(busy)} onClick={sendCode}>
+                    {seconds > 0 ? `${seconds} 秒后重发` : busy === 'send' ? '正在请求…' : '获取验证码'}
+                  </LiquidPillButton>
+                </div>
+              )}
+            </FormField>
             </> : <>
-              {loginMode === 'phone-password' ? <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">手机号</span>
-                <input className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)} onChange={(event) => setPhone(event.currentTarget.value)} />
-              </label> : <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">邮箱</span>
-                <input className="ink-glass-input" type="email" autoComplete="username" value={email} disabled={Boolean(busy)} onChange={(event) => setEmail(event.currentTarget.value)} />
-              </label>}
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">密码</span>
-                <input className="ink-glass-input" type="password" autoComplete="current-password" value={password} disabled={Boolean(busy)}
-                  onChange={(event) => setPassword(event.currentTarget.value)} />
-              </label>
+              {loginMode === 'phone-password' ? <FormField label="手机号" className="ink-cloud-auth-field" error={fieldErrors.phone} announceError={isPrimaryError('phone')} required>
+                <input ref={registerField('phone')} className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)}
+                  onChange={(event) => { setPhone(event.currentTarget.value); clearFieldError('phone'); }} />
+              </FormField> : <FormField label="邮箱" className="ink-cloud-auth-field" error={fieldErrors.email} announceError={isPrimaryError('email')} required>
+                <input ref={registerField('email')} className="ink-glass-input" type="email" autoComplete="username" value={email} disabled={Boolean(busy)}
+                  onChange={(event) => { setEmail(event.currentTarget.value); clearFieldError('email'); }} />
+              </FormField>}
+              <FormField label="密码" className="ink-cloud-auth-field" error={fieldErrors.password} announceError={isPrimaryError('password')} required>
+                <input ref={registerField('password')} className="ink-glass-input" type="password" autoComplete="current-password" value={password} disabled={Boolean(busy)}
+                  onChange={(event) => { setPassword(event.currentTarget.value); clearFieldError('password'); }} />
+              </FormField>
               <a className="ink-cloud-auth-link" href={resetPasswordUrl} target="_blank" rel="noreferrer">忘记密码？</a>
             </>}
-            {!showTokenLogin && tokenEnabled && <button className="ink-cloud-auth-text-button" type="button" disabled={Boolean(busy)} onClick={() => { setShowTokenLogin(true); setError(''); }}>使用个人访问令牌</button>}
-            {showTokenLogin && <button className="ink-cloud-auth-text-button" type="button" disabled={Boolean(busy)} onClick={() => { setShowTokenLogin(false); setError(''); }}>返回账号登录</button>}
+            {!showTokenLogin && tokenEnabled && <button className="ink-cloud-auth-text-button" type="button" disabled={Boolean(busy)} onClick={() => { setShowTokenLogin(true); clearAllErrors(); setSendNotice(''); }}>使用个人访问令牌</button>}
+            {showTokenLogin && <button className="ink-cloud-auth-text-button" type="button" disabled={Boolean(busy)} onClick={() => { setShowTokenLogin(false); clearAllErrors(); setSendNotice(''); }}>返回账号登录</button>}
           </>}
           {tab === 'register' && <>
             {registrationEnabled ? <>
-              {inviteRequired && <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">邀请码</span>
-                <input className="ink-glass-input" type="text" autoComplete="off" value={inviteCode} disabled={Boolean(busy)} onChange={(event) => setInviteCode(event.currentTarget.value)} />
-                {inviteApplicationUrl && <button className="ink-cloud-auth-text-button ink-cloud-auth-apply-link" type="button" onClick={() => { void openExternalUrl(inviteApplicationUrl).catch(() => undefined); }}>没有邀请码？前往申请 ↗</button>}
-              </label>}
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">手机号</span>
-                <input className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)} onChange={(event) => setPhone(event.currentTarget.value)} />
-              </label>
-              <div className="ink-cloud-auth-code">
-                <label className="ink-cloud-auth-field">
-                  <span className="apple-row-title">短信验证码</span>
-                  <input className="ink-glass-input" inputMode="numeric" autoComplete="one-time-code" value={code} disabled={Boolean(busy)} onChange={(event) => setCode(event.currentTarget.value)} />
-                </label>
-                <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" disabled={!phone.trim() || (inviteRequired && !inviteCode.trim()) || seconds > 0 || Boolean(busy)} onClick={sendCode}>
-                  {seconds > 0 ? `${seconds} 秒后重发` : busy === 'send' ? '正在请求…' : '获取验证码'}
-                </LiquidPillButton>
-              </div>
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">邮箱（可选）</span>
-                <input className="ink-glass-input" type="email" autoComplete="email" value={email} disabled={Boolean(busy)} onChange={(event) => setEmail(event.currentTarget.value)} />
-              </label>
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">显示名称（可选）</span>
-                <input className="ink-glass-input" type="text" autoComplete="name" value={displayName} disabled={Boolean(busy)} onChange={(event) => setDisplayName(event.currentTarget.value)} />
-              </label>
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">密码</span>
-                <input className="ink-glass-input" type="password" autoComplete="new-password" value={password} disabled={Boolean(busy)} onChange={(event) => setPassword(event.currentTarget.value)} />
-              </label>
-              <label className="ink-cloud-auth-field">
-                <span className="apple-row-title">确认密码</span>
-                <input className="ink-glass-input" type="password" autoComplete="new-password" value={passwordConfirm} disabled={Boolean(busy)} onChange={(event) => setPasswordConfirm(event.currentTarget.value)} />
-              </label>
-              <label className="ink-cloud-auth-terms">
-                <input type="checkbox" checked={termsAccepted} disabled={Boolean(busy)} onChange={(event) => setTermsAccepted(event.currentTarget.checked)} />
-                <span>我已同意服务条款（{lifeosConfig.terms_version}）和隐私政策（{lifeosConfig.privacy_version}）</span>
-              </label>
+              {inviteRequired && <FormField label="邀请码" className="ink-cloud-auth-field" error={fieldErrors.inviteCode} announceError={isPrimaryError('inviteCode')} required
+                footer={inviteApplicationUrl ? <button className="ink-cloud-auth-text-button ink-cloud-auth-apply-link" type="button" onClick={() => { void openExternalUrl(inviteApplicationUrl).catch(() => undefined); }}>没有邀请码？前往申请 ↗</button> : undefined}>
+                <input ref={registerField('inviteCode')} className="ink-glass-input" type="text" autoComplete="off" value={inviteCode} disabled={Boolean(busy)}
+                  onChange={(event) => { setInviteCode(event.currentTarget.value); clearFieldError('inviteCode'); }} />
+              </FormField>}
+              <FormField label="手机号" className="ink-cloud-auth-field" error={fieldErrors.phone} announceError={isPrimaryError('phone')} required>
+                <input ref={registerField('phone')} className="ink-glass-input" type="tel" autoComplete="tel" value={phone} disabled={Boolean(busy)}
+                  onChange={(event) => { setPhone(event.currentTarget.value); clearFieldError('phone'); }} />
+              </FormField>
+              <FormField label="短信验证码" className="ink-cloud-auth-field" error={fieldErrors.code} announceError={isPrimaryError('code')} required>
+                {(fieldProps) => (
+                  <div className="ink-cloud-auth-code">
+                    <input {...fieldProps} ref={registerField('code')} className="ink-glass-input" inputMode="numeric" autoComplete="one-time-code" value={code} disabled={Boolean(busy)}
+                      onChange={(event) => { setCode(event.currentTarget.value); clearFieldError('code'); }} />
+                    <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" disabled={seconds > 0 || Boolean(busy)} onClick={sendCode}>
+                      {seconds > 0 ? `${seconds} 秒后重发` : busy === 'send' ? '正在请求…' : '获取验证码'}
+                    </LiquidPillButton>
+                  </div>
+                )}
+              </FormField>
+              <FormField label="邮箱（可选）" className="ink-cloud-auth-field" error={fieldErrors.email} announceError={isPrimaryError('email')}>
+                <input ref={registerField('email')} className="ink-glass-input" type="email" autoComplete="email" value={email} disabled={Boolean(busy)}
+                  onChange={(event) => { setEmail(event.currentTarget.value); clearFieldError('email'); }} />
+              </FormField>
+              <FormField label="显示名称（可选）" className="ink-cloud-auth-field" error={fieldErrors.displayName} announceError={isPrimaryError('displayName')}>
+                <input ref={registerField('displayName')} className="ink-glass-input" type="text" autoComplete="name" value={displayName} disabled={Boolean(busy)}
+                  onChange={(event) => { setDisplayName(event.currentTarget.value); clearFieldError('displayName'); }} />
+              </FormField>
+              <FormField label="密码" className="ink-cloud-auth-field" error={fieldErrors.password} announceError={isPrimaryError('password')} required>
+                <input ref={registerField('password')} className="ink-glass-input" type="password" autoComplete="new-password" value={password} disabled={Boolean(busy)}
+                  onChange={(event) => { setPassword(event.currentTarget.value); clearFieldError('password'); clearFieldError('passwordConfirm'); }} />
+              </FormField>
+              <FormField label="确认密码" className="ink-cloud-auth-field" error={fieldErrors.passwordConfirm} announceError={isPrimaryError('passwordConfirm')} required>
+                <input ref={registerField('passwordConfirm')} className="ink-glass-input" type="password" autoComplete="new-password" value={passwordConfirm} disabled={Boolean(busy)}
+                  onChange={(event) => { setPasswordConfirm(event.currentTarget.value); clearFieldError('passwordConfirm'); }} />
+              </FormField>
+              <FormField className="ink-cloud-auth-field" error={fieldErrors.termsAccepted} announceError={isPrimaryError('termsAccepted')} required>
+                {(fieldProps) => (
+                  <label htmlFor={fieldProps.id} className="ink-cloud-auth-terms">
+                    <input {...fieldProps} ref={registerField('termsAccepted')} type="checkbox" checked={termsAccepted} disabled={Boolean(busy)}
+                      onChange={(event) => { setTermsAccepted(event.currentTarget.checked); clearFieldError('termsAccepted'); }} />
+                    <span>我已同意服务条款（{lifeosConfig.terms_version}）和隐私政策（{lifeosConfig.privacy_version}）</span>
+                  </label>
+                )}
+              </FormField>
             </> : <div className="ink-cloud-auth-message" role="status">当前暂不开放注册</div>}
           </>}
           </>}
         </div>
-        {error && <div role="alert" className="ink-cloud-auth-message">{error}</div>}
+        {formError && <div role="alert" className="ink-cloud-auth-message">{formError}</div>}
         {sendNotice && <div role="status" className="ink-cloud-auth-message">{sendNotice}</div>}
         <div className="ink-cloud-auth-actions">
           <LiquidPillButton variant="subtle" bucket="lg-refract-pill-sm" onClick={close}>取消</LiquidPillButton>
-          <LiquidPillButton variant="prominent" bucket="lg-refract-pill-sm" type="submit" disabled={!canSubmit || Boolean(busy)}>
+          <LiquidPillButton variant="prominent" bucket="lg-refract-pill-sm" type="submit" disabled={submitBlocked}>
             {busy === 'submit' ? <LoaderCircle size={15} strokeWidth={1.5} aria-hidden="true" className="animate-spin" /> : <LogIn size={15} strokeWidth={1.5} aria-hidden="true" />}
             {tab === 'register' ? '注册账号' : '登录'}
           </LiquidPillButton>

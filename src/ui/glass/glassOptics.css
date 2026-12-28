@@ -907,6 +907,13 @@ body:has(.ink-cloud-auth-dialog[data-cloud-captcha])::after {
   border-color: var(--danger);
 }
 
+.ink-form-field-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--ink-fs-xs, 11.5px);
+  line-height: 1.4;
+}
+
 .ink-dialog-close-btn {
   display: inline-grid;
   flex: none;

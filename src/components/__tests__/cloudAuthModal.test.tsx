@@ -412,4 +412,129 @@ describe('cloud authentication modal', () => {
     expect(payload(calls('/api/auth/login')[0])).toEqual({ username: 'alice', password: 'password123' });
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
   });
+
+  it('surfaces inline aria-invalid and aria-describedby errors on empty and invalid cloud login submission and clears them on edit', async () => {
+    request.mockImplementation(async (input) => path(input) === configPath ? Response.json({ captcha_enabled: false }) : missing());
+    modal();
+    const phoneInput = await screen.findByLabelText('手机号');
+    const codeInput = screen.getByLabelText('短信验证码');
+    const submitButton = screen.getByRole('button', { name: '登录' }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(false);
+
+    // Submitting empty phone-sms form marks both fields invalid, focuses phone, and announces one live alert.
+    fireEvent.click(submitButton);
+    expect(document.activeElement).toBe(phoneInput);
+    expect(phoneInput.getAttribute('aria-invalid')).toBe('true');
+    expect(codeInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(phoneInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入手机号');
+    expect(document.getElementById(codeInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入短信验证码');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+
+    // Editing phone clears phone's error; submitting an invalid phone format maps normalizePhone error to phone.
+    fireEvent.change(phoneInput, { target: { value: '12345' } });
+    expect(phoneInput.getAttribute('aria-invalid')).toBeNull();
+    fireEvent.change(codeInput, { target: { value: '123456' } });
+    expect(codeInput.getAttribute('aria-invalid')).toBeNull();
+
+    fireEvent.click(submitButton);
+    expect(document.activeElement).toBe(phoneInput);
+    expect(phoneInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(phoneInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入有效的手机号或带国际区号的号码');
+    expect(codeInput.getAttribute('aria-invalid')).toBeNull();
+  });
+
+  it('maps standalone registration errors (short password, password mismatch) to their owning fields', async () => {
+    request.mockImplementation(async (input) => {
+      const pathname = path(input);
+      if (pathname === configPath) return missing();
+      if (pathname === '/api/auth/config') return Response.json({ auth_mode: 'password', require_auth: true, signup_mode: 'open', needs_setup: true, oidc_enabled: false });
+      return missing();
+    });
+    render(<CloudAuthModal onClose={vi.fn()} onSuccess={vi.fn()} serverUrl="https://standalone.example.test" />);
+    await screen.findByRole('heading', { name: '登录服务器账号' });
+    fireEvent.click(screen.getByRole('radio', { name: '注册' }));
+
+    const identifierInput = screen.getByLabelText('用户名或邮箱');
+    const passwordInput = screen.getByLabelText('密码（至少 8 位）');
+    const confirmInput = screen.getByLabelText('确认密码');
+    const submitButton = screen.getByRole('button', { name: '注册账号' }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(false);
+
+    fireEvent.change(identifierInput, { target: { value: 'alice' } });
+    fireEvent.change(passwordInput, { target: { value: 'short' } });
+    fireEvent.change(confirmInput, { target: { value: 'different' } });
+    fireEvent.click(submitButton);
+
+    expect(document.activeElement).toBe(passwordInput);
+    expect(identifierInput.getAttribute('aria-invalid')).toBeNull();
+    expect(passwordInput.getAttribute('aria-invalid')).toBe('true');
+    expect(confirmInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(passwordInput.getAttribute('aria-describedby')!)?.textContent).toBe('密码至少需要 8 位');
+    expect(document.getElementById(confirmInput.getAttribute('aria-describedby')!)?.textContent).toBe('两次输入的密码不一致');
+
+    // Editing password clears both password and confirm errors.
+    fireEvent.change(passwordInput, { target: { value: 'password123' } });
+    expect(passwordInput.getAttribute('aria-invalid')).toBeNull();
+    expect(confirmInput.getAttribute('aria-invalid')).toBeNull();
+    expect(calls('/api/auth/register')).toHaveLength(0);
+  });
+
+  it('maps cloud registration inviteCode, passwordConfirm, and termsAccepted errors to their owning controls', async () => {
+    request.mockImplementation(async (input) => path(input) === configPath
+      ? Response.json({ signup_mode: 'invite', captcha_enabled: false, terms_version: 'v1', privacy_version: 'v1' })
+      : missing());
+    modal();
+    await screen.findByRole('heading', { name: '织野账号 · Folven ID' });
+    fireEvent.click(screen.getByRole('radio', { name: '注册' }));
+
+    const inviteInput = await screen.findByLabelText('邀请码');
+    const phoneInput = screen.getByLabelText('手机号');
+    const codeInput = screen.getByLabelText('短信验证码');
+    const passwordInput = screen.getByLabelText('密码');
+    const confirmInput = screen.getByLabelText('确认密码');
+    const termsCheckbox = screen.getByRole('checkbox');
+
+    fireEvent.change(phoneInput, { target: { value: phone } });
+    fireEvent.change(codeInput, { target: { value: '123456' } });
+    fireEvent.change(passwordInput, { target: { value: 'password123' } });
+    fireEvent.change(confirmInput, { target: { value: 'mismatch123' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '注册账号' }));
+
+    expect(document.activeElement).toBe(inviteInput);
+    expect(inviteInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(inviteInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入邀请码');
+    expect(confirmInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(confirmInput.getAttribute('aria-describedby')!)?.textContent).toBe('两次输入的密码不一致');
+    expect(termsCheckbox.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(termsCheckbox.getAttribute('aria-describedby')!)?.textContent).toBe('请先同意服务条款和隐私政策');
+
+    fireEvent.change(inviteInput, { target: { value: 'INV-1' } });
+    fireEvent.change(confirmInput, { target: { value: 'password123' } });
+    fireEvent.click(termsCheckbox);
+    expect(inviteInput.getAttribute('aria-invalid')).toBeNull();
+    expect(confirmInput.getAttribute('aria-invalid')).toBeNull();
+    expect(termsCheckbox.getAttribute('aria-invalid')).toBeNull();
+  });
+
+  it('maps sendCode validation errors to phone and inviteCode fields', async () => {
+    request.mockImplementation(async (input) => path(input) === configPath
+      ? Response.json({ signup_mode: 'invite', captcha_enabled: false })
+      : missing());
+    modal();
+    await screen.findByRole('heading', { name: '织野账号 · Folven ID' });
+    fireEvent.click(screen.getByRole('radio', { name: '注册' }));
+
+    const inviteInput = await screen.findByLabelText('邀请码');
+    const phoneInput = screen.getByLabelText('手机号');
+    fireEvent.change(phoneInput, { target: { value: 'bad-phone' } });
+    fireEvent.click(screen.getByRole('button', { name: '获取验证码' }));
+
+    expect(document.activeElement).toBe(inviteInput);
+    expect(inviteInput.getAttribute('aria-invalid')).toBe('true');
+    expect(phoneInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(inviteInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入邀请码');
+    expect(document.getElementById(phoneInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入有效的手机号或带国际区号的号码');
+    expect(calls(smsPath)).toHaveLength(0);
+  });
 });
