@@ -6,6 +6,7 @@ import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import { DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxConverter';
 import { useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId } from '../types/ink';
+import { capturePointerSafely } from '../utils/pointerCapture';
 
 export function DocxClipOverlay({ docId, title, page, html, margin, zoom, resolveClipTarget, onOpenNotes }: {
   docId: string; title: string; page: number; html: string; margin: number; zoom: number;
@@ -68,7 +69,7 @@ export function DocxClipOverlay({ docId, title, page, html, margin, zoom, resolv
       event.preventDefault();
       setActiveTarget(targetId);
       drag.current = { pointerId: event.pointerId, ...point(event) };
-      event.currentTarget.setPointerCapture(event.pointerId);
+      capturePointerSafely(event.currentTarget, event.pointerId);
     }}
     onPointerMove={(event) => { if (drag.current?.pointerId === event.pointerId) setSelection(box(event)); }}
     onPointerUp={finish} onPointerCancel={cancel} onLostPointerCapture={cancel}>

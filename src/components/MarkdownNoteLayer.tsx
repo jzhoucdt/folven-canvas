@@ -8,6 +8,7 @@ import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards'
 import type { CanvasImage, DocRefCard, InkSelection, MarkdownNote, PaperConfig, PdfClipCard } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { useEntityImageState } from '../sync/clipBlobStorage';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import './markdownNoteLayer.css';
 
 interface Props {
@@ -75,7 +76,7 @@ function useObjectGesture(object: Positioned & Pick<DocRefCard, 'previewHeight'>
     if (!onCommit || event.button !== 0 || gesture.current) return;
     event.stopPropagation();
     event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, mode };
   }
 

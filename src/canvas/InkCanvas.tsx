@@ -41,6 +41,7 @@ import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } f
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { detectStylusHardware } from '../runtime/adapter';
 import { canShowStylusHint, coolDownStylusHint, permanentlyDismissStylusHint, readStylusHintPreference,
   shouldOfferWindowsInkHint, STYLUS_ALLOW_HINT_STORAGE_KEY, StylusHintTracker, WINDOWS_INK_HINT } from './stylusHint';
@@ -542,9 +543,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const pointerSession = pointerDragSessionRef.current;
     pointerDragSessionRef.current = null;
     if (pointerSession) {
-      if (pointerSession.captureTarget.hasPointerCapture?.(pointerSession.pointerId)) {
-        pointerSession.captureTarget.releasePointerCapture?.(pointerSession.pointerId);
-      }
+      releasePointerSafely(pointerSession.captureTarget, pointerSession.pointerId);
       void endPointerDragPreview();
     }
   }, []);
@@ -568,7 +567,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const session = pointerDragSessionRef.current;
       if (!session) return;
       pointerDragSessionRef.current = null;
-      if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+      releasePointerSafely(session.captureTarget, session.pointerId);
       gesture.current = null;
       pointerId.current = null;
       setSelectionLifted(false);
@@ -2641,7 +2640,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const id = pointerId.current;
       pointerId.current = null;
       finish(undefined, true);
-      if (root.current?.hasPointerCapture?.(id)) root.current.releasePointerCapture(id);
+      releasePointerSafely(root.current, id);
     }
   });
   useLayoutEffect(() => palm.onPenContact(cancelTouch), [palm]);
@@ -2701,11 +2700,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function capturePointer(id: number): void {
-    try {
-      root.current?.setPointerCapture(id);
-    } catch {
-      // Synthetic or already-ended pointers cannot be captured.
-    }
+    capturePointerSafely(root.current, id);
   }
 
   function beginSelection(at: Point, id: number, rect: boolean, buttonLasso: boolean, startClient?: Point): boolean {
@@ -2773,8 +2768,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       activeSideButtonRef.current = null;
       if (sidePill.current) sidePill.current.hidden = true;
       finish(current.points.at(-1), interrupted && !current.buttonLasso, false, up ? pointer : undefined);
-      const element = root.current;
-      if (element?.hasPointerCapture?.(active.pointerId)) element.releasePointerCapture(active.pointerId);
+      releasePointerSafely(root.current, active.pointerId);
     };
   });
 
@@ -2795,7 +2789,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (!session) return;
     pointerDragSessionRef.current = null;
     void endPointerDragPreview();
-    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    releasePointerSafely(session.captureTarget, session.pointerId);
     gesture.current = null;
     pointerId.current = null;
     setTransform(null);
@@ -2812,7 +2806,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (!session || session.pointerId !== event.pointerId) return;
     pointerDragSessionRef.current = null;
     await endPointerDragPreview();
-    if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
+    releasePointerSafely(session.captureTarget, session.pointerId);
     gesture.current = null;
     pointerId.current = null;
     setTransform(null);
@@ -2941,8 +2935,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           return;
         }
         suppressLostCaptureRef.current = true;
-        const canvas = root.current;
-        if (canvas?.hasPointerCapture?.(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+        releasePointerSafely(root.current, event.pointerId);
         current.lifted = true;
         gesture.current = null;
         pointerId.current = null;
@@ -3250,7 +3243,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     finish(at, cancel, !cancel, event ?? undefined);
     if (at) liveRoom()?.sendCursor({ targetId, ...at, tool, active: false, page: collabPage });
-    if (root.current?.hasPointerCapture?.(e.pointerId)) root.current.releasePointerCapture(e.pointerId);
+    releasePointerSafely(root.current, e.pointerId);
   }
 
   function up(e: ReactPointerEvent<HTMLDivElement>, cancel = false): void {
@@ -3298,7 +3291,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     setActiveTarget(targetId);
     pointerId.current = e.pointerId;
     // Keep clicks on the selection interior so it can receive a double-click.
-    e.currentTarget.setPointerCapture(e.pointerId);
+    capturePointerSafely(e.currentTarget, e.pointerId);
     liftSequence.current += 1;
     if (liftTimer.current) clearTimeout(liftTimer.current);
     liftTimer.current = null;
@@ -3363,8 +3356,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           }
           active.dragRequested = true;
           suppressLostCaptureRef.current = true;
-          const captureTarget = liftCapture.current as (Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void }) | null;
-          if (captureTarget?.hasPointerCapture?.(e.pointerId)) captureTarget.releasePointerCapture?.(e.pointerId);
+          releasePointerSafely(liftCapture.current, e.pointerId);
           liftCapture.current = null;
           active.nativeStarted = true;
           const dpr = window.devicePixelRatio || 1;
@@ -3857,7 +3849,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (e.button !== 0 || linkPick) return;
         e.preventDefault();
         e.stopPropagation();
-        e.currentTarget.setPointerCapture(e.pointerId);
+        capturePointerSafely(e.currentTarget, e.pointerId);
         const p = local(e);
         setLinkPick({ start: p, end: p, pointerId: e.pointerId });
       }}
@@ -3969,14 +3961,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       <svg aria-label="裁剪区域" onPointerDown={(e) => {
         e.stopPropagation();
         cropStart.current = cropPoint(crop.image, world(local(e), liveCamera.current));
-        e.currentTarget.setPointerCapture(e.pointerId);
+        capturePointerSafely(e.currentTarget, e.pointerId);
       }} onPointerMove={(e) => {
         if (!cropStart.current) return;
         const bounds = computePointsBBox([cropStart.current, cropPoint(crop.image, world(local(e), liveCamera.current))]);
         if (bounds.maxX - bounds.minX > .01 && bounds.maxY - bounds.minY > .01) {
           setCrop({ ...crop, region: { x: bounds.minX, y: bounds.minY, width: bounds.maxX - bounds.minX, height: bounds.maxY - bounds.minY } });
         }
-      }} onPointerUp={() => { cropStart.current = null; }} onLostPointerCapture={() => { cropStart.current = null; }}>
+      }} onPointerUp={() => { cropStart.current = null; }} onPointerCancel={() => { cropStart.current = null; }} onLostPointerCapture={() => { cropStart.current = null; }}>
         <polygon points={cropCorners.map((p) => `${p.x},${p.y}`).join(' ')} className="ink-crop-source" />
         <polygon points={cropPolygon.map((p) => `${p.x},${p.y}`).join(' ')} className="ink-crop-region" />
       </svg>

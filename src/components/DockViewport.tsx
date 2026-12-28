@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, t
 import { ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { resizeSplit, type DockNode, type DockSplitNode, type DockTabGroupNode } from '../store/dockLayout';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 
 const splitDetents = [33, 50, 67];
 const detentTolerance = 1e-6;
@@ -126,7 +127,7 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
     event.preventDefault();
     window.clearTimeout(equalizeTimer.current);
     setEqualizing(false);
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     drag.current = {
       pointerId: event.pointerId, split, index, extent: pixels * extent / 100, sizes: split.sizes,
       start: horizontal ? event.clientX : event.clientY,
@@ -154,7 +155,7 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
     frameRequest.current = 0;
     setLive(null);
     if (commit && current.sizes !== current.split.sizes) onResize(current.split.id, current.index, current.sizes);
-    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    releasePointerSafely(event.currentTarget, event.pointerId);
   }
 
   function resizeWithKey(event: KeyboardEvent<HTMLDivElement>, { split, index }: Divider) {

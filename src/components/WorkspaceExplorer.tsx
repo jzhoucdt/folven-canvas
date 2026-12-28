@@ -22,6 +22,7 @@ import {
 } from '../store/workspaceModel';
 import type { ExternalFileOrigin, InkDocument, StudyWorkspaceConfig, WorkspaceResource, WorkspaceResourceGroup } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { randomUuid } from '../utils/randomUuid';
 import { configuredCloudSync } from '../sync/workspaceCloudState';
 import { syncWorkspace, waitForWorkspaceSyncIdle } from '../sync/workspaceSync';
@@ -647,7 +648,7 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         event.preventDefault();
-        event.currentTarget.setPointerCapture?.(event.pointerId);
+        capturePointerSafely(event.currentTarget, event.pointerId);
         resize.current = { pointer: event.pointerId, x: event.clientX, width };
         setPreviewWidth(width);
       }}

@@ -10,6 +10,7 @@ import { createSyncClient } from '../sync/syncClient';
 import { downloadDocumentBlob } from '../sync/workspaceSync';
 import type { BBox, ImageAnnotation, WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { randomUuid } from '../utils/randomUuid';
 import './imageWorkspace.css';
 
@@ -174,7 +175,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     if (!current || event.button !== 0 || gesture.current) return;
     const active = readOnly ? 'pan' : tool;
     if (active !== 'pan' && event.target === event.currentTarget) return;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     gesture.current = { id: event.pointerId, tool: active, start: { x: event.clientX, y: event.clientY },
       origin: current, points: [point(event, current)] };
   }

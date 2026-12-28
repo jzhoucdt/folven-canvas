@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { Pipette, X } from 'lucide-react';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import {
   PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, PRISM_STOPS, buildInkLensGradient, contrastTextColor, normalizeHex,
@@ -175,7 +176,7 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
           if (event.button !== 0 || drag.current) return;
           event.preventDefault();
           event.currentTarget.focus({ preventScroll: true });
-          event.currentTarget.setPointerCapture?.(event.pointerId);
+          capturePointerSafely(event.currentTarget, event.pointerId);
           drag.current = { id: event.pointerId, start: ink };
           scrub(event);
         }}

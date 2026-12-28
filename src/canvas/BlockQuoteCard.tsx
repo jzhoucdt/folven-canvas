@@ -4,6 +4,7 @@ import type { BlockBounds, BlockNode, BlockQuoteCardData } from '../blocknote/bl
 import { BlockPreview } from '../blocknote/BlockPreview';
 import { blockLabel } from '../blocknote/SlashCommandMenu';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import '../blocknote/blockDoc.css';
 
 interface Props {
@@ -50,7 +51,7 @@ export function BlockQuoteCard({ card, block, title, zoom, onMove, onJump, onRem
     <header data-draggable={!!onMove}
       onPointerDown={(event) => {
         if (!onMove || event.button !== 0 || drag.current || (event.target as Element).closest('button')) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
+        capturePointerSafely(event.currentTarget, event.pointerId);
         drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, bounds: card.bounds };
       }}
       onPointerMove={(event) => {

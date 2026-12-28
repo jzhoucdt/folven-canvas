@@ -17,6 +17,7 @@ import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import type { BBox, CanvasTargetId, PaperConfig, PdfClipCard, ReadingState } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { useEntityImageUrl } from '../sync/clipBlobStorage';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { clampMarginPx, MAX_PDF_MARGIN_PX } from './margin';
 import type { OrderedPdfPage } from './pdfPageOrder';
 import { capturePdfRegionToDataUrl, releaseCanvas } from './pdfClipCapture';
@@ -476,7 +477,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     setMarginHandleSide(null);
     setMarginPreview(null);
     onMarginPreview?.(null);
-    if (resize.handle.hasPointerCapture(resize.pointerId)) resize.handle.releasePointerCapture(resize.pointerId);
+    releasePointerSafely(resize.handle, resize.pointerId);
   }, [onMarginPreview]);
 
   useEffect(() => {
@@ -551,7 +552,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     const start = point(event);
     drag.current = { start, lastLocal: start, overlay: event.currentTarget, pointerId: event.pointerId };
     setSelection(clipBox(start, start));
-    event.currentTarget.setPointerCapture(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
   }
 
   function cancelClip(event: PointerEvent<HTMLDivElement>) {
@@ -640,7 +641,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     if (event.button !== 0 || marginDrag.current) return;
     event.stopPropagation();
     event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     marginDrag.current = {
       startX: event.clientX,
       startMarginPx: marginPx,

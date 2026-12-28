@@ -12,6 +12,7 @@ import { resolveMathAutoMode } from '../store/libraryState';
 import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, ToolSet, WheelSlotConfig, WheelToolKind, MathAutoMode } from '../types/ink';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { enterWritingLock, exitWritingLock } from '../ui/glass/glassEngine';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
@@ -462,11 +463,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
       window.removeEventListener('pointerup', fallbackUp, true);
       window.removeEventListener('pointercancel', fallbackCancel, true);
       window.removeEventListener('blur', cancel);
-      try {
-        if (anchor.hasPointerCapture?.(pointerId) !== false) anchor.releasePointerCapture?.(pointerId);
-      } catch {
-        // Cancellation or removal may have already cleared capture.
-      }
+      releasePointerSafely(anchor, pointerId);
     };
     const cancel = () => {
       stop();
@@ -478,11 +475,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
     window.addEventListener('pointerup', fallbackUp, true);
     window.addEventListener('pointercancel', fallbackCancel, true);
     window.addEventListener('blur', cancel);
-    try {
-      anchor.setPointerCapture?.(pointerId);
-    } catch {
-      // The window listeners also cover environments without pointer capture.
-    }
+    capturePointerSafely(anchor, pointerId);
     update(event, false);
   };
   const path = orbitalArc(radius, start, end, orientation);
@@ -1131,7 +1124,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       window.removeEventListener('pointercancel', cancelPointer, true);
       window.removeEventListener('blur', cancel);
       orb.removeEventListener('lostpointercapture', cancelPointer);
-      if (orb.hasPointerCapture?.(pointerId)) orb.releasePointerCapture(pointerId);
+      releasePointerSafely(orb, pointerId);
     };
     orbGesture.current = { stop };
     window.addEventListener('pointermove', move, true);
@@ -1139,11 +1132,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     window.addEventListener('pointercancel', cancelPointer, true);
     window.addEventListener('blur', cancel);
     orb.addEventListener('lostpointercapture', cancelPointer);
-    try {
-      orb.setPointerCapture?.(pointerId);
-    } catch {
-      // A pointer without capture is still tracked by the window listeners.
-    }
+    capturePointerSafely(orb, pointerId);
   }
 
   function clickOrb(event: React.MouseEvent, activateOrb: () => void) {

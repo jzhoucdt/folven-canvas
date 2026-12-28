@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { useInkStore } from '../store/useInkStore';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { isEditing } from './canvasInteraction';
 
 interface ScrollPanStart {
@@ -37,7 +38,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = false;
     element.style.scrollBehavior = '';
     delete element.dataset.panning;
-    try { element.releasePointerCapture?.(current.pointerId); } catch { /* Capture may already be lost. */ }
+    releasePointerSafely(element, current.pointerId);
     onEnd();
   }
   finishRef.current = finish;
@@ -94,7 +95,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     element.style.scrollBehavior = 'auto';
     element.dataset.panning = 'true';
     element.scrollTo?.({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
-    try { element.setPointerCapture?.(event.pointerId); } catch { /* Capture can fail if the pointer ended. */ }
+    capturePointerSafely(element, event.pointerId);
   }
 
   function move(event: PointerEvent<HTMLDivElement>) {
