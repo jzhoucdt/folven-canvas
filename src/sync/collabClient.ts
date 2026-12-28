@@ -358,8 +358,8 @@ export interface CollabEvents {
 }
 
 type LiveInput<T> = Omit<T, keyof LiveIdentity | 'type'>;
-export type RoomOptions = OwnerAuth & { nickname: string; clientId?: string; color?: string; avatarUrl?: string } & (
-  { mode: 'owner'; shareId: string } | { mode: 'guest'; token: string; sessionToken?: string; cursor?: number }
+export type RoomOptions = OwnerAuth & { nickname: string; clientId?: string; color?: string; avatarUrl?: string; cursor?: number } & (
+  { mode: 'owner'; shareId: string } | { mode: 'guest'; token: string; sessionToken?: string }
 );
 
 const heartbeatMs = 25_000;
@@ -399,15 +399,17 @@ export class CollabRoomClient {
   private readonly strokeMoves = new Map<string, LiveInput<StrokeLiveEvent>>();
   private strokeTimer?: ReturnType<typeof setTimeout>;
   private identity: Omit<LiveIdentity, 'ts'>;
-  private bootstrapCursor: number;
+  private bootstrapCursor: number | undefined;
 
   constructor(private readonly options: RoomOptions) {
     this.identity = { clientId: options.clientId ?? '', nickname: options.nickname, color: options.color ?? '' };
-    this.bootstrapCursor = options.mode === 'guest' ? options.cursor ?? 0 : 0;
+    this.bootstrapCursor = options.cursor !== undefined && Number.isSafeInteger(options.cursor) && options.cursor >= 0
+      ? options.cursor
+      : options.mode === 'guest' ? 0 : undefined;
   }
 
   setCursor(cursor: number): void {
-    if (this.options.mode === 'guest' && Number.isSafeInteger(cursor) && cursor >= 0) this.bootstrapCursor = cursor;
+    if (Number.isSafeInteger(cursor) && cursor >= 0) this.bootstrapCursor = cursor;
   }
 
   on<K extends keyof CollabEvents>(type: K, listener: (event: CollabEvents[K]) => void): () => void {
@@ -484,10 +486,10 @@ export class CollabRoomClient {
       if (this.identity.color) url.searchParams.set('color', this.identity.color);
       const avatarUrl = sanitizeAvatarUrl(options.avatarUrl);
       if (avatarUrl) url.searchParams.set('avatarUrl', avatarUrl);
-      if (options.mode === 'guest') {
+      if (this.bootstrapCursor !== undefined && Number.isSafeInteger(this.bootstrapCursor) && this.bootstrapCursor >= 0) {
         url.searchParams.set('cursor', String(this.bootstrapCursor));
-        if (options.sessionToken) url.searchParams.set('session', options.sessionToken);
       }
+      if (options.mode === 'guest' && options.sessionToken) url.searchParams.set('session', options.sessionToken);
       if (options.mode === 'owner' && options.authToken?.trim()) url.searchParams.set('token', options.authToken.trim());
       this.socket = socket = new WebSocket(url);
     } catch {

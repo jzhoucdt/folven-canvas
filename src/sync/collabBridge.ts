@@ -20,7 +20,7 @@ import { invalidateShareToken, readShareToken } from './collabShareLink';
 import { bindRoomBlobCache, confirmRoomBlobHashes } from './roomBlobCache';
 import { documentIdForTarget, type RemoteOperation, type SyncConfig, type SyncOperation, type SyncVersion } from './syncClient';
 import { applyRoomOperation, assertWorkspaceSyncAccount, isNewer, isSyncPullCatchingUp, isWorkspaceSyncActive, needsSyncReplay,
-  onSyncPullFinished, ownerRoomVersionScope, prepareOwnerRoomOperation, retainRoomNavigation } from './workspaceSync';
+  onSyncPullFinished, ownerRoomVersionScope, prepareOwnerRoomOperation, retainRoomNavigation, syncWorkspace } from './workspaceSync';
 import { compactPendingSyncOps, MAX_PENDING_SYNC_OPS, readLatestPendingSyncOps } from './pendingSyncOps';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
 import { retainLocalCover } from './workspaceBlobReferences';
@@ -310,8 +310,11 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
   let pumpTimer: ReturnType<typeof setTimeout> | undefined;
   let documentsRevision = 0;
   let minCursor = 0;
-  let hydratedCursor: number | undefined;
+  let roomCursor: number | undefined;
+  let hydrated = false;
   let hasCurrentBundle = false;
+  let ownerTruncated = false;
+  const bridgeAbort = new AbortController();
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let incoming: RemoteOperation[] | undefined;
@@ -348,14 +351,41 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
     work = task.catch((err) => { console.warn('[collab] bridge task error', err); });
     return task;
   }
+  function isValidCursor(cursor: unknown): cursor is number {
+    return typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor >= 0;
+  }
   function setCursor(cursor: number) {
+    if (!isValidCursor(cursor)) return;
     minCursor = cursor;
+    roomCursor = cursor;
     client.setCursor(cursor);
+  }
+  function advanceCursor(cursor: number) {
+    if (!isValidCursor(cursor)) return;
+    setCursor(roomCursor === undefined ? cursor : Math.max(minCursor, cursor));
   }
   async function replaceBootstrap(bootstrap: ShareBootstrap) {
     if (!active || !guest) return;
     await guest.replaceBootstrap(bootstrap);
-    if (active) setCursor(bootstrap.cursor);
+    if (active) {
+      hydrated = true;
+      setCursor(bootstrap.cursor);
+    }
+  }
+  async function syncOwner() {
+    if (!owner || !active) return;
+    try {
+      const result = await syncWorkspace(owner, async () => {
+        if (!active || inkDb !== db) return;
+        await refreshLibrary();
+        if (!active || inkDb !== db) return;
+        await useInkStore.getState().refreshContent();
+      }, { signal: bridgeAbort.signal });
+      if (active && isValidCursor(result.cursor)) setCursor(result.cursor);
+    } catch (error) {
+      if (!active) return;
+      console.warn('[collab] owner truncated catch-up sync failed', error);
+    }
   }
   async function reloadGuest() {
     if (!guest || !active) return;
@@ -531,6 +561,7 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
         () => operationAllowed(db, workspaceId, operation));
       const change = await (fromBundle ? applying : applying.catch(() => false as const));
       if (!change) continue;
+      if (!fromBundle) advanceCursor(message.cursor);
       if (isAiEdit(operation)) aiEdits.push(operation);
       const targetId = change.target ?? change.previousTarget;
       if (operation.collection === 'strokes' && operation.action === 'patch' && targetId) patchedStrokeTargets.add(targetId);
@@ -615,8 +646,15 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
   });
   const subscriptions = [
     client.on('welcome', ({ cursor, catchUpTruncated }) => {
-      hasCurrentBundle = hydratedCursor !== undefined && !catchUpTruncated && cursor !== undefined && cursor >= hydratedCursor;
-      hydratedCursor = undefined;
+      if (owner) {
+        const regressed = roomCursor !== undefined && isValidCursor(cursor) && cursor < roomCursor;
+        ownerTruncated = Boolean(catchUpTruncated) || regressed;
+        if (roomCursor === undefined && !ownerTruncated && isValidCursor(cursor)) {
+          setCursor(cursor);
+        }
+        return;
+      }
+      hasCurrentBundle = hydrated && roomCursor !== undefined && !catchUpTruncated && isValidCursor(cursor) && cursor >= roomCursor;
     }),
     client.on('status', ({ status }) => {
       if (status !== 'connected') {
@@ -629,9 +667,12 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
         return;
       }
       const reload = !hasCurrentBundle;
+      const pullOwner = ownerTruncated;
       hasCurrentBundle = false;
+      ownerTruncated = false;
       enqueue(async () => {
         if (guest && reload) await reloadGuest();
+        else if (owner && pullOwner) await syncOwner();
         ready = useCollabStore.getState().connectionStatus === 'connected';
         pump();
       });
@@ -640,13 +681,14 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
     client.on('room-config', ({ permission }) => {
       if (permission === 'edit') pump();
     }),
-    client.on('op-ack', ({ opId }) => {
+    client.on('op-ack', ({ opId, cursor }) => {
       const operation = sent.get(opId);
       if (!operation) return;
       sent.delete(opId);
       acknowledged.add(opId);
       if (owner) {
         confirmOperationBlobs(workspaceId, operation);
+        enqueue(async () => { advanceCursor(cursor); });
         if (waitingForCapacity) pump();
       } else {
         enqueue(async () => {
@@ -662,6 +704,7 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
               }
               await db.syncOps.delete(opId);
             });
+            advanceCursor(cursor);
             persisted = true;
           } finally {
             acknowledged.delete(opId);
@@ -698,14 +741,15 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
     setCursor,
     connectFromHydrated(cursor: number) {
       const currentCursor = Math.max(minCursor, cursor);
+      hydrated = true;
       setCursor(currentCursor);
-      hydratedCursor = currentCursor;
       client.connect();
     },
     applyIncremental(ops: readonly RemoteOperation[]) { return enqueue(() => applyIncoming(ops, true)); },
     replaceBootstrap(bootstrap: ShareBootstrap) { return enqueue(() => replaceBootstrap(bootstrap)); },
     async stop() {
       active = false;
+      bridgeAbort.abort();
       clearTimeout(retryTimer);
       clearTimeout(refreshTimer);
       clearTimeout(pumpTimer);

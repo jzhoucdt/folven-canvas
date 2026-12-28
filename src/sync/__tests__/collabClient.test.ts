@@ -378,6 +378,33 @@ describe('room socket', () => {
     const expected = ({ 4402: 'payment-required', 4403: 'forbidden', 4404: 'unavailable', 4410: 'revoked', 4426: 'upgrade-required' } as const)[code as 4402 | 4403 | 4404 | 4410 | 4426];
     expect(status).toHaveBeenCalledWith(expect.objectContaining({ reason: expected }));
   });
+
+  it('tracks and attaches valid cursors for owner sockets across reconnects while omitting unknown initial cursor', () => {
+    vi.useFakeTimers();
+    const owner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token' });
+    cleanup = () => owner.disconnect();
+    owner.connect();
+    expect(RoomSocket.instances[0].url.searchParams.has('cursor')).toBe(false);
+
+    owner.setCursor(0);
+    RoomSocket.instances[0].close(1006);
+    vi.advanceTimersByTime(500);
+    expect(RoomSocket.instances[1].url.searchParams.get('cursor')).toBe('0');
+
+    owner.setCursor(42);
+    owner.setCursor(-1);
+    owner.setCursor(Number.NaN);
+    owner.setCursor(3.5);
+    RoomSocket.instances[1].close(1006);
+    vi.advanceTimersByTime(1000);
+    expect(RoomSocket.instances[2].url.searchParams.get('cursor')).toBe('42');
+
+    owner.disconnect();
+    const seededOwner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token', cursor: 7 });
+    cleanup = () => seededOwner.disconnect();
+    seededOwner.connect();
+    expect(RoomSocket.instances[3].url.searchParams.get('cursor')).toBe('7');
+  });
 });
 
 describe('room state', () => {
