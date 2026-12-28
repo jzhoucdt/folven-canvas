@@ -19,7 +19,7 @@ from uuid import uuid4
 from server.app.db import Database
 from server.app.services.acl_service import PermissionDeniedError, TreeAclService, UserIdentity
 from server.app.services.sync_service import SyncService, resolve_target
-from server.app.stroke_codec import expand_stroke_value
+from server.app.stroke_codec import compact_points_bounds, expand_stroke_value
 from server.app.transcription import stroke_fingerprint
 
 
@@ -473,12 +473,14 @@ def database(*, write=False, actor=None, acl_service=None, share_room_hub=None):
 
 def _prepare_stroke(stroke):
     if not all(key in (stroke.get("bbox") or {}) for key in BOX_KEYS):
-        points = stroke.get("points") or ()
+        points = stroke.get("points")
         if points:
             stroke["bbox"] = as_bbox((
                 min(point["x"] for point in points), min(point["y"] for point in points),
                 max(point["x"] for point in points), max(point["y"] for point in points),
             ))
+        elif stroke.get("compactPoints") is not None:
+            stroke["bbox"] = as_bbox(compact_points_bounds(stroke["compactPoints"]))
     return stroke
 
 
