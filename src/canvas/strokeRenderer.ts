@@ -11,6 +11,14 @@ const preparedV1 = new WeakMap<Stroke, PreparedStrokeGeometry>();
 const preparedV2Preview = new WeakMap<Stroke, PreparedStrokeGeometry>();
 const darkSurfaceColors = new Map<string, string>();
 
+export function getCachedStrokeGeometry(stroke: Stroke, previewLegacyWithV2 = false): PreparedStrokeGeometry | undefined {
+  return (previewLegacyWithV2 ? preparedV2Preview : preparedV1).get(stroke);
+}
+
+export function setCachedStrokeGeometry(stroke: Stroke, geometry: PreparedStrokeGeometry, previewLegacyWithV2 = false): void {
+  (previewLegacyWithV2 ? preparedV2Preview : preparedV1).set(stroke, geometry);
+}
+
 function arrow(path: StrokePath, start: Point, end: Point, size: number): void {
   const direction = Math.atan2(end.y - start.y, end.x - start.x);
   const length = Math.min(size * 4, Math.hypot(end.x - start.x, end.y - start.y) * .6);
