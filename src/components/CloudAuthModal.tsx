@@ -6,6 +6,7 @@ import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl } from '../config/tauriOrigin';
 import { runtimeAdapter } from '../runtime/adapter';
 import { openExternalUrl } from '../runtime/externalUrl';
+import { isTauriRuntime, listenTauriEvent } from '../runtime/tauriIpc';
 import { useInkStore } from '../store/useInkStore';
 import {
   applyVerifiedAccount, fallbackLifeosIdConfig, fetchInkAuthCaptchaConfig, fetchLifeosIdConfig, fetchLifeosMe, loginLifeosId, refreshActiveSuiteProfile,
@@ -222,12 +223,11 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
     let disposed = false;
     let unlisten: (() => void) | undefined;
     if (runtimeAdapter.platform === 'tauri') {
-      void import('@tauri-apps/api/event').then(({ listen }) =>
-        listen<string[]>('deep-link://new-url', ({ payload }) => {
-          const callback = payload.find((link) => link.startsWith(resolveOidcRedirectUri('tauri') + '?'));
-          if (!disposed && callback) finishOidc(new URL(callback));
-        }),
-      ).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => undefined);
+      void listenTauriEvent('inkos://deep-link', (link) => {
+        if (!disposed && link.startsWith(resolveOidcRedirectUri('tauri') + '?')) {
+          finishOidc(new URL(link));
+        }
+      }).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => undefined);
     } else if (window.location.pathname === oidcCallbackPath) {
       queueMicrotask(() => {
         if (disposed) return;
@@ -378,14 +378,11 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       if (signal.aborted) return;
       if (runtimeAdapter.platform === 'tauri') {
         try {
-          const { invoke } = await import('@tauri-apps/api/core');
           signal.throwIfAborted();
-          await invoke('open_external_url', { url: authorizeUrl });
+          await openExternalUrl(authorizeUrl);
         } catch (reason) {
           signal.throwIfAborted();
-          const native = window as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } };
-          if (typeof native.__TAURI_INTERNALS__?.invoke === 'function' &&
-              !/command .*not found|unknown command/i.test(String(reason))) throw reason;
+          if (isTauriRuntime() && !/command .*not found|unknown command/i.test(String(reason))) throw reason;
           const externalUrl = new URL(authorizeUrl);
           if (externalUrl.protocol !== 'https:' || externalUrl.username || externalUrl.password) {
             throw new Error('统一身份认证地址须为 HTTPS URL');

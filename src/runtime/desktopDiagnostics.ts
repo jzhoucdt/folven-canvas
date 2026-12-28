@@ -1,5 +1,5 @@
-import { isTauri } from '@tauri-apps/api/core';
 import { version } from '../../package.json';
+import { isTauriRuntime } from './tauriIpc';
 
 const maxTimingSamples = 4096;
 const maxSyncEvents = 512;
@@ -129,7 +129,7 @@ function downloadReport() {
     sessionStartedAt,
     exportedAt: Date.now(),
     environment: {
-      runtime: isTauri() ? 'desktop' : 'browser',
+      runtime: isTauriRuntime() ? 'desktop' : 'browser',
       chromium: /(?:Chrome|Chromium)\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? null,
       screenWidth: screen.width,
       screenHeight: screen.height,

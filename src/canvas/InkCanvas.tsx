@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauriRuntime as isTauri } from '../runtime/tauriIpc';
 import { recordInkDiagnosticFrame, recordInkDiagnosticInput } from '../runtime/desktopDiagnostics';
 import { useShallow } from 'zustand/react/shallow';
 import { collectLeftExpressionStrokes, detectTrailingEquals, handwrittenStrokeBounds, isHandwrittenStrokeInBounds, isPotentialEqualsStroke,

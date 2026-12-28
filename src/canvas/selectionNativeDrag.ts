@@ -1,5 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invokeTauri, isTauriRuntime, listenTauriEvent, type StagedNativeSelectionDrag } from '../runtime/tauriIpc';
 
 const listeners = new Set<(active: boolean) => void>();
 let active = false;
@@ -36,11 +35,11 @@ export function isNativeSelectionDragActive(): boolean {
 export function subscribeNativeSelectionDrag(listener: (active: boolean) => void): () => void {
   listeners.add(listener);
   listener(active);
-  if (!nativeSubscriptionStarted && isTauri()) {
+  if (!nativeSubscriptionStarted && isTauriRuntime()) {
     nativeSubscriptionStarted = true;
     try {
-      void listen<boolean>('inkos://native-selection-drag-state', (event) => {
-        if (event.payload) beginNativeSelectionDrag();
+      void listenTauriEvent('inkos://native-selection-drag-state', (payload) => {
+        if (payload) beginNativeSelectionDrag();
         else endNativeSelectionDrag();
       }).catch(() => {
         nativeSubscriptionStarted = false;
@@ -60,10 +59,7 @@ export function resetNativeSelectionDragStateForTests() {
   listeners.forEach((listener) => listener(false));
 }
 
-export interface StagedSelectionDrag {
-  stagedId: string;
-  path: string;
-}
+export type StagedSelectionDrag = StagedNativeSelectionDrag;
 
 export interface StartSelectionNativeDragOptions {
   blob: Blob;
@@ -111,7 +107,7 @@ let pointerPreviewGeneration = 0;
 
 function sendPointerMove(options: MovePointerDragPreviewOptions): void {
   pointerMoveInFlight = true;
-  void invoke('move_pointer_drag_preview', { ...options }).catch(() => undefined).finally(() => {
+  void invokeTauri('move_pointer_drag_preview', { ...options }).catch(() => undefined).finally(() => {
     pointerMoveInFlight = false;
     if (pendingPointerMove && pointerPreviewActive) {
       const latest = pendingPointerMove;
@@ -122,12 +118,12 @@ function sendPointerMove(options: MovePointerDragPreviewOptions): void {
 }
 
 export async function beginPointerDragPreview(options: BeginPointerDragPreviewOptions): Promise<boolean> {
-  if (!isTauri()) return false;
+  if (!isTauriRuntime()) return false;
   const generation = ++pointerPreviewGeneration;
   beginNativeSelectionDrag();
   try {
     const { blob, ...request } = options;
-    await invoke('begin_pointer_drag_preview', { request: {
+    await invokeTauri('begin_pointer_drag_preview', { request: {
       ...request,
       ...(!request.stagedId && blob ? { pngBase64: await blobBase64(blob) } : {}),
     } });
@@ -160,29 +156,23 @@ export async function endPointerDragPreview(): Promise<void> {
   pointerMoveFrame = 0;
   pendingPointerMove = null;
   try {
-    if (isTauri()) await invoke('end_pointer_drag_preview');
+    if (isTauriRuntime()) await invokeTauri('end_pointer_drag_preview');
   } finally {
     endNativeSelectionDrag();
   }
 }
 
 export async function dropPngIntoWebPane(options: { label: string; stagedId: string; localX: number; localY: number }): Promise<void> {
-  await invoke('drop_png_into_web_pane', options);
+  await invokeTauri('drop_png_into_web_pane', options);
 }
 
 export async function dropPngIntoAnyWebPaneAtCursor(options: { stagedId: string; screenX?: number; screenY?: number }): Promise<boolean> {
-  if (!isTauri()) return false;
-  return invoke<boolean>('drop_png_into_any_web_pane_at_cursor', options);
+  if (!isTauriRuntime()) return false;
+  return invokeTauri('drop_png_into_any_web_pane_at_cursor', options);
 }
 
 export async function copyDragPngToClipboard(stagedId: string): Promise<void> {
-  await invoke('copy_drag_png_to_clipboard', { stagedId });
-}
-
-interface NativeDragResponse {
-  status: 'dropped' | 'cancelled' | 'released' | 'busy' | 'unsupported';
-  path?: string;
-  dropEffect?: number;
+  await invokeTauri('copy_drag_png_to_clipboard', { stagedId });
 }
 
 async function blobBase64(blob: Blob): Promise<string> {
@@ -212,9 +202,9 @@ async function copyPng(blob: Blob): Promise<void> {
 }
 
 export async function stageSelectionNativeDrag(blob: Blob): Promise<StagedSelectionDrag | null> {
-  if (!isTauri()) return null;
+  if (!isTauriRuntime()) return null;
   try {
-    return await invoke<StagedSelectionDrag>('stage_native_selection_drag', { pngBase64: await blobBase64(blob) });
+    return await invokeTauri('stage_native_selection_drag', { pngBase64: await blobBase64(blob) });
   } catch {
     return null;
   }
@@ -224,7 +214,7 @@ export async function stageSelectionNativeDrag(blob: Blob): Promise<StagedSelect
 export async function startSelectionNativeDrag(input: Blob | StartSelectionNativeDragOptions): Promise<'dropped' | 'cancelled' | 'released' | 'copied'> {
   const options = input instanceof Blob ? { blob: input } : input;
   const { blob } = options;
-  if (isTauri()) {
+  if (isTauriRuntime()) {
     beginNativeSelectionDrag();
     try {
       const request = {
@@ -240,7 +230,7 @@ export async function startSelectionNativeDrag(input: Blob | StartSelectionNativ
         previewHeight: options.previewHeight,
         dpr: options.dpr,
       };
-      const result = await invoke<NativeDragResponse>('start_native_selection_drag', { request });
+      const result = await invokeTauri('start_native_selection_drag', { request });
       if (result.status === 'dropped' || result.status === 'cancelled' || result.status === 'released') return result.status;
       if (result.status === 'busy') return 'cancelled';
     } catch {

@@ -1,4 +1,4 @@
-﻿import { isTauri } from '@tauri-apps/api/core';
+import { isTauriRuntime as isTauri } from '../runtime/tauriIpc';
 import {
   ChevronLeft, ChevronRight, Cloud, Download, ExternalLink, File, FileText, Film, Folder,
   FolderPlus, Image, Info, LoaderCircle, Plus, Presentation, RefreshCw, Search, Trash2, X,

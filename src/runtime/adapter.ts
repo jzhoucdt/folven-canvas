@@ -1,5 +1,5 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
 import { version } from '../../package.json';
+import { createTauriChannel, invokeTauri, isTauriRuntime, listenTauriEvent } from './tauriIpc';
 
 export interface RuntimeInfo {
   /** Browser runtime (`web`) or the native OS name (`windows`, `macos`, `linux`). */
@@ -26,11 +26,9 @@ const webStylusHardwareStatus: StylusHardwareStatus = {
 };
 
 export async function detectStylusHardware(): Promise<StylusHardwareStatus> {
-  const nativeWindow = typeof window === 'undefined' ? undefined
-    : (window as Window & { __TAURI_INTERNALS__?: unknown });
-  if (!nativeWindow?.__TAURI_INTERNALS__) return webStylusHardwareStatus;
+  if (!isTauriRuntime()) return webStylusHardwareStatus;
   try {
-    return await invoke<StylusHardwareStatus>('detect_stylus_hardware');
+    return await invokeTauri('detect_stylus_hardware');
   } catch {
     return webStylusHardwareStatus;
   }
@@ -67,8 +65,8 @@ export function registerWebPaneCleanup(listener: (profileScope?: string) => Prom
 function cleanUpWebPanes(command: 'web_pane_close_all' | 'web_pane_clear_profile', profileScope?: string): Promise<void> {
   const pending = [webPaneCleanup, ...[...webPaneCleanupListeners].map((listener) => listener(profileScope))];
   const cleanup = Promise.allSettled(pending).then(() => command === 'web_pane_close_all'
-    ? invoke<void>(command)
-    : invoke<void>(command, { profileScope }));
+    ? invokeTauri('web_pane_close_all')
+    : invokeTauri('web_pane_clear_profile', { profileScope }));
   webPaneCleanup = cleanup;
   return cleanup.finally(() => {
     if (webPaneCleanup === cleanup) webPaneCleanup = undefined;
@@ -78,20 +76,20 @@ function cleanUpWebPanes(command: 'web_pane_close_all' | 'web_pane_clear_profile
 const nativeWebPane = {
   open: (paneId: string, url: string, bounds: WebPaneBounds, onNavigation: (state: WebPaneNavigation) => void,
     profileScope?: string) => {
-    const open = () => invoke<void>('web_pane_open', { paneId, url, bounds, onNavigation: new Channel(onNavigation), profileScope });
+    const open = () => invokeTauri('web_pane_open', { paneId, url, bounds, onNavigation: createTauriChannel(onNavigation), profileScope });
     return webPaneCleanup ? webPaneCleanup.then(open, open) : open();
   },
-  navigate: (paneId: string, url: string) => invoke<void>('web_pane_navigate', { paneId, url }),
-  control: (paneId: string, action: WebPaneAction) => invoke<void>('web_pane_navigate', { paneId, action }),
-  openExternal: (paneId: string) => invoke<void>('web_pane_open_external', { paneId }),
-  setBounds: (paneId: string, bounds: WebPaneBounds) => invoke<void>('web_pane_set_bounds', { paneId, bounds }),
-  close: (paneId: string) => invoke<void>('web_pane_close', { paneId }),
+  navigate: (paneId: string, url: string) => invokeTauri('web_pane_navigate', { paneId, url }),
+  control: (paneId: string, action: WebPaneAction) => invokeTauri('web_pane_navigate', { paneId, action }),
+  openExternal: (paneId: string) => invokeTauri('web_pane_open_external', { paneId }),
+  setBounds: (paneId: string, bounds: WebPaneBounds) => invokeTauri('web_pane_set_bounds', { paneId, bounds }),
+  close: (paneId: string) => invokeTauri('web_pane_close', { paneId }),
   closeAll: () => cleanUpWebPanes('web_pane_close_all'),
   clearProfile: (profileScope?: string) => cleanUpWebPanes('web_pane_clear_profile', profileScope),
-  getAnchor: (paneId: string) => invoke<WebPaneAnchor>('web_pane_get_anchor', { paneId }),
-  seekAnchor: (paneId: string, anchor: WebPaneAnchor) => invoke<void>('web_pane_seek_anchor', { paneId, anchor }),
+  getAnchor: (paneId: string) => invokeTauri('web_pane_get_anchor', { paneId }),
+  seekAnchor: (paneId: string, anchor: WebPaneAnchor) => invokeTauri('web_pane_seek_anchor', { paneId, anchor }),
   captureRegion: (paneId: string, region?: WebPaneBounds) =>
-    invoke<string>('web_pane_capture_region', { paneId, region }),
+    invokeTauri('web_pane_capture_region', { paneId, region }),
 };
 
 export interface RuntimeAdapter {
@@ -165,7 +163,7 @@ export class TauriRuntimeAdapter implements RuntimeAdapter {
   }
 
   async getRuntimeInfo(): Promise<RuntimeInfo> {
-    const info = await invoke<RuntimeInfo>('get_runtime_info');
+    const info = await invokeTauri('get_runtime_info');
     this.capabilities = { ...info.capabilities };
     return info;
   }
@@ -176,21 +174,16 @@ export class TauriRuntimeAdapter implements RuntimeAdapter {
   }
 
   setMinimizeToTray(enabled: boolean): Promise<void> {
-    return invoke('set_minimize_to_tray', { enabled });
+    return invokeTauri('set_minimize_to_tray', { enabled });
   }
 
-  async onTraySync(handler: () => void): Promise<() => void> {
-    const { listen } = await import('@tauri-apps/api/event');
-    return listen('inkos://tray-sync', () => handler());
+  onTraySync(handler: () => void): Promise<() => void> {
+    return listenTauriEvent('inkos://tray-sync', () => handler());
   }
 }
 
 export function createRuntimeAdapter(): RuntimeAdapter {
-  const nativeWindow = typeof window === 'undefined'
-    ? undefined
-    : (window as Window & { __TAURI_INTERNALS__?: unknown });
-
-  return nativeWindow?.__TAURI_INTERNALS__ ? new TauriRuntimeAdapter() : new WebRuntimeAdapter();
+  return isTauriRuntime() ? new TauriRuntimeAdapter() : new WebRuntimeAdapter();
 }
 
 export const runtimeAdapter = createRuntimeAdapter();

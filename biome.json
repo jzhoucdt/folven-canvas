@@ -18,7 +18,16 @@
 				"noDescendingSpecificity": "off",
 				"useTemplate": "off",
 				"useExponentiationOperator": "off",
-				"useImportType": "warn"
+				"useImportType": "warn",
+				"noRestrictedImports": {
+					"level": "error",
+					"options": {
+						"paths": {
+							"@tauri-apps/api/core": "Import Tauri IPC helpers from src/runtime/tauriIpc instead of @tauri-apps/api/core directly.",
+							"@tauri-apps/api/event": "Import Tauri event helpers from src/runtime/tauriIpc instead of @tauri-apps/api/event directly."
+						}
+					}
+				}
 			},
 			"complexity": {
 				"noImportantStyles": "off",
@@ -71,6 +80,16 @@
 				"rules": {
 					"correctness": {
 						"useHookAtTopLevel": "off"
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/runtime/**", "src/**/*.test.ts", "src/**/*.test.tsx"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": "off"
 					}
 				}
 			}

@@ -1,6 +1,6 @@
-import { invoke } from '@tauri-apps/api/core';
 import { version } from '../../package.json';
 import { runtimeAdapter } from './adapter';
+import { invokeTauri, listenTauriEvent } from './tauriIpc';
 import { suiteConfig } from '../config/suiteConfig';
 import { getRegistrableRootDomain } from '../sync/safeExternalActionUrl';
 import {
@@ -192,11 +192,11 @@ function resolveOverride(customEndpoint?: string): string | undefined {
 }
 
 export function getDesktopUpdaterConfig(): Promise<DesktopUpdaterConfig> {
-  return invoke('get_updater_config');
+  return invokeTauri('get_updater_config');
 }
 
 export async function checkDesktopUpdate(customEndpoint?: string): Promise<DesktopUpdateCheckResult> {
-  return invoke('check_for_update', { endpoint: resolveOverride(customEndpoint) });
+  return invokeTauri('check_for_update', { endpoint: resolveOverride(customEndpoint) });
 }
 
 export async function installDesktopUpdate(
@@ -204,10 +204,9 @@ export async function installDesktopUpdate(
   options?: { customEndpoint?: string; onProgress?: (progress: UpdateInstallProgress) => void },
 ): Promise<'restarting' | 'installer-started' | 'up-to-date'> {
   const endpoint = resolveOverride(options?.customEndpoint);
-  const { listen } = await import('@tauri-apps/api/event');
-  const unlisten = await listen<UpdateInstallProgress>('inkos://updater-progress', ({ payload }) => options?.onProgress?.(payload));
+  const unlisten = await listenTauriEvent('inkos://updater-progress', (payload) => options?.onProgress?.(payload));
   try {
-    const result = await invoke<'up-to-date' | 'restarting' | null>('install_update', { endpoint, version: _update.version });
+    const result = await invokeTauri('install_update', { endpoint, version: _update.version });
     return result ?? 'restarting';
   } finally {
     unlisten();
@@ -267,8 +266,7 @@ export async function fetchRemoteServerVersion(serverUrl: string): Promise<{ ser
 
 async function withUpdaterProgress<T>(options: { customEndpoint?: string; onProgress?: (progress: UpdateInstallProgress) => void }, action: (endpoint?: string) => Promise<T>): Promise<T> {
   const endpoint = resolveOverride(options.customEndpoint);
-  const { listen } = await import('@tauri-apps/api/event');
-  const unlisten = await listen<UpdateInstallProgress>('inkos://updater-progress', ({ payload }) => options.onProgress?.(payload));
+  const unlisten = await listenTauriEvent('inkos://updater-progress', (payload) => options.onProgress?.(payload));
   try {
     return await action(endpoint);
   } finally {
@@ -278,12 +276,12 @@ async function withUpdaterProgress<T>(options: { customEndpoint?: string; onProg
 
 export function downloadDesktopUpdate(update: DesktopUpdateInfo, options: { customEndpoint?: string; onProgress?: (progress: UpdateInstallProgress) => void } = {}) {
   void update;
-  return withUpdaterProgress(options, (endpoint) => invoke<{ status: 'ready' | 'up-to-date'; version?: string | null }>('download_update', { endpoint }));
+  return withUpdaterProgress(options, (endpoint) => invokeTauri('download_update', { endpoint }));
 }
 
 export function applyDownloadedDesktopUpdate(update: DesktopUpdateInfo, options: { customEndpoint?: string; onProgress?: (progress: UpdateInstallProgress) => void } = {}) {
   return withUpdaterProgress(options, async (endpoint) => {
-    const result = await invoke<'up-to-date' | 'restarting' | null>('apply_downloaded_update', { endpoint, version: update.version });
+    const result = await invokeTauri('apply_downloaded_update', { endpoint, version: update.version });
     return result ?? 'restarting';
   });
 }

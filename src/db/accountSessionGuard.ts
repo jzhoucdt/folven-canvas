@@ -1,5 +1,6 @@
 import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type InkOSDB } from './inkDb';
 import { workspaceContentScope, workspaceContainsTarget } from './workspaceContent';
+import { isTauriRuntime } from '../runtime/tauriIpc';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
 import { abortAuthenticatedSyncRequests, isObservedSyncRequest, isSameTrustedOrigin, markTransientAuthResponse } from '../sync/syncClient';
 import { accountOwnerScope, authenticatedAccountId, isLegacyBareAccountId, matchesAccountOwner, syncOperationOwner } from '../sync/accountOwnerScope';
@@ -571,7 +572,7 @@ async function tryRefreshAccessToken(
 ): Promise<'failed' | 'transient' | string> {
   const base = session.serverUrl?.trim().replace(/\/+$/, '');
   const refreshToken = session.refreshToken?.trim();
-  const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const isNative = isTauriRuntime();
   if (!base || (!refreshToken && isNative)) return 'failed';
   if (activeRefresh) {
     return toRefreshOutcome(await activeRefresh);
@@ -761,7 +762,7 @@ function revokeServerSession(session: Session): void {
   const token = session.authToken?.trim();
   const base = session.serverUrl?.trim().replace(/\/+$/, '');
   if (!base || typeof fetch !== 'function') return;
-  const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const isNative = isTauriRuntime();
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   const credentials: RequestCredentials = isNative ? 'omit' : 'include';
   if (token) {

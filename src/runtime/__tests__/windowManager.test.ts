@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 it('awaits child pane teardown before closing the native popout window', async () => {
-  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('isTauri', true);
   let finishTeardown!: () => void;
   closeAll.mockReturnValue(new Promise<void>((resolve) => { finishTeardown = resolve; }));
 
@@ -27,7 +27,7 @@ it('awaits child pane teardown before closing the native popout window', async (
 });
 
 it('still requests the native popout close if child pane teardown rejects', async () => {
-  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('isTauri', true);
   closeAll.mockRejectedValue(new Error('child pane already closed'));
 
   await closeCurrentPopoutWindow();

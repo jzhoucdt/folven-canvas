@@ -1,5 +1,8 @@
 import type { DockTab } from '../store/dockLayout';
 import { runtimeAdapter } from './adapter';
+import { isTauriRuntime } from './tauriIpc';
+
+export { isTauriRuntime };
 
 export interface PopoutParams {
   workspaceId: string;
@@ -62,10 +65,6 @@ export function parsePopoutParams(search: string): PopoutParams | null {
   if (sourceGroupId) params.sourceGroupId = sourceGroupId;
   if (workspaceTitle) params.workspaceTitle = workspaceTitle;
   return params;
-}
-
-export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean((window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
 export function isTauriDesktopRuntime(): boolean {

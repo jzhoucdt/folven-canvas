@@ -1,21 +1,15 @@
 use serde::Serialize;
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::{Component, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(desktop)]
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{ipc::Response, AppHandle, Manager};
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter,
+    AppHandle, Emitter, Manager,
 };
 
 mod deep_link;
@@ -302,11 +296,6 @@ fn set_minimize_to_tray(enabled: bool, state: tauri::State<'_, TraySettings>) {
     state.inner().0.store(enabled, Ordering::Relaxed);
 }
 
-#[tauri::command]
-fn get_minimize_to_tray(state: tauri::State<'_, TraySettings>) -> bool {
-    state.is_enabled()
-}
-
 #[cfg(any(desktop, test))]
 fn should_hide_to_tray_on_close(window_label: &str, minimize_to_tray: bool) -> bool {
     window_label == "main" && minimize_to_tray
@@ -365,58 +354,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     }
     tray.build(app)?;
     Ok(())
-}
-
-/// Read up to `length` bytes from a file relative to the app's local data directory.
-#[tauri::command]
-async fn read_local_file_chunk(
-    app: AppHandle,
-    path: PathBuf,
-    offset: u64,
-    length: u32,
-) -> Result<Response, String> {
-    const MAX_CHUNK_BYTES: u32 = 8 * 1024 * 1024;
-
-    if length > MAX_CHUNK_BYTES {
-        return Err(format!(
-            "Chunk length must not exceed {MAX_CHUNK_BYTES} bytes"
-        ));
-    }
-    if path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err("Expected a path relative to the InkOS local data directory".to_owned());
-    }
-
-    let data_dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|err| err.to_string())?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let root = data_dir.canonicalize().map_err(|err| err.to_string())?;
-        let path = root
-            .join(path)
-            .canonicalize()
-            .map_err(|err| err.to_string())?;
-        if !path.starts_with(&root) || !path.is_file() {
-            return Err("Expected a file inside the InkOS local data directory".to_owned());
-        }
-
-        let mut file = File::open(path).map_err(|err| err.to_string())?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|err| err.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(u64::from(length))
-            .read_to_end(&mut bytes)
-            .map_err(|err| err.to_string())?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|err| err.to_string())??;
-
-    Ok(Response::new(bytes))
 }
 
 #[cfg(windows)]
@@ -503,10 +440,8 @@ pub fn run() {
             get_runtime_info,
             stylus_detect::detect_stylus_hardware,
             set_minimize_to_tray,
-            get_minimize_to_tray,
             open_external_url,
             open_suite_desktop_url,
-            read_local_file_chunk,
             local_streamer::register_direct_stream,
             local_streamer::unregister_direct_stream,
             native_drag::start_native_selection_drag,
