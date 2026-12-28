@@ -196,6 +196,31 @@ describe('room socket', () => {
     expect(socket.frames).toHaveLength(3);
   });
 
+  it('includes layerId on start, batched move, end, and cancel stroke-live frames', () => {
+    vi.useFakeTimers();
+    const { client, socket } = joinedRoom();
+    const stroke = {
+      strokeId: 'stroke-layer-1',
+      targetId,
+      layerId: 'layer-public',
+      tool: 'gel',
+      strokeColor: '#191918',
+      size: 2,
+      opacity: 1,
+    } as const;
+    client.sendStrokeLive({ ...stroke, phase: 'start', points: [{ x: 0, y: 0 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 1, y: 2 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 3, y: 4 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'end', points: [{ x: 5, y: 6 }] });
+    client.sendStrokeLive({ ...stroke, strokeId: 'stroke-layer-2', phase: 'cancel', points: [] });
+    expect(socket.frames.map(({ strokeId, phase, layerId, points }) => ({ strokeId, phase, layerId, points }))).toEqual([
+      { strokeId: 'stroke-layer-1', phase: 'start', layerId: 'layer-public', points: [{ x: 0, y: 0 }] },
+      { strokeId: 'stroke-layer-1', phase: 'move', layerId: 'layer-public', points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] },
+      { strokeId: 'stroke-layer-1', phase: 'end', layerId: 'layer-public', points: [{ x: 5, y: 6 }] },
+      { strokeId: 'stroke-layer-2', phase: 'cancel', layerId: 'layer-public', points: [] },
+    ]);
+  });
+
   it('suppresses operation echoes, emits acknowledgements and preserves other clients’ operations', () => {
     const { client, socket } = joinedRoom();
     const listener = vi.fn();

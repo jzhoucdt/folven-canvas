@@ -304,7 +304,7 @@ export interface CursorEvent extends LiveIdentity {
 }
 
 export interface StrokeLiveEvent extends LiveIdentity {
-  type: 'stroke-live'; strokeId: string; targetId: CanvasTargetId; phase: 'start' | 'move' | 'end' | 'cancel';
+  type: 'stroke-live'; strokeId: string; targetId: CanvasTargetId; layerId?: string; phase: 'start' | 'move' | 'end' | 'cancel';
   tool: string; strokeColor: string; size: number; opacity: number; points: CollabPoint[];
 }
 
@@ -633,7 +633,12 @@ export class CollabRoomClient {
     if (!this.joined) return;
     if (event.phase === 'move') {
       const queued = this.strokeMoves.get(event.strokeId);
-      this.strokeMoves.set(event.strokeId, { ...event, points: [...(queued?.points ?? []), ...event.points] });
+      const layerId = event.layerId ?? queued?.layerId;
+      this.strokeMoves.set(event.strokeId, {
+        ...event,
+        ...(layerId !== undefined ? { layerId } : {}),
+        points: [...(queued?.points ?? []), ...event.points],
+      });
       this.strokeTimer ??= setTimeout(() => {
         this.strokeTimer = undefined;
         for (const id of this.strokeMoves.keys()) this.flushStroke(id);

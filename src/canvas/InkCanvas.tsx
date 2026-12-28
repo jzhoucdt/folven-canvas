@@ -448,7 +448,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [workspaceId]);
   const sendLiveInk = useCallback((stroke: Stroke, phase: 'start' | 'move' | 'end' | 'cancel', points: readonly StrokePoint[] = []) => {
     const { kind, color, size, opacity } = stroke.brush;
-    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
+    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, layerId: stroke.layerId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
       points: points.map(({ x, y, pressure, timestamp }) => ({ x, y, p: pressure, t: timestamp })) });
   }, [liveRoom, targetId]);
   const linkingDraft = useInkStore((s) => !finite && s.linkingDraft?.workspaceId === workspaceId ? s.linkingDraft : null);
@@ -3813,7 +3813,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       <div className="ink-object-world" style={{ transform: worldTransform }}>
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest} />
       </div>}
-    {roomConnected && <CollabOverlay targetId={targetId} camera={camera} />}
+    {roomConnected && <CollabOverlay targetId={targetId} camera={camera} darkPaper={darkPaper} />}
     {stylusHint && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-stylus-hint" role="status">
       <span>{stylusHint === 'ink-hint' ? WINDOWS_INK_HINT : `鼠标绘制已关闭。${WINDOWS_INK_HINT}`}</span>
       {stylusHint === 'allow-hint' && <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
