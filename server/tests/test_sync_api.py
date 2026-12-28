@@ -1,9 +1,12 @@
+import asyncio
 import gzip
 import hashlib
 import json
+import time
 import tracemalloc
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from server.app.db import Database
@@ -643,6 +646,118 @@ def test_plain_snapshot_upload_stays_compatible(client):
     payload = {"id": "plain-a", "createdAt": 202, "state": {"strokes": []}}
 
     assert client.post(url, json=payload).json() == payload
+
+
+def test_gzip_snapshot_upload_supports_multimember_and_content_encodings(client, monkeypatch):
+    from server.app import main
+
+    url = "/api/documents/board-1/snapshots"
+    payload = {"id": "multi-a", "createdAt": 204, "state": {"strokes": [{"id": "s1"}]}}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    split = len(raw) // 2
+    multimember = gzip.compress(raw[:split]) + b"\x00\x00\x00" + gzip.compress(raw[split:]) + b"\x00\x00"
+
+    saved_multi = client.post(
+        url, content=multimember, headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+    assert saved_multi.status_code == 201
+    assert saved_multi.json() == payload
+
+    payload_x = {"id": "xgzip-a", "createdAt": 205, "state": {"strokes": []}}
+    saved_x = client.post(
+        url, content=gzip.compress(json.dumps(payload_x).encode("utf-8")),
+        headers={"Content-Type": "application/json", "Content-Encoding": "x-gzip"},
+    )
+    assert saved_x.status_code == 201
+    assert saved_x.json() == payload_x
+
+    payload_id = {"id": "identity-a", "createdAt": 206, "state": {"strokes": []}}
+    saved_id = client.post(
+        url, content=json.dumps(payload_id).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Content-Encoding": "identity"},
+    )
+    assert saved_id.status_code == 201
+    assert saved_id.json() == payload_id
+
+    empty_gzip = client.post(url, content=b"", headers={"Content-Encoding": "gzip"})
+    assert empty_gzip.status_code == 400
+    assert empty_gzip.json()["detail"] == "Invalid gzip snapshot body"
+
+    truncated_gzip = client.post(
+        url, content=gzip.compress(raw)[:-4], headers={"Content-Encoding": "gzip"},
+    )
+    assert truncated_gzip.status_code == 400
+    assert truncated_gzip.json()["detail"] == "Invalid gzip snapshot body"
+
+    monkeypatch.setattr(main, "MAX_SNAPSHOT_BODY_BYTES", 32)
+    too_large_plain = client.post(url, content=b'{"state":{"value":"' + b"x" * 64 + b'"}}')
+    assert too_large_plain.status_code == 413
+    assert too_large_plain.json()["detail"] == "Snapshot body too large"
+
+
+def test_gzip_snapshot_upload_does_not_stall_event_loop(database, monkeypatch):
+    from server.app import main
+
+    chunk_str = "a" * (64 * 1024)
+    # ~40 MiB raw JSON (~250 KiB gzipped) stalls the loop for >150 ms if decompressed synchronously.
+    raw = (
+        '{"id":"lag-test","createdAt":207,"state":{"chunks":['
+        + ",".join([f'"{chunk_str}"'] * 640)
+        + "]}}"
+    ).encode("utf-8")
+    compressed = gzip.compress(raw, compresslevel=1)
+
+    orig_json_members = main.json_members
+    read_done_at = None
+
+    def tracked_json_members(*args, **kwargs):
+        nonlocal read_done_at
+        read_done_at = time.perf_counter()
+        return orig_json_members(*args, **kwargs)
+
+    monkeypatch.setattr(main, "json_members", tracked_json_members)
+
+    async def exercise():
+        app = create_app(database)
+        ticks = []
+        stop = False
+
+        async def heartbeat():
+            interval = 0.005
+            while not stop:
+                t0 = time.perf_counter()
+                await asyncio.sleep(interval)
+                t1 = time.perf_counter()
+                ticks.append((t0, t1, (t1 - t0 - interval) * 1000.0))
+
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            ) as async_client:
+                await async_client.get("/api/health")
+                hb_task = asyncio.create_task(heartbeat())
+                try:
+                    async with async_client.stream(
+                        "POST",
+                        "/api/documents/lag-doc/snapshots",
+                        content=compressed,
+                        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+                    ) as resp:
+                        assert resp.status_code == 201
+                        body_len = 0
+                        async for part in resp.aiter_bytes():
+                            body_len += len(part)
+                        assert int(resp.headers["content-length"]) == body_len
+                finally:
+                    stop = True
+                    await hb_task
+
+        assert read_done_at is not None
+        read_lags = [lag_ms for t0, _t1, lag_ms in ticks if t0 < read_done_at]
+        assert len(read_lags) >= 3, f"Expected heartbeat ticks during decompression, got {len(read_lags)}"
+        assert max(read_lags) < 25.0, f"Event loop stalled during snapshot decompression: max lag {max(read_lags):.2f} ms"
+
+    asyncio.run(exercise())
 
 
 def test_wave3_snapshot_round_trip(client, wave3_workspace):
