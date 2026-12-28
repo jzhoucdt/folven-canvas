@@ -1,16 +1,17 @@
 use serde::Serialize;
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime},
 };
 #[cfg(desktop)]
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
+use std::{sync::Mutex, time::Instant};
+use tauri::{
+    ipc::{InvokeBody, Request, Response},
+    AppHandle, Manager,
 };
-use tauri::{ipc::Response, AppHandle, Manager};
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -419,6 +420,198 @@ async fn read_local_file_chunk(
     Ok(Response::new(bytes))
 }
 
+const EXPORT_CACHE_SUBDIR: &str = "exports";
+const EXPORT_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_EXPORT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_EXPORT_FILENAME_CHARS: usize = 180;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedExportFile {
+    path: String,
+    filename: String,
+    mime_type: String,
+    bytes: usize,
+    saved: bool,
+    cancelled: bool,
+}
+
+fn decode_header_filename(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn sanitize_export_filename(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        return "download".to_owned();
+    }
+
+    if trimmed.chars().count() <= MAX_EXPORT_FILENAME_CHARS {
+        return trimmed.to_owned();
+    }
+
+    if let Some(dot_idx) = trimmed.rfind('.') {
+        let ext = &trimmed[dot_idx..];
+        let ext_chars = ext.chars().count();
+        if dot_idx > 0 && ext_chars <= 16 {
+            let stem_budget = MAX_EXPORT_FILENAME_CHARS.saturating_sub(ext_chars);
+            let stem: String = trimmed[..dot_idx].chars().take(stem_budget).collect();
+            let stem = stem.trim_end();
+            return if stem.is_empty() {
+                format!("download{ext}")
+            } else {
+                format!("{stem}{ext}")
+            };
+        }
+    }
+
+    let truncated: String = trimmed.chars().take(MAX_EXPORT_FILENAME_CHARS).collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        "download".to_owned()
+    } else {
+        truncated.to_owned()
+    }
+}
+
+fn cleanup_stale_export_cache(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let is_stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_export_file_to_dir(
+    dir: &Path,
+    raw_filename: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    fs::create_dir_all(dir).map_err(|err| format!("无法创建导出缓存目录: {err}"))?;
+    let safe_name = sanitize_export_filename(raw_filename);
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name.as_str(), ""),
+    };
+
+    let mut candidate_name = safe_name.clone();
+    let mut candidate_path = dir.join(&candidate_name);
+    let mut suffix = 2u32;
+    while candidate_path.exists() && suffix <= 1000 {
+        candidate_name = format!("{stem} ({suffix}){ext}");
+        candidate_path = dir.join(&candidate_name);
+        suffix += 1;
+    }
+
+    fs::write(&candidate_path, bytes).map_err(|err| format!("写入导出文件失败: {err}"))?;
+    Ok((candidate_path, candidate_name))
+}
+
+#[tauri::command]
+async fn save_export_file(
+    app: AppHandle,
+    request: Request<'_>,
+) -> Result<SavedExportFile, String> {
+    let raw_bytes = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        InvokeBody::Json(_) => return Err("Expected raw binary payload for export".to_owned()),
+    };
+
+    if raw_bytes.len() > MAX_EXPORT_BYTES {
+        return Err(format!(
+            "Export payload exceeds maximum size of {MAX_EXPORT_BYTES} bytes"
+        ));
+    }
+
+    let raw_filename = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .map(decode_header_filename)
+        .unwrap_or_else(|| "download".to_owned());
+
+    let mime_type = request
+        .headers()
+        .get("x-mime-type")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+
+    let export_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("无法获取应用缓存目录: {err}"))?
+        .join(EXPORT_CACHE_SUBDIR);
+
+    let byte_len = raw_bytes.len();
+    let (written_path, final_name) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(PathBuf, String), String> {
+            cleanup_stale_export_cache(&export_dir, EXPORT_CACHE_MAX_AGE);
+            write_export_file_to_dir(&export_dir, &raw_filename, &raw_bytes)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+
+    Ok(SavedExportFile {
+        path: written_path.to_string_lossy().into_owned(),
+        filename: final_name,
+        mime_type,
+        bytes: byte_len,
+        saved: true,
+        cancelled: false,
+    })
+}
+
 #[cfg(windows)]
 struct StartupLock(windows_sys::Win32::Foundation::HANDLE);
 
@@ -507,6 +700,7 @@ pub fn run() {
             open_external_url,
             open_suite_desktop_url,
             read_local_file_chunk,
+            save_export_file,
             local_streamer::register_direct_stream,
             local_streamer::unregister_direct_stream,
             native_drag::start_native_selection_drag,
@@ -548,6 +742,14 @@ pub fn run() {
             updater::apply_downloaded_update,
             updater::install_update
         ]);
+
+    #[cfg(target_os = "android")]
+    let builder = builder.setup(|app| {
+        if let Ok(cache_dir) = app.path().app_cache_dir() {
+            cleanup_stale_export_cache(&cache_dir.join(EXPORT_CACHE_SUBDIR), EXPORT_CACHE_MAX_AGE);
+        }
+        Ok(())
+    });
 
     #[cfg(desktop)]
     let builder = builder
@@ -674,5 +876,48 @@ mod tests {
         guard.request(true, now).unwrap();
         guard.acknowledge();
         assert_eq!(guard.request(true, now + Duration::from_secs(4)), None);
+    }
+
+    #[test]
+    fn sanitizes_export_filenames_and_decodes_utf8_headers() {
+        assert_eq!(sanitize_export_filename("../../etc/passwd"), "_._etc_passwd");
+        assert_eq!(
+            sanitize_export_filename("notes/2026:report\u{0000}\r\n.pdf"),
+            "notes_2026_report.pdf"
+        );
+        assert_eq!(sanitize_export_filename("..."), "download");
+        assert_eq!(sanitize_export_filename("   "), "download");
+        assert_eq!(
+            decode_header_filename("%E7%B4%A0%E5%B9%85%20C++%20(1).pdf"),
+            "素幅 C++ (1).pdf"
+        );
+    }
+
+    #[test]
+    fn writes_export_bytes_and_cleans_stale_cache_entries() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkos-export-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload = vec![0x25u8, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37];
+
+        let (first_path, first_name) =
+            write_export_file_to_dir(&temp_root, "dir/素幅.pdf", &payload).unwrap();
+        assert_eq!(first_name, "dir_素幅.pdf");
+        assert_eq!(fs::read(&first_path).unwrap(), payload);
+
+        let (second_path, second_name) =
+            write_export_file_to_dir(&temp_root, "dir/素幅.pdf", &payload).unwrap();
+        assert_eq!(second_name, "dir_素幅 (2).pdf");
+        assert_ne!(first_path, second_path);
+
+        cleanup_stale_export_cache(&temp_root, Duration::ZERO);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

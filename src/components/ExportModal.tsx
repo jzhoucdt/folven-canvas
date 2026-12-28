@@ -121,7 +121,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
       }, { forceZip, folderName, focused });
       setStage(2);
       await yieldToBrowser();
-      downloadExport(file);
+      await downloadExport(file);
       onClose();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '导出失败');

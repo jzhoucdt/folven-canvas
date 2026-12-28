@@ -10,6 +10,7 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInk
 import { resolveBoardCanvasTarget } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
+import { downloadBlob } from '../utils/downloadBlob';
 import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
@@ -402,11 +403,6 @@ export async function exportDocuments(documents: InkDocument[], options: ExportO
   return { name: `${safeName(batch?.folderName ?? '素幅')}.zip`, blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) };
 }
 
-export function downloadExport({ name, blob }: ExportFile) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+export async function downloadExport({ name, blob }: ExportFile): Promise<void> {
+  await downloadBlob(blob, name, blob.type || undefined);
 }

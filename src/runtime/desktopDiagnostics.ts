@@ -1,5 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { version } from '../../package.json';
+import { downloadBlob } from '../utils/downloadBlob';
 
 const maxTimingSamples = 4096;
 const maxSyncEvents = 512;
@@ -151,14 +152,11 @@ function downloadReport() {
     },
     sync: syncEvents.snapshot(),
   };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `InkOS-diagnostics-${new Date().toISOString().replaceAll(':', '-')}.json`;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+  const filename = `InkOS-diagnostics-${new Date().toISOString().replaceAll(':', '-')}.json`;
+  void downloadBlob(blob, filename, 'application/json').catch((error) => {
+    console.warn('Failed to export diagnostics report', error);
+  });
 }
 
 function resetInkMetrics() {
