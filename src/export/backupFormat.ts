@@ -8,6 +8,7 @@ import type { WorkspaceTransfer } from '../store/workspaceTransfer';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { InkDocument, InkSelection, LayerMeta, PaperConfig, SpatialAnchor, SpatialLink } from '../types/ink';
 import { sha256Bytes } from '../utils/sha256';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export interface InkOSBackup {
   document: InkDocument;
@@ -227,7 +228,7 @@ async function readWorkspacePackage(zip: JSZip, manifest: Record<string, unknown
 }
 
 export async function readInkOSPackage(input: Blob | ArrayBuffer | Uint8Array): Promise<RestoredBackup> {
-  const zip = await JSZip.loadAsync(input instanceof Blob ? await input.arrayBuffer() : input);
+  const zip = await JSZip.loadAsync(input instanceof Blob ? await readBlobAsArrayBuffer(input) : input);
   const entry = zip.file('manifest.json');
   if (!entry) throw new Error('备份缺少 manifest.json');
   const manifest: unknown = JSON.parse(await entry.async('string'));

@@ -6,6 +6,7 @@ import { useInkStore } from '../store/useInkStore';
 import type { InkPdfRangeTransport } from './inkPdfRangeTransport';
 import type { loadPdf } from './pdfLoader';
 import { prepareRasterBlob, registerPdfRasterSource } from './pdfRasterBackend';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 interface FrameSource {
   docId: string;
@@ -61,7 +62,7 @@ async function openSource(options: FrameSource, signal: AbortSignal, update: Lis
     const blob = (await inkDb.blobs.get(options.sha256))?.blob;
     signal.throwIfAborted();
     if (blob) {
-      update({ pdf: await open(new Uint8Array(await blob.arrayBuffer()), blob) });
+      update({ pdf: await open(new Uint8Array(await readBlobAsArrayBuffer(blob)), blob) });
       return;
     }
 

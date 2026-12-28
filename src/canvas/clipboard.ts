@@ -9,6 +9,7 @@ import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
 import { resolveEntityImageUrl } from '../sync/clipBlobStorage';
 import type { BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, Stroke } from '../types/ink';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const storageKey = 'inkos-clipboard-v1';
 const attribute = 'data-inkos-clipboard';
@@ -525,16 +526,7 @@ function legacyCopy(html: string, text: string): boolean {
 let pendingCopy: InkSelection | null = null;
 
 async function blobHash(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await new Promise<ArrayBuffer>((resolve, reject) => {
-    if (typeof blob.arrayBuffer === 'function') {
-      blob.arrayBuffer().then(resolve, reject);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  }));
+  const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
   let hash = 2166136261;
   for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619);
   return `${bytes.length}:${(hash >>> 0).toString(16)}`;

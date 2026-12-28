@@ -20,6 +20,7 @@ import { multiWindowSync } from './multiWindowSync';
 import { assemblePdf, cachedPdfLength } from './pdfChunkCache';
 import { cancelBlobUploadsForDocuments, uploadBlobSmart } from './smartBlobUpload';
 import { verifyPreCloudMergeSafetySnapshot } from './localSafetySnapshot';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import {
   isRemoteSessionState, isSessionStateOperation, persistRemoteSessionState, processRemoteSessionHandoff, REMOTE_SESSION_KV_KEY,
 } from './sessionHandoff';
@@ -697,7 +698,7 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
             controller.signal, report);
         } else {
           blob = await client.downloadBlob(hash, report, { signal: controller.signal, priority: backgroundCache ? 'low' : undefined });
-          if (await sha256Bytes(await blob.arrayBuffer()) !== hash) throw new Error('文件校验失败，请重新下载');
+          if (await sha256Bytes(await readBlobAsArrayBuffer(blob)) !== hash) throw new Error('文件校验失败，请重新下载');
         }
         controller.signal.throwIfAborted();
         const db = inkDb;

@@ -10,6 +10,7 @@ import { resourceForDockTab } from '../store/workspaceModel';
 import { useInkStore } from '../store/useInkStore';
 import type { InkDocument } from '../types/ink';
 import { decodeCoverBitmap } from '../utils/coverBitmap';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { captureBoardCover, getTargetContent } from './exportEngine';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { area, computeContentBounds } from './vectorExport';
@@ -147,7 +148,7 @@ async function pdfPageImage(document: InkDocument, pageNumber: number, width: nu
   }
   const stored = await inkDb.blobs.get(hash);
   if (!stored?.blob) return null;
-  const bytes = new Uint8Array(await stored.blob.arrayBuffer());
+  const bytes = new Uint8Array(await readBlobAsArrayBuffer(stored.blob));
   const task = loadPdf(bytes);
   try {
     const pdf = await task.promise;
@@ -195,7 +196,7 @@ async function docxPageImage(document: InkDocument, pageNumber: number, width: n
   if (!hash) return null;
   const stored = await inkDb.blobs.get(hash);
   if (!stored?.blob) return null;
-  const converted = await (await import('../engine/docxConverter')).convertDocx(new Uint8Array(await stored.blob.arrayBuffer()));
+  const converted = await (await import('../engine/docxConverter')).convertDocx(new Uint8Array(await readBlobAsArrayBuffer(stored.blob)));
   const html = converted.pages[pageNumber - 1];
   if (!html) return null;
 

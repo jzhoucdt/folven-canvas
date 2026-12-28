@@ -14,6 +14,7 @@ import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
 import { area, computeContentBounds, generateSvg } from './vectorExport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export { makeInkOSPackage, readInkOSPackage } from './backupFormat';
 export type { InkOSBackup } from './backupFormat';
@@ -212,7 +213,7 @@ function markdownZip(document: InkDocument, selection: InkSelection, layers: rea
 
 /** Replace the PNG resolution metadata because canvas encoders default to 96 DPI. */
 async function setPngResolution(blob: Blob, dpi: number): Promise<Blob> {
-  const raw = new Uint8Array(await blob.arrayBuffer());
+  const raw = new Uint8Array(await readBlobAsArrayBuffer(blob));
   const input = new DataView(raw.buffer);
   const chunk = new Uint8Array(21);
   const output = new DataView(chunk.buffer);
@@ -283,7 +284,7 @@ async function exportCanvas(document: InkDocument, options: ExportOptions, layer
 
 async function sourceBytes(document: InkDocument, options: ExportOptions): Promise<Uint8Array<ArrayBuffer> | undefined> {
   const source = await documentSourceForExport(document, options.onPdfDownload);
-  return source ? new Uint8Array(await source.arrayBuffer()) : undefined;
+  return source ? new Uint8Array(await readBlobAsArrayBuffer(source)) : undefined;
 }
 
 async function exportDocument(document: InkDocument, options: ExportOptions, focused?: FocusedExportContext): Promise<ExportFile> {
@@ -292,7 +293,7 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
     const root = focused?.rootDoc ?? document;
     const transfer = await workspaceTransfer(root.parentWorkspaceId ?? root.id, options.onPdfDownload);
     const sources = new Map<string, Uint8Array<ArrayBuffer>>();
-    for (const [hash, blob] of transfer.sources) sources.set(hash, new Uint8Array(await blob.arrayBuffer()));
+    for (const [hash, blob] of transfer.sources) sources.set(hash, new Uint8Array(await readBlobAsArrayBuffer(blob)));
     const bytes = await makeWorkspacePackage(transfer, sources);
     return { name: `${safeName(transfer.document.title)}.inkos`, blob: toBlob(bytes, 'application/zip') };
   }
@@ -373,7 +374,7 @@ async function exportWorkspaceZip(root: InkDocument, options: ExportOptions): Pr
     let path = `${base}.pdf`;
     for (let i = 2; names.has(path.toLowerCase()); i++) path = `${base} (${i}).pdf`;
     names.add(path.toLowerCase());
-    zip.file(path, await file.blob.arrayBuffer());
+    zip.file(path, await readBlobAsArrayBuffer(file.blob));
   }
   if (!names.size) throw new Error('工作区暂无可导出的资料或画布');
   return { name: `${safeName(root.title)}.zip`, blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) };
@@ -397,7 +398,7 @@ export async function exportDocuments(documents: InkDocument[], options: ExportO
     let count = 2;
     while (names.has(name.toLocaleLowerCase())) name = `${file.name.slice(0, dot)} (${count++})${file.name.slice(dot)}`;
     names.add(name.toLocaleLowerCase());
-    zip.file(name, await file.blob.arrayBuffer());
+    zip.file(name, await readBlobAsArrayBuffer(file.blob));
   }
   return { name: `${safeName(batch?.folderName ?? '素幅')}.zip`, blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) };
 }

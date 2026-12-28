@@ -5,6 +5,7 @@ import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 import type { InkDocument } from '../types/ink';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { emitCloudQuotaNotice } from './cloudQuotaNotice';
 import { removeWorkspaceOnDemandCache } from './onDemandCache';
 import { createSyncClient, createSyncOperation, documentIdForTarget, isCloudQuotaError, type SyncConfig } from './syncClient';
@@ -58,7 +59,7 @@ async function verifyLocalWorkspace(workspaceId: string, config?: SyncConfig): P
       if (!config) throw new Error('源文件尚未下载，请连接云端后重试');
       blob = await createSyncClient(config).downloadBlob(hash);
     }
-    if (await sha256Bytes(await blob.arrayBuffer()) !== hash) throw new Error('源文件 SHA-256 校验失败，保留云端副本');
+    if (await sha256Bytes(await readBlobAsArrayBuffer(blob)) !== hash) throw new Error('源文件 SHA-256 校验失败，保留云端副本');
     await inkDb.blobs.put({ sha256: hash, blob });
   }
   return documents;

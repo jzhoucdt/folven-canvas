@@ -10,6 +10,7 @@ import { pdfRasterPool, PdfRasterPriority } from '../pdf/pdfRasterPool';
 import { getGuestShareAuthHeaders, useCollabStore } from './collabStore';
 import type { BBox, CanvasTargetId, InkDocument, InkSelection, PaperConfig, SpatialAnchor, Stroke } from '../types/ink';
 import type { TargetCollections } from './spatialLinks';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export interface SpatialAnchorPreviewOptions extends TargetCollections {
   collections?: TargetCollections;
@@ -200,7 +201,7 @@ async function renderPdfBlobCrop(doc: InkDocument, sha256: string, pageId: numbe
   if (!blob && !shareHeaders) return null;
   const { loadPdf } = await import('../pdf/pdfLoader');
   let input;
-  if (blob) input = new Uint8Array(await blob.arrayBuffer());
+  if (blob) input = new Uint8Array(await readBlobAsArrayBuffer(blob));
   else if (shareHeaders) {
     const { openPdfSourceWithWaterfall } = await import('../sync/pdfBlobSource');
     const shared = await openPdfSourceWithWaterfall({ serverUrl: useCollabStore.getState().serverUrl, shareHeaders },
@@ -257,7 +258,7 @@ async function renderPreview(
     const { convertDocx, DOCX_PAGE_WIDTH, DOCX_PAGE_HEIGHT } = await import('../engine/docxConverter');
     const crop = cropToPage(paddedBounds(anchor.bbox, padding), DOCX_PAGE_WIDTH, DOCX_PAGE_HEIGHT);
     if (!crop) return null;
-    const converted = await convertDocx(new Uint8Array(await blob.arrayBuffer()));
+    const converted = await convertDocx(new Uint8Array(await readBlobAsArrayBuffer(blob)));
     const html = converted.pages[Number(anchor.targetId.split(':').at(-1)) - 1];
     if (html === undefined) return null;
     const { captureDocxRegion } = await import('../export/pdfExport');

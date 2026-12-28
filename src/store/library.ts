@@ -21,6 +21,7 @@ import { encodeCoverThumbnail } from '../services/coverThumbnailSync';
 import { scheduleSessionStatePush } from '../sync/sessionHandoff';
 import { hashImportContent, sha256Bytes } from '../utils/folderDropImport';
 import { randomUuid } from '../utils/randomUuid';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { evictNativeWebPane } from '../web/nativePane';
 import type { CanvasTargetId, ExternalFileOrigin, ExternalFolderMount, Folder, InkDocument, InkSelection, PaperConfig,
   ReadingState, RemoteSessionState, StudyWorkspaceConfig, WorkspaceDockSession, WorkspaceResource,
@@ -1556,7 +1557,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
   const pdf = doc.kind === 'pdf';
   if (local) {
     if (pdf && /^[a-f0-9]{64}$/.test(hash)) {
-      if (await sha256Bytes(await local.blob.arrayBuffer()) !== hash) {
+      if (await sha256Bytes(await readBlobAsArrayBuffer(local.blob)) !== hash) {
         throw new Error('PDF 文件校验失败，请重新下载');
       }
     }

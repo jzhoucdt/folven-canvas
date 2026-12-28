@@ -1,3 +1,4 @@
+import { readBlobAsArrayBuffer } from './blobArrayBuffer';
 import { mediaFileKind } from './mediaFiles';
 import { bytesToHex, sha256Bytes } from './sha256';
 
@@ -135,20 +136,15 @@ export function createContentDeduplicator(existingDigests: Iterable<string>) {
 export async function hashImportContent(blob: Blob): Promise<string> {
   // A large recording can exceed the browser's maximum ArrayBuffer size.
   const chunkSize = 4 * 1024 * 1024;
-  if (blob.size > chunkSize && typeof blob.arrayBuffer === 'function') {
+  if (blob.size > chunkSize) {
     const { sha256 } = await import('@noble/hashes/sha2.js');
     const hash = sha256.create();
     for (let offset = 0; offset < blob.size; offset += chunkSize) {
-      hash.update(new Uint8Array(await blob.slice(offset, offset + chunkSize).arrayBuffer()));
+      hash.update(new Uint8Array(await readBlobAsArrayBuffer(blob.slice(offset, offset + chunkSize))));
     }
     return bytesToHex(hash.digest());
   }
-  const bytes = typeof blob.arrayBuffer === 'function' ? await blob.arrayBuffer() : await new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  });
+  const bytes = await readBlobAsArrayBuffer(blob);
   try {
     return await sha256Bytes(bytes);
   } finally {

@@ -1,6 +1,7 @@
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { LocalPdfResources } from './pdfResources';
 import { encodeThumbnailPack, THUMBNAIL_BATCH_SIZE } from './thumbnailPackFormat';
 
@@ -16,7 +17,7 @@ async function generate(source: Blob) {
     fonts: self.fonts,
     createElement: () => new OffscreenCanvas(1, 1),
   } as unknown as Document;
-  const task = getDocument({ data: new Uint8Array(await source.arrayBuffer()),
+  const task = getDocument({ data: new Uint8Array(await readBlobAsArrayBuffer(source)),
     ownerDocument, BinaryDataFactory: LocalPdfResources });
   try {
     const pdf = await task.promise;
@@ -33,7 +34,7 @@ async function generate(source: Blob) {
             transform: [1, 0, 0, 1, (width - viewport.width) / 2, (height - viewport.height) / 2] }).promise;
           const frame = await canvas.convertToBlob({ type: 'image/webp', quality: 0.75 });
           if (frame.type !== 'image/webp') throw new Error('WebP unavailable');
-          frames.push(new Uint8Array(await frame.arrayBuffer()));
+          frames.push(new Uint8Array(await readBlobAsArrayBuffer(frame)));
         } finally {
           page.cleanup();
         }

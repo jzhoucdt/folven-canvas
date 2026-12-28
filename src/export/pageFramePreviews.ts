@@ -4,6 +4,7 @@ import { releaseCanvas } from '../pdf/pdfClipCapture';
 import { renderPdfPage, retainPdfPage } from '../pdf/pdfPageLifetime';
 import { pdfRasterPool, pdfRasterSize, PdfRasterPriority } from '../pdf/pdfRasterPool';
 import type { CanvasPageFrame } from '../types/ink';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export type PageFramePreview = (frame: CanvasPageFrame) => string | undefined;
 
@@ -53,7 +54,7 @@ export async function loadPageFramePreviews(frames: readonly CanvasPageFrame[], 
       const stored = await inkDb.blobs.get(source.sourceSha256);
       if (!stored) continue;
       const { loadPdf } = await import('../pdf/pdfLoader');
-      task = loadPdf(new Uint8Array(await stored.blob.arrayBuffer()));
+      task = loadPdf(new Uint8Array(await readBlobAsArrayBuffer(stored.blob)));
       const pdf = await task.promise;
       for (const [page, peers] of pages) {
         try {

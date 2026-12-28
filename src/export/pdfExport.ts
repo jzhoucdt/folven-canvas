@@ -13,6 +13,7 @@ import { normalizeLayers } from '../store/layers';
 import type { VirtualPdfPage } from '../types/ink';
 import type { PageFramePreview } from './pageFramePreviews';
 import { area, computeContentBounds, pencilGrain, shapeVector, strokeVector } from './vectorExport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const pointsPerCssPixel = 72 / 96;
 const letterbox = VIRTUAL_PDF_PAGE_SIZE;
@@ -128,7 +129,7 @@ async function drawContent(document: PDFDocument, page: PDFPage, content: InkSel
     if (!bounds) return;
     const png = await selectionPng(objects, { bounds, padding: 0, scale: imageScale, darkPaper, opacity, docRefCover,
       pageFramePreview, previewLegacyWithV2 });
-    page.drawImage(await document.embedPng(await png.arrayBuffer()), { x: bounds.minX, y: -bounds.maxY, ...area(bounds) });
+    page.drawImage(await document.embedPng(await readBlobAsArrayBuffer(png)), { x: bounds.minX, y: -bounds.maxY, ...area(bounds) });
   }
   for (const { content: layerContent, opacity: layerOpacity } of groupLayerContent(content, layers)) {
     if (layerContent.pageFrames.length) await drawObjects({ ...emptySelection, pageFrames: layerContent.pageFrames }, layerOpacity);
@@ -281,7 +282,7 @@ async function drawFlattenedPdfPage(output: PDFDocument, page: PDFPage, source: 
     releaseCanvas(canvas);
   }
   const [x, y, right, top] = source.view;
-  const image = await output.embedPng(await blob.arrayBuffer());
+  const image = await output.embedPng(await readBlobAsArrayBuffer(blob));
   page.drawImage(image, { x, y, width: (right - x) * width / viewport.width, height: (top - y) * height / viewport.height, opacity });
 }
 
@@ -392,7 +393,7 @@ export async function captureDocxRegion(html: string, box: BBox) {
 async function rasterDocxPage(html: string, width: number, height: number, padding: number, css: string): Promise<ArrayBuffer> {
   const canvas = await drawDocxRegion(html, width, height, padding, css, { minX: 0, minY: 0, maxX: width, maxY: height });
   try {
-    return (await encodePagePng(canvas, 'DOCX')).arrayBuffer();
+    return readBlobAsArrayBuffer(await encodePagePng(canvas, 'DOCX'));
   } finally {
     releaseCanvas(canvas);
   }

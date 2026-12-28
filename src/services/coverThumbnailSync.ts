@@ -7,6 +7,7 @@ import { isCoverBlobHash } from '../sync/workspaceBlobReferences';
 import type { InkDocument, WorkspaceSettings } from '../types/ink';
 import { coverDataBytes, decodeCoverBitmap } from '../utils/coverBitmap';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const MAX_EDGE = 480;
 const MAX_BYTES = 512 * 1024;
@@ -101,22 +102,12 @@ export async function encodeCoverThumbnail(dataUrl: string): Promise<SourceBlob 
   try {
     const encoded = await resizeCover(dataUrl);
     if (!encoded || (typeof encoded !== 'string' && encoded.size > MAX_BYTES)) return;
-    const bytes = typeof encoded === 'string' ? coverDataBytes(encoded) : new Uint8Array(await readBytes(encoded));
+    const bytes = typeof encoded === 'string' ? coverDataBytes(encoded) : new Uint8Array(await readBlobAsArrayBuffer(encoded));
     const type = coverMime(bytes);
     if (!type || bytes.length > MAX_BYTES) return;
     const blob = typeof encoded !== 'string' && encoded.type === type ? encoded : new Blob([bytes], { type });
     return { sha256: await sha256Bytes(bytes.buffer), blob };
   } catch { /* A cover can still be retained locally when encoding fails. */ }
-}
-
-function readBytes(blob: Blob): Promise<ArrayBuffer> {
-  if (typeof blob.arrayBuffer === 'function') return blob.arrayBuffer();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  });
 }
 
 function asCoverDataUrl(bytes: Uint8Array, mime: string): string {
@@ -131,7 +122,7 @@ export async function readLocalCoverThumbnail(hash: string, db = inkDb): Promise
   if (!isCoverBlobHash(hash)) return;
   const row = await db.blobs.get(hash);
   if (!row?.blob || row.blob.size > MAX_BYTES) return;
-  const bytes = new Uint8Array(await readBytes(row.blob));
+  const bytes = new Uint8Array(await readBlobAsArrayBuffer(row.blob));
   const mime = coverMime(bytes);
   if (mime) return asCoverDataUrl(bytes, mime);
 }
@@ -180,7 +171,7 @@ export function fetchCoverThumbnail(hash: string): Promise<string | undefined> {
         }
       }, { signal, priority: 'low', purpose: 'thumbnail' }));
       if (blob.size > MAX_BYTES || !connected()) return;
-      const bytes = new Uint8Array(await readBytes(blob));
+      const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
       const mime = coverMime(bytes);
       if (!mime || await sha256Bytes(bytes.buffer) !== hash || !connected()) return;
       await db.blobs.put({ sha256: hash, blob: new Blob([bytes], { type: mime }) });

@@ -1,4 +1,5 @@
 import { inkDb } from '../db/inkDb';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const key = 'handwriting-font';
 const family = 'InkOS Handwriting';
@@ -22,7 +23,7 @@ function register(face: FontFace): void {
 
 export async function setHandwritingFont(file: File): Promise<string> {
   if (!/\.ttf$/i.test(file.name) || file.size < 12 || file.size > 32 * 1024 * 1024) throw new Error('请选择不超过 32 MB 的 TTF 字体');
-  const bytes = await file.arrayBuffer();
+  const bytes = await readBlobAsArrayBuffer(file);
   const face = await loadFont(bytes);
   await inkDb.kv.put({ key, value: { name: file.name, bytes } satisfies StoredFont });
   register(face);

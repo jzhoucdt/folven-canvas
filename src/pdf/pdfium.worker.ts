@@ -4,6 +4,7 @@ import { init, type WrappedPdfiumModule } from '@embedpdf/pdfium';
 import wasmUrl from '@embedpdf/pdfium/pdfium.wasm?url&no-inline';
 import { MAX_PDF_RASTER_EDGE, MAX_PDF_RASTER_PIXELS } from './pdfRasterPool';
 import { pdfiumRenderMatrix } from './pdfiumGeometry';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export type PdfiumRequest = {
   id: number;
@@ -50,7 +51,7 @@ async function openDocument(api: Pdfium, { sourceId, blob }: PdfiumRequest) {
   if (active?.sourceId === sourceId) return active.handle;
   if (!blob?.size || blob.size > 32 * 1024 * 1024) throw new Error('Missing or oversized PDF source');
   closeDocument(api);
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
   const pointer = api.pdfium.wasmExports.malloc(bytes.length);
   if (!pointer) throw new Error('PDFium source allocation failed');
   let handle = 0;

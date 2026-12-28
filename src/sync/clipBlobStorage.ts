@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { inkDb } from '../db/inkDb';
 import type { CanvasImage, PdfClipCard } from '../types/ink';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { useCollabStore, getGuestShareAuthHeaders } from '../store/collabStore';
 import { createSyncClient } from './syncClient';
 import { getRoomBlobCache } from './roomBlobCache';
@@ -184,22 +185,12 @@ async function downloadImage(hash: string, entity: ImageEntity): Promise<Blob> {
     .downloadBlob(hash);
 }
 
-async function readBlobBytes(blob: Blob): Promise<ArrayBuffer> {
-  if (typeof blob.arrayBuffer === 'function') return blob.arrayBuffer();
-  return new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  });
-}
-
 async function getImageBlob(hash: string, entity: ImageEntity): Promise<Blob> {
   const local = await readLocalImage(hash);
   if (local) return local;
   const blob = await downloadImage(hash, entity);
   if (entity.imageSha256 && sha256Pattern.test(hash)) {
-    const bytes = await readBlobBytes(blob);
+    const bytes = await readBlobAsArrayBuffer(blob);
     if (await sha256Bytes(bytes) !== hash) throw new Error('Downloaded image failed its SHA-256 check');
   }
   const room = useCollabStore.getState();

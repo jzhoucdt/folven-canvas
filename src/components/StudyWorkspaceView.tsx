@@ -42,6 +42,7 @@ import type {
   SpatialAnchor, SpatialLink, WorkspacePaneSlot, WorkspaceResource,
 } from '../types/ink';
 import { LiquidPillButton, LiquidSurface } from '../ui/glass';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import {
   authorizedWorkspaceView, collectWorkspaceDocIds, DEFAULT_GLOBAL_CANVAS_TITLE, extractShortLabel, getDockResources, getVisiblePanes,
   resolveCanvasTargetId, resolveDefaultWorkspaceCanvas, resolveDockTabTargetId, resolvePaneTargetId, resolveStudyWorkspace,
@@ -734,7 +735,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
               return;
             }
           }
-          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
           signal.throwIfAborted();
           const room = useCollabStore.getState();
           if (room.workspaceId === doc.id) room.setLastBlobSource({ channel: 'local', sha256: hash, name: source.name });
@@ -771,7 +772,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           const downloadSignal = cache ? AbortSignal.any([cache.signal, signal]) : signal;
           downloadSignal.throwIfAborted();
           const remote = await createSyncClient(sync).downloadBlob(hash, onProgress, { signal: downloadSignal });
-          const bytes = new Uint8Array(await remote.arrayBuffer());
+          const bytes = new Uint8Array(await readBlobAsArrayBuffer(remote));
           downloadSignal.throwIfAborted();
           if (cache) {
             if (await sha256Bytes(bytes.buffer) !== hash) throw new Error('文件校验失败，请重新下载');
@@ -786,9 +787,9 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
         }
         const { downloadDocumentBlob } = await import('../sync/workspaceSync');
         signal.throwIfAborted();
-        const bytes = new Uint8Array(await (await downloadDocumentBlob(sync, hash, onProgress, {
+        const bytes = new Uint8Array(await readBlobAsArrayBuffer(await downloadDocumentBlob(sync, hash, onProgress, {
           documentId: docId, name: source.name, signal,
-        })).arrayBuffer());
+        })));
         signal.throwIfAborted();
         foreground = false;
         updateBlob(docId, { source: { ...source, bytes }, loading: false });

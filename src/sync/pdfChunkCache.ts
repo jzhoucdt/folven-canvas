@@ -2,6 +2,7 @@ import type { BlobChunk, InkOSDB } from '../db/inkDb';
 import { RANGE_CHUNK_SIZE as CHUNK } from './transferConstants';
 import type { BlobDownloadProgress } from './syncClient';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export const PDF_CACHE_LIMIT = 500 * 1024 * 1024;
 export const PDF_CACHE_BYTES_KEY = 'pdf-chunk-cache-bytes';
@@ -83,7 +84,7 @@ export function cachedPdfReader(db: InkOSDB, hash: string, length: number, fetch
   return async (begin, end, signal, priority) => {
     signal?.throwIfAborted();
     const local = await db.blobs.get(hash);
-    if (local) return new Uint8Array(await local.blob.slice(begin, end).arrayBuffer());
+    if (local) return new Uint8Array(await readBlobAsArrayBuffer(local.blob.slice(begin, end)));
     const hits = await readChunks(db, hash, length, begin, end).catch(() => []);
     const cached = new Map(hits.map(row => [row.chunkIndex, row]));
     const result = new Uint8Array(end - begin);
@@ -91,7 +92,7 @@ export function cachedPdfReader(db: InkOSDB, hash: string, length: number, fetch
       signal?.throwIfAborted();
       const stop = Math.min(start + CHUNK, length);
       const hit = cached.get(start / CHUNK);
-      const bytes = hit ? new Uint8Array(await hit.data.arrayBuffer()) : await fetchBytes(start, stop, signal, priority);
+      const bytes = hit ? new Uint8Array(await readBlobAsArrayBuffer(hit.data)) : await fetchBytes(start, stop, signal, priority);
       if (bytes.length !== stop - start) throw new Error('PDF 数据不完整');
       signal?.throwIfAborted();
       if (!hit) await storeChunks(db, hash, length, start, bytes).catch(() => undefined);
@@ -127,7 +128,7 @@ export async function assemblePdf(db: InkOSDB, hash: string, length: number, fet
   }
   for (const row of hits) {
     signal?.throwIfAborted();
-    append(row.chunkIndex * CHUNK, new Uint8Array(await row.data.arrayBuffer()));
+    append(row.chunkIndex * CHUNK, new Uint8Array(await readBlobAsArrayBuffer(row.data)));
   }
   const controller = new AbortController();
   const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;

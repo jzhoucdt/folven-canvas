@@ -1,4 +1,5 @@
 import { ParseSpeeds, PDFDict, PDFDocument, PDFName, PDFNumber, PDFStream, type PDFObject, type PDFPageLeaf } from 'pdf-lib';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const name = PDFName.of;
 
@@ -71,7 +72,7 @@ self.onmessage = async ({ data }: MessageEvent<{ blob?: Blob; key: string; pageI
   let pdf: PDFDocument;
   try {
     if (data.blob) {
-      loading = data.blob.arrayBuffer().then((bytes) => PDFDocument.load(bytes, {
+      loading = readBlobAsArrayBuffer(data.blob).then((bytes) => PDFDocument.load(bytes, {
         parseSpeed: ParseSpeeds.Fastest, updateMetadata: false, throwOnInvalidObject: true,
       }));
     }

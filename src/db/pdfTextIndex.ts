@@ -2,6 +2,7 @@ import type { PDFPageProxy } from 'pdfjs-dist';
 import type { BBox } from '../types/ink';
 import { replaceTargetFts, type FtsEntry } from './ftsIndex';
 import { inkDb } from './inkDb';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 async function pageTextEntries(page: PDFPageProxy, docId: string, updatedAt: number): Promise<FtsEntry[]> {
   const { items } = await page.getTextContent();
@@ -43,7 +44,7 @@ export function indexPdfDocument(docId: string, hash: string, updatedAt: number)
     const source = await inkDb.blobs.get(hash);
     if (!source) return;
     const { loadPdf } = await import('../pdf/pdfLoader');
-    const task = loadPdf(new Uint8Array(await source.blob.arrayBuffer()));
+    const task = loadPdf(new Uint8Array(await readBlobAsArrayBuffer(source.blob)));
     try {
       const pdf = await task.promise;
       await inkDb.ftsEntries.where('docId').equals(docId).filter(({ source }) => source === 'pdf-text').delete();

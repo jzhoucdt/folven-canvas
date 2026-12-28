@@ -5,6 +5,7 @@ import { getAbortReason } from './requestTimeout';
 import { createSyncClient, isCloudQuotaError, isMissingSyncEndpoint, resolveFreshSyncConfig, SyncHttpError, type BlobUploadSession, type SyncConfig } from './syncClient';
 import { isBlobUploadBlocked, type BlobUploadOwner } from './workspaceBlobReferences';
 import { CHUNKED_UPLOAD_THRESHOLD, MAX_CLOUD_BLOB_BYTES, UPLOAD_CHUNK_SIZE } from './transferConstants';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 export interface SmartUploadOptions extends BlobUploadOwner {
   sha256: string;
@@ -79,7 +80,7 @@ function scheduleUpload(config: SyncConfig, owner: UploadMetadata, load: () => B
 const MULTIPART_THRESHOLD = 16 * 1024 * 1024;
 
 async function contentMd5(blob: Blob) {
-  const digest = md5(new Uint8Array(await blob.arrayBuffer()));
+  const digest = md5(new Uint8Array(await readBlobAsArrayBuffer(blob)));
   return btoa(String.fromCharCode(...digest));
 }
 

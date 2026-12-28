@@ -2,11 +2,12 @@ import { inkDb } from '../db/inkDb';
 import { createSyncClient } from '../sync/syncClient';
 import type { InkDocument } from '../types/ink';
 import { parseThumbnailPackHeader, THUMBNAIL_BATCH_SIZE, thumbnailFrameRange } from './thumbnailPackFormat';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 async function openBatch(hash: string, count: number) {
   const local = await inkDb.blobs.get(hash);
   const read = local
-    ? async (begin: number, end: number) => new Uint8Array(await local.blob.slice(begin, end).arrayBuffer())
+    ? async (begin: number, end: number) => new Uint8Array(await readBlobAsArrayBuffer(local.blob.slice(begin, end)))
     : await openRemoteBatch(hash);
   // The last batch can be shorter than 50 pages, including its header.
   const header = parseThumbnailPackHeader(await read(0, 16 + 8 * count));

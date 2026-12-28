@@ -9,6 +9,7 @@ import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import type { ExternalDriveSource } from '../types/ink';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { randomUuid } from '../utils/randomUuid';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { createDesktopDirectStream } from './desktopDirectStream';
 
 const KEEP_ALIVE_MS = 8_000;
@@ -256,7 +257,7 @@ export function createVideoRangeSource(
       const client = createSyncClient(sync);
       if (cloudOnly && workspaceId) {
         const blob = await client.downloadBlob(sha256, undefined, { signal });
-        if (await sha256Bytes(await blob.arrayBuffer()) !== sha256) throw new Error('视频 SHA-256 校验失败，请重新下载');
+        if (await sha256Bytes(await readBlobAsArrayBuffer(blob)) !== sha256) throw new Error('视频 SHA-256 校验失败，请重新下载');
         signal.throwIfAborted();
         await inkDb.blobs.put({ sha256, blob });
         const { recordOnDemandCacheAccess, evictOnDemandCacheLru } = await import('../sync/onDemandCache');

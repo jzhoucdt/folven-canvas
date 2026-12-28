@@ -3,6 +3,7 @@ import { InkPdfRangeTransport } from '../pdf/inkPdfRangeTransport';
 import { useCollabStore } from '../store/collabStore';
 import { cachedPdfLength, cachedPdfReader } from './pdfChunkCache';
 import { sha256Bytes } from '../utils/folderDropImport';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 import { getRoomBlobCache } from './roomBlobCache';
 import { createSyncClient, SyncHttpError, type BlobDownloadProgress, type ShareAuthHeaders, type SyncConfig } from './syncClient';
 import { RANGE_STREAM_THRESHOLD } from './transferConstants';
@@ -31,11 +32,11 @@ export type PdfBlobSource =
 export function createLocalPdfRangeSource(blob: Blob): Extract<PdfBlobSource, { mode: 'range' }> | undefined {
   if (typeof InkPdfRangeTransport !== 'function') return undefined;
   if (typeof globalThis.Blob !== 'function' || !(blob instanceof globalThis.Blob) ||
-      typeof blob.slice !== 'function' || typeof blob.arrayBuffer !== 'function') return undefined;
+      typeof blob.slice !== 'function') return undefined;
   try {
     const rangeTransport = new InkPdfRangeTransport(blob.size, async (begin, end, signal) => {
       signal.throwIfAborted();
-      const bytes = new Uint8Array(await blob.slice(begin, end).arrayBuffer());
+      const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob.slice(begin, end)));
       signal.throwIfAborted();
       return bytes;
     });
@@ -43,7 +44,7 @@ export function createLocalPdfRangeSource(blob: Blob): Extract<PdfBlobSource, { 
       mode: 'range', rangeTransport, totalLength: blob.size, channel: 'range',
       fallbackDownload: async (signal) => {
         signal?.throwIfAborted();
-        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
         signal?.throwIfAborted();
         return bytes;
       },
@@ -88,7 +89,7 @@ export async function openPdfSourceWithWaterfall(sync: SyncConfig, options: Open
       const rangeSource = createLocalPdfRangeSource(cached);
       if (rangeSource) return rangeSource;
     }
-    return { mode: 'bytes', bytes: new Uint8Array(await cached.arrayBuffer()), channel: 'local' };
+    return { mode: 'bytes', bytes: new Uint8Array(await readBlobAsArrayBuffer(cached)), channel: 'local' };
   }
 
   if (!shared) await assertWorkspaceSyncAccount(config);
@@ -112,13 +113,13 @@ export async function openPdfSourceWithWaterfall(sync: SyncConfig, options: Open
       ? AbortSignal.any([requestSignal, fallbackSignal]) : requestSignal ?? fallbackSignal;
     downloadSignal?.throwIfAborted();
     const saved = await roomCache?.read();
-    if (saved) return new Uint8Array(await saved.arrayBuffer());
+    if (saved) return new Uint8Array(await readBlobAsArrayBuffer(saved));
     const blob = shared || roomCache
       ? await client.downloadBlob(sha256, onProgress, { signal: downloadSignal })
       : await downloadDocumentBlob(config, sha256, onProgress, {
         documentId: docId, name, signal: downloadSignal, pdf: true, totalBytes: totalLength,
       });
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const bytes = new Uint8Array(await readBlobAsArrayBuffer(blob));
     if (cloudOnly) {
       const id = workspaceId ?? docId;
       await recordOnDemandCacheAccess(id, sha256, blob.size, 'pdf');

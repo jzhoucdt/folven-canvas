@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { readBlobAsArrayBuffer } from '../utils/blobArrayBuffer';
 
 const listeners = new Set<(active: boolean) => void>();
 let active = false;
@@ -186,14 +187,7 @@ interface NativeDragResponse {
 }
 
 async function blobBase64(blob: Blob): Promise<string> {
-  const buffer = typeof blob.arrayBuffer === 'function'
-    ? await blob.arrayBuffer()
-    : await new Promise<ArrayBuffer>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => reader.result instanceof ArrayBuffer ? resolve(reader.result) : reject(new Error('Unable to read PNG blob'));
-      reader.onerror = () => reject(reader.error ?? new Error('Unable to read PNG blob'));
-      reader.readAsArrayBuffer(blob);
-    });
+  const buffer = await readBlobAsArrayBuffer(blob);
   const bytes = new Uint8Array(buffer);
   const parts: string[] = [];
   const chunkSize = 0x7ffe;
