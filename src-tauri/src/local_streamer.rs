@@ -1,8 +1,9 @@
+use crate::{net_policy, platform};
 use reqwest::header::{HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -90,7 +91,7 @@ impl UpstreamValidationPolicy {
     }
 
     fn allows(&self, ip: IpAddr) -> bool {
-        !is_non_public_ip(ip) || self.allowed.iter().any(|network| network.contains(ip))
+        !net_policy::is_non_public_ip(ip) || self.allowed.iter().any(|network| network.contains(ip))
     }
 }
 
@@ -1164,74 +1165,15 @@ fn allowed_origin(origin: &str) -> bool {
             || (url.scheme() == "tauri" && host == "localhost"))
 }
 
-fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || octets[0] == 0
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-        || octets[0] >= 240
-}
-
-fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_non_public_ipv4(mapped);
-    }
-    let seg = ip.segments();
-    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || seg[..3] == [0x64, 0xff9b, 1];
-    let six_to_four = seg[0] == 0x2002;
-    let teredo = seg[..2] == [0x2001, 0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || nat64
-        || six_to_four
-        || teredo
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfec0
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
-        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
-        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
-}
-
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_public_ipv4(v4),
-        IpAddr::V6(v6) => is_non_public_ipv6(v6),
-    }
-}
-
-fn is_blocked_hostname(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    normalized.eq_ignore_ascii_case("localhost")
-        || normalized.to_ascii_lowercase().ends_with(".localhost")
-        || normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata.azure.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-}
-
 fn parse_and_check_url_structure(value: &str) -> Result<(Url, u16), String> {
-    if value
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if net_policy::has_control_or_whitespace(value) {
         return Err("invalid upstream URL".to_owned());
     }
     let url = Url::parse(value).map_err(|_| "invalid upstream URL".to_owned())?;
     if !matches!(url.scheme(), "https" | "http") {
         return Err("upstream URL must use https".to_owned());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if net_policy::has_userinfo(&url) {
         return Err("upstream URL userinfo is not allowed".to_owned());
     }
     let host_str = url
@@ -1255,7 +1197,7 @@ async fn validate_and_resolve_upstream_url(
         url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Domain(domain) => {
-            if is_blocked_hostname(domain) {
+            if net_policy::is_blocked_hostname(domain) {
                 return Err("non-public upstream host is not allowed".to_owned());
             }
             tokio::net::lookup_host((domain, port))
@@ -1301,35 +1243,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 fn random_hex(bytes: usize) -> Result<String, String> {
     let mut data = vec![0u8; bytes];
-    fill_random(&mut data)?;
+    platform::fill_random(&mut data)?;
     Ok(data.iter().map(|b| format!("{b:02x}")).collect())
-}
-#[cfg(unix)]
-fn fill_random(data: &mut [u8]) -> Result<(), String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
-    file.read_exact(data).map_err(|error| error.to_string())
-}
-#[cfg(windows)]
-fn fill_random(data: &mut [u8]) -> Result<(), String> {
-    use windows_sys::Win32::Security::Cryptography::BCryptGenRandom;
-    let status = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            data.as_mut_ptr(),
-            data.len() as u32,
-            0x00000002,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(format!("OS cryptographic random source failed ({status})"))
-    }
-}
-#[cfg(not(any(unix, windows)))]
-fn fill_random(_data: &mut [u8]) -> Result<(), String> {
-    Err("OS cryptographic random source unavailable".to_owned())
 }
 fn now_secs() -> u64 {
     SystemTime::now()
