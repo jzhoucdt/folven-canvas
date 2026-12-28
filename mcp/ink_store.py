@@ -214,6 +214,10 @@ def _prepare_stroke(stroke):
     return stroke
 
 
+def _entity_heads_current(store):
+    return store.entity_heads_current()
+
+
 def live_entities(store, owner, collections, doc_id=None, *, doc_ids: Iterable[str] | None = None,
                   target_id: str | None = None, full_strokes=False):
     return read_live_entities(

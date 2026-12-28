@@ -482,6 +482,205 @@ class McpStore:
                     op["authorUserId"] = row["author_user_id"] or op.get("authorUserId")
                     yield op
 
+    def entity_heads_current(self) -> bool:
+        """Return whether entity_heads covers every operation in this store."""
+        if not self.has_table("entity_heads") or not self.has_table("operations"):
+            return False
+        row = self.execute(
+            """SELECT
+            COALESCE((SELECT MAX(latest_cursor) FROM entity_heads), 0) AS heads_cursor,
+            COALESCE((SELECT MAX(cursor) FROM operations), 0) AS operations_cursor"""
+        ).fetchone()
+        return row["heads_cursor"] >= row["operations_cursor"]
+
+    def entity_heads_scope_compatible(self, owner: str) -> bool:
+        # Legacy actor-less reads filter by owner, irrespective of ops_namespace.
+        # The personal head scope is equivalent only when that owner has no shared ops.
+        if self.actor is not None:
+            return True
+        row = self.execute(
+            "SELECT 1 FROM operations WHERE owner = ? AND ops_namespace != 'personal' LIMIT 1",
+            (owner,),
+        ).fetchone()
+        return row is None
+
+    def _query_live_entities_from_heads(
+        self,
+        owner: str,
+        collections: tuple[str, ...],
+        doc_id: str | None,
+        doc_ids: frozenset[str] | None,
+        target_id: str | None,
+    ) -> defaultdict[str, list]:
+        """Load current document entities from indexed heads rather than operation history."""
+        entities: defaultdict[str, list] = defaultdict(list)
+        if self.actor and self.actor.workspace_id:
+            shared_ids: tuple[str, ...] = (self.actor.workspace_id,)
+        elif self.actor and self.actor.token_hash:
+            shared_ids = tuple(sorted(self.allowed_workspaces))
+        else:
+            shared_ids = ()
+        namespaces = (("personal", owner), *(("shared", ws) for ws in shared_ids))
+        namespace_params = tuple(value for namespace in namespaces for value in namespace)
+        collection_sql = ", ".join("?" for _ in collections)
+        operation_collection = self.json_field("payload", "collection")
+        operation_document = self.json_field("payload", "documentId")
+        doc_filter = (
+            f"({operation_document}) = ?"
+            if doc_id is not None
+            else f"({operation_document}) IN ({', '.join('?' for _ in doc_ids)})"
+        )
+        doc_params = [doc_id] if doc_id is not None else list(doc_ids)
+
+        # Personal rows created before namespace_id backfills may have namespace_id IS NULL,
+        # so personal operations match by (owner, ops_namespace='personal') just like filtered_operations_sql.
+        cursor_branches = [
+            f"SELECT cursor FROM operations WHERE owner = ? AND ops_namespace = 'personal' "
+            f"AND ({operation_collection}) IN ({collection_sql}) AND {doc_filter}"
+        ]
+        cursor_params: list[Any] = [owner, *collections, *doc_params]
+        if shared_ids:
+            shared_markers = ", ".join("?" for _ in shared_ids)
+            cursor_branches.append(
+                f"SELECT cursor FROM operations WHERE ops_namespace = 'shared' AND namespace_id IN ({shared_markers}) "
+                f"AND ({operation_collection}) IN ({collection_sql}) AND {doc_filter}"
+            )
+            cursor_params.extend((*shared_ids, *collections, *doc_params))
+
+        materialized = " MATERIALIZED" if self.postgres else ""
+        cursor_cte = f"WITH doc_cursors AS{materialized} ({' UNION ALL '.join(cursor_branches)})"
+        namespace_sql = " OR ".join("(h.namespace = ? AND h.namespace_id = ?)" for _ in namespaces)
+
+        if len(namespaces) == 1:
+            query = f"""{cursor_cte},
+                winner_heads AS{materialized} (
+                    SELECT h.namespace, h.namespace_id, h.collection, h.entity_id,
+                           h.timestamp AS head_timestamp, h.op_id AS head_op_id,
+                           h.winner_cursor, h.meta_cursor, h.meta_timestamp, h.meta_payload
+                    FROM doc_cursors c
+                    JOIN entity_heads h ON h.winner_cursor = c.cursor
+                    WHERE ({namespace_sql}) AND h.collection IN ({collection_sql})
+                )
+                SELECT w.namespace, w.namespace_id, w.collection, w.entity_id,
+                       w.head_timestamp, w.head_op_id, w.meta_cursor, w.meta_timestamp, w.meta_payload,
+                       o.cursor AS winner_cursor, o.payload AS winner_payload, m.payload AS meta_operation_payload
+                FROM winner_heads w
+                JOIN operations o ON o.cursor = w.winner_cursor
+                LEFT JOIN operations m ON m.cursor = w.meta_cursor"""
+            query_params = (*cursor_params, *namespace_params, *collections)
+        else:
+            query = f"""{cursor_cte},
+                matched_keys AS{materialized} (
+                    SELECT DISTINCT h.collection, h.entity_id
+                    FROM doc_cursors c
+                    JOIN entity_heads h ON h.winner_cursor = c.cursor
+                    WHERE ({namespace_sql}) AND h.collection IN ({collection_sql})
+                )
+                SELECT h.namespace, h.namespace_id, h.collection, h.entity_id,
+                       h.timestamp AS head_timestamp, h.op_id AS head_op_id,
+                       h.meta_cursor, h.meta_timestamp, h.meta_payload,
+                       o.cursor AS winner_cursor, o.payload AS winner_payload, m.payload AS meta_operation_payload
+                FROM matched_keys k
+                JOIN entity_heads h ON h.collection = k.collection AND h.entity_id = k.entity_id
+                JOIN operations o ON o.cursor = h.winner_cursor
+                LEFT JOIN operations m ON m.cursor = h.meta_cursor
+                WHERE ({namespace_sql})"""
+            query_params = (*cursor_params, *namespace_params, *collections, *namespace_params)
+
+        winners: dict[tuple[str, str], tuple[Any, dict]] = {}
+        head_metadata: defaultdict[tuple[str, str], list] = defaultdict(list)
+        with self.stream(query, query_params) as rows:
+            for row in rows:
+                operation = json.loads(row["winner_payload"])
+                op_doc = operation.get("documentId")
+                if doc_id is not None and op_doc != doc_id:
+                    continue
+                if doc_ids is not None and op_doc not in doc_ids:
+                    continue
+                key = (row["collection"], row["entity_id"])
+                head_metadata[key].append(row)
+                previous = winners.get(key)
+                if previous is None or (row["head_timestamp"], row["head_op_id"]) > (
+                    previous[0]["head_timestamp"],
+                    previous[0]["head_op_id"],
+                ):
+                    winners[key] = (row, operation)
+        if not winners:
+            return entities
+
+        deleted_docs: set[str] = set()
+        if self.has_table("metadata"):
+            deleted_field = self.json_field("metadata.payload", "deleted")
+            truth = "'true'" if self.postgres else "1"
+            with self.stream(
+                f"SELECT id FROM metadata WHERE owner = ? AND kind = 'documents' AND ({deleted_field}) = {truth}",
+                (owner,),
+            ) as rows:
+                deleted_docs = {row["id"] for row in rows}
+
+        documents: dict[str, dict] = {}
+        operations: dict[tuple[str, str], dict] = {}
+        for key, (_, operation) in winners.items():
+            if operation.get("action") != "put" or operation.get("documentId") in deleted_docs:
+                continue
+            operations[key] = operation
+        if self.actor is not None and "documents" not in collections and operations:
+            doc_ids_for_layers = frozenset(operation["documentId"] for operation in operations.values())
+            doc_rows = self.query_live_entities(owner, ("documents",), doc_ids=doc_ids_for_layers)
+            documents = {doc: value for doc, _, value in doc_rows["documents"]}
+        for key, operation in operations.items():
+            if doc_id is not None and operation.get("documentId") != doc_id:
+                continue
+            if doc_ids is not None and operation.get("documentId") not in doc_ids:
+                continue
+            if not self.visible(operation["documentId"]):
+                continue
+            name, value = operation["collection"], operation["value"]
+            if name == "strokes":
+                patch_heads = head_metadata[key]
+                eligible_patches = []
+                for head in patch_heads:
+                    if (
+                        not head["meta_payload"]
+                        or head["meta_timestamp"] is None
+                        or head["meta_timestamp"] <= operation.get("timestamp", 0)
+                    ):
+                        continue
+                    patch_op_id = ""
+                    if head["meta_cursor"] is not None:
+                        if head["meta_operation_payload"] is None:
+                            continue
+                        meta_operation = json.loads(head["meta_operation_payload"])
+                        if meta_operation.get("documentId") != operation.get("documentId"):
+                            continue
+                        patch_op_id = meta_operation.get("opId", "")
+                    eligible_patches.append((head, patch_op_id))
+                if eligible_patches:
+                    patch_head, _ = max(
+                        eligible_patches,
+                        key=lambda item: (item[0]["meta_timestamp"], item[1]),
+                    )
+                    patch = json.loads(patch_head["meta_payload"])
+                    if isinstance(patch, dict):
+                        value.update(patch)
+            if target_id is not None and value.get("targetId") != target_id:
+                continue
+            if self.actor is not None:
+                document = documents.get(operation["documentId"])
+                layers = document.get("layers", []) if isinstance(document, dict) else []
+                layer = next(
+                    (item for item in layers if isinstance(item, dict) and item.get("id") == value.get("layerId")),
+                    None,
+                )
+                if not is_entity_visible(value, self.actor.user_id, layer=layer, op=operation):
+                    continue
+            if name == "strokes":
+                value = _expand_runtime_stroke(value)
+            if name == "strokes" and target_id is not None:
+                _prepare_stroke(value)
+            entities[name].append((operation["documentId"], operation["timestamp"], value))
+        return entities
+
     def query_live_entities(
         self,
         owner: str,
@@ -490,10 +689,18 @@ class McpStore:
         *,
         doc_ids: frozenset[str] | None = None,
         target_id: str | None = None,
+        _use_heads: bool = True,
     ) -> defaultdict[str, list]:
         entities: defaultdict[str, list] = defaultdict(list)
         if doc_ids is not None and not doc_ids:
             return entities
+        if (
+            _use_heads
+            and (doc_id is not None or doc_ids is not None)
+            and self.entity_heads_current()
+            and self.entity_heads_scope_compatible(owner)
+        ):
+            return self._query_live_entities_from_heads(owner, collections, doc_id, doc_ids, target_id)
         markers = ", ".join("?" for _ in collections)
         collection = self.json_field("payload", "collection")
         entity = self.json_field("payload", "entityId")

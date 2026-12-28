@@ -31,6 +31,7 @@ from .tools.content import extract_content, import_content, manage_annotations, 
 from .tools.elements import batch_edit, mutate_elements, query_elements
 from .tools.history import manage_snapshots, query_permissions, revert_batch, workspace_overview
 from .tools.layout import arrange_layout
+from .tools.diagram import author_diagram
 from .tools.outline import query_outline
 from .tools.spatial import anchor_to, query_spatial
 from .ink_render import open_pdf_page, overview_extent, pdf_page_size, render, shape_paths
@@ -1200,7 +1201,8 @@ READ_TOOLS = (query_elements, query_spatial, anchor_to, extract_content, query_o
 TOOLS = _tool_entries((manage_folder, manage_workspace, manage_document, manage_share,
                        query_elements, mutate_elements, batch_edit, query_spatial, anchor_to,
                        manage_layers, manage_annotations, manage_links, extract_content, import_content, query_outline,
-                       workspace_overview, manage_snapshots, revert_batch, query_permissions, arrange_layout))
+                       workspace_overview, manage_snapshots, revert_batch, query_permissions, arrange_layout,
+                       author_diagram))
 READ_ONLY_TOOLS = frozenset(function.__name__ for function in READ_TOOLS)
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
