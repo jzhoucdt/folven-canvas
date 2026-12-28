@@ -26,6 +26,8 @@ import { isCoverBlobHash } from '../sync/workspaceBlobReferences';
 import type { SyncProgressState } from '../sync/syncProgress';
 import type { Folder, InkDocument } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop, type FolderDropExtraction } from '../utils/folderDropImport';
+import { formatRelativeTimeZh } from '../utils/domCompat';
+import { useInertRef } from '../utils/useInert';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { BrandMark } from './BrandMark';
@@ -136,17 +138,16 @@ export function sortDocuments(documents: InkDocument[], sort: LibrarySort): InkD
   return [...documents].sort(compare[sort]);
 }
 
-const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' });
 export function formatRelative(time: number, now = Date.now()): string {
   if (!Number.isFinite(time) || time <= 0) return '—';
   const seconds = Math.round((time - now) / 1000);
   const steps: [Intl.RelativeTimeFormatUnit, number][] = [['second', 60], ['minute', 60], ['hour', 24], ['day', 7], ['week', 4.35], ['month', 12]];
   let value = seconds;
   for (const [unit, size] of steps) {
-    if (Math.abs(value) < size) return unit === 'second' ? '刚刚' : relativeTime.format(Math.round(value), unit);
+    if (Math.abs(value) < size) return unit === 'second' ? '刚刚' : formatRelativeTimeZh(Math.round(value), unit);
     value /= size;
   }
-  return relativeTime.format(Math.round(value), 'year');
+  return formatRelativeTimeZh(Math.round(value), 'year');
 }
 
 export function RecentDropdown() {
@@ -983,6 +984,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   const [sort, setSort] = useState<LibrarySort>('recent');
   const [query, setQuery] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const mobileSearchInertRef = useInertRef(!mobileSearchOpen);
   const mobileSearch = useRef<HTMLInputElement>(null);
   const mobileSearchId = useId();
   useEffect(() => { if (mobileSearchOpen) mobileSearch.current?.focus(); }, [mobileSearchOpen]);
@@ -1318,7 +1320,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
           </div>
           <WindowControls />
         </header>
-        <div className="lib-mobile-search" id={mobileSearchId} data-open={mobileSearchOpen} inert={!mobileSearchOpen}
+        <div ref={mobileSearchInertRef} className="lib-mobile-search" id={mobileSearchId} data-open={mobileSearchOpen} inert={!mobileSearchOpen}
           aria-hidden={!mobileSearchOpen}>
           <div className="lib-mobile-search-inner">
             <div className="lib-mobile-search-bar">

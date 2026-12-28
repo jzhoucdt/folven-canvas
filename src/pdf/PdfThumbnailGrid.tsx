@@ -10,6 +10,7 @@ import { loadPdfThumbnail } from './pdfThumbnail';
 import { createThumbnailPackReader } from './thumbnailPackReader';
 import type { InkDocument } from '../types/ink';
 import type { OrderedPdfPage } from './pdfPageOrder';
+import { observeResize } from '../utils/domCompat';
 import './pdfThumbnailGrid.css';
 
 interface PdfThumbnailGridProps {
@@ -213,9 +214,7 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
   useLayoutEffect(() => {
     const element = scroll.current;
     if (!element) return;
-    const observer = new ResizeObserver(readViewport);
-    observer.observe(element);
-    return () => observer.disconnect();
+    return observeResize(element, readViewport);
   }, [readViewport]);
 
   useLayoutEffect(() => {

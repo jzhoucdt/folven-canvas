@@ -9,6 +9,7 @@ import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
 import { resolveEntityImageUrl } from '../sync/clipBlobStorage';
 import type { BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, Stroke } from '../types/ink';
+import { traceRoundedRect } from '../utils/domCompat';
 
 const storageKey = 'inkos-clipboard-v1';
 const attribute = 'data-inkos-clipboard';
@@ -124,7 +125,7 @@ function canvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 
 function roundedRect(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number) {
   context.beginPath();
-  context.roundRect(x, y, width, height, radius);
+  traceRoundedRect(context, x, y, width, height, radius);
 }
 
 function applyPosition(context: CanvasRenderingContext2D, object: { x: number; y: number; rotation?: number; skew?: number }) {

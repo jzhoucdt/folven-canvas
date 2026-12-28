@@ -12,6 +12,7 @@ import { resolveMathAutoMode } from '../store/libraryState';
 import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, ToolSet, WheelSlotConfig, WheelToolKind, MathAutoMode } from '../types/ink';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { enterWritingLock, exitWritingLock } from '../ui/glass/glassEngine';
+import { useInertRef } from '../utils/useInert';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
@@ -544,7 +545,8 @@ function ExpandedOrbits({ orientation, controller, scale, onPick, open }: {
   };
   const railProps = { orientation, controller, scale, hue, changeHue, open };
   const ramp = monochrome ? [...MONOCHROME_LENS_RAMP] : buildInkLensGradient(base);
-  return <div className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
+  const expandedInertRef = useInertRef(!open);
+  return <div ref={expandedInertRef} className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
     {attributes.map((attribute) => <OrbitalRail key={attribute} attribute={attribute} {...railProps} />)}
     <div className={colorAvailable ? undefined : 'is-disabled'}>
       <Prism orientation={orientation} angle={hue} />
@@ -1300,6 +1302,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     };
   };
   const editingItem = popover === 'detail' && editingSlotIndex !== null ? items[editingSlotIndex] ?? null : null;
+  const islandInertRef = useInertRef(expanded);
   return <div ref={root} className={`rpw-root${isWriting() ? ' is-writing' : ''}`}
     data-ink-pen-ui="wheel" data-wheel-zone="pen-wheel" data-glass-tone={darkSurface ? 'dark' : undefined}
     data-editing-selection={isEditingSelection || undefined} data-mirrored={mirrored}
@@ -1323,7 +1326,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
             orientation={orientation} active={index === activeWheelSlotIndex} onSelect={() => activate(item, index)}
             onConfigure={() => configure(index)} />)}
           <div className="orb-layer orb-transition-plane">
-            <div className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
+            <div ref={islandInertRef} className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
               onTransitionRun={trackRibbonMotion} onTransitionEnd={trackRibbonMotion} onTransitionCancel={trackRibbonMotion}>
               <QuickIsland controller={controller} orientation={orientation} onExpand={() => { closeAllPopovers(); setExpanded(true); }} />
             </div>

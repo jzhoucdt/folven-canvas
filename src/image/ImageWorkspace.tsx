@@ -10,6 +10,7 @@ import { createSyncClient } from '../sync/syncClient';
 import { downloadDocumentBlob } from '../sync/workspaceSync';
 import type { BBox, ImageAnnotation, WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass';
+import { observeResize } from '../utils/domCompat';
 import { randomUuid } from '../utils/randomUuid';
 import './imageWorkspace.css';
 
@@ -119,9 +120,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
       setViewport({ width, height });
     };
     measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
+    return observeResize(node, measure);
   }, []);
 
   useResourceJump(workspaceId, paneId, resource.id, (anchor) => {

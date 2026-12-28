@@ -2,6 +2,7 @@ import { memo, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffe
 import type { DragEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { recordInkDiagnosticFrame, recordInkDiagnosticInput } from '../runtime/desktopDiagnostics';
+import { observeResize } from '../utils/domCompat';
 import { useShallow } from 'zustand/react/shallow';
 import { collectLeftExpressionStrokes, detectTrailingEquals, handwrittenStrokeBounds, isHandwrittenStrokeInBounds, isPotentialEqualsStroke,
   resolveHandwrittenMathPipeline, type HandwrittenStrokeQuery } from '../engine/handwrittenMath';
@@ -1678,11 +1679,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       setMeasuredSize((before) => before.width === width && before.height === height ? before : { width, height });
       updateDpr();
     };
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
+    const stopResize = observeResize(element, resize);
     window.addEventListener('resize', resize);
     resize();
-    return () => { observer.disconnect(); window.removeEventListener('resize', resize); };
+    return () => { stopResize(); window.removeEventListener('resize', resize); };
   }, [measureViewport]);
 
   useLayoutEffect(() => {
@@ -1695,14 +1695,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const element = root.current;
     if (!element) return;
     const updateRect = () => { rootRect.current = element.getBoundingClientRect(); };
-    const observer = new ResizeObserver(updateRect);
-    observer.observe(element);
+    const stopResize = observeResize(element, updateRect);
     window.addEventListener('resize', updateRect);
     window.addEventListener('scroll', updateRect, true);
     element.addEventListener('pointerenter', updateRect);
     updateRect();
     return () => {
-      observer.disconnect();
+      stopResize();
       window.removeEventListener('resize', updateRect);
       window.removeEventListener('scroll', updateRect, true);
       element.removeEventListener('pointerenter', updateRect);

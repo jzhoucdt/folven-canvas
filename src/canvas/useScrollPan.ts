@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { useInkStore } from '../store/useInkStore';
 import { isEditing } from './canvasInteraction';
+import { scrollToInstant } from '../utils/domCompat';
 
 interface ScrollPanStart {
   clientX: number;
@@ -93,7 +94,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = true;
     element.style.scrollBehavior = 'auto';
     element.dataset.panning = 'true';
-    element.scrollTo?.({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
+    scrollToInstant(element, scrollLeft, scrollTop);
     try { element.setPointerCapture?.(event.pointerId); } catch { /* Capture can fail if the pointer ended. */ }
   }
 

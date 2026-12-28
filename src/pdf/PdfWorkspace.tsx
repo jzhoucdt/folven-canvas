@@ -19,6 +19,8 @@ import { useTransferStore } from '../store/transferStore';
 import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId, PaperConfig, PaperPattern, ReadingState, VirtualPdfPage } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { matchesMedia, observeResize, scrollToInstant } from '../utils/domCompat';
+import { useInert } from '../utils/useInert';
 import { PdfPageFrame, type PageFrame, type PageSize } from './PdfPageFrame';
 import { effectiveMarginPx } from './margin';
 import { PdfRasterPriority } from './pdfRasterPool';
@@ -504,7 +506,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     clearTimeout(jumpTimer.current);
     deferredJump.current = null;
     const element = pane.current;
-    if (element) element.scrollTo({ top: element.scrollTop, left: element.scrollLeft, behavior: 'instant' });
+    if (element) scrollToInstant(element, element.scrollLeft, element.scrollTop);
   }, []);
 
   const updateScroll = useCallback((activatedPage?: number) => {
@@ -737,13 +739,12 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
     window.addEventListener('blur', flushReading);
     window.addEventListener('pagehide', flushReading);
-    const observer = new ResizeObserver(scheduleScrollUpdate);
-    observer.observe(element);
+    const stopResize = observeResize(element, scheduleScrollUpdate);
     return () => {
       window.removeEventListener('blur', flushReading);
       window.removeEventListener('pagehide', flushReading);
       flushReading();
-      observer.disconnect();
+      stopResize();
       cancelAnimationFrame(animationFrame.current);
       animationFrame.current = 0;
       clearTimeout(scrollIdleTimer.current);
@@ -1006,7 +1007,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const page = Math.min(jump.page, currentView.current.layout.frames.length);
     const frame = currentView.current.layout.frames[page - 1];
     if (!frame) return;
-    const reduceMotion = initialJump.current === jump.nonce || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = initialJump.current === jump.nonce || matchesMedia('(prefers-reduced-motion: reduce)');
     const positionFor = (current: PageFrame) => {
       const view = currentView.current;
       return jump.bbox ? readingFocusPosition(jump.bbox, current, element, view.layout.width, view.margin, view.zoom)
@@ -1143,6 +1144,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       window.removeEventListener('resize', measure);
     };
   }, [showQuickJump]);
+
+  useInert(scrollStageRef, organizerOpen);
 
   return <div className="pdf-workspace" ref={workspaceRef} data-scratchpad-open={scratchpadOpen || undefined}
     data-organizer-open={organizerOpen || undefined} onPointerDownCapture={onFocusPane}

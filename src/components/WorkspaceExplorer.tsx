@@ -23,6 +23,7 @@ import {
 import type { ExternalFileOrigin, InkDocument, StudyWorkspaceConfig, WorkspaceResource, WorkspaceResourceGroup } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
 import { randomUuid } from '../utils/randomUuid';
+import { useInert } from '../utils/useInert';
 import { configuredCloudSync } from '../sync/workspaceCloudState';
 import { syncWorkspace, waitForWorkspaceSyncIdle } from '../sync/workspaceSync';
 import { isNativeSelectionDragActive } from '../canvas/selectionNativeDrag';
@@ -261,6 +262,7 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
   const [cloudRefreshKeys, setCloudRefreshKeys] = useState<Record<string, number>>({});
   const resize = useRef<{ pointer: number; x: number; width: number } | null>(null);
   const explorerRef = useRef<HTMLElement>(null);
+  useInert(explorerRef, !open);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const displayedWidth = previewWidth ?? width;
   const canManageExternalFolders = allowExternalFolderManagement ?? !readOnly;

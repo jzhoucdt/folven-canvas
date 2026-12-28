@@ -19,6 +19,7 @@ import type { CanvasTargetId, ReadingState } from '../types/ink';
 import { ClipModeBanner } from '../components/DocumentClip';
 import { DocxClipOverlay } from './DocxClipOverlay';
 import { LiquidSurface } from '../ui/glass';
+import { matchesMedia, observeResize } from '../utils/domCompat';
 import '../pdf/pdfWorkspace.css';
 import './docxWorkspace.css';
 
@@ -296,7 +297,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     const top = pageGap + current.step * (page - 1);
     const position = jump.bbox ? readingFocusPosition(jump.bbox, { top, width: current.width }, element,
       current.width + sideInset * 2, current.margin, current.zoom) : { top: top - pageGap / 2, left: element.scrollLeft };
-    if (initialJump.current !== jump.nonce && jump.bbox && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (initialJump.current !== jump.nonce && jump.bbox && !matchesMedia('(prefers-reduced-motion: reduce)')) {
       element.scrollTo({ ...position, behavior: 'smooth' });
     } else {
       element.scrollLeft = position.left;
@@ -319,8 +320,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     };
     window.addEventListener('blur', flushReading);
     window.addEventListener('pagehide', flushReading);
-    const observer = new ResizeObserver(scheduleUpdate);
-    observer.observe(element);
+    const stopResize = observeResize(element, scheduleUpdate);
     function wheel(event: WheelEvent) {
       if (event.defaultPrevented) return;
       pauseFollowingViewport();
@@ -338,7 +338,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
       window.removeEventListener('pagehide', flushReading);
       flushReading();
       element.removeEventListener('wheel', wheel);
-      observer.disconnect();
+      stopResize();
       cancelAnimationFrame(pendingFrame.current);
       pendingFrame.current = 0;
     };

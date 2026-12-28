@@ -28,6 +28,7 @@ import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAc
 import { getOpticalTier, mountSpringLens, setOpticalTier, subscribeGlassTelemetry } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
+import { matchesMedia, safeMatchMedia, subscribeMediaQuery } from '../utils/domCompat';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
@@ -926,11 +927,10 @@ const tabs = [
   { label: '关于与许可证', sub: 'AGPL-3.0 与开源致谢', icon: Info, color: '#8E8E93' },
 ];
 
-const MOBILE_SETTINGS_QUERY = '(width < 40rem)';
+const MOBILE_SETTINGS_QUERY = '(max-width: 39.999rem)';
 
 function readIsMobileSettings(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia(MOBILE_SETTINGS_QUERY).matches;
+  return matchesMedia(MOBILE_SETTINGS_QUERY);
 }
 
 export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
@@ -938,12 +938,11 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia(MOBILE_SETTINGS_QUERY);
+    const mql = safeMatchMedia(MOBILE_SETTINGS_QUERY);
+    if (!mql) return;
     setIsMobile(mql.matches);
     const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
-    mql.addEventListener?.('change', onChange);
-    return () => { mql.removeEventListener?.('change', onChange); };
+    return subscribeMediaQuery(mql, onChange);
   }, []);
   const [selected, setSelected] = useState(() => typeof initialTab === 'number' ? Math.max(0, Math.min(tabs.length - 1, initialTab))
     : initialTab ? ({ appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]) : 0);

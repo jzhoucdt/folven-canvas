@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { Pipette, X } from 'lucide-react';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { useInert } from '../utils/useInert';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import {
   PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, PRISM_STOPS, buildInkLensGradient, contrastTextColor, normalizeHex,
@@ -96,6 +97,7 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
   const panel = usePlacement(anchorRect, preferredSide);
   const darkTone = useDarkPenSurface();
   const [picking, setPicking] = useState(false);
+  useInert(panel, picking);
   const current = normalizeHex(color) ?? '#000000';
   const [mode, setMode] = useState<typeof tabs[number]>('棱镜');
   const [ink, setInk] = useState(() => inkState(current));
