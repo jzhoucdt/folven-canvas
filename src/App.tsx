@@ -1194,11 +1194,18 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         setInitialSyncAttempt(undefined);
         closeCloudAuth();
         const settings = useInkStore.getState().workspaceSettings;
-        void prepareAccountCache(settings).then(async () => {
-          await initializeLibrary();
-          await refreshLibrary();
+        void (async () => {
+          if (useInkStore.getState().libraryReady) {
+            await prepareAccountCache(settings);
+            await refreshLibrary();
+          } else {
+            await initializeLibrary();
+            if (!useInkStore.getState().libraryReady) {
+              await initializeLibrary();
+            }
+          }
           await runSync();
-        }).catch(() => {
+        })().catch(() => {
           if (mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings)) {
             setInitialSyncAttempt({ serverUrl, authToken });
             notify('无法载入本机账号缓存');

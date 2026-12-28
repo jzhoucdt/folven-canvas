@@ -364,4 +364,138 @@ describe('account session guard', () => {
     expect((await readAccountSyncOperations(selfSession)).map(({ documentId }) => documentId).sort())
       .toEqual(['legacy-doc', 'self-doc']);
   });
+
+  it('uses a single read-only pass without syncVersions reads on warm prepareAccountCache and reuses data in initializeLibrary', async () => {
+    useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
+    const document = await seed();
+    await inkDb.syncVersions.bulkPut(
+      Array.from({ length: 20 }, (_, i) => ({
+        key: `scope-a:strokes:s-${i}`,
+        documentId: document.id,
+        timestamp: 1,
+        opId: `op-${i}`,
+      })),
+    );
+
+    // Cold boot: runs tagLegacyRecords once and persists the migration marker.
+    await initializeLibrary();
+    expect((await inkDb.kv.get('account-session:legacy-tagged-v1'))?.value).toBe(true);
+
+    // Warm prepareAccountCache: 0 syncVersions scans, 1 scan each of documents/folders/syncOps, 0 rw transactions.
+    const syncVersionsToArray = vi.spyOn(inkDb.syncVersions, 'toArray');
+    const documentsToArray = vi.spyOn(inkDb.documents, 'toArray');
+    const foldersToArray = vi.spyOn(inkDb.folders, 'toArray');
+    const syncOpsToArray = vi.spyOn(inkDb.syncOps, 'toArray');
+    const syncOpsCount = vi.spyOn(inkDb.syncOps, 'count');
+    const documentsBulkPut = vi.spyOn(inkDb.documents, 'bulkPut');
+    const foldersBulkPut = vi.spyOn(inkDb.folders, 'bulkPut');
+    const transactionSpy = vi.spyOn(inkDb, 'transaction');
+
+    try {
+      const prepared = await prepareAccountCache(sessionA);
+      expect(prepared).toBeDefined();
+      expect(prepared?.documents.map(({ id }) => id).sort()).toEqual(['device', 'private']);
+      expect(prepared?.folders.map(({ id }) => id)).toEqual(['private-folder']);
+      expect(prepared?.syncOpsCount).toBe(1);
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(0);
+      expect(documentsToArray).toHaveBeenCalledTimes(1);
+      expect(foldersToArray).toHaveBeenCalledTimes(1);
+      expect(syncOpsToArray).toHaveBeenCalledTimes(1);
+      expect(documentsBulkPut).toHaveBeenCalledTimes(0);
+      expect(foldersBulkPut).toHaveBeenCalledTimes(0);
+      expect(transactionSpy.mock.calls.filter(([mode]) => mode === 'rw')).toHaveLength(0);
+
+      // Warm initializeLibrary: reuses preloaded documents, folders, and syncOpsCount.
+      syncVersionsToArray.mockClear();
+      documentsToArray.mockClear();
+      foldersToArray.mockClear();
+      syncOpsToArray.mockClear();
+      syncOpsCount.mockClear();
+      useInkStore.setState({ libraryReady: false, documents: [], folders: [] });
+
+      await initializeLibrary();
+      expect(useInkStore.getState().libraryReady).toBe(true);
+      expect(useInkStore.getState().documents.map(({ id }) => id).sort()).toEqual(['device', 'private']);
+      expect(useInkStore.getState().folders.map(({ id }) => id)).toEqual(['private-folder']);
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(0);
+      expect(documentsToArray).toHaveBeenCalledTimes(1);
+      expect(foldersToArray).toHaveBeenCalledTimes(1);
+      expect(syncOpsToArray).toHaveBeenCalledTimes(1);
+      expect(syncOpsCount).toHaveBeenCalledTimes(0);
+    } finally {
+      syncVersionsToArray.mockRestore();
+      documentsToArray.mockRestore();
+      foldersToArray.mockRestore();
+      syncOpsToArray.mockRestore();
+      syncOpsCount.mockRestore();
+      documentsBulkPut.mockRestore();
+      foldersBulkPut.mockRestore();
+      transactionSpy.mockRestore();
+    }
+  });
+
+  it('falls back to tagLegacyRecords when the marker is absent or untagged synced records or legacyBindingKey exist', async () => {
+    const expectedOwner = accountOwnerScope(sessionA.serverUrl, sessionA.accountId)!;
+    useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
+
+    // Case 1: marker absent with legacy untagged synced document.
+    const doc1 = { ...newDocument('board', 'Legacy 1', 'legacy-1'), syncState: 'synced' as const, ownerAccountId: undefined };
+    await inkDb.documents.put(doc1);
+    await inkDb.syncVersions.put({ key: 'scope-1:documents:legacy-1', documentId: 'legacy-1', timestamp: 1, opId: 'op-legacy-1' });
+    const syncVersionsToArray = vi.spyOn(inkDb.syncVersions, 'toArray');
+
+    try {
+      await prepareAccountCache(sessionA);
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(1);
+      expect(await inkDb.documents.get('legacy-1')).toMatchObject({ ownerAccountId: expectedOwner });
+      expect((await inkDb.kv.get('account-session:legacy-tagged-v1'))?.value).toBe(true);
+
+      // Case 2: marker present, but an untagged synced document is introduced.
+      syncVersionsToArray.mockClear();
+      const doc2 = { ...newDocument('board', 'Legacy 2', 'legacy-2'), syncState: 'synced' as const, ownerAccountId: undefined };
+      await inkDb.documents.put(doc2);
+
+      await prepareAccountCache(sessionA);
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(1);
+      expect(await inkDb.documents.get('legacy-2')).toMatchObject({ ownerAccountId: expectedOwner });
+
+      // Case 3: marker present, but legacyBindingKey is present with an untagged unsynced document.
+      syncVersionsToArray.mockClear();
+      const doc3 = { ...newDocument('board', 'Legacy 3', 'legacy-3'), syncState: 'unsynced' as const, ownerAccountId: undefined };
+      await inkDb.documents.put(doc3);
+      await inkDb.kv.put({ key: 'workspace-sync-account', value: 'legacy-scope' });
+
+      await prepareAccountCache(sessionA);
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(1);
+      expect(await inkDb.documents.get('legacy-3')).toMatchObject({ ownerAccountId: expectedOwner });
+      expect(await inkDb.kv.get('workspace-sync-account')).toBeUndefined();
+    } finally {
+      syncVersionsToArray.mockRestore();
+    }
+  });
+
+  it('skips syncVersions.toArray during migrated sign-out wipe while still deleting syncVersions and clears marker on wipe-device', async () => {
+    useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
+    const document = await seed(sessionA.accountId);
+    await inkDb.syncVersions.put({
+      key: 'scope-a:notes:private-note',
+      documentId: document.id,
+      timestamp: 1,
+      opId: 'op-private-note',
+    });
+    await initializeLibrary();
+    expect((await inkDb.kv.get('account-session:legacy-tagged-v1'))?.value).toBe(true);
+
+    const syncVersionsToArray = vi.spyOn(inkDb.syncVersions, 'toArray');
+    try {
+      await signOutAccount('wipe');
+      expect(syncVersionsToArray).toHaveBeenCalledTimes(0);
+      expect(await inkDb.syncVersions.count()).toBe(0);
+
+      await signOutAccount('wipe-device');
+      expect(await inkDb.kv.get('account-session:legacy-tagged-v1')).toBeUndefined();
+    } finally {
+      syncVersionsToArray.mockRestore();
+    }
+  });
 });

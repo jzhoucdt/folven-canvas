@@ -1,7 +1,7 @@
 import Dexie, { type Transaction } from 'dexie';
 import { inkDb, personalInkDb, type CachedDocument, type CachedFolder } from '../db/inkDb';
 import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, filterAccountDocuments, filterAccountFolders, hasForeignAccountCache,
-  isAccountRecordVisible, prepareAccountCache } from '../db/accountSessionGuard';
+  isAccountRecordVisible, prepareAccountCache, type PreparedAccountCache } from '../db/accountSessionGuard';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
@@ -170,12 +170,17 @@ export function readingPatchChanged(previous: ReadingState, patch: Partial<Readi
 }
 
 /** Read documents and run the lossless legacy canvas promotion used by normal and guest workspaces. */
-export async function loadWorkspaceDocuments(workspaceId?: string): Promise<InkDocument[]> {
+export async function loadWorkspaceDocuments(
+  workspaceId?: string,
+  preloadedDocuments?: CachedDocument[],
+): Promise<InkDocument[]> {
   const db = inkDb;
   if (db === personalInkDb && accountCacheBlocked()) return [];
   const collections = [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames];
+  let cached = preloadedDocuments;
   while (true) {
-    const stored = await db.documents.toArray();
+    const stored = cached ?? await db.documents.toArray();
+    cached = undefined;
     const session = store.getState().workspaceSettings;
     const documents = db === personalInkDb ? filterAccountDocuments(stored, session) : stored;
     const roots = documents.filter((doc) => (!workspaceId || doc.id === workspaceId) && doc.trashedAt === null && isTopLevelWorkspace(doc));
@@ -318,15 +323,16 @@ export function initializeLibrary(): Promise<void> {
     const generation = accountSessionGeneration();
     await store.getState().hydrateFromDb();
     const accountSession = store.getState().workspaceSettings;
+    let preloaded: PreparedAccountCache | undefined;
     if (db === personalInkDb) {
       if (accountCacheBlocked()) return;
-      await prepareAccountCache(accountSession, db);
+      preloaded = await prepareAccountCache(accountSession, db);
     }
     const [documents, folders, sessionRow, pendingSyncCount] = await Promise.all([
-      loadWorkspaceDocuments(),
-      db.folders.toArray(),
+      loadWorkspaceDocuments(undefined, preloaded?.documents),
+      preloaded?.folders ? Promise.resolve(preloaded.folders) : db.folders.toArray(),
       db.kv.get(sessionKey),
-      db.syncOps.count(),
+      preloaded?.syncOpsCount !== undefined ? Promise.resolve(preloaded.syncOpsCount) : db.syncOps.count(),
     ]);
     if (db !== inkDb || generation !== accountSessionGeneration() || (db === personalInkDb &&
         (accountCacheBlocked() || authenticatedAccountId(accountSession) !== authenticatedAccountId(store.getState().workspaceSettings)))) return;
