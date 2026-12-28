@@ -35,6 +35,7 @@ from .services.acl_service import PermissionDeniedError, UserIdentity
 from .services.collab_policy import (
     can_fork_export, link_access, public_anon_share_allowed, public_anon_share_disabled_detail, share_role,
 )
+from .services.privacy_service import explicit_private_owner, is_private_layer
 
 
 SHARE_TOKEN_HEADER = "X-InkOS-Share-Token"
@@ -1463,7 +1464,7 @@ class ShareService:
             if role not in {"owner", "admin", "editor"} and not (role == "guest" and share["permission"] == "edit"):
                 raise HTTPException(403, "This share is read-only")
             if peer.user_id is None and (op.get("value") or {}).get("layers"):
-                if any(isinstance(layer, dict) and layer.get("visibility") == "private" for layer in op["value"]["layers"]):
+                if any(is_private_layer(layer) for layer in op["value"]["layers"]):
                     raise HTTPException(403, "Sign in to create private canvas layers")
             owner = share["owner"]
             scope = resolve_workspace_scope(self.db.read_workspace_documents(run, owner), share["workspace_id"])
@@ -1504,7 +1505,7 @@ class ShareService:
                 # first without replaying this WebSocket operation to its author.
                 if cursor > room.cursor + 1:
                     await self._catch_up_room(room, until=cursor - 1)
-                if op["collection"] == "documents" or "privateOwnerUserId" in op:
+                if op["collection"] == "documents" or explicit_private_owner(op) is not None:
                     try:
                         room.scope = await run_in_threadpool(self.scope, room.share)
                         self._room_privacy(room, room.scope.privacy)
