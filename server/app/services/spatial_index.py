@@ -12,6 +12,8 @@ from time import monotonic
 from typing import NamedTuple
 from weakref import finalize
 
+from ..stroke_codec import compact_points_bounds
+
 
 _KINDS = {
     "strokes": "stroke", "notes": "note", "textNotes": "note", "clips": "clip",
@@ -96,8 +98,9 @@ def _rotate(bounds, angle):
     return _Box(x - dx, y - dy, x + dx, y + dy)
 
 
-def _element_box(value):
-    if "x" in value and ("width" in value or "w" in value) and not value.get("points"):
+def _element_box(value, pad_degenerate):
+    if ("x" in value and ("width" in value or "w" in value)
+            and not value.get("points") and "compactPoints" not in value):
         return _rotate(_box(value), value.get("rotation"))
     # Stroke points can extend beyond a stale client bbox. Keep both extents.
     boxes = []
@@ -106,6 +109,8 @@ def _element_box(value):
             boxes.append(_box(value["bbox"]))
         except ValueError:
             pass
+    if "compactPoints" in value:
+        boxes.append(_box(compact_points_bounds(value["compactPoints"])))
     shape = value.get("shape") or value
     if "x1" in shape and "x2" in shape:
         x1, y1, x2, y2 = (_number(shape[k]) for k in ("x1", "y1", "x2", "y2"))
@@ -123,19 +128,21 @@ def _element_box(value):
     if not boxes:
         return None
     bounds = _union(boxes)
-    if bounds.left == bounds.right or bounds.top == bounds.bottom:
+    if pad_degenerate and (bounds.left == bounds.right or bounds.top == bounds.bottom):
         # A single pen sample or a horizontal line still occupies space.
         size = shape.get("strokeWidth") or (value.get("brush") or {}).get("size") or 1
         bounds = bounds.expand(max(0.5, _number(size) / 2))
-    return bounds
+    return _box(bounds)
 
 
-def element_bbox(value):
-    """Ignore malformed legacy geometry without hiding other valid canvas items."""
+def element_bbox(value, *, pad_degenerate=True, strict=False):
+    """Find element bounds, padding line and point extents for spatial queries."""
     try:
-        bounds = _element_box(value)
+        bounds = _element_box(value, pad_degenerate)
         return bounds.wire() if bounds else None
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        if strict:
+            raise ValueError(f"Invalid element geometry: {exc}") from exc
         return None
 
 

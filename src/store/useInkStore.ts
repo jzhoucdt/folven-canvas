@@ -278,7 +278,7 @@ function sameEntity<T extends { id: string }>(a: T | undefined, b: T | undefined
     const y = right.transcription;
     if (x !== y && (!x || !y || x.clusterId !== y.clusterId || x.text !== y.text || x.latex !== y.latex
       || x.source !== y.source || x.updatedAt !== y.updatedAt || x.strokeCount !== y.strokeCount
-      || x.strokeHash !== y.strokeHash || !sameValue(x.bbox, y.bbox))) return false;
+      || x.strokeHash !== y.strokeHash || x.geometryHash !== y.geometryHash || !sameValue(x.bbox, y.bbox))) return false;
     return sameValue(left.snappedShape, right.snappedShape) && sameValue(left.rulerSnap, right.rulerSnap)
       && sameValue(left.shape, right.shape);
   }
