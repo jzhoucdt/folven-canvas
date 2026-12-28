@@ -1,7 +1,7 @@
 """Transactional share policy, workspace forks and detached private drafts."""
 
 from bisect import bisect_right
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
 import time
 from uuid import uuid4
