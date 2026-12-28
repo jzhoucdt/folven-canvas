@@ -780,16 +780,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
     stage: SyncStage = 'pull', compressMinBytes?: number,
   ): Promise<Result> {
-    const prepareBody = async (): Promise<{ headers: Headers; encodedBody?: BodyInit }> => {
-      if (body === undefined) return { headers: new Headers() };
-      if (compressMinBytes !== undefined) {
-        const encoded = await encodeJsonBody(body, compressMinBytes, true);
-        return { headers: encoded.headers, encodedBody: encoded.body };
-      }
-      return { headers: new Headers({ 'Content-Type': 'application/json' }), encodedBody: JSON.stringify(body) };
-    };
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
-      const { headers, encodedBody } = await prepareBody();
+      const encoded = body !== undefined && compressMinBytes !== undefined
+        ? await encodeJsonBody(body, compressMinBytes, true)
+        : undefined;
+      const headers = encoded
+        ? encoded.headers
+        : new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encodedBody = encoded ? encoded.body : (body === undefined ? undefined : JSON.stringify(body));
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', randomUuid());
       const response = await request(path, { method, signal: requestSignal, headers,
         ...(encodedBody === undefined ? {} : { body: encodedBody }) });
@@ -817,7 +815,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const { headers, encodedBody } = await prepareBody();
+      const encoded = body !== undefined && compressMinBytes !== undefined
+        ? await encodeJsonBody(body, compressMinBytes, true)
+        : undefined;
+      const headers = encoded
+        ? encoded.headers
+        : new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encodedBody = encoded ? encoded.body : (body === undefined ? undefined : JSON.stringify(body));
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
         ...(encodedBody === undefined ? {} : { body: encodedBody }) });
