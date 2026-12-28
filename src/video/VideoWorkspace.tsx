@@ -36,6 +36,14 @@ const mediaEvents = [
   'play', 'playing', 'pause', 'ended', 'ratechange', 'volumechange', 'error', 'stalled', 'waiting', 'click',
 ];
 
+const streamInterruptedError = '视频流加载中断，请点击重试';
+
+function isExternalAccessFailure(reason: unknown) {
+  if (!(reason instanceof ExternalDriveError)) return false;
+  return [401, 403, 404].includes(reason.status)
+    || /AUTH|TOKEN|NOT_CONNECTED|DISCONNECTED|UNAUTHORIZED|FORBIDDEN|REAUTH/i.test(reason.code);
+}
+
 const videoCopy = {
   zh: {
     previous: '上一集', next: '下一集', autoplay: '自动连播', playNow: '立即播放', cancel: '取消',
@@ -405,7 +413,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
           return;
         }
       }
-      setError(provider ? externalError : '无法载入视频，请检查同步连接');
+      setError(provider ? isExternalAccessFailure(reason) ? externalError : streamInterruptedError
+        : '无法载入视频，请检查同步连接');
     };
     const source = provider
       ? createExternalVideoRangeSource({ provider, fsId, path: path ?? '', connectionId }, offerSource, onError, poolKey)
@@ -435,9 +444,12 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     cancelCountdown();
     autoplayPending.current = false;
     const streamHandle = stream.current;
-    const pausedLongEnough = pausedAtRef.current !== null && Date.now() - pausedAtRef.current >= 60_000;
-    const nearExpiry = streamHandle?.expiresAt !== undefined && streamHandle.expiresAt - Date.now() <= 60_000;
-    if ((pausedLongEnough || nearExpiry) && streamHandle?.forceRenew) {
+    const now = Date.now();
+    const pausedLongEnough = pausedAtRef.current !== null && now - pausedAtRef.current >= 60_000;
+    const expiresAt = streamHandle?.expiresAt;
+    const nearExpiry = expiresAt !== undefined && expiresAt - now <= 60_000;
+    const buffered = video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    if ((nearExpiry || (pausedLongEnough && !buffered)) && streamHandle?.forceRenew) {
       if (recoveryPromise.current) await recoveryPromise.current.catch(() => undefined);
       else {
         showLoading('reconnecting');
@@ -451,6 +463,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     }
     if (video !== player.current) return;
     video.preload = 'auto';
+    if (standby.current) standby.current.preload = 'auto';
     void video.play().then(() => { pausedAtRef.current = null; }).catch(() => {
       if (video === player.current) {
         if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) clearLoading();
@@ -468,7 +481,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   async function recoverPlayback(video: HTMLVideoElement) {
     if (video !== player.current || recoveryPromise.current) return recoveryPromise.current ?? undefined;
     if (recoveryAttempts.current >= 2) {
-      setError(provider ? externalError : '视频连接已断开，请重试');
+      setError(provider ? streamInterruptedError : '视频连接已断开，请重试');
       return;
     }
     recoveryAttempts.current += 1;
@@ -497,14 +510,16 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
           if (wasPlaying) void video.play().catch(() => undefined);
         };
         video.addEventListener('loadedmetadata', restored, { once: true });
+        video.preload = 'auto';
         video.src = url.href;
         video.load();
       } catch (reason) {
         const terminal = reason instanceof ExternalDriveError &&
-          (reason.code === 'DESKTOP_REQUIRED' || [401, 403, 404].includes(reason.status));
+          (reason.code === 'DESKTOP_REQUIRED' || isExternalAccessFailure(reason));
         if (terminal || recoveryAttempts.current >= 2) {
           if (reason instanceof ExternalDriveError && reason.code === 'DESKTOP_REQUIRED') showDesktopHandoff();
-          else setError(provider ? externalError : '视频连接已断开，请重试');
+          else setError(provider ? isExternalAccessFailure(reason) ? externalError : streamInterruptedError
+            : '视频连接已断开，请重试');
         } else {
           window.clearTimeout(stallTimer.current);
           stallTimer.current = window.setTimeout(() => {
@@ -605,7 +620,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (!entry.src) {
       entry.src = url;
       showLoading('buffering');
-      entry.video.preload = 'metadata';
+      entry.video.preload = 'auto';
       entry.video.src = url;
       setHasSource(true);
       return;
@@ -613,8 +628,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     // Warm the new source in parallel so renewal keeps the current decoder playing.
     const next = createVideoElement(container.ownerDocument);
     next.setAttribute('aria-hidden', 'true');
-    // Standby renewal only needs metadata until it becomes the active decoder.
-    next.preload = 'metadata';
+    next.preload = player.current?.paused ? 'metadata' : 'auto';
     standby.current = next;
     container.append(next);
     next.src = url;
@@ -690,7 +704,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     setTime(next.currentTime);
     setDuration(Number.isFinite(next.duration) ? next.duration : 0);
     updateBuffered(next);
-    if (!next.seeking && next.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) clearLoading();
+    if (next.paused && next.readyState >= HTMLMediaElement.HAVE_METADATA) clearLoading();
+    else if (!next.seeking && next.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) clearLoading();
   }
 
   async function handleMediaError(video: HTMLVideoElement) {
@@ -731,7 +746,10 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   function handleMediaEvent({ type, target }: Event) {
     if (!(target instanceof HTMLVideoElement)) return;
     if (target === standby.current) {
-      if (type === 'loadedmetadata') target.currentTime = player.current?.currentTime ?? 0;
+      if (type === 'loadedmetadata') {
+        target.currentTime = player.current?.currentTime ?? 0;
+        if (player.current?.paused) void handOff(target);
+      }
       else if (type === 'canplay') void handOff(target);
       else if (type === 'error') void handleMediaError(target);
       return;
@@ -769,14 +787,17 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         break;
       case 'progress': updateBuffered(target); break;
       case 'timeupdate': updateTime(target); updateBuffered(target); break;
-      case 'seeking': cancelCountdown(); showBuffering(); queueStallRecovery(target); break;
+      case 'seeking': target.preload = 'auto'; cancelCountdown(); showBuffering(); queueStallRecovery(target); break;
       case 'seeked':
         window.clearTimeout(stallTimer.current);
         updateTime(target, true);
         updateBuffered(target);
         if (target.readyState >= (target.paused ? HTMLMediaElement.HAVE_CURRENT_DATA : HTMLMediaElement.HAVE_FUTURE_DATA)) clearLoading();
         break;
-      case 'play': cancelCountdown(); playbackIntended.current = true; setPlaying(true); break;
+      case 'play':
+        target.preload = 'auto';
+        if (standby.current) standby.current.preload = 'auto';
+        cancelCountdown(); playbackIntended.current = true; setPlaying(true); break;
       case 'playing':
         pausedAtRef.current = null;
         playbackIntended.current = true;
