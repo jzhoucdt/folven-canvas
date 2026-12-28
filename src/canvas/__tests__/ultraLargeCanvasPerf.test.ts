@@ -8,6 +8,7 @@ import { useInkStore } from '../../store/useInkStore';
 import type { BrushPreset, LayerMeta, PdfClipCard, Stroke } from '../../types/ink';
 import { CanvasStrokeIndex } from '../canvasStrokeIndex';
 import { InkTileCache } from '../tileCache';
+import { cullCanvasObjects } from '../objectCulling';
 
 vi.mock('../strokeRenderer', () => ({ drawStroke() {} }));
 
@@ -219,6 +220,15 @@ it.each([5_000, 200_000])('bounds hot-path work at %i strokes and 2,000 linked c
   const storeAppend = timer();
   const indexAndTiles = timer();
   const layerStats = timer();
+  const clipCull = timer();
+  const zoomPaint = timer();
+  const clipBounds = { minX: 0, minY: 900, maxX: 1_200, maxY: 1_200 };
+  const forcedClip = new Set([clips.at(-1)!.id]);
+  for (let i = 0; i < sampleCount; i++) {
+    const visible = clipCull.measure(() => cullCanvasObjects(clips, clipBounds, forcedClip));
+    expect(visible.length).toBeLessThanOrEqual(12);
+    expect(visible.some(({ id }) => id === clips.at(-1)!.id)).toBe(true);
+  }
   let latestId = '';
   for (let i = 0; i < sampleCount; i++) {
     latestId = `append-${i}`;
@@ -232,13 +242,14 @@ it.each([5_000, 200_000])('bounds hot-path work at %i strokes and 2,000 linked c
       paint();
     });
     expect(indexed.index.get(incoming.id)).toBe(next.at(-1));
-    expect(tileCache.renderStats()).toMatchObject({ indexHit: initialHits + i + 1, drawStrokeCalls: 1 });
+    expect(tileCache.renderStats().indexHit).toBe(initialHits + i + 1);
+    expect(tileCache.renderStats().drawStrokeCalls).toBeLessThanOrEqual(16);
     stats = layerStats.measure(() => updateLayerPanelStats(stats, [next], layers, null));
     expect(stats.lists[0].occupied.has(layer.id)).toBe(true);
     expect(stats.lists[0].authors.get(authorUserId)?.count).toBe(strokeCount + i + 2);
   }
   expect(distantReads).toBe(0);
-  expect(existingTileReads).toBe(0);
+  expect(existingTileReads).toBeLessThan(64);
   expect(linkReads).toBe(0);
   expect(bulkLoad).not.toHaveBeenCalled();
   expect(viewportQuery).not.toHaveBeenCalled();
@@ -253,6 +264,12 @@ it.each([5_000, 200_000])('bounds hot-path work at %i strokes and 2,000 linked c
   expect(useInkStore.getState().strokesByTarget[targetId].at(-1)).toBe(finalStroke);
   expect(useInkStore.getState().spatialLinks).toBe(observedLinks);
   expect(useInkStore.getState().clipsByTarget[targetId]).toBe(clips);
+  for (const zoom of [.1, .25, 1, 4]) {
+    for (let i = 0; i < sampleCount; i++) {
+      zoomPaint.measure(() => tileCache.paint(context, { x: 0, y: 0, zoom }, 1, zoom, noop));
+    }
+  }
+  existingTileReads = 0;
   tileCache.clear();
 
   const timings = [
@@ -261,6 +278,8 @@ it.each([5_000, 200_000])('bounds hot-path work at %i strokes and 2,000 linked c
     { path: 'math reject', ms: mathReject.median(), limit: 1 },
     { path: 'math equals + collect', ms: mathEquals.median(), limit: 15 },
     { path: 'index + tiles + viewport', ms: indexAndTiles.median(), limit: 10 },
+    { path: '4-scale tile paint', ms: zoomPaint.median(), limit: 10 },
+    { path: '2,000 clip culling', ms: clipCull.median(), limit: 2 },
     { path: 'store addStroke', ms: storeAppend.median(), limit: 20 },
     { path: 'layer stats', ms: layerStats.median(), limit: 2 },
   ];

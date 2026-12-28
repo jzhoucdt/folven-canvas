@@ -8,7 +8,7 @@ import { useInkStore } from '../../store/useInkStore';
 import type { PaperConfig, Stroke } from '../../types/ink';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasInteraction';
 import { strokeBounds } from '../geometry';
-import { InkCanvas } from '../InkCanvas';
+import { cachedPreparedGeometry, cachedPreparedGeometryVariantCount, InkCanvas } from '../InkCanvas';
 import * as paperRenderer from '../paperRenderer';
 import * as strokeRenderer from '../strokeRenderer';
 import { getTileCacheStats } from '../tileCache';
@@ -80,6 +80,18 @@ afterEach(() => {
 });
 
 describe('InkCanvas offscreen and unmount memory release', () => {
+  it('reuses bucketed low-zoom geometry and keeps at most two variants per stroke', () => {
+    const stroke = makeStroke('stroke-geometry-cache');
+    const first = cachedPreparedGeometry(stroke, 0.31, false);
+    expect(cachedPreparedGeometry(stroke, 0.29, false)).toBe(first);
+    expect(cachedPreparedGeometryVariantCount(stroke)).toBe(1);
+
+    for (const zoom of [0.21, 0.18, 0.11, 0.08, 0.07, 0.04]) {
+      cachedPreparedGeometry(stroke, zoom, false);
+      expect(cachedPreparedGeometryVariantCount(stroke)).toBeLessThanOrEqual(2);
+    }
+  });
+
   it('shrinks offscreen DOM canvases to 0x0, releases cached tile bitmaps, and repaints cleanly on return', () => {
     const board = newDocument('board', 'Offscreen memory', 'offscreen-memory');
     const ink = makeStroke('stroke-1');
@@ -117,8 +129,9 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       expect(staticCount).toBeGreaterThanOrEqual(1);
       expect(canvases.length).toBe(staticCount + 3); // paper, static(s), live, active
       for (const canvas of canvases) {
-        expect(canvas.width).toBe(1200);
-        expect(canvas.height).toBe(700);
+        const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
+        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
 
@@ -136,8 +149,9 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       renderPaperSpy.mockClear();
       renderCanvas(false);
       for (const canvas of [...mount.querySelectorAll('canvas')]) {
-        expect(canvas.width).toBe(1200);
-        expect(canvas.height).toBe(700);
+        const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
+        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
       expect(renderPaperSpy).toHaveBeenCalled();
@@ -184,8 +198,9 @@ describe('InkCanvas offscreen and unmount memory release', () => {
 
     for (const canvas of allCanvases) {
       expect(canvas).toBeTruthy();
-      expect(canvas.width).toBe(1000);
-      expect(canvas.height).toBe(600);
+      const idleOverlay = canvas === liveEl || canvas === activeEl;
+      expect(canvas.width).toBe(idleOverlay ? 0 : 1000);
+      expect(canvas.height).toBe(idleOverlay ? 0 : 600);
     }
 
     act(() => root.unmount());
@@ -211,9 +226,7 @@ describe('InkCanvas offscreen and unmount memory release', () => {
     }, true);
 
     // Viewport 2000x1000 at DPR 3 with paper + 1 static ink + live + active = 4 canvases.
-    // Aggregate budget = 64,000,000 px:
-    //   without selection (4 canvases): dpr = sqrt(64M / (2M * 4)) = sqrt(8) ~= 2.8284 -> width = 5657
-    //   with selection    (5 canvases): dpr = sqrt(64M / (2M * 5)) = sqrt(6.4) ~= 2.5298 -> width = 5060
+    // Aggregate budget = 32,000,000 px. The static canvas dimensions verify that selection participates in DPR budgeting.
     setupDomEnv(2000, 1000, 3);
     vi.spyOn(strokeRenderer, 'drawStroke').mockImplementation(() => {});
     vi.spyOn(paperRenderer, 'renderPaper').mockImplementation(() => {});
@@ -233,7 +246,7 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       const staticCanvases = mount.querySelectorAll<HTMLCanvasElement>('.ink-static-canvas:not(.ink-selected-strokes)');
       const staticCanvas = staticCanvases[0]!;
       const baseCanvasCount = staticCanvases.length + 2 + 1; // static(s) + live + active + paper
-      const expectedWithoutSelection = Math.round(2000 * Math.sqrt(64_000_000 / (2000 * 1000 * baseCanvasCount)));
+      const expectedWithoutSelection = Math.round(2000 * Math.sqrt(32_000_000 / (2000 * 1000 * baseCanvasCount)));
       expect(staticCanvas.width).toBe(expectedWithoutSelection);
 
       act(() => {
@@ -242,7 +255,7 @@ describe('InkCanvas offscreen and unmount memory release', () => {
 
       const selectionCanvas = mount.querySelector<HTMLCanvasElement>('.ink-selected-strokes')!;
       expect(selectionCanvas).toBeTruthy();
-      const expectedWithSelection = Math.round(2000 * Math.sqrt(64_000_000 / (2000 * 1000 * (baseCanvasCount + 1))));
+      const expectedWithSelection = Math.round(2000 * Math.sqrt(32_000_000 / (2000 * 1000 * (baseCanvasCount + 1))));
       expect(expectedWithSelection).toBeLessThan(expectedWithoutSelection);
       expect(staticCanvas.width).toBe(expectedWithSelection);
       expect(selectionCanvas.width).toBe(expectedWithSelection);

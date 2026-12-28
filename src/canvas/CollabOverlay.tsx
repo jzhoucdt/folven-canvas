@@ -68,6 +68,7 @@ const CursorLayer = memo(function CursorLayer({ targetId, camera }: LayerProps) 
   return visibleCursors && Object.values(visibleCursors).map((cursor) => {
       const point = screen(cursor, camera);
       return <div key={cursor.clientId} className="collab-cursor" data-active={cursor.active || undefined}
+        data-world-x={cursor.x} data-world-y={cursor.y}
         style={{ transform: `translate(${point.x}px, ${point.y}px)`, '--collab-color': cursor.color } as CSSProperties}>
         <svg viewBox="0 0 16 18" width="16" height="18">
           <path d="M1 1 L14 8 L8 10 L6 16 Z" fill="var(--collab-color)" stroke="var(--ink-surface)" strokeWidth="1" />
