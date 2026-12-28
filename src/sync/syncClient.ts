@@ -17,6 +17,8 @@ export const SYNC_IDLE_TIMEOUT_MS = 45_000;
 export const SNAPSHOT_UPLOAD_TIMEOUT_MS = 240_000;
 /** 快照请求体超过该长度才值得 gzip；小包压了反而多一次 CPU。 */
 export const SNAPSHOT_GZIP_MIN_BYTES = 64 * 1024;
+/** 同步操作推送超过 4 KB 时尝试 gzip 压缩；小包保持明文 JSON。 */
+export const SYNC_OPS_GZIP_MIN_BYTES = 4 * 1024;
 /** 会话状态只是小字段，但也不能被 15s 默认超时卡住整次同步。 */
 export const SESSION_STATE_TIMEOUT_MS = 30_000;
 
@@ -579,19 +581,19 @@ function phoneAuthPath(basePath: string, suffix: string): string {
   return `/${path}/${suffix}`;
 }
 
-/**
- * 快照上传体：优先 gzip（CompressionStream），环境不支持时回退明文 JSON。
- * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
- */
-export async function encodeSnapshotBody(
+async function encodeJsonBody(
   value: unknown,
+  minBytes: number,
+  strictGreater = false,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
   const text = JSON.stringify(value);
   const headers = new Headers({ 'Content-Type': 'application/json' });
+  const rawBytes = strictGreater ? new TextEncoder().encode(text).byteLength : text.length;
+  const shouldCompress = strictGreater ? rawBytes > minBytes : rawBytes >= minBytes;
   const CompressionStreamCtor = (globalThis as {
     CompressionStream?: new (format: string) => TransformStream<Uint8Array, Uint8Array>;
   }).CompressionStream;
-  if (typeof CompressionStreamCtor === 'function' && text.length >= SNAPSHOT_GZIP_MIN_BYTES) {
+  if (typeof CompressionStreamCtor === 'function' && shouldCompress) {
     try {
       const stream = new Blob([text]).stream().pipeThrough(new CompressionStreamCtor('gzip'));
       const blob = await new Response(stream).blob();
@@ -601,7 +603,26 @@ export async function encodeSnapshotBody(
       headers.delete('Content-Encoding');
     }
   }
-  return { body: text, headers, compressed: false, bytes: text.length };
+  return { body: text, headers, compressed: false, bytes: rawBytes };
+}
+
+/**
+ * 快照上传体：优先 gzip（CompressionStream），环境不支持时回退明文 JSON。
+ * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
+ */
+export function encodeSnapshotBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(value, SNAPSHOT_GZIP_MIN_BYTES);
+}
+
+/**
+ * 同步操作推送体：超过 4 KB 且环境支持 CompressionStream('gzip') 时压缩，否则回退明文 JSON。
+ */
+export function encodeSyncOpsBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(value, SYNC_OPS_GZIP_MIN_BYTES, true);
 }
 
 let authenticatedRequests = new AbortController();
@@ -757,13 +778,21 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function json<Result>(
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
-    stage: SyncStage = 'pull',
+    stage: SyncStage = 'pull', compressMinBytes?: number,
   ): Promise<Result> {
+    const prepareBody = async (): Promise<{ headers: Headers; encodedBody?: BodyInit }> => {
+      if (body === undefined) return { headers: new Headers() };
+      if (compressMinBytes !== undefined) {
+        const encoded = await encodeJsonBody(body, compressMinBytes, true);
+        return { headers: encoded.headers, encodedBody: encoded.body };
+      }
+      return { headers: new Headers({ 'Content-Type': 'application/json' }), encodedBody: JSON.stringify(body) };
+    };
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
-      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const { headers, encodedBody } = await prepareBody();
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', randomUuid());
       const response = await request(path, { method, signal: requestSignal, headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
       return parseApiJsonResponse<Result>(response, `${base}${path}`);
     }, timeoutMs);
     const requestId = randomUuid();
@@ -788,10 +817,10 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const { headers, encodedBody } = await prepareBody();
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
       reset();
       assertApiResponseOrigin(response, `${base}${path}`);
       const reader = response.body?.getReader();
@@ -1186,7 +1215,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
     }),
     pushOperations: (operations: SyncOperation[], sessionState?: RemoteSessionState, signal?: AbortSignal) =>
-      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push').then((value) =>
+      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', SYNC_OPS_GZIP_MIN_BYTES).then((value) =>
         validateSyncOpsPushResponse<{ cursors: number[]; sessionState?: RemoteSessionState }>(value)),
     pullOperations: (since: number, signal?: AbortSignal, until?: number, workspaceId?: string) => {
       const params = new URLSearchParams({ since: String(since), limit: '1000' });

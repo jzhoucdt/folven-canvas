@@ -63,6 +63,18 @@ function snapshotMetadata({ id, workspaceId, kind, label, createdAt, summary }: 
   return { id, workspaceId, kind, label, createdAt, summary, byteSize: 512, storageBacked: true };
 }
 
+async function decodeSyncOpsRequestBody<T>(init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (headers.get('Content-Encoding')?.toLowerCase() === 'gzip' && init?.body) {
+    const buffer = await new Response(init.body).arrayBuffer();
+    const text = await new Response(
+      new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip')),
+    ).text();
+    return JSON.parse(text) as T;
+  }
+  return JSON.parse(String(init?.body)) as T;
+}
+
 function api() {
   const operations: RemoteOperation[] = [];
   const pushed: SyncOperation[] = [];
@@ -76,7 +88,7 @@ function api() {
     const url = new URL(input);
     if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window'].includes(url.pathname)) return new Response(null, { status: 404 });
     if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
-      const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+      const body = await decodeSyncOpsRequestBody<{ operations: SyncOperation[] }>(init);
       if (pushStatus !== 200) return Response.json({ conflict: { code: 'opid_payload_mismatch', opId: body.operations[0]?.opId,
         collection: body.operations[0]?.collection } }, { status: pushStatus });
       pushed.push(...body.operations);
@@ -199,9 +211,10 @@ describe('cloud sync', () => {
     } finally {
       encode.mockRestore();
     }
-    const requests = cloud.fetchMock.mock.calls.flatMap(([input, init]) =>
-      new URL(input).pathname === '/api/sync/ops' && init?.method === 'POST'
-        ? [(JSON.parse(String(init.body)) as { operations: SyncOperation[] }).operations] : []);
+    const pushCalls = cloud.fetchMock.mock.calls.filter(([input, init]) =>
+      new URL(input).pathname === '/api/sync/ops' && init?.method === 'POST');
+    const requests = await Promise.all(pushCalls.map(async ([, init]) =>
+      (await decodeSyncOpsRequestBody<{ operations: SyncOperation[] }>(init)).operations));
     expect(requests.map((batch) => batch.length)).toEqual([1, 1, 1, 75, 1]);
     expect(requests.flat().map(({ opId }) => opId)).toEqual(queued.map(({ opId }) => opId));
     expect(progress.filter(({ stage }) => stage === 'push').map(({ batchIndex, batchCount }) => [batchIndex, batchCount]))

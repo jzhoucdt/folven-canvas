@@ -9,6 +9,7 @@ from functools import partial
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -30,9 +31,10 @@ from weakref import finalize
 import httpx
 import orjson
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -45,6 +47,12 @@ except ModuleNotFoundError as exc:
     from sidecar import ocr_worker
 
 from . import pptx_converter
+from .compression import (
+    ContentAwareGZipMiddleware,
+    accepts_gzip as _accepts_gzip,
+    configured_gzip_level,
+    configured_gzip_minimum_size,
+)
 from .ocr_upstream import load_upstream, validate_png_base64
 from .config import API_VERSION, SERVER_VERSION
 from .access_guard import (
@@ -99,6 +107,8 @@ TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
 MAX_OPERATIONS_PER_BATCH = 500
 # 快照可能很大（gzip 9MB 对应原始 45–50MB）；解压上限防压缩炸弹。
 MAX_SNAPSHOT_BODY_BYTES = 512 * 1024 * 1024
+# Strict decompressed size cap for POST /api/sync/ops batches to block decompression bombs.
+MAX_SYNC_OPS_BODY_BYTES = 32 * 1024 * 1024
 # Limit queued and active sync writes per owner in this process. The permanent
 # oplog has no per-owner consumer acknowledgement that would make it a queue.
 MAX_PENDING_OPERATIONS_PER_OWNER = 20_000
@@ -241,20 +251,50 @@ def _bootstrap_response(payload, accept_encoding, encoding):
     return JSONResponse(payload, headers=headers)
 
 
-def _accepts_gzip(accept_encoding: str) -> bool:
-    qualities = {}
-    for entry in accept_encoding.split(","):
-        coding, *parameters = entry.strip().lower().split(";")
-        quality = 1.0
-        for parameter in parameters:
-            name, _, value = parameter.strip().partition("=")
-            if name.strip() == "q":
+async def _read_bounded_request_body(request: Request, output, *, max_bytes: int, label: str) -> None:
+    encoding = (request.headers.get("content-encoding") or "").strip().lower()
+    compressed = encoding in {"gzip", "x-gzip"}
+    if not compressed and encoding not in {"", "identity"}:
+        raise HTTPException(415, f"Unsupported Content-Encoding: {encoding}")
+    inflater = None
+    seen_member = False
+    size = 0
+
+    def write(chunk: bytes) -> None:
+        nonlocal size
+        size += len(chunk)
+        if size > max_bytes:
+            detail = f"{label} too large after decompression" if compressed else f"{label} too large"
+            raise HTTPException(413, detail)
+        output.write(chunk)
+
+    async for chunk in request.stream():
+        if not compressed:
+            write(chunk)
+            continue
+        for offset in range(0, len(chunk), CHUNK_SIZE):
+            pending = chunk[offset:offset + CHUNK_SIZE]
+            while pending:
+                if inflater is None:
+                    if seen_member:
+                        pending = pending.lstrip(b"\0")
+                        if not pending:
+                            break
+                    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 try:
-                    quality = float(value)
-                except ValueError:
-                    quality = 0.0
-        qualities[coding.strip()] = quality
-    return 0 < qualities.get("gzip", qualities.get("*", 0)) <= 1
+                    decoded = inflater.decompress(pending, min(CHUNK_SIZE, max_bytes - size + 1))
+                except zlib.error as exc:
+                    raise HTTPException(400, f"Invalid gzip {label.lower()}") from exc
+                write(decoded)
+                if inflater.eof:
+                    seen_member = True
+                    pending = inflater.unused_data
+                    inflater = None
+                else:
+                    pending = inflater.unconsumed_tail
+    if compressed and (inflater is not None or not seen_member):
+        raise HTTPException(400, f"Invalid gzip {label.lower()}")
+    output.flush()
 
 
 def _compact_json_line(value):
@@ -359,6 +399,8 @@ def create_app(
     acl_service: AclService | None = None,
     sync_service_class=SyncService,
     room_hub_class=ShareRoomHub,
+    gzip_level: int | None = None,
+    gzip_minimum_size: int | None = None,
 ) -> FastAPI:
     db = database or getattr(acl_service, "db", None) or Database(snapshot_dir=snapshot_dir)
     acl = acl_service if acl_service is not None else TreeAclService(db, allow_unregistered=True)
@@ -546,6 +588,13 @@ def create_app(
     app.state.put_chunked_upload_part = uploads.put_chunk
     app.state.complete_chunked_upload = uploads.complete
     app.state.p2p_hub = p2p_hub if p2p_hub is not None else P2PSignalingHub()
+    # Registered before CORSMiddleware and SharePrivacyMiddleware so Starlette's
+    # LIFO stack wraps compression inside both, keeping CORS and share privacy headers intact.
+    app.add_middleware(
+        ContentAwareGZipMiddleware,
+        minimum_size=configured_gzip_minimum_size() if gzip_minimum_size is None else gzip_minimum_size,
+        compresslevel=configured_gzip_level() if gzip_level is None else gzip_level,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -1266,11 +1315,18 @@ def create_app(
 
     @app.post("/api/sync/ops")
     async def push_operations(
-        body: OperationBatch,
         request: Request,
         account: Annotated[str, Depends(owner)],
         client_request_id: Annotated[str | None, Header(alias="X-Client-Request-Id")] = None,
     ):
+        raw_body = io.BytesIO()
+        await _read_bounded_request_body(
+            request, raw_body, max_bytes=MAX_SYNC_OPS_BODY_BYTES, label="Sync operations body",
+        )
+        try:
+            body = OperationBatch.model_validate_json(raw_body.getvalue())
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
         operations = [
             {"collection": entry.collection} if entry.collection == SNAPSHOT_COLLECTION
             else entry.model_dump(exclude_unset=True, exclude={"cursor"})
@@ -1580,49 +1636,9 @@ def create_app(
         return {"sessionState": db.put_session_state(account, body)}
 
     async def _read_snapshot_request(request: Request, output):
-        encoding = (request.headers.get("content-encoding") or "").strip().lower()
-        compressed = encoding in {"gzip", "x-gzip"}
-        if not compressed and encoding not in {"", "identity"}:
-            raise HTTPException(415, f"Unsupported Content-Encoding: {encoding}")
-        inflater = None
-        seen_member = False
-        size = 0
-
-        def write(chunk):
-            nonlocal size
-            size += len(chunk)
-            if size > MAX_SNAPSHOT_BODY_BYTES:
-                detail = "Snapshot body too large after decompression" if compressed else "Snapshot body too large"
-                raise HTTPException(413, detail)
-            output.write(chunk)
-
-        async for chunk in request.stream():
-            if not compressed:
-                write(chunk)
-                continue
-            for offset in range(0, len(chunk), CHUNK_SIZE):
-                pending = chunk[offset:offset + CHUNK_SIZE]
-                while pending:
-                    if inflater is None:
-                        if seen_member:
-                            pending = pending.lstrip(b"\0")
-                            if not pending:
-                                break
-                        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    try:
-                        decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
-                    except zlib.error as exc:
-                        raise HTTPException(400, "Invalid gzip snapshot body") from exc
-                    write(decoded)
-                    if inflater.eof:
-                        seen_member = True
-                        pending = inflater.unused_data
-                        inflater = None
-                    else:
-                        pending = inflater.unconsumed_tail
-        if compressed and (inflater is not None or not seen_member):
-            raise HTTPException(400, "Invalid gzip snapshot body")
-        output.flush()
+        await _read_bounded_request_body(
+            request, output, max_bytes=MAX_SNAPSHOT_BODY_BYTES, label="Snapshot body",
+        )
 
     def _persist_snapshot(account: str, doc_id: str, source, response):
         with tempfile.TemporaryFile() as extras:
