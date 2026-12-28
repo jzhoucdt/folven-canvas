@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, type CSSProperties } from 'react';
-import { useCollabStore, type RemoteLiveStroke } from '../store/collabStore';
-import { useInkStore } from '../store/useInkStore';
+import { useCollabStore, type RemoteLiveStroke, type StrokeIdLookup } from '../store/collabStore';
+import { hasStrokeId, useInkStore } from '../store/useInkStore';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId } from '../types/ink';
 import { CollaboratorAvatar } from '../components/CollabPresence';
@@ -38,7 +38,7 @@ const LiveStroke = memo(function LiveStroke({ stroke }: { stroke: RemoteLiveStro
 });
 
 const StrokeLayer = memo(function StrokeLayer({ targetId, committedStrokeIds }: {
-  targetId: CanvasTargetId; committedStrokeIds: ReadonlySet<string>;
+  targetId: CanvasTargetId; committedStrokeIds: StrokeIdLookup;
 }) {
   const visibleStrokes = useCollabStore((state) => state.remoteLiveStrokesByTarget[targetId]);
   return visibleStrokes && Object.entries(visibleStrokes).map(([key, stroke]) => (
@@ -83,7 +83,7 @@ export const CollabOverlay = memo(function CollabOverlay({ targetId, camera }: L
   const visible = useCollabStore((state) => Boolean(state.remoteCursorsByTarget[targetId] ||
     state.remoteLiveStrokesByTarget[targetId] || state.remoteLasersByTarget[targetId]));
   const strokes = useInkStore((state) => state.strokesByTarget[targetId] ?? EMPTY_STROKES);
-  const committedStrokeIds = useMemo(() => new Set(strokes.map(({ id }) => id)), [strokes]);
+  const committedStrokeIds = useMemo((): StrokeIdLookup => ({ has: (id) => hasStrokeId(strokes, id) }), [strokes]);
   useEffect(() => {
     useCollabStore.getState().setCommittedStrokes(targetId, documentIdForTarget(targetId), committedStrokeIds);
   }, [targetId, committedStrokeIds]);

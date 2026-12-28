@@ -4,8 +4,10 @@ import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/i
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 
-const paths = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
-const preparedByStroke = new WeakMap<Stroke, PreparedStrokeGeometry>();
+const pathsV1 = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
+const pathsV2Preview = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
+const preparedV1 = new WeakMap<Stroke, PreparedStrokeGeometry>();
+const preparedV2Preview = new WeakMap<Stroke, PreparedStrokeGeometry>();
 const darkSurfaceColors = new Map<string, string>();
 
 function arrow(path: StrokePath, start: Point, end: Point, size: number): void {
@@ -81,6 +83,15 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
   if (!points.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
+    if (geometry.outlineSubpaths || geometry.outlineMode === 'polyline') {
+      for (const ring of geometry.outlineSubpaths ?? (geometry.outline ? [geometry.outline] : [])) {
+        if (!ring.length) continue;
+        path.moveTo(ring[0][0], ring[0][1]);
+        for (let index = 1; index < ring.length; index++) path.lineTo(ring[index][0], ring[index][1]);
+        path.closePath();
+      }
+      return;
+    }
     const polygon = geometry.outline;
     if (!polygon?.length) return;
     const previous = polygon[polygon.length - 1];
@@ -201,6 +212,7 @@ export function drawStroke(
   layerOpacity = 1,
   dimmed = false,
   opaqueComposite = false,
+  previewLegacyWithV2 = false,
 ): void {
   const { brush, snappedShape, shape } = stroke;
   if (!shape && !stroke.points.length) return;
@@ -211,17 +223,19 @@ export function drawStroke(
   ctx.globalAlpha = opaqueComposite ? 1 : style.opacity * layerOpacity * (dimmed ? .34 : 1);
   if (!opaqueComposite && brush.kind === 'highlighter' && !shape) ctx.globalCompositeOperation = isDarkSurface ? 'screen' : 'multiply';
   const cacheKey = geometry ?? stroke;
-  let path = cache ? paths.get(cacheKey) : undefined;
+  const pathCache = previewLegacyWithV2 ? pathsV2Preview : pathsV1;
+  const preparedCache = previewLegacyWithV2 ? preparedV2Preview : preparedV1;
+  let path = cache ? pathCache.get(cacheKey) : undefined;
   const pencilGrain = !opaqueComposite && brush.kind === 'pencil' && !snappedShape && !shape;
-  let prepared = geometry ?? (cache ? preparedByStroke.get(stroke) : undefined);
+  let prepared = geometry ?? (cache ? preparedCache.get(stroke) : undefined);
   if (!prepared && (!path || pencilGrain)) {
-    prepared = prepareStrokeGeometry(stroke, 1);
-    if (cache) preparedByStroke.set(stroke, prepared);
+    prepared = prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 });
+    if (cache) preparedCache.set(stroke, prepared);
   }
   if (!path) {
     path = new Path2D();
     traceStroke(path, stroke, prepared);
-    if (cache) paths.set(cacheKey, path);
+    if (cache) pathCache.set(cacheKey, path);
   }
   if (shape) {
     const paint = shapePaint(shape, layerOpacity, dimmed, isDarkSurface);
@@ -259,7 +273,7 @@ export function drawStroke(
       ctx.lineWidth = layer.width;
       ctx.stroke(path);
     }
-  } else if (style.fill) ctx.fill(path);
+  } else if (style.fill) ctx.fill(path, 'nonzero');
   else {
     ctx.lineWidth = brush.size;
     ctx.lineCap = ctx.lineJoin = 'round';

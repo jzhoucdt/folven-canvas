@@ -34,7 +34,13 @@ export interface SpatialAnchorTransform {
 
 const emptyLinks: readonly SpatialLink[] = [];
 const emptyClips: readonly PdfClipCard[] = [];
-const targetsByLinkList = new WeakMap<readonly SpatialLink[], Map<CanvasTargetId, SpatialLink[]>>();
+const clipLinkPrefix = 'clip-link:';
+const docRefLinkPrefix = 'doc-ref-link:';
+interface TargetLinkIndex {
+  links: SpatialLink[];
+  elementIds: Set<string>;
+}
+const targetsByLinkList = new WeakMap<readonly SpatialLink[], Map<CanvasTargetId, TargetLinkIndex>>();
 const sourcesByClipCollections = new WeakMap<NonNullable<TargetCollections['clipsByTarget']>, Map<CanvasTargetId, PdfClipCard[]>>();
 
 function indexTarget<T>(index: Map<CanvasTargetId, T[]>, targetId: CanvasTargetId, item: T) {
@@ -43,17 +49,56 @@ function indexTarget<T>(index: Map<CanvasTargetId, T[]>, targetId: CanvasTargetI
   else index.set(targetId, [item]);
 }
 
-export function linksForTarget(links: readonly SpatialLink[], targetId: CanvasTargetId): readonly SpatialLink[] {
+function managedAnchorId(link: SpatialLink, anchor: SpatialAnchor): string | undefined {
+  if (link.kind === 'clip' && anchor.kind === 'clip' && link.id.startsWith(clipLinkPrefix)) {
+    return link.id.slice(clipLinkPrefix.length);
+  }
+  if (anchor === link.from && isDocRefSpatialLink(link)) return link.id.slice(docRefLinkPrefix.length);
+  return undefined;
+}
+
+function indexLinksByTarget(links: readonly SpatialLink[]): Map<CanvasTargetId, TargetLinkIndex> {
   let targets = targetsByLinkList.get(links);
   if (!targets) {
-    targets = new Map();
+    const index = new Map<CanvasTargetId, TargetLinkIndex>();
+    const addAnchor = (link: SpatialLink, anchor: SpatialAnchor, addLink: boolean) => {
+      let target = index.get(anchor.targetId);
+      if (!target) {
+        target = { links: [], elementIds: new Set() };
+        index.set(anchor.targetId, target);
+      }
+      if (addLink) target.links.push(link);
+      for (const id of anchor.elementIds ?? []) target.elementIds.add(id);
+      const managedId = managedAnchorId(link, anchor);
+      if (managedId !== undefined) target.elementIds.add(managedId);
+    };
     for (const link of links) {
-      indexTarget(targets, link.from.targetId, link);
-      if (link.from.targetId !== link.to.targetId) indexTarget(targets, link.to.targetId, link);
+      addAnchor(link, link.from, true);
+      addAnchor(link, link.to, link.from.targetId !== link.to.targetId);
     }
-    targetsByLinkList.set(links, targets);
+    targetsByLinkList.set(links, index);
+    targets = index;
   }
-  return targets.get(targetId) ?? emptyLinks;
+  return targets;
+}
+
+export function indexSpatialLinks(links: readonly SpatialLink[]): void {
+  indexLinksByTarget(links);
+}
+
+export function linksForTarget(links: readonly SpatialLink[], targetId: CanvasTargetId): readonly SpatialLink[] {
+  return indexLinksByTarget(links).get(targetId)?.links ?? emptyLinks;
+}
+
+export function hasSpatialLinkReferences(
+  links: readonly SpatialLink[], targetId: CanvasTargetId, changedIds: ReadonlySet<string>,
+): boolean {
+  if (!links.length || !changedIds.size) return false;
+  const linkedIds = indexLinksByTarget(links).get(targetId)?.elementIds;
+  if (linkedIds) {
+    for (const id of changedIds) if (linkedIds.has(id)) return true;
+  }
+  return false;
 }
 
 /** Select only clips that could produce a badge on this target. */
@@ -77,7 +122,7 @@ export function selectClipsForSpatialTarget(
 }
 
 export function clipLinkId(clipId: string): string {
-  return `clip-link:${clipId}`;
+  return clipLinkPrefix + clipId;
 }
 
 export function createClipSpatialLink(workspaceId: string, clip: PdfClipCard, ownerDocId: string,
@@ -93,8 +138,6 @@ export function createClipSpatialLink(workspaceId: string, clip: PdfClipCard, ow
     to: { docId: ownerDocId, targetId: clip.targetId, bbox, kind: 'clip', elementIds: [clip.id] },
   };
 }
-
-const docRefLinkPrefix = 'doc-ref-link:';
 
 export function docRefLinkId(cardId: string): string {
   return `${docRefLinkPrefix}${cardId}`;
@@ -157,60 +200,119 @@ export function getDocRefBacklinks(links: readonly SpatialLink[], docId: string)
     .filter(({ localAnchor }) => localAnchor.kind === 'document' && localAnchor.docId === docId);
 }
 
+function indexEntitiesForTarget(targetId: CanvasTargetId, collections: TargetCollections) {
+  const lazyById = <T extends { id: string }>(getItems: () => readonly T[] | undefined) => {
+    let index: Map<string, T> | undefined;
+    return () => {
+      if (index) return index;
+      index = new Map();
+      for (const entity of getItems() ?? []) index.set(entity.id, entity);
+      return index;
+    };
+  };
+  return {
+    clips: lazyById(() => collections.clipsByTarget?.[targetId]),
+    notes: lazyById(() => collections.notesByTarget?.[targetId]),
+    images: lazyById(() => collections.imagesByTarget?.[targetId]),
+    docRefs: lazyById(() => collections.docRefsByTarget?.[targetId]),
+    strokes: lazyById(() => collections.strokesByTarget?.[targetId]),
+  };
+}
+
+function indexedSelectionBounds(elementIds: readonly string[], entities: ReturnType<typeof indexEntitiesForTarget>): BBox | null {
+  const selected = new Set(elementIds);
+  const unresolved = new Set(selected);
+  const matches = <T>(items: ReadonlyMap<string, T>, ids = selected): T[] => {
+    const result: T[] = [];
+    for (const id of ids) {
+      const entity = items.get(id);
+      if (entity !== undefined) {
+        unresolved.delete(id);
+        result.push(entity);
+      }
+    }
+    return result;
+  };
+  const clips = matches(entities.clips());
+  const notes = matches(entities.notes()).map((note) => note.collapsed ? { ...note, height: 32 } : note);
+  const images = matches(entities.images());
+  const docRefs = matches(entities.docRefs());
+  const strokes = unresolved.size ? matches(entities.strokes(), unresolved) : [];
+  return getSelectionBounds({
+    strokes, notes, clips, images, docRefs, pageFrames: [],
+  });
+}
+
 export function computeSelectionAnchorBBox(
   targetId: CanvasTargetId, elementIds: readonly string[], collections: TargetCollections,
 ): BBox | null {
-  if (!elementIds.length) return null;
-  const selected = new Set(elementIds);
-  const matches = <T extends { id: string }>(items?: readonly T[]): T[] => (items ?? []).filter(({ id }) => selected.has(id));
-  return getSelectionBounds({
-    strokes: matches(collections.strokesByTarget?.[targetId]),
-    notes: matches(collections.notesByTarget?.[targetId]).map((note) => note.collapsed ? { ...note, height: 32 } : note),
-    clips: matches(collections.clipsByTarget?.[targetId]),
-    images: matches(collections.imagesByTarget?.[targetId]),
-    docRefs: matches(collections.docRefsByTarget?.[targetId]),
-    pageFrames: [],
-  });
+  return elementIds.length ? indexedSelectionBounds(elementIds, indexEntitiesForTarget(targetId, collections)) : null;
 }
 
 function sameBounds(a: BBox, b: BBox): boolean {
   return a.minX === b.minX && a.minY === b.minY && a.maxX === b.maxX && a.maxY === b.maxY;
 }
 
+interface LinkReconciliation<Links extends readonly SpatialLink[]> {
+  nextLinks: Links;
+  updated: SpatialLink[];
+  deletedIds: string[];
+}
+
 export function reconcileSpatialLinksAfterTargetEdit(
-  links: readonly SpatialLink[], targetId: CanvasTargetId, collections: TargetCollections,
-): { nextLinks: SpatialLink[]; updated: SpatialLink[]; deletedIds: string[] } {
+  links: SpatialLink[], targetId: CanvasTargetId, collections: TargetCollections, changedIds?: ReadonlySet<string>,
+): LinkReconciliation<SpatialLink[]>;
+export function reconcileSpatialLinksAfterTargetEdit(
+  links: readonly SpatialLink[], targetId: CanvasTargetId, collections: TargetCollections, changedIds?: ReadonlySet<string>,
+): LinkReconciliation<readonly SpatialLink[]>;
+export function reconcileSpatialLinksAfterTargetEdit(
+  links: readonly SpatialLink[], targetId: CanvasTargetId, collections: TargetCollections, changedIds?: ReadonlySet<string>,
+): LinkReconciliation<readonly SpatialLink[]> {
   const updated: SpatialLink[] = [];
   const deletedIds: string[] = [];
-  const clipIds = new Set(collections.clipsByTarget?.[targetId]?.map(({ id }) => id));
-  const docRefs = new Map(collections.docRefsByTarget?.[targetId]?.map((card) => [card.id, card]));
-  const nextLinks = links.flatMap((link) => {
+  if (changedIds && !hasSpatialLinkReferences(links, targetId, changedIds)) return { nextLinks: links, updated, deletedIds };
+  let entities: ReturnType<typeof indexEntitiesForTarget> | undefined;
+  const getEntities = () => entities ??= indexEntitiesForTarget(targetId, collections);
+  const nextLinks: SpatialLink[] = [];
+  const anchorChanged = (link: SpatialLink, anchor: SpatialAnchor) => {
+    if (!changedIds || anchor.targetId !== targetId) return false;
+    const managedId = managedAnchorId(link, anchor);
+    return (managedId !== undefined && changedIds.has(managedId)) || anchor.elementIds?.some((id) => changedIds.has(id));
+  };
+  for (const link of links) {
+    if (changedIds && !anchorChanged(link, link.from) && !anchorChanged(link, link.to)) {
+      nextLinks.push(link);
+      continue;
+    }
     const refresh = (anchor: SpatialAnchor): SpatialAnchor | null => {
       if (anchor.targetId !== targetId) return anchor;
       if (link.kind === 'clip' && anchor.kind === 'clip') {
-        const clipExists = link.id.startsWith('clip-link:') ? clipIds.has(link.id.slice('clip-link:'.length))
-          : anchor.elementIds?.some((id) => clipIds.has(id));
+        const clips = getEntities().clips();
+        const clipExists = link.id.startsWith(clipLinkPrefix) ? clips.has(link.id.slice(clipLinkPrefix.length))
+          : anchor.elementIds?.some((id) => clips.has(id));
         if (!clipExists) return null;
       }
       if (!anchor.elementIds?.length) return anchor;
-      const bbox = computeSelectionAnchorBBox(targetId, anchor.elementIds, collections);
+      const bbox = indexedSelectionBounds(anchor.elementIds, getEntities());
       if (!bbox && link.to.resourceId && anchor === link.from) return null;
       return bbox && !sameBounds(anchor.bbox, bbox) ? { ...anchor, bbox } : anchor;
     };
     const managedDocRef = isDocRefSpatialLink(link) && link.from.targetId === targetId && collections.docRefsByTarget;
-    const card = managedDocRef ? docRefs.get(link.id.slice(docRefLinkPrefix.length)) : undefined;
+    const card = managedDocRef ? getEntities().docRefs().get(link.id.slice(docRefLinkPrefix.length)) : undefined;
     const from = managedDocRef && !card ? null : refresh(link.from);
     const to = card && card.docId !== link.to.docId
       ? { ...link.to, docId: card.docId, targetId: `doc:${card.docId}` as const } : refresh(link.to);
     if (!from || !to) {
       deletedIds.push(link.id);
-      return [];
+      continue;
     }
-    if (from === link.from && to === link.to) return [link];
-    const next = { ...link, from, to };
-    updated.push(next);
-    return [next];
-  });
+    if (from === link.from && to === link.to) nextLinks.push(link);
+    else {
+      const next = { ...link, from, to };
+      updated.push(next);
+      nextLinks.push(next);
+    }
+  }
   return { nextLinks, updated, deletedIds };
 }
 
