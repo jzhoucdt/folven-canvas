@@ -127,6 +127,7 @@ describe('pen box host', () => {
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     update.mockReset();
+    window.localStorage.removeItem('folven-canvas-wheel-guide-dismissed');
     // These preferences are already seeded. Background persistence must not hydrate older test preferences over them.
     useInkStore.setState({ ...useInkStore.getInitialState(), hydrated: true, updateSelectedStrokesBrush: update }, true);
     mount = document.createElement('div');
@@ -137,20 +138,65 @@ describe('pen box host', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     await useInkStore.getState().flushPersistence();
+    window.localStorage.removeItem('folven-canvas-wheel-guide-dismissed');
     mount.remove();
     vi.unstubAllGlobals();
   });
 
-  it('renders the radial wheel by default and switches to the capsule and back', async () => {
+  it('renders the capsule toolbar by default with active readout and switches to the radial wheel and back', async () => {
     await render();
+    expect(useInkStore.getState().penBoxStyle).toBe('capsule');
+    expect(mount.querySelector('[data-ink-pen-ui="capsule"]')).not.toBeNull();
+    const readout = mount.querySelector('[data-ink-pen-ui="capsule-active-readout"]');
+    expect(readout?.textContent).toContain('签字笔');
+    expect(readout?.textContent).toContain('pt');
+
+    await act(async () => (mount.querySelector('.ink-pen-settings') as HTMLButtonElement).click());
+    expect(document.querySelector('[data-ink-pen-ui="capsule-popover"]')).not.toBeNull();
+
+    const wheelSwitch = mount.querySelector('[data-ink-pen-ui="capsule-wheel-switch"]') as HTMLButtonElement;
+    expect(wheelSwitch.textContent).toContain('星轨角轮');
+    await act(async () => wheelSwitch.click());
+    expect(useInkStore.getState().penBoxStyle).toBe('wheel');
     expect(mount.querySelector('[data-ink-pen-ui="wheel"]')).not.toBeNull();
+    expect(mount.querySelector('[data-ink-pen-ui="wheel-guide"]')).not.toBeNull();
+
     await act(async () => (mount.querySelector('[aria-label="更多工具与笔盒设置"]') as HTMLButtonElement).click());
     const toCapsule = Array.from(document.querySelectorAll('[role="menuitem"]')).find((item) => item.textContent?.includes('切换胶囊笔条'));
     await act(async () => (toCapsule as HTMLButtonElement).click());
     expect(useInkStore.getState().penBoxStyle).toBe('capsule');
     expect(mount.querySelector('[data-ink-pen-ui="capsule"]')).not.toBeNull();
-    await act(async () => (mount.querySelector('[aria-label="切换为悬浮环形笔轮"]') as HTMLButtonElement).click());
-    expect(useInkStore.getState().penBoxStyle).toBe('wheel');
+  });
+
+  it('shows the radial wheel first-use guide once and persists dismissal across re-entry', async () => {
+    await render();
+    await act(async () => (mount.querySelector('[data-ink-pen-ui="capsule-wheel-switch"]') as HTMLButtonElement).click());
+    const guide = mount.querySelector('[data-ink-pen-ui="wheel-guide"]');
+    expect(guide).not.toBeNull();
+    expect(guide?.textContent).toContain('再次点击当前笔位');
+    expect(guide?.textContent).toContain('按住中心圆球拖动');
+    expect(guide?.textContent).toContain('切回胶囊笔条');
+
+    const dismissButton = Array.from(guide!.querySelectorAll('button')).find((button) => button.textContent?.trim() === '知道了') as HTMLButtonElement;
+    await act(async () => dismissButton.click());
+    expect(mount.querySelector('[data-ink-pen-ui="wheel-guide"]')).toBeNull();
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(true);
+    expect(window.localStorage.getItem('folven-canvas-wheel-guide-dismissed')).toBe('true');
+
+    await act(async () => { useInkStore.getState().setPenBoxStyle('capsule'); });
+    await act(async () => { useInkStore.getState().setPenBoxStyle('wheel'); });
+    expect(mount.querySelector('[data-ink-pen-ui="wheel-guide"]')).toBeNull();
+  });
+
+  it('allows returning directly to the capsule bar from the wheel guide card', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
+    await render();
+    const guide = mount.querySelector('[data-ink-pen-ui="wheel-guide"]')!;
+    const returnButton = Array.from(guide.querySelectorAll('button')).find((button) => button.textContent?.trim() === '切回胶囊笔条') as HTMLButtonElement;
+    await act(async () => returnButton.click());
+    expect(useInkStore.getState().penBoxStyle).toBe('capsule');
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(true);
+    expect(mount.querySelector('[data-ink-pen-ui="capsule"]')).not.toBeNull();
   });
 
   it.each(['wheel', 'capsule'] as const)('highlights exactly the selected duplicate gel or tool slot in the %s', async (penBoxStyle) => {
@@ -173,6 +219,7 @@ describe('pen box host', () => {
 
   it('keeps neon brush detail on the concentric category arc', async () => {
     const state = useInkStore.getState();
+    state.setPenBoxStyle('wheel');
     state.setWheelSlot(1, { kind: 'brush', brushId: 'gel' });
     await render();
     await tap(0);
@@ -184,6 +231,7 @@ describe('pen box host', () => {
 
   it('edits only the active shape and keeps laser detail on the concentric category arc', async () => {
     const state = useInkStore.getState();
+    state.setPenBoxStyle('wheel');
     state.setWheelSlot(4, { kind: 'shape', shapeConfig: { ...DEFAULT_SHAPE_CONFIG, color: '#AD2020' } });
     state.setWheelSlot(5, { kind: 'shape', shapeConfig: { ...DEFAULT_SHAPE_CONFIG, color: '#2364B3' } });
     await render();
@@ -206,6 +254,7 @@ describe('pen box host', () => {
   });
 
   it('Channel A: a pen wedge restyles the selection with the full preset and keeps it selected', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     const strokes = [stroke('a'), stroke('b')];
     await render(strokes);
     expect(mount.querySelector('[data-editing-selection="true"]')).not.toBeNull();
@@ -231,6 +280,7 @@ describe('pen box host', () => {
   });
 
   it('dismisses open panels on an outside pointerdown without swallowing it', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     await render();
     await act(async () => (mount.querySelector('[aria-label="更多工具与笔盒设置"]') as HTMLButtonElement).click());
     for (let i = 0; i < 20 && !document.querySelector('[data-ink-pen-ui="wheel-utility"]'); i += 1) {
@@ -248,6 +298,7 @@ describe('pen box host', () => {
   });
 
   it('keeps panels open for pointerdowns inside pen UI', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     await render();
     await act(async () => {
       mount.querySelector<HTMLButtonElement>('[aria-label="更多工具与笔盒设置"]')!.click();

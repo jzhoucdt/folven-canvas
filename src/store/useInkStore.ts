@@ -446,6 +446,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setThemeSettings(patch: Partial<ThemeSettings>): void;
   setPenBoxDock(dock: PenBoxDock): void;
   setPenBoxStyle(style: PenBoxStyle): void;
+  setWheelGuideDismissed(dismissed: boolean): void;
   setWheelPosition(position: WheelPosition | null): void;
   activateWheelSlot(index: number): void;
   setWheelSlot(index: number, slot: WheelSlotInput): void;
@@ -584,7 +585,8 @@ const defaultPreferences: InkPreferences = {
   },
   themeSettings: { mode: 'light', accentColor: '#5A4FD8', uiScale: 110 },
   penBoxDock: 'bottom',
-  penBoxStyle: 'wheel',
+  penBoxStyle: 'capsule',
+  wheelGuideDismissed: false,
   wheelPosition: null,
   recentColors: ['#202124', '#3758CA', '#C94A38', '#23775E', '#D97706', '#7C3AED'],
   workspaceSettings: defaultWorkspaceSettings,
@@ -673,6 +675,26 @@ function sanitizeRecentColors(value: unknown): string[] {
   if (!Array.isArray(value)) return [...defaultPreferences.recentColors];
   const colors = [...new Set(value.map(normalizeRecentHex).filter((item): item is string => item !== null))];
   return colors.slice(0, MAX_RECENT_COLORS);
+}
+
+const WHEEL_GUIDE_DISMISSED_STORAGE_KEY = 'folven-canvas-wheel-guide-dismissed';
+
+export function readWheelGuideDismissedFromStorage(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(WHEEL_GUIDE_DISMISSED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeWheelGuideDismissedToStorage(dismissed: boolean): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (dismissed) window.localStorage.setItem(WHEEL_GUIDE_DISMISSED_STORAGE_KEY, 'true');
+    else window.localStorage.removeItem(WHEEL_GUIDE_DISMISSED_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted environments; IndexedDB/memory state remains authoritative.
+  }
 }
 
 function sanitizeWheelPosition(value: unknown): WheelPosition | null {
@@ -2170,6 +2192,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           schedulePersistence();
         }
         if (preferences.penBoxStyle !== 'wheel' && preferences.penBoxStyle !== 'capsule') preferences.penBoxStyle = defaultPreferences.penBoxStyle;
+        const explicitWheelGuideDismissed = pendingPreferences.wheelGuideDismissed ?? stored?.wheelGuideDismissed;
+        preferences.wheelGuideDismissed = typeof explicitWheelGuideDismissed === 'boolean'
+          ? explicitWheelGuideDismissed
+          : readWheelGuideDismissedFromStorage();
         preferences.wheelPosition = sanitizeWheelPosition(preferences.wheelPosition);
         if (typeof preferences.workspaceSidebarOpen !== 'boolean') preferences.workspaceSidebarOpen = true;
         preferences.workspaceSidebarWidth = clampWorkspaceSidebarWidth(preferences.workspaceSidebarWidth);
@@ -3548,6 +3574,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setPenBoxDock: (penBoxDock) => savePreferences({ penBoxDock }),
     setPenBoxStyle: (penBoxStyle) => {
       if (penBoxStyle === 'wheel' || penBoxStyle === 'capsule') savePreferences({ penBoxStyle });
+    },
+    setWheelGuideDismissed: (dismissed) => {
+      const value = Boolean(dismissed);
+      writeWheelGuideDismissedToStorage(value);
+      savePreferences({ wheelGuideDismissed: value });
     },
     setWheelPosition: (position) => savePreferences({ wheelPosition: sanitizeWheelPosition(position) }),
     activateWheelSlot,

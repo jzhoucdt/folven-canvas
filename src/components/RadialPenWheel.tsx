@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Feather, LayoutGrid, PanelBottom, Pencil, Plus, RotateCcw, Trash2, Undo2, Wrench, type LucideIcon } from 'lucide-react';
+import { Check, Feather, LayoutGrid, Move, PanelBottom, Pencil, Plus, RotateCcw, SlidersHorizontal, Trash2, Undo2, Wrench, X, type LucideIcon } from 'lucide-react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import {
@@ -1300,6 +1300,14 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     };
   };
   const editingItem = popover === 'detail' && editingSlotIndex !== null ? items[editingSlotIndex] ?? null : null;
+  const wheelGuideDismissed = useInkStore((state) => Boolean(state.wheelGuideDismissed));
+  const showWheelGuide = !compact && !wheelGuideDismissed;
+  const dismissWheelGuide = () => useInkStore.getState().setWheelGuideDismissed(true);
+  const guidePosition: React.CSSProperties = narrow
+    ? { left: 12, right: 12, bottom: bottom + stageHeight + 16 }
+    : controlsOnRight
+      ? { left: left + stageWidth + 16, bottom: bottom + 24 }
+      : { right: right + stageWidth + 16, bottom: bottom + 24 };
   return <div ref={root} className={`rpw-root${isWriting() ? ' is-writing' : ''}`}
     data-ink-pen-ui="wheel" data-wheel-zone="pen-wheel" data-glass-tone={darkSurface ? 'dark' : undefined}
     data-editing-selection={isEditingSelection || undefined} data-mirrored={mirrored}
@@ -1367,6 +1375,38 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       <button type="button" className="rpw-collapse" aria-label="折叠环形笔轮" title="折叠星轨角轮"
         onClick={() => { close(); setCompact(true); }}><OrbitalToolGlyph kind="collapse" size={16} /></button>
     </div>}
+    {showWheelGuide && <aside className="workspace-glass rpw-guide-card" data-ink-pen-ui="wheel-guide"
+      role="region" aria-label="星轨角轮上手指南" style={guidePosition}
+      onPointerDown={(event) => event.stopPropagation()}>
+      <div className="rpw-guide-header">
+        <span className="rpw-guide-title">星轨角轮上手指南</span>
+        <button type="button" className="rpw-guide-close" aria-label="关闭引导" onClick={dismissWheelGuide}>
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+      <ul className="rpw-guide-list">
+        <li>
+          <SlidersHorizontal className="rpw-guide-icon" aria-hidden="true" />
+          <span><strong>画笔设置：</strong>再次点击当前笔位（或右键 / 长按），打开粗细、透明度与笔型设置。</span>
+        </li>
+        <li>
+          <Move className="rpw-guide-icon" aria-hidden="true" />
+          <span><strong>拖动吸附：</strong>按住中心圆球拖动，可自由贴靠屏幕四角或边缘。</span>
+        </li>
+        <li>
+          <PanelBottom className="rpw-guide-icon" aria-hidden="true" />
+          <span><strong>切回胶囊笔条：</strong>可在「更多」菜单或点击下方按钮一键切回经典胶囊笔条。</span>
+        </li>
+      </ul>
+      <div className="rpw-guide-actions">
+        <button type="button" className="rpw-guide-secondary" onClick={() => {
+          dismissWheelGuide();
+          closeAllPopovers();
+          useInkStore.getState().setPenBoxStyle('capsule');
+        }}>切回胶囊笔条</button>
+        <button type="button" className="rpw-guide-primary" onClick={dismissWheelGuide}>知道了</button>
+      </div>
+    </aside>}
     <CanvasEyedropper active={picking} onPick={(hex) => { controller.applyColor(hex); setPicking(false); }} onCancel={() => setPicking(false)} />
     {popover === 'utility' && <FloatingPanel place={panelPlace} placeKey={panelKey} className="w-[256px] max-h-[calc(100dvh-90px)] max-w-[calc(100vw-24px)] p-2"
       data-ink-pen-ui="wheel-utility" role="menu" aria-label="更多工具与笔盒设置">

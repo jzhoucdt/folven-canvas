@@ -323,3 +323,61 @@ describe('Settings migration v10 to v11', () => {
     expect(useInkStore.getState().magneticSnapEnabled).toBe(false);
   });
 });
+
+describe('Cold-start toolbar default and wheel preference migration', () => {
+  beforeEach(async () => {
+    await inkDb.open();
+  });
+
+  afterEach(async () => {
+    await useInkStore.getState().flushPersistence();
+    await inkDb.delete();
+    useInkStore.setState(useInkStore.getInitialState(), true);
+  });
+
+  it('defaults cold-start penBoxStyle to capsule and wheelGuideDismissed to false', async () => {
+    expect(useInkStore.getState().penBoxStyle).toBe('capsule');
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(false);
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState().penBoxStyle).toBe('capsule');
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(false);
+  });
+
+  it('preserves existing stored wheel preference for returning users during migration', async () => {
+    await inkDb.kv.put({ key: 'settings', value: { settingsVersion: 11, penBoxStyle: 'wheel' } });
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState().penBoxStyle).toBe('wheel');
+    await useInkStore.getState().flushPersistence();
+    expect(await inkDb.kv.get('settings')).toMatchObject({
+      value: { settingsVersion: CURRENT_SETTINGS_VERSION, penBoxStyle: 'wheel' },
+    });
+  });
+
+  it('persists wheel guide dismissal in preferences and tolerates localStorage errors', async () => {
+    await useInkStore.getState().hydrateFromDb();
+    useInkStore.getState().setWheelGuideDismissed(true);
+    await useInkStore.getState().flushPersistence();
+
+    useInkStore.setState(useInkStore.getInitialState(), true);
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(true);
+
+    const brokenWindow = Object.defineProperty({}, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new Error('storage blocked');
+      },
+    });
+    const originalWindow = globalThis.window;
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: brokenWindow });
+    try {
+      expect(() => useInkStore.getState().setWheelGuideDismissed(false)).not.toThrow();
+      await useInkStore.getState().flushPersistence();
+      useInkStore.setState(useInkStore.getInitialState(), true);
+      await expect(useInkStore.getState().hydrateFromDb()).resolves.toBeUndefined();
+      expect(useInkStore.getState().wheelGuideDismissed).toBe(false);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: originalWindow });
+    }
+  });
+});

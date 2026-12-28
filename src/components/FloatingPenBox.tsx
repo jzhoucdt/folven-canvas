@@ -10,12 +10,12 @@ import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import type { BrushKind, BrushPreset, CanvasTargetId, InkTool, PenBoxDock } from '../types/ink';
 import { OpticalColorPopover } from './OpticalColorPopover';
 import { visibleInkOnDark } from './colorWheelPalette';
-import { BrushStrokeGlyph, RadialPenWheel, ToolSetsSection, WheelSlotPicker, composeWheelItems, itemLabel, toolTips, type WheelItem } from './RadialPenWheel';
+import { BrushStrokeGlyph, RadialPenWheel, ToolSetsSection, WheelSlotPicker, composeWheelItems, itemLabel, toolLabels, toolTips, type WheelItem } from './RadialPenWheel';
 import {
   BrushDetailPanel, FloatingPanel, PANEL_GAP, SelectionBadge, WheelSlotHeader, WheelToolParameters,
-  addPenSlot, brushIcons, brushLabels, isPen, penSlotsOf, topSafeEdge, useDarkPenSurface, type PenKind,
+  addPenSlot, brushIcons, isPen, localizeBrushName, penSlotsOf, shapeLabels, topSafeEdge, useDarkPenSurface, type PenKind,
 } from './penBoxShared';
-import { usePenBoxController } from './usePenBoxController';
+import { formatSize, usePenBoxController } from './usePenBoxController';
 import './floatingPenBox.css';
 
 const utilities: { tool: InkTool; icon: LucideIcon; label: string }[] = [
@@ -219,6 +219,34 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
   const panelLabel = isEditingSelection ? '选区笔画设置' : panelItem ? `笔轮槽位 ${panelIndex + 1} 设置`
     : tool === 'eraser' ? '橡皮擦设置' : '画笔设置';
   const settingsAvailable = activeWheelSlotIndex >= 0 || brushMode || tool === 'eraser' || isEditingSelection;
+  const activeItem = activeWheelSlotIndex >= 0 ? items[activeWheelSlotIndex] : undefined;
+  const activeReadout = useMemo(() => {
+    if (isEditingSelection) {
+      return {
+        label: `已选 ${controller.selectionCount} 笔`,
+        color: display.mixedColor ? null : display.color,
+      };
+    }
+    if (activeItem?.type === 'brush' || brushMode || tool === 'eraser') {
+      const activeBrush = activeItem?.type === 'brush' ? activeItem.preset : preset;
+      const name = localizeBrushName(activeBrush.name, activeBrush.kind);
+      if (activeBrush.kind === 'eraser') {
+        return { label: `${name} · ${formatSize(activeBrush.size, 'eraser')} px`, color: null };
+      }
+      return { label: `${name} · ${formatSize(activeBrush.size, activeBrush.kind)} pt`, color: activeBrush.color };
+    }
+    if (activeItem?.type === 'shape') {
+      return { label: shapeLabels[activeItem.shapeConfig.shapeKind], color: activeItem.shapeConfig.color };
+    }
+    if (activeItem?.type === 'tool') {
+      return { label: activeItem.label, color: null };
+    }
+    const normalizedTool = tool === 'lasso' ? 'select-lasso' : tool;
+    const label = (normalizedTool in toolLabels ? toolLabels[normalizedTool as keyof typeof toolLabels] : undefined)
+      ?? utilities.find((utility) => utility.tool === tool)?.label
+      ?? '工具';
+    return { label, color: null };
+  }, [activeItem, brushMode, controller.selectionCount, display.color, display.mixedColor, isEditingSelection, preset, tool]);
 
   const placePanel = (w: number, h: number) => {
     const anchor = anchors.current.get(anchorKey) ?? anchors.current.get('settings') ?? box.current;
@@ -304,6 +332,11 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
             <Icon className="h-4 w-4" style={{ color: darkSurface ? visibleInkOnDark(brush.color) : brush.color }} />
           </button>;
         })}
+        {!vertical && <span data-ink-pen-ui="capsule-active-readout" className="ink-capsule-readout" title={activeReadout.label}>
+          {activeReadout.color && <span className="ink-capsule-readout-dot" aria-hidden="true"
+            style={{ backgroundColor: darkSurface ? visibleInkOnDark(activeReadout.color) : activeReadout.color }} />}
+          <span className="ink-capsule-readout-text font-mono-tabular">{activeReadout.label}</span>
+        </span>}
         {settingsAvailable && <button ref={anchorRef('settings')} type="button" onClick={() => openAnchored('settings')} aria-label={panelLabel} title={panelLabel}
           aria-expanded={open && anchorKey === 'settings'} className={`ink-pen-settings ${smallClass(open && anchorKey === 'settings')}`}>
           <SlidersHorizontal className="h-3.5 w-3.5" /></button>}
@@ -329,8 +362,13 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
       <button ref={toolSetsButton} type="button" onClick={() => { closeAllPopovers(); setToolSetsOpen((value) => !value); }}
         aria-label="笔袋预设" title="笔袋预设 · 一键切换整套画笔" aria-expanded={toolSetsOpen} className={smallClass(toolSetsOpen)}>
         <Briefcase className="h-3.5 w-3.5" /></button>
-      <button type="button" onClick={() => { closeAllPopovers(); setToolSetsOpen(false); state.setPenBoxStyle('wheel'); }} aria-label="切换为悬浮环形笔轮" title="切换为星轨角轮"
-        className={smallClass()}><CircleDot className="h-3.5 w-3.5" /></button>
+      <button type="button" data-ink-pen-ui="capsule-wheel-switch"
+        onClick={() => { closeAllPopovers(); setToolSetsOpen(false); state.setPenBoxStyle('wheel'); }}
+        aria-label="切换为星轨角轮" title="切换为星轨角轮"
+        className={vertical ? smallClass() : 'ink-capsule-wheel-pill'}>
+        <CircleDot className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        {!vertical && <span>星轨角轮</span>}
+      </button>
     </LiquidSurface>
   </div>;
 }
