@@ -57,6 +57,7 @@ import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
+import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
 import { canvasViewport, fitCanvasViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useFollowCamera } from './collabViewport';
 import { applyMatrix, applyStrokeBrushPatch, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, invertMatrix, multiplyMatrix, objectCorners,
   pointInPolygon, rotateAround, scaleAround, screen, snapRotationRadians, strokeBounds, strokeDisplayBounds, transformSelection, translate, world } from './geometry';
@@ -1224,6 +1225,56 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     });
   }, [finite, flushCameraFrame, tilesReady]);
 
+  const settleCameraFrame = useCallback(() => {
+    const rasterChanged = rasterZoom.current !== liveCamera.current.zoom;
+    rasterZoom.current = liveCamera.current.zoom;
+    flushCameraFrame();
+    if (rasterChanged) tilesReady();
+  }, [flushCameraFrame, tilesReady]);
+
+  const cameraMotionUserInitiatedRef = useRef(true);
+  const cameraMotionRef = useRef<CameraMotionController | null>(null);
+  const panVelocityRef = useRef(createVelocitySampler());
+  const updateCameraRef = useRef(updateCamera);
+  updateCameraRef.current = updateCamera;
+  if (!cameraMotionRef.current) {
+    cameraMotionRef.current = createCameraMotionController({
+      read: () => liveCamera.current,
+      apply: (next) => {
+        updateCameraRef.current(next, cameraMotionUserInitiatedRef.current, .1, false);
+        return liveCamera.current;
+      },
+    });
+  }
+  useEffect(() => () => cameraMotionRef.current?.dispose(), []);
+
+  const animateCameraTo = useCallback((next: Camera, userInitiated: boolean): void => {
+    if (userInitiated) {
+      if (isPresentationLocked()) return;
+      pauseFollowingViewport();
+    }
+    const sanitized = sanitizeCamera(next, .1);
+    if (finite) {
+      if (sanitized.zoom !== liveCamera.current.zoom) onZoomChangeRef.current?.(sanitized.zoom);
+      return;
+    }
+    cameraMotionUserInitiatedRef.current = userInitiated;
+    cameraMotionRef.current?.animateTo(sanitized, {
+      onSettle: settleCameraFrame,
+      onCancel: settleCameraFrame,
+    });
+  }, [finite, settleCameraFrame]);
+
+  const startPanCoast = useCallback((): boolean => {
+    if (finite || isPresentationLocked()) return false;
+    const { vx, vy } = panVelocityRef.current.velocity(performance.now());
+    cameraMotionUserInitiatedRef.current = true;
+    return cameraMotionRef.current?.coast(vx, vy, {
+      onSettle: settleCameraFrame,
+      onCancel: settleCameraFrame,
+    }) ?? false;
+  }, [finite, settleCameraFrame]);
+
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
   proxyBlocked.current = finite || hasSelection || Boolean(noteId || crop || pickingLinkTarget ||
     gesture.current?.kind === 'transform' || gesture.current?.kind === 'selection-outside');
@@ -1233,7 +1284,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const needsMeasurement = Boolean(followCamera?.viewport.visibleWidth && followCamera?.viewport.visibleHeight && !measuredViewport);
   const followTarget = followCamera && !offscreen && !needsMeasurement ? fitCanvasViewport(followCamera.viewport, viewport) : null;
   useFollowCamera(followTarget ? followCamera?.clientId : undefined, followTarget, () => liveCamera.current,
-    (next) => updateCamera(next, false, Math.min(.1, followTarget?.zoom ?? .1), true), () => Boolean(gesture.current), false, targetId);
+    (next) => {
+      cameraMotionRef.current?.cancel();
+      updateCamera(next, false, Math.min(.1, followTarget?.zoom ?? .1), true);
+    }, () => Boolean(gesture.current), false, targetId);
 
   useEffect(() => {
     if (!finite && collabFocused && roomConnected && viewport.width > 0 && viewport.height > 0) {
@@ -1260,9 +1314,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const { x, y } = center(bbox);
       const z = Math.min(liveCamera.current.zoom, clampZoom(Math.min((viewport.width - 28) / Math.max(1, bbox.maxX - bbox.minX),
         (viewport.height - 28) / Math.max(1, bbox.maxY - bbox.minY))));
-      updateCamera({ x: viewport.width / 2 - x * z, y: viewport.height / 2 - y * z, zoom: z }, false, .1, true);
+      animateCameraTo({ x: viewport.width / 2 - x * z, y: viewport.height / 2 - y * z, zoom: z }, false);
     }
-  }, [finite, focus, updateCamera, viewport.height, viewport.width]);
+  }, [animateCameraTo, finite, focus, viewport.height, viewport.width]);
 
   const zoomAt = useCallback((p: Point, value: number, dx = 0, dy = 0, immediate = false): void => {
     const old = liveCamera.current;
@@ -1982,6 +2036,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         wheelTransform.current = burst;
         scheduleTransform(burst.preview);
       } else if (!finite) {
+        cameraMotionRef.current?.cancel();
         pulseGlassMotion();
         event.preventDefault();
         const pen = event.type === 'wheel' ? penZoomPoint() : null;
@@ -2111,15 +2166,20 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     center: getCenter,
     camera: () => liveCamera.current,
     readOnly: editsBlocked,
-    zoomBy: finite ? undefined : (factor, anchor) => zoomAt(anchor ?? resolveZoomAnchor(viewport, penZoomPoint(), lastMousePointRef.current),
-      liveCamera.current.zoom * factor, 0, 0, true),
+    zoomBy: finite ? undefined : (factor, anchor) => {
+      const base = cameraMotionRef.current?.getTarget() ?? liveCamera.current;
+      const point = anchor ?? resolveZoomAnchor(viewport, penZoomPoint(), lastMousePointRef.current);
+      const next = clampZoom(base.zoom * factor);
+      const worldAnchor = world(point, base);
+      animateCameraTo({ zoom: next, x: point.x - worldAnchor.x * next, y: point.y - worldAnchor.y * next }, true);
+    },
     fit: () => {
       const bounds = getArtboardBounds(artboard) ?? getSelectionBounds({ ...objects,
         strokes: Array.from(canvasStrokes.visibleStrokes()).filter((stroke) => visibleLayers.has(resolveLayer(stroke))) });
-      if (!bounds) { updateCamera({ x: 0, y: 0, zoom: 1 }, true, .1, true); return; }
+      if (!bounds) { animateCameraTo({ x: 0, y: 0, zoom: 1 }, true); return; }
       const z = clampZoom(Math.min(2, (viewport.width - 100) / Math.max(1, bounds.maxX - bounds.minX), (viewport.height - 150) / Math.max(1, bounds.maxY - bounds.minY)));
       const mid = center(bounds);
-      updateCamera({ x: viewport.width / 2 - mid.x * z, y: viewport.height / 2 - mid.y * z, zoom: z }, true, .1, true);
+      animateCameraTo({ x: viewport.width / 2 - mid.x * z, y: viewport.height / 2 - mid.y * z, zoom: z }, true);
     },
     copy, cut, paste: (data) => void paste(data), duplicate, remove,
     clear: () => {
@@ -2434,9 +2494,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function finish(end?: Point, cancel = false, strokeComplete = false, event?: PointerEvent): void {
-    flushCameraFrame();
-    flushTransformFrame();
     const current = gesture.current;
+    const coasting = current?.kind === 'pan' && !cancel && !finite && startPanCoast();
+    if (!coasting) flushCameraFrame();
+    flushTransformFrame();
     if (current?.kind === 'select') clearSelectionHoldAtB();
     if (liftTimer.current) clearTimeout(liftTimer.current);
     liftTimer.current = null;
@@ -2538,6 +2599,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       preset ?? { ...state.activeBrushPreset, kind: activeTool as BrushPreset['kind'] };
     const selectedBrush = sanitizeBrushPreset(rawSelectedBrush);
     if ((e.pointerType === 'mouse' && e.button === 1) || spaceHeld.current || activeTool === 'pan') {
+      cameraMotionRef.current?.cancel();
+      panVelocityRef.current.reset(performance.now());
       pauseFollowingViewport();
       const client = { x: event.clientX, y: event.clientY };
       gesture.current = { kind: 'pan', startClient: client, lastClient: client, startOrigin: liveCamera.current };
@@ -3020,6 +3083,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function down(e: ReactPointerEvent<HTMLDivElement>): void {
+    cameraMotionRef.current?.cancel();
     resetNibLocate(nibLocate.current);
     const selectionPan = hasSelection && (e.button === 1 || spaceHeld.current) && e.target instanceof Element &&
       e.target.matches('.ink-selection-interior, .ink-transform-handle');
@@ -3035,6 +3099,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
     if (e.pointerType === 'touch' && (readOnly || touches.size || palm.route(e, settings) === 'navigate')) {
       if (!touches.start(event)) return;
+      panVelocityRef.current.reset(performance.now());
       root.current!.focus({ preventScroll: true });
       setActiveTarget(targetId);
       if (touches.size > 1) lastCanvasPointer.current = null;
@@ -3082,8 +3147,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const pointer = lastCanvasPointer.current;
       if (delta.kind === 'pan') {
         pulseGlassMotion();
-        if (!(pointer?.maskId && !pointer.moved)) pan(delta.dx, delta.dy);
+        if (!(pointer?.maskId && !pointer.moved)) {
+          panVelocityRef.current.push(delta.dx, delta.dy, performance.now());
+          pan(delta.dx, delta.dy);
+        }
       } else {
+        panVelocityRef.current.reset(performance.now());
         pulseGlassMotion();
         zoomAt(local(delta.anchor), liveCamera.current.zoom * delta.scale, delta.dx, delta.dy);
         if (finite) onPan?.(delta.dx, delta.dy);
@@ -3132,7 +3201,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const pointer = lastCanvasPointer.current;
       if (pointer?.maskId && !pointer.moved) return;
       const client = { x: event.clientX, y: event.clientY };
-      if (finite) onPan?.(client.x - current.lastClient.x, client.y - current.lastClient.y);
+      const dx = client.x - current.lastClient.x;
+      const dy = client.y - current.lastClient.y;
+      panVelocityRef.current.push(dx, dy, performance.now());
+      if (finite) onPan?.(dx, dy);
       else updateCamera({ ...liveCamera.current, x: current.startOrigin.x + client.x - current.startClient.x,
         y: current.startOrigin.y + client.y - current.startClient.y }, true);
       current.lastClient = client;
@@ -3261,7 +3333,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     if (e.type === 'lostpointercapture' && suppressLostCaptureRef.current) return;
     const wasPanningTouch = touches.end(e.pointerId);
-    if (wasPanningTouch) flushCameraFrame();
+    if (wasPanningTouch) {
+      const coasted = !cancel && !finite && touches.size === 0 && startPanCoast();
+      if (!coasted) flushCameraFrame();
+    }
     const pointer = lastCanvasPointer.current;
     if (wasPanningTouch && !editsBlocked && !cancel && !isOtherLassoActive(lassoOwner) && pointer?.id === e.pointerId && !pointer.moved &&
       isValidCoalescedPoint(e.nativeEvent)) {
@@ -3767,6 +3842,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }}
     onAuxClickCapture={(e) => { e.preventDefault(); e.stopPropagation(); }}
     onKeyDown={(e) => {
+      if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' ', '+', '-', '=', '0'].includes(e.key)) {
+        cameraMotionRef.current?.cancel();
+      }
       if (e.key === 'Escape' && (mathAnswerRef.current || mathRequest.current)) {
         e.preventDefault();
         e.stopPropagation();
