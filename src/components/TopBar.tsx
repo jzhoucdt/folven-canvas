@@ -379,7 +379,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
           <MenuRow icon={Settings} label="设置" onClick={onSettings} />
           <RecentDropdown />
           <MenuRow icon={Maximize2} label="禅模式" hint="Ctrl Shift \" onClick={() => setZen(true)} />
-          <MenuRow icon={CircleHelp} label="关于与开源致谢" onClick={onAbout} />
+          <MenuRow icon={CircleHelp} label="帮助与快捷键" hint="?" onClick={onAbout} />
         </div>
       </Popover>
       <button type="button" onClick={() => setZen(true)} title="禅模式 (Ctrl+Shift+\)" aria-label="禅模式"

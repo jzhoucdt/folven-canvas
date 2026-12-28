@@ -3,10 +3,22 @@ import { useEffect, useState } from 'react';
 import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
 import { APP_VERSION } from '../runtime/appUpdater';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
+import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { BetaBadge } from './BetaBadge';
 import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
+import {
+  GESTURE_GROUPS,
+  HELP_MODAL_TABS,
+  QUICK_START_CARDS,
+  SHORTCUT_GROUPS,
+  type HelpModalTab,
+  type ShortcutEntry,
+} from './helpCatalog';
 import { InkMark } from './LibraryView';
+import './aboutModal.css';
+
+export type { HelpModalTab } from './helpCatalog';
 
 export const libraries = [
   ['perfect-freehand', 'Steve Ruiz', 'MIT'],
@@ -42,8 +54,35 @@ export const libraries = [
   ['Model Context Protocol SDK', 'Anthropic / MCP contributors', 'MIT'],
 ] as const;
 
-export function AboutModal({ onClose, updater }: { onClose(): void; updater?: DesktopUpdaterController }) {
+function KeyCombo({ keys }: { keys: readonly string[] }) {
+  return <>
+    {keys.map((key) => <kbd key={key} className="ink-help-kbd font-mono-tabular">{key}</kbd>)}
+  </>;
+}
+
+function ShortcutRow({ entry }: { entry: ShortcutEntry }) {
+  return <div className="apple-row ink-help-shortcut-row">
+    <dt className="ink-help-shortcut-action">{entry.action}</dt>
+    <dd className="ink-help-shortcut-keys">
+      <KeyCombo keys={entry.keys} />
+      {entry.altKeys && <>
+        <span className="ink-help-key-or">或</span>
+        <KeyCombo keys={entry.altKeys} />
+      </>}
+    </dd>
+  </div>;
+}
+
+export function AboutModal({ onClose, updater, initialTab = 'about' }: {
+  onClose(): void;
+  updater?: DesktopUpdaterController;
+  initialTab?: HelpModalTab;
+}) {
+  const [tab, setTab] = useState<HelpModalTab>(initialTab);
   const [runtime, setRuntime] = useState<RuntimeInfo>();
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   useEffect(() => {
     let mounted = true;
     void runtimeAdapter.getRuntimeInfo().then((info) => { if (mounted) setRuntime(info); }).catch(() => undefined);
@@ -56,8 +95,62 @@ export function AboutModal({ onClose, updater }: { onClose(): void; updater?: De
     ['PDF 引擎', runtimeAdapter.pdfEngine === 'pdfium' ? 'PDFium' : 'PDF.js'],
     ['存储引擎', runtimeAdapter.storageEngine === 'sqlite' ? 'SQLite' : 'IndexedDB'],
   ];
-  return <Dialog title="关于与开源致谢" onClose={onClose} className="ink-about-dialog" subtitle="开源核心版 · GNU AGPL-3.0-only">
-    <div className="grid gap-4 py-5 [--set-card:var(--lg-card-bg)]">
+
+  const subtitle = <>
+    快速上手、快捷键与触控笔手势 · 按 <span className="font-mono-tabular text-[var(--ink-text-primary)]">?</span> 或{' '}
+    <span className="font-mono-tabular text-[var(--ink-text-primary)]">Ctrl+/</span> 随时呼出
+  </>;
+
+  return <Dialog title="帮助与快捷键" onClose={onClose} className="ink-about-dialog" subtitle={subtitle}>
+    <div className="ink-help-tabs-wrap">
+      <LiquidSegmented<HelpModalTab>
+        stretch
+        className="ink-help-tabs"
+        ariaLabel="帮助分类"
+        value={tab}
+        onChange={setTab}
+        options={HELP_MODAL_TABS.map(({ value, label }) => ({ value, label }))}
+      />
+    </div>
+
+    {tab === 'quickstart' && <div className="ink-help-panel" data-help-panel="quickstart">
+      <div className="ink-help-quickstart-grid">
+        {QUICK_START_CARDS.map((card) => <section key={card.id} className="apple-inset-card ink-help-quickstart-card">
+          <div className="ink-help-quickstart-head">
+            <h3 className="ink-help-quickstart-title">{card.title}</h3>
+            <span className="ink-help-pill">{card.badge}</span>
+          </div>
+          <p className="ink-help-quickstart-desc">{card.description}</p>
+          <p className="ink-help-quickstart-tip">{card.tip}</p>
+        </section>)}
+      </div>
+    </div>}
+
+    {tab === 'shortcuts' && <div className="ink-help-panel" data-help-panel="shortcuts">
+      {SHORTCUT_GROUPS.map((group) => <section key={group.id}>
+        <h3 className="apple-group-caption">{group.title}</h3>
+        <dl className="apple-inset-card ink-help-shortcut-list">
+          {group.items.map((entry) => <ShortcutRow key={entry.id} entry={entry} />)}
+        </dl>
+      </section>)}
+    </div>}
+
+    {tab === 'gestures' && <div className="ink-help-panel" data-help-panel="gestures">
+      {GESTURE_GROUPS.map((group) => <section key={group.id}>
+        <h3 className="apple-group-caption">{group.title}</h3>
+        <div className="apple-inset-card">
+          {group.items.map((item) => <div key={item.id} className="apple-row ink-help-gesture-row">
+            <div className="ink-help-gesture-copy">
+              <h4 className="apple-row-title">{item.title}</h4>
+              <p className="apple-row-desc">{item.description}</p>
+            </div>
+            <span className="ink-help-gesture-trigger">{item.trigger}</span>
+          </div>)}
+        </div>
+      </section>)}
+    </div>}
+
+    {tab === 'about' && <div className="ink-help-panel" data-help-panel="about">
       <section className="apple-inset-card grid gap-4 p-4">
         <div className="flex items-center gap-3">
           <InkMark size={42} />
@@ -109,6 +202,6 @@ export function AboutModal({ onClose, updater }: { onClose(): void; updater?: De
           </table>
         </div>
       </section>
-    </div>
+    </div>}
   </Dialog>;
 }

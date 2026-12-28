@@ -1278,8 +1278,8 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
           {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /> : <Moon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />}
           <span>{themeMode === 'dark' ? '浅色外观' : '深色外观'}</span>
         </GlassAction>
-        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label="关于与开源致谢" title="关于与开源致谢">
-          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>关于</span>
+        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label="帮助与快捷键" title="帮助与快捷键 (?)">
+          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>帮助</span>
         </GlassAction>}
       </div>
     </LiquidSurface>

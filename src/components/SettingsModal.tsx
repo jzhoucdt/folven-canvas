@@ -32,6 +32,7 @@ import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
 import { libraries } from './AboutModal';
+import { ALL_KEYBOARD_SHORTCUTS } from './helpCatalog';
 import { BetaBadge } from './BetaBadge';
 import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
@@ -313,7 +314,7 @@ function SettingsPaperControls() {
   </Section>;
 }
 
-function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHud?: () => void }) {
+function InputSettings({ hudOpen, onToggleHud, onOpenShortcuts }: { hudOpen?: boolean; onToggleHud?: () => void; onOpenShortcuts?: () => void }) {
   const stylus = useInkStore((state) => state.stylusSettings);
   const setStylus = useInkStore((state) => state.setStylusSettings);
   const magneticSnapEnabled = useInkStore((state) => state.magneticSnapEnabled);
@@ -340,7 +341,7 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         desc="Ctrl+C 粘贴到外部应用时自动附带当前纸张底色与留白；素幅内部粘贴仍保持透明矢量"
         checked={settings.copyWithPaperBackground !== false} change={(copyWithPaperBackground) => setSettings({ copyWithPaperBackground })} />
     </Section>
-    <Section title="键盘快捷键">
+    <Section title="键盘快捷键" aside={onOpenShortcuts && <LiquidPillButton size="sm" onClick={onOpenShortcuts}>查看全部快捷键</LiquidPillButton>}>
       <Toggle label="启用单键快捷键"
         desc="关闭后将停用 T、=、+、-、0、F 等无修饰键的快捷键，避免语音输入或键盘导航时误触（Ctrl/Cmd 组合键不受影响）"
         checked={allowsSingleKeyShortcuts(settings)} change={(singleKeyShortcutsEnabled) => setSettings({ singleKeyShortcutsEnabled })} />
@@ -844,15 +845,7 @@ function OcrSettings() {
     </Section>
   </div>;
 }
-const shortcuts = [
-  [['Ctrl', 'K'], '打开搜索与命令'], [['Ctrl', 'F'], '全文搜索'], [['Ctrl', 'Shift', '\\'], '切换禅模式'], [['Esc'], '退出当前模式或取消选择'],
-  [['Space', '拖动'], '平移画布'], [['Ctrl', '滚轮'], '缩放画布或文档'],
-  [['Ctrl', 'Z'], '撤销'], [['Ctrl', 'Shift', 'Z'], '重做（也可用 Ctrl + Y）'],
-  [['Ctrl', 'C'], '复制选中内容'], [['Ctrl', 'V'], '粘贴内容'], [['Ctrl', 'D'], '复制选区'],
-  [['Delete'], '删除选中内容'], [['T'], '添加 Markdown 笔记'], [['='], 'Math Notes 求值'],
-] as const;
-
-function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' | 'updater'>) {
+function AboutSettings({ onAbout, onOpenShortcuts, updater }: Pick<SettingsModalProps, 'onAbout' | 'onOpenShortcuts' | 'updater'>) {
   const [runtime, setRuntime] = useState<RuntimeInfo>();
   useEffect(() => {
     let active = true;
@@ -892,11 +885,17 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
         <span className="font-mono-tabular apple-row-desc">{license}</span>
       </Row>)}
     </Section>
-    <Section title="键盘快捷键">
+    <Section title="键盘快捷键" aside={onOpenShortcuts && <LiquidPillButton size="sm" onClick={onOpenShortcuts}>打开帮助与快捷键</LiquidPillButton>}>
       <dl className="ink-settings-shortcuts m-0">
-        {shortcuts.map(([keys, action]) => <div className="apple-row" key={action}>
-          <dt>{action}</dt>
-          <dd>{keys.map((key) => <kbd key={key} className="font-mono-tabular">{key}</kbd>)}</dd>
+        {ALL_KEYBOARD_SHORTCUTS.map((entry) => <div className="apple-row" key={entry.id}>
+          <dt>{entry.action}</dt>
+          <dd>
+            {entry.keys.map((key) => <kbd key={key} className="font-mono-tabular">{key}</kbd>)}
+            {entry.altKeys && <>
+              <span className="text-[10.5px] text-[var(--ink-text-muted)]">或</span>
+              {entry.altKeys.map((key) => <kbd key={key} className="font-mono-tabular">{key}</kbd>)}
+            </>}
+          </dd>
         </div>)}
       </dl>
     </Section>
@@ -911,6 +910,7 @@ interface SettingsModalProps {
   onSync?: () => void;
   syncStatus?: string;
   onAbout?: () => void;
+  onOpenShortcuts?: () => void;
   stylusHudOpen?: boolean;
   onToggleStylusHud?: () => void;
   updater?: DesktopUpdaterController;
@@ -933,7 +933,7 @@ function readIsMobileSettings(): boolean {
   return window.matchMedia(MOBILE_SETTINGS_QUERY).matches;
 }
 
-export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
+export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, onOpenShortcuts, stylusHudOpen, onToggleStylusHud, updater,
   initialTab, externalDriveWorkspace }: SettingsModalProps) {
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
@@ -989,10 +989,10 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
     railLens.current?.sync(true);
   }, [selected, isMobile]);
   const contents = [
-    <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />, <PerformanceSettings />,
+    <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} onOpenShortcuts={onOpenShortcuts} />, <PerformanceSettings />,
     <SyncSettings onSync={onSync} syncStatus={syncStatus} onCloudAuth={onCloudAuth} externalDriveWorkspace={externalDriveWorkspace}
       onServerSwitch={setServerSwitch} />,
-    <OcrSettings />, <AboutSettings onAbout={onAbout} updater={updater} />,
+    <OcrSettings />, <AboutSettings onAbout={onAbout} onOpenShortcuts={onOpenShortcuts} updater={updater} />,
   ];
   return <><Dialog title="设置" onClose={onClose} className="ink-settings-dialog" headless twoMaterial>
     <div className="settings-window">
