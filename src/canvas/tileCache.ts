@@ -121,6 +121,11 @@ interface ViewportInk {
   hit: number;
 }
 
+interface ViewportAppend {
+  fromRevision: number;
+  strokes: Stroke[];
+}
+
 interface TilePlacement {
   left: number;
   top: number;
@@ -528,22 +533,56 @@ function contentShown(content: Content, stroke: Stroke): boolean {
   return content.layers.has(layer) && (content.layerOpacity?.get(layer) ?? 1) > 0 && !content.hidden.has(stroke.id);
 }
 
-function viewportInk(content: Content, bounds: BBox, revision: number, old?: ViewportInk): ViewportInk {
-  if (old?.revision === revision && sameBounds(old.bounds, bounds)) return old;
+function appendTileStrokes(tile: Tile, content: Content, appended: readonly Stroke[]): boolean {
+  const incoming = appended.filter((stroke) => intersectsBox(
+    strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false), tile.bounds,
+  )).sort((a, b) => compareStrokes(content, a, b));
+  const existingLast = tile.strokes.at(-1);
+  if (!incoming.length || (existingLast && compareStrokes(content, existingLast, incoming[0]) > 0)) return false;
+  if (tile.bitmap) {
+    (tile.pendingDeltaStrokes ??= []).push(...incoming);
+    tile.stale = true;
+  }
+  for (const stroke of incoming) {
+    tile.strokes.push(stroke);
+    if (stroke.brush.kind === 'neon') tile.glowRadius = Math.max(tile.glowRadius, maximumStrokeRadius(stroke.brush));
+  }
+  tile.revision = (tile.revision ?? 0) + 1;
+  if (tile.split) releaseSplit(tile);
+  return true;
+}
+
+function viewportItem(content: Content, stroke: Stroke, bounds: BBox): (BBox & { stroke: Stroke }) | undefined {
+  if (!contentShown(content, stroke)) return;
+  const displayBounds = strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false);
+  if (boundsTouch(displayBounds, bounds)) return { ...displayBounds, stroke };
+}
+
+function viewportInk(content: Content, bounds: BBox, revision: number, old?: ViewportInk, append?: ViewportAppend): ViewportInk {
+  if (old && sameBounds(old.bounds, bounds)) {
+    if (old.revision === revision) return old;
+    if (append?.fromRevision === old.revision) {
+      // The previous frame is detached before painting. Keep its revision for damage checks.
+      const { index } = old;
+      let { scanned, hit } = old;
+      for (const stroke of append.strokes) {
+        const indexedBounds = content.index.getBounds(stroke.id);
+        if (!indexedBounds || !boundsTouch(indexedBounds, bounds)) continue;
+        scanned++;
+        const item = viewportItem(content, stroke, bounds);
+        if (item) { index.insert(item); hit++; }
+      }
+      return { bounds, index, revision, scanned, hit };
+    }
+  }
   const candidates = content.index.queryViewport(bounds);
-  const visible: Stroke[] = [];
-  const visibleBounds: BBox[] = [];
+  const visible: (BBox & { stroke: Stroke })[] = [];
   for (const stroke of candidates) {
-    if (!contentShown(content, stroke)) continue;
-    const displayBounds = strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false);
-    if (!boundsTouch(displayBounds, bounds)) continue;
-    visible.push(stroke);
-    visibleBounds.push(displayBounds);
+    const item = viewportItem(content, stroke, bounds);
+    if (item) visible.push(item);
   }
   // 瓦片和局部重放共用这一份视口候选，边缘瓦片也不会准备离屏笔迹。
-  const index = new RBush<BBox & { stroke: Stroke }>().load(visible.map((stroke, index) => ({
-    ...visibleBounds[index], stroke,
-  })));
+  const index = new RBush<BBox & { stroke: Stroke }>().load(visible);
   return { bounds, index, revision, scanned: candidates.length, hit: visible.length };
 }
 
@@ -580,8 +619,10 @@ export class InkTileCache {
   private queryPadding = 0;
   private pending = false;
   private rasterJobs = 0;
+  private hasWorkerStrokes = false;
   private contentRevision = 0;
   private contentDirty?: BBox[];
+  private viewportAppend?: ViewportAppend;
   private frame?: PaintedFrame;
   private live: LiveInk[] = [];
   private frameStats = emptyFrameStats();
@@ -595,6 +636,7 @@ export class InkTileCache {
     this.frame = undefined;
     this.live = [];
     this.contentDirty = undefined;
+    this.viewportAppend = undefined;
     this.frameStats = emptyFrameStats();
   }
 
@@ -605,7 +647,10 @@ export class InkTileCache {
   }
 
   clear(): void {
-    releaseRasterStrokes(this.orderedStrokes);
+    if (this.hasWorkerStrokes) {
+      releaseRasterStrokes(this.orderedStrokes);
+      this.hasWorkerStrokes = false;
+    }
     for (const tile of this.tiles.values()) releaseTile(tile);
     this.tiles.clear();
     this.geometryByZoom.clear();
@@ -618,6 +663,7 @@ export class InkTileCache {
 
   setContent(content: Content, strokeChanges?: { removed: readonly Stroke[]; inserted: readonly Stroke[] }): BBox[] {
     const before = this.content;
+    const previousRevision = this.contentRevision;
     this.content = content;
     const changes = strokeChanges ?? (before && getIncrementalStrokeChanges(before.strokes, content.strokes));
     if (changes?.removed.length) releaseRasterStrokes(changes.removed);
@@ -635,6 +681,7 @@ export class InkTileCache {
       }
       this.contentRevision++;
       this.contentDirty = undefined;
+      this.viewportAppend = undefined;
       this.orderedStrokes = content.strokes;
       return [];
     }
@@ -643,8 +690,12 @@ export class InkTileCache {
     if (before.hidden === content.hidden) {
       const { inserted, removed } = changes!;
       if (inserted.length || removed.length) this.contentRevision++;
-      for (const stroke of inserted) if (contentShown(content, stroke)) changed.push(stroke.bbox);
-      for (const stroke of removed) if (contentShown(before, stroke)) changed.push(stroke.bbox);
+      for (const stroke of inserted) {
+        if (contentShown(content, stroke)) changed.push(strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false));
+      }
+      for (const stroke of removed) {
+        if (contentShown(before, stroke)) changed.push(strokeDisplayBounds(stroke, before.previewLegacyWithV2 ?? false));
+      }
     } else {
       this.contentRevision++;
       const afterById = new Map(content.strokes.map((stroke) => [stroke.id, stroke]));
@@ -660,20 +711,32 @@ export class InkTileCache {
       for (const stroke of afterById.values()) if (contentShown(content, stroke)) changed.push(stroke.bbox);
     }
     const pureTailDelta = Boolean(changes && isPureTailDelta(this.orderedStrokes, content.strokes, changes));
-    const pureTailAppend = Boolean(before.strokes !== content.strokes && changes && changes.removed.length === 0 &&
-      changes.inserted.length > 0 && changes.inserted.length <= 8 && changes.inserted.every((stroke) => contentShown(content, stroke)) &&
-      before.hidden === content.hidden && pureTailDelta);
+    let reordered = false;
     if (before.strokes !== content.strokes) {
       const trustedDelta = Boolean(strokeChanges || (changes && 'recorded' in changes && changes.recorded));
       if (!(trustedDelta && pureTailDelta)) {
         const moved = reorderedStrokes(this.orderedStrokes, content.strokes);
         if (moved.length) {
+          reordered = true;
           this.contentRevision++;
           for (const stroke of moved) changed.push(stroke.bbox);
         }
       }
       this.orderedStrokes = content.strokes;
     }
+    const tailAppend = changes?.removed.length === 0 && before.strokes !== content.strokes &&
+      before.hidden === content.hidden && pureTailDelta && !reordered ? changes.inserted : undefined;
+    if (this.contentRevision !== previousRevision) {
+      if (tailAppend && before.index === content.index && before.fade === content.fade) {
+        if (this.viewportAppend) {
+          for (const stroke of tailAppend) this.viewportAppend.strokes.push(stroke);
+        } else if (this.frame?.ink.revision === previousRevision) {
+          this.viewportAppend = { fromRevision: previousRevision, strokes: [...tailAppend] };
+        }
+      } else this.viewportAppend = undefined;
+    }
+    const tileAppend = tailAppend && tailAppend.length <= 8 && tailAppend.every((stroke) => contentShown(content, stroke))
+      ? tailAppend : undefined;
     for (const box of changed) this.contentDirty?.push(box);
     if (!changed.length || !this.tiles.size) return changed;
     const ranges = changed.map((box) => ({
@@ -691,22 +754,7 @@ export class InkTileCache {
             const key = `${col}:${row}`;
             const tile = this.tiles.get(key);
             if (!tile) continue;
-            if (pureTailAppend && tile.bitmap && changes) {
-              const existingLast = tile.strokes.at(-1);
-              const incoming = changes.inserted.filter((stroke) => intersectsBox(
-                strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false), tile.bounds,
-              )).sort((a, b) => compareStrokes(content, a, b));
-              if ((!existingLast || incoming.every((stroke) => compareStrokes(content, existingLast, stroke) <= 0)) && incoming.length) {
-                tile.pendingDeltaStrokes = [...(tile.pendingDeltaStrokes ?? []), ...incoming];
-                tile.stale = true;
-                tile.strokes = [...tile.strokes, ...incoming];
-                tile.glowRadius = tile.strokes.reduce((radius, { brush }) =>
-                  brush.kind === 'neon' ? Math.max(radius, maximumStrokeRadius(brush)) : radius, 0);
-                tile.revision = (tile.revision ?? 0) + 1;
-                tile.split && releaseSplit(tile);
-                continue;
-              }
-            }
+            if (tileAppend && appendTileStrokes(tile, content, tileAppend)) continue;
             releaseTile(tile);
             this.tiles.delete(key);
           }
@@ -720,19 +768,7 @@ export class InkTileCache {
       const intersects = dirty ? dirty.collides(bounds) : changed.some((box) =>
         box.minX <= bounds.maxX && box.maxX >= bounds.minX && box.minY <= bounds.maxY && box.maxY >= bounds.minY);
       if (!intersects) continue;
-      if (pureTailAppend && tile.bitmap && changes) {
-        const existingLast = tile.strokes.at(-1);
-        const incoming = changes.inserted.filter((stroke) => intersectsBox(
-          strokeDisplayBounds(stroke, content.previewLegacyWithV2 ?? false), tile.bounds,
-        )).sort((a, b) => compareStrokes(content, a, b));
-        if ((!existingLast || incoming.every((stroke) => compareStrokes(content, existingLast, stroke) <= 0)) && incoming.length) {
-          tile.pendingDeltaStrokes = [...(tile.pendingDeltaStrokes ?? []), ...incoming];
-          tile.stale = true;
-          tile.strokes = [...tile.strokes, ...incoming];
-          tile.revision = (tile.revision ?? 0) + 1;
-          continue;
-        }
-      }
+      if (tileAppend && appendTileStrokes(tile, content, tileAppend)) continue;
       releaseTile(tile); this.tiles.delete(key);
     }
     return changed;
@@ -746,8 +782,10 @@ export class InkTileCache {
     const { width, height } = ctx.canvas;
     const oldFrame = this.frame;
     const oldLive = this.live;
+    const append = this.viewportAppend;
     this.frame = undefined;
     this.live = [];
+    this.viewportAppend = undefined;
     if (!content || !width || !height) {
       ctx.clearRect(0, 0, width, height);
       return;
@@ -794,7 +832,7 @@ export class InkTileCache {
 
     const viewport = { minX: 0, minY: 0, maxX: width, maxY: height };
     const bounds = worldBounds({ screenScale, offsetX, offsetY }, viewport);
-    const ink = viewportInk(content, bounds, this.contentRevision, oldFrame?.ink);
+    const ink = viewportInk(content, bounds, this.contentRevision, oldFrame?.ink, append);
     this.recordIndex(ink);
     const viewportChanged = !oldFrame || !sameBounds(oldFrame.ink.bounds, bounds);
     const visible: VisibleTile[] = [];
@@ -886,29 +924,12 @@ export class InkTileCache {
     }
 
     if (canRasterize && !focusedStrokes) for (const { tile, placement } of rasterTiles) {
-      if (matchesPlacement(tile.bitmap, placement, screenScale, zoom) && !tile.pendingDeltaStrokes?.length) continue;
+      if (matchesPlacement(tile.bitmap, placement, screenScale, zoom)) {
+        if (!tile.pendingDeltaStrokes?.length || this.rasterizeTail(tile, frame, placement, content)) continue;
+      }
       if (useWorker && canRasterizeInWorker()) {
         this.queueRaster(tile, placement, frame, onReady);
         continue;
-      }
-      const pendingDelta = tile.pendingDeltaStrokes;
-      if (matchesPlacement(tile.bitmap, placement, screenScale, zoom) && pendingDelta?.length &&
-        'getContext' in tile.bitmap!.canvas) {
-        const canvas = tile.bitmap!.canvas;
-        const tileContext = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
-        if (tileContext) {
-          tileContext.setTransform(screenScale, 0, 0, screenScale,
-            placement.gutter - tile.x * screenScale, placement.gutter - tile.y * screenScale);
-          const geometry = this.tileGeometry(tile, frame, placement);
-          for (const stroke of pendingDelta) {
-            if (drawLayerStroke(tileContext, content, stroke, geometry(stroke))) {
-              this.countDraw();
-            }
-          }
-          tile.pendingDeltaStrokes = undefined;
-          tile.stale = false;
-          continue;
-        }
       }
       if (!tile.strokes.every((stroke) => this.geometry.has(stroke) || this.segments.supports(stroke, zoom))) continue;
       const previous = tile.bitmap;
@@ -937,6 +958,36 @@ export class InkTileCache {
   private tileGeometry(tile: Tile, frame: PaintedFrame, placement: TilePlacement): (stroke: Stroke) => PreparedStrokeGeometry | undefined {
     const bounds = tileWorldBounds(tile, frame.screenScale, placement.gutter);
     return (stroke) => this.segments.get(stroke, frame.zoom, bounds) ?? this.geometry.get(stroke);
+  }
+
+  private rasterizeTail(tile: Tile, frame: PaintedFrame, placement: TilePlacement, content: Content): boolean {
+    const bitmap = tile.bitmap!;
+    const previous = bitmap.canvas;
+    let canvas = previous;
+    let ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+    if ('getContext' in previous) {
+      ctx = previous.getContext('2d') as typeof ctx;
+    } else {
+      // Copy the worker bitmap once, then append into the retained tile canvas.
+      if (typeof OffscreenCanvas !== 'function') return false;
+      canvas = new OffscreenCanvas(previous.width, previous.height);
+      ctx = canvas.getContext('2d');
+      ctx?.drawImage(previous, 0, 0);
+    }
+    if (!ctx) return false;
+    const { screenScale: scale, zoom } = frame;
+    ctx.setTransform(scale, 0, 0, scale, placement.gutter - tile.x * scale, placement.gutter - tile.y * scale);
+    const bounds = tileWorldBounds(tile, scale, placement.gutter);
+    for (const stroke of tile.pendingDeltaStrokes!) {
+      if (drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, bounds))) this.countDraw();
+    }
+    if (canvas !== previous) {
+      tile.bitmap = { ...bitmap, canvas };
+      releaseCanvas(previous);
+    }
+    tile.pendingDeltaStrokes = undefined;
+    tile.stale = false;
+    return true;
   }
 
   private strokeGeometry(stroke: Stroke, zoom: number, bounds: BBox): PreparedStrokeGeometry | undefined {
@@ -984,17 +1035,20 @@ export class InkTileCache {
     const { width, height } = tileBitmapDimensions(scale, gutter);
     const content = this.content!;
     const { layerOpacity } = content;
+    // A tile can append more strokes while this worker request is in flight.
+    const strokes = tile.strokes.slice();
     const request = rasterizeInkTileIncrementally({
       tile: {
         width, height, scale,
         translateX: gutter - tile.x * scale, translateY: gutter - tile.y * scale,
         darkPaper: content.darkPaper, zoom, bounds: tileWorldBounds(tile, scale, gutter),
         previewLegacyWithV2: content.previewLegacyWithV2,
-        opacities: tile.strokes.map((stroke) => (layerOpacity?.get(layerId(content, stroke)) ?? 1) * (content.strokeOpacity?.(stroke) ?? 1)),
+        opacities: strokes.map((stroke) => (layerOpacity?.get(layerId(content, stroke)) ?? 1) * (content.strokeOpacity?.(stroke) ?? 1)),
       },
-      strokes: tile.strokes,
+      strokes,
     });
     if (!request) return;
+    this.hasWorkerStrokes = true;
     tile.rasterPending = true;
     this.rasterJobs++;
     void request.then((canvas) => {

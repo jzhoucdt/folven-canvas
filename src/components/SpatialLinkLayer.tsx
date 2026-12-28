@@ -1,7 +1,6 @@
 import { ArrowLeft, ArrowRight, Ellipsis, Pencil, RotateCcw, Scan, Trash2 } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useShallow } from 'zustand/react/shallow';
 import { useInkStore } from '../store/useInkStore';
 import {
   formatSpatialAnchorLabel, getEffectiveSpatialLinks, getSpatialLinksForTarget, isDocRefSpatialLink,
@@ -79,9 +78,11 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
   viewportCull = false, hideClipLinks = false, previewTransforms, editable = true, onBadgeClick,
 }: SpatialLinkLayerProps) {
   const docIds = useMemo(() => new Set(collectWorkspaceDocIds(workspaceId, allDocs)), [workspaceId, allDocs]);
-  const spatialLinks = useInkStore(useShallow((state) => linksForTarget(state.spatialLinks, targetId)
-    .filter(({ workspaceId: owner }) => owner === workspaceId)));
-  const clips = useInkStore(useShallow((state) => selectClipsForSpatialTarget(state.clipsByTarget, targetId, workspaceId, docIds)));
+  const links = useInkStore((state) => linksForTarget(state.spatialLinks, targetId));
+  const spatialLinks = useMemo(() => links.filter(({ workspaceId: owner }) => owner === workspaceId), [links, workspaceId]);
+  const clipCollections = useInkStore((state) => state.clipsByTarget);
+  const clips = useMemo(() => selectClipsForSpatialTarget(clipCollections, targetId, workspaceId, docIds),
+    [clipCollections, targetId, workspaceId, docIds]);
 
   const effectiveLinks = useMemo(() => getEffectiveSpatialLinks(workspaceId, spatialLinks, clips, allDocs, resources),
     [workspaceId, spatialLinks, clips, allDocs, resources]);

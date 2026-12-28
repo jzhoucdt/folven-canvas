@@ -5,7 +5,7 @@ export const ROUTED_WHEEL_EVENT = 'inkos:routed-wheel';
 export type WheelInput = Pick<WheelEvent,
   'deltaX' | 'deltaY' | 'deltaMode' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey' | 'clientX' | 'clientY'>;
 
-interface PointerPosition { x: number; y: number; time: number }
+export interface PointerPosition { x: number; y: number; time: number; isHovering: boolean }
 
 export interface PenWheelState {
   lastPenHover: PointerPosition | null;
@@ -19,6 +19,15 @@ const wheelZones = [
   ['ink-canvas', '.ink-canvas[data-target-id]'],
 ] as const;
 const penWheelControls = '[data-wheel-slot], [data-hub-zone], .rpw-orb';
+const inkCanvasSelector = '.ink-canvas[data-target-id]';
+
+export function resolveZoomAnchor(viewport: { width: number; height: number }, pen: PointerPosition | null,
+  mouse: PointerPosition | null, now = pen && pen.time > 1e12 ? Date.now() : performance.now()): { x: number; y: number } {
+  const inside = ({ x, y }: PointerPosition) => x >= 0 && y >= 0 && x <= viewport.width && y <= viewport.height;
+  if (pen && (pen.isHovering || now - pen.time <= 3000) && inside(pen)) return pen;
+  if (mouse?.isHovering && inside(mouse)) return mouse;
+  return { x: viewport.width / 2, y: viewport.height / 2 };
+}
 
 function findWheelZone(target: EventTarget | null) {
   if (!(target instanceof Element)) return null;
@@ -128,7 +137,11 @@ export function evaluateDialIntent(input: DialIntentInput): DialIntentResult {
 
 type HitTest = (x: number, y: number) => Element | null;
 type PointerObservation = Pick<PointerEvent, 'type' | 'pointerType' | 'clientX' | 'clientY' | 'timeStamp'> &
-  Partial<Pick<PointerEvent, 'pressure' | 'buttons' | 'pointerId'>>;
+  Partial<Pick<PointerEvent, 'pressure' | 'buttons' | 'pointerId' | 'relatedTarget'>>;
+
+function penIsLatest(state: PenWheelState): boolean {
+  return !!state.lastPenHover && (!state.lastMouseMove || state.lastPenHover.time > state.lastMouseMove.time);
+}
 
 function isPenContact(event: PointerObservation): boolean {
   if (event.pointerType !== 'pen') return false;
@@ -139,7 +152,7 @@ function isPenContact(event: PointerObservation): boolean {
 export function resolveWheelTarget(event: Pick<WheelEvent, 'target'>, state: PenWheelState,
   hitTest: HitTest = (x, y) => document.elementFromPoint(x, y)): EventTarget | null {
   const pen = state.lastPenHover;
-  if (pen && (!state.lastMouseMove || pen.time > state.lastMouseMove.time)) {
+  if (pen && penIsLatest(state)) {
     return hitTest(pen.x, pen.y) ?? event.target;
   }
   return event.target;
@@ -154,7 +167,7 @@ function dispatchRoutedWheel(target: Element, event: WheelEvent, pen: PointerPos
   }));
 }
 
-export function createPenWheelRouter(hitTest?: HitTest) {
+export function createPenWheelRouter(hitTest: HitTest = (x, y) => document.elementFromPoint?.(x, y) ?? null) {
   const state: PenWheelState = { lastPenHover: null, lastMouseMove: null };
   const sampleX = new Float64Array(4);
   const sampleY = new Float64Array(4);
@@ -180,12 +193,26 @@ export function createPenWheelRouter(hitTest?: HitTest) {
   };
 
   const observePointer = (event: PointerObservation): void => {
-    const { clientX: x, clientY: y, timeStamp: time } = event;
+    const { clientX: x, clientY: y, timeStamp: time, type } = event;
+    const positionValid = Number.isFinite(x) && Number.isFinite(y);
+    const leavingWindow = (type === 'pointerout' || type === 'pointerleave') && !event.relatedTarget;
+    if (type === 'pointerout' || type === 'pointerleave') {
+      if (leavingWindow && event.pointerType === 'pen' && state.lastPenHover?.isHovering) {
+        state.lastPenHover = { ...state.lastPenHover, isHovering: false };
+      }
+      if (leavingWindow && event.pointerType === 'mouse' && state.lastMouseMove?.isHovering) {
+        state.lastMouseMove = { ...state.lastMouseMove, isHovering: false };
+      }
+      return;
+    }
     if (event.pointerType === 'pen') {
-      if (event.type === 'pointerup' || event.type === 'pointercancel') {
+      if (positionValid) state.lastPenHover = { x, y, time, isHovering: type !== 'pointercancel' };
+      if (type === 'pointerup' || type === 'pointercancel') {
         penInContact = false;
         penBarrel1Active = false;
-        if (Number.isFinite(x) && Number.isFinite(y)) state.lastPenHover = { x, y, time };
+        if (type === 'pointercancel' && !positionValid && state.lastPenHover) {
+          state.lastPenHover = { ...state.lastPenHover, time, isHovering: false };
+        }
         dwellTarget = null;
         dwellStart = time;
         sampleCount = 0;
@@ -200,10 +227,9 @@ export function createPenWheelRouter(hitTest?: HitTest) {
       if (event.type === 'pointerup' || event.type === 'pointercancel') activeTouches.delete(id);
       activeTouchCount = activeTouches.size;
     }
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (!positionValid) return;
     if (event.pointerType === 'pen') {
       if (event.type === 'pointermove') {
-        state.lastPenHover = { x, y, time };
         if (penInContact) {
           dwellTarget = null;
           dwellStart = time;
@@ -215,7 +241,7 @@ export function createPenWheelRouter(hitTest?: HitTest) {
         sampleIndex = (sampleIndex + 1) % 4;
         sampleCount = Math.min(sampleCount + 1, 4);
         lastVelocity = velocity();
-        const target = hitTest?.(x, y) ?? (typeof document !== 'undefined' ? document.elementFromPoint(x, y) : null);
+        const target = hitTest(x, y);
         const targetZone = classifyIntentZone(target);
         const zoneTarget = target instanceof Element && targetZone ? target.closest(targetZone.selector) : target;
         if (zoneTarget !== dwellTarget || Math.hypot(x - lastDwellX, y - lastDwellY) > 6) {
@@ -225,9 +251,9 @@ export function createPenWheelRouter(hitTest?: HitTest) {
           lastDwellY = y;
         }
       }
-    } else if (event.pointerType === 'mouse' && event.type === 'pointermove') {
+    } else if (event.pointerType === 'mouse' && (type === 'pointermove' || type === 'pointerenter')) {
       const last = state.lastMouseMove;
-      if (!last || Math.hypot(x - last.x, y - last.y) > 2) state.lastMouseMove = { x, y, time };
+      if (!last?.isHovering || Math.hypot(x - last.x, y - last.y) > 2) state.lastMouseMove = { x, y, time, isHovering: true };
     }
   };
 
@@ -239,7 +265,19 @@ export function createPenWheelRouter(hitTest?: HitTest) {
     }
     if (event.defaultPrevented) return false;
     if (event.ctrlKey && event.target instanceof Element && event.target.closest('.pdf-thumbnail-scroll')) return false;
-    const target = resolveWheelTarget(event, state, hitTest);
+    const pen = state.lastPenHover;
+    if (!pen) return false;
+    const sourceCanvas = event.target instanceof Element ? event.target.closest(inkCanvasSelector) : null;
+    const rect = sourceCanvas?.getBoundingClientRect();
+    const penInsideCanvas = !!rect && rect.width > 0 && rect.height > 0
+      && pen.x >= rect.left && pen.x <= rect.right && pen.y >= rect.top && pen.y <= rect.bottom;
+    const replaceCanvasCoordinates = penInsideCanvas && (pen.isHovering || penIsLatest(state))
+      && Math.hypot(event.clientX - pen.x, event.clientY - pen.y) > 2;
+    let target = resolveWheelTarget(event, state, hitTest);
+    if (replaceCanvasCoordinates && !penIsLatest(state)) {
+      const penTarget = hitTest(pen.x, pen.y);
+      if (penTarget?.closest(inkCanvasSelector) === sourceCanvas) target = penTarget;
+    }
     if (!(target instanceof Element)) return false;
     const zone = classifyIntentZone(target);
     if (zone) {
@@ -250,8 +288,12 @@ export function createPenWheelRouter(hitTest?: HitTest) {
         barrel1: penBarrel1Active || event.shiftKey, shiftKey: event.shiftKey });
       if (!intent.allowed) return false;
     }
-    const pen = state.lastPenHover;
-    if (!pen) return false;
+    if (replaceCanvasCoordinates && target.closest(inkCanvasSelector) === sourceCanvas) {
+      event.preventDefault();
+      event.stopPropagation();
+      dispatchRoutedWheel(target, event, pen);
+      return true;
+    }
     if (target === event.target) {
       // Margin and divider controls consume only pen input admitted by their intent guards.
       if (zone?.id !== 'Z4' && zone?.id !== 'Z5') return false;
@@ -283,16 +325,23 @@ export function createPenWheelRouter(hitTest?: HitTest) {
 }
 
 let uninstall: (() => void) | undefined;
+let globalRouter: ReturnType<typeof createPenWheelRouter> | undefined;
+
+export function getLastPointerState(): PenWheelState | undefined {
+  return globalRouter?.getState();
+}
 
 export function installGlobalWheelRouter(): () => void {
   if (uninstall) return uninstall;
   const router = createPenWheelRouter();
-  const pointerEvents = ['pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'pointerenter'] as const;
+  globalRouter = router;
+  const pointerEvents = ['pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'pointerenter', 'pointerleave', 'pointerout'] as const;
   for (const type of pointerEvents) window.addEventListener(type, router.observePointer, true);
   window.addEventListener('wheel', router.route, { capture: true, passive: false });
   uninstall = () => {
     for (const type of pointerEvents) window.removeEventListener(type, router.observePointer, true);
     window.removeEventListener('wheel', router.route, true);
+    globalRouter = undefined;
     uninstall = undefined;
   };
   return uninstall;

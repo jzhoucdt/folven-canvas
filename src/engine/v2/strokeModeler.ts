@@ -393,7 +393,16 @@ function advanceSample(
 	}
 
 	const maxSegmentIndex = Math.min(index, Math.max(0, canonical.length - 2));
-	const projection = project(state, canonical, Math.max(segmentIndex, maxSegmentIndex - 8), maxSegmentIndex);
+	const lookbackMs = Math.max(48, 6 / omega);
+	let projectionStart = maxSegmentIndex;
+	let elapsed = projectionStart < index ? dt : 0;
+	while (projectionStart > segmentIndex) {
+		// Match the spring clock, including its distance-based fallback for identical timestamps.
+		elapsed += normalizedDt(canonical[projectionStart - 1], canonical[projectionStart]);
+		if (elapsed > lookbackMs) break;
+		projectionStart--;
+	}
+	const projection = project(state, canonical, projectionStart, maxSegmentIndex);
 	segmentIndex = Math.max(segmentIndex, projection.index);
 
 	if (index > 0) {
