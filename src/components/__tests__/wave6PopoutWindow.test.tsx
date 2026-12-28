@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { inkDb } from '../../db/inkDb';
+import { runtimeAdapter } from '../../runtime/adapter';
 import { subscribeMainPopoutLifecycle } from '../../runtime/popoutTabs';
 import { buildPopoutUrl, parsePopoutParams } from '../../runtime/windowManager';
 import { listAllTabs } from '../../store/dockLayout';
@@ -123,11 +124,15 @@ describe('Wave 6 independent windows', () => {
     expect(mount.querySelector('[role="tab"]')).not.toBeNull();
   });
 
-  it('opens the standalone canvas from the URL and flushes before sending an explicit return', async () => {
+  it('flushes and awaits child pane teardown before publishing a merge and closing the popout', async () => {
     window.history.replaceState(null, '', buildPopoutUrl(params));
     const close = vi.spyOn(window, 'close').mockImplementation(noop);
     const publish = vi.spyOn((await import('../../sync/multiWindowSync')).multiWindowSync, 'publish');
     const flush = vi.fn(async () => undefined);
+    let finishTeardown!: () => void;
+    const teardown = new Promise<void>((resolve) => { finishTeardown = resolve; });
+    const closeAll = vi.fn(() => teardown);
+    Object.defineProperty(runtimeAdapter, 'webPane', { configurable: true, value: { closeAll } });
     const originalFlush = useInkStore.getState().flushPersistence;
     useInkStore.setState({ flushPersistence: flush });
     try {
@@ -140,13 +145,20 @@ describe('Wave 6 independent windows', () => {
       expect(mount.querySelector('.ink-popout-pane .ink-canvas')).not.toBeNull();
       expect(mount.querySelector('[role="tablist"]')).toBeNull();
       await act(async () => mount.querySelector<HTMLButtonElement>('.ink-popout-tools button.ink-popout-button')!.click());
+      expect(closeAll).toHaveBeenCalledOnce();
+      expect(publish.mock.calls.some(([message]) => message.type === 'tab-merge-back')).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      await act(() => finishTeardown());
       const mergeIndex = publish.mock.calls.findIndex(([message]) => message.type === 'tab-merge-back');
       expect(mergeIndex).toBeGreaterThanOrEqual(0);
       expect(flush.mock.invocationCallOrder[0]).toBeLessThan(publish.mock.invocationCallOrder[mergeIndex]);
       expect(close).toHaveBeenCalledOnce();
       await act(() => window.dispatchEvent(new Event('beforeunload')));
       expect(publish.mock.calls.some(([message]) => message.type === 'popout-closed')).toBe(false);
-    } finally { useInkStore.setState({ flushPersistence: originalFlush }); }
+    } finally {
+      Reflect.deleteProperty(runtimeAdapter, 'webPane');
+      useInkStore.setState({ flushPersistence: originalFlush });
+    }
   });
 
   it('announces a regular browser close once across beforeunload and pagehide', async () => {
@@ -160,6 +172,25 @@ describe('Wave 6 independent windows', () => {
     expect(publish.mock.calls.filter(([message]) => message.type === 'popout-closed')).toEqual([[{
       type: 'popout-closed', workspaceId: doc.id, winId: params.winId, tab, sourceGroupId: params.sourceGroupId,
     }]]);
+  });
+
+  it('awaits child pane teardown before announcing an explicit popout close', async () => {
+    window.history.replaceState(null, '', buildPopoutUrl({ ...params, workspaceId: 'missing-workspace' }));
+    const close = vi.spyOn(window, 'close').mockImplementation(noop);
+    const publish = vi.spyOn((await import('../../sync/multiWindowSync')).multiWindowSync, 'publish');
+    let finishTeardown!: () => void;
+    const closeAll = vi.fn(() => new Promise<void>((resolve) => { finishTeardown = resolve; }));
+    Object.defineProperty(runtimeAdapter, 'webPane', { configurable: true, value: { closeAll } });
+    try {
+      await act(async () => root.render(<App />));
+      await act(async () => mount.querySelector<HTMLButtonElement>('.ink-popout-loading button')!.click());
+      expect(closeAll).toHaveBeenCalledOnce();
+      expect(publish.mock.calls.some(([message]) => message.type === 'popout-closed')).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      await act(() => finishTeardown());
+      expect(publish).toHaveBeenCalledWith(expect.objectContaining({ type: 'popout-closed', tab }));
+      expect(close).toHaveBeenCalledOnce();
+    } finally { Reflect.deleteProperty(runtimeAdapter, 'webPane'); }
   });
 
   it('opens a legacy document notes URL as a global canvas', async () => {

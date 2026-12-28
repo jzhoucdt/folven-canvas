@@ -26,6 +26,7 @@ import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
 import { buildWorkspaceVideoPlaylist, resolveAdjacentVideo, type WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
 import { WebPaneWorkspace } from '../web/WebPaneWorkspace';
+import { evictNativeWebPane } from '../web/nativePane';
 import { formatSpatialAnchorLabel, resolveSpatialLinkJump } from '../store/spatialLinks';
 import { restoreWorkspaceSnapshot, SnapshotRestoreError, SnapshotRestoreRefreshError } from '../store/timeMachine';
 import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
@@ -405,7 +406,7 @@ interface StudyWorkspaceViewProps {
   onExportPages?(doc: InkDocument, pages: number[]): void;
   /** Supplies a tab-level action such as opening the same tab in a standalone window. */
   renderDockTabActions?(groupId: string, tab: DockTab): ReactNode;
-  popout?: { winId: string; tab: DockTab; renderHeader(page: number, toolbar: ReactNode): ReactNode };
+  popout?: { winId: string; tab: DockTab; onClose?(): void; renderHeader(page: number, toolbar: ReactNode): ReactNode };
   incomingNavigation?: { workspaceId: string; target: SpatialAnchor } | null;
   enablePopout?: boolean;
   shareScopeKey?: string;
@@ -1196,7 +1197,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   }, [doc.id, notify]);
   const handleClosePane = useCallback((groupId: string, tabId?: string) => {
     if (popout) {
-      window.close();
+      (popout.onClose ?? (() => window.close()))();
       return;
     }
     if (latest.current.config.mode === 'quick-pdf') {
@@ -1204,11 +1205,14 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       return;
     }
     if (!tabId) return;
+    const tab = findGroup(latest.current.config.dockRoot, groupId)?.tabs.find(({ id }) => id === tabId);
+    if (tab?.kind === 'web' && tab.resourceId) void evictNativeWebPane(tab.resourceId).catch(() => undefined);
     void closeDockTab(doc.id, groupId, tabId).catch(() => notify('无法关闭面板'));
   }, [doc.id, notify, popout]);
   const onPopout = (groupId: string, tab: DockTab) => {
     const title = tab.title ?? resourceForDockTab(tab, config)?.label;
     void popOutDockTab(doc.id, doc.title, groupId, { ...tab, title }).then((opened) => {
+      if (opened && tab.kind === 'web' && tab.resourceId) void evictNativeWebPane(tab.resourceId).catch(() => undefined);
       if (!opened) notify('未能弹出独立窗口，请检查浏览器的弹窗设置');
     }).catch(() => notify('无法弹出独立窗口'));
   };

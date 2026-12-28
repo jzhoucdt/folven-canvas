@@ -446,6 +446,8 @@ pub fn run() {
             web_pane::web_pane_capture_region,
             #[cfg(desktop)]
             web_pane::drop_png_into_web_pane,
+            #[cfg(desktop)]
+            web_pane::drop_png_into_any_web_pane_at_cursor,
             ocr_sidecar::run_local_ocr_cluster,
             updater::get_updater_config,
             updater::check_for_update,

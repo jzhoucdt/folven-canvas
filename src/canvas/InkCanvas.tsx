@@ -47,7 +47,7 @@ import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseAct
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
-import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
+import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
 import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
@@ -2657,7 +2657,18 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (pane && session.stagedId) {
         await dropPngIntoWebPane({ label: pane.label, stagedId: session.stagedId, localX: pane.localX, localY: pane.localY });
         notify('已发送选区图片到内置浏览器');
-      } else if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
+        return;
+      }
+      if (!pane && session.stagedId) {
+        const droppedCrossWindow = await dropPngIntoAnyWebPaneAtCursor({
+          stagedId: session.stagedId, screenX: event.screenX, screenY: event.screenY,
+        });
+        if (droppedCrossWindow) {
+          notify('已发送选区图片到内置浏览器');
+          return;
+        }
+      }
+      if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
         if (session.stagedId) await copyDragPngToClipboard(session.stagedId);
         else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
