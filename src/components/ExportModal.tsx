@@ -155,7 +155,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                   ]} />
               </div>
             </section>}
-            {allWorkspaces ? <p className="apple-row-desc">每个工作区将保存为一个 .inkos 文件并打包为 ZIP。导入前请先解压。</p> : workspaceScope ? <section>
+            {allWorkspaces ? <p className="apple-row-desc">每个工作区将保存为一个 .inkos 文件并打包为 ZIP。可直接将导出的 .zip 文件拖回书架导入恢复。</p> : workspaceScope ? <section>
               <h3 className="apple-group-caption">完整工作区导出</h3>
               <div className="export-mode-grid">
                 <button type="button" className="export-mode-card" aria-pressed={workspaceFormat === 'inkos'} onClick={() => setWorkspaceFormat('inkos')}>

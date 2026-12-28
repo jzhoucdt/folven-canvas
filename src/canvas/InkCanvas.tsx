@@ -36,7 +36,9 @@ import { createDocRefSpatialLink, formatSpatialAnchorLabel, getSpatialLinksForTa
 import { openDocumentReference } from '../store/spatialLinkNavigation';
 import { DOC_REF_MIME } from '../store/docRefCards';
 import { computeTargetStrokeDiff } from '../store/timeMachine';
+import { useImportActivityStore } from '../store/importActivity';
 import { collectWorkspaceDocIds, targetBelongsToWorkspace } from '../store/workspaceModel';
+import { classifyDropFiles } from '../utils/importFileClassifier';
 import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } from '../workers/inkGeometry';
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
@@ -3453,16 +3455,21 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const files = Array.from(e.dataTransfer.files);
     if (!files.length) return;
     e.preventDefault();
-    const sources = files.filter((file) => file.type === 'application/pdf' || /\.(pdf|docx|inkos|pptx?)$/i.test(file.name));
+    const classified = classifyDropFiles(files, 'canvas');
+    const sources = classified.accepted.filter(({ kind }) => kind !== 'image').map(({ file }) => file);
+    const allowed = classified.accepted.filter(({ kind }) => kind === 'image').map(({ file }) => file);
     // Let the enclosing dock own document drops, including the target pane and edge split.
     if (workspaceId && sources.length && !editsBlockedRef.current && useCollabStore.getState().mode !== 'guest') return;
     e.stopPropagation();
     if (editsBlockedRef.current) return;
+    if (classified.rejected.length) {
+      useImportActivityStore.getState().reportSkippedDrop(classified.rejected, classified.acceptedFormatsLabel);
+    }
     if (sources.length) {
       if (useCollabStore.getState().mode !== 'guest') sources.forEach((file) => onOpenPdf(file));
-      return;
+      else useImportActivityStore.getState().setError('访客无法导入本地文档');
+      if (!allowed.length) return;
     }
-    const allowed = files.filter((file) => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(file.name));
     if (!allowed.length || disabled) return;
     const at = world(local(e), liveCamera.current);
     setActiveTarget(targetId);

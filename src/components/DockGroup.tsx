@@ -16,6 +16,8 @@ import type { WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
 import type { ImportFolders } from './FolderImportPicker';
+import { useImportActivityStore } from '../store/importActivity';
+import { classifyDropFiles, isInkosBackupFile, isZipArchiveFile } from '../utils/importFileClassifier';
 import { getWorkspaceDropFiles, hasWorkspaceFileDrag, readWorkspaceResourceDrag } from './WorkspaceExplorer';
 
 export const DOCK_TAB_MIME = 'application/x-inkos-dock-tab';
@@ -327,8 +329,13 @@ export const DockGroup = memo(function DockGroup({
     clearPreview();
     const drag = readDrag(event);
     if (!drag) return;
-    const files = !drag.tab && !drag.resourceId ? getWorkspaceDropFiles(event.dataTransfer) : [];
-    if (!drag.tab && !drag.resourceId && !files.length) return;
+    const rawFiles = !drag.tab && !drag.resourceId ? Array.from(event.dataTransfer?.files ?? []) : [];
+    const classified = rawFiles.length ? classifyDropFiles(rawFiles, 'workspace-resource') : null;
+    const files = classified?.accepted.map(({ file }) => file) ?? [];
+    const rejected = classified?.rejected ?? [];
+    const onlyBackups = !files.length && rejected.length > 0
+      && rejected.every(({ file }) => isInkosBackupFile(file) || isZipArchiveFile(file));
+    if (!drag.tab && !drag.resourceId && (onlyBackups || (!files.length && !rejected.length))) return;
     event.preventDefault();
     event.stopPropagation();
     activeTabDrag = null;
@@ -341,10 +348,15 @@ export const DockGroup = memo(function DockGroup({
       const resourceId = drag.resourceId;
       run(() => dropDockResource(workspaceId, group.id, dropZone, resourceId, insertIndex));
     } else {
-      run(async () => {
-        const imported = files.length ? await onAttachFiles?.(files) : undefined;
-        if (imported?.[0]) await dropDockResource(workspaceId, group.id, dropZone, imported[0].id, insertIndex);
-      });
+      if (rejected.length && classified) {
+        useImportActivityStore.getState().reportSkippedDrop(rejected, classified.acceptedFormatsLabel);
+      }
+      if (files.length) {
+        run(async () => {
+          const imported = await onAttachFiles?.(files);
+          if (imported?.[0]) await dropDockResource(workspaceId, group.id, dropZone, imported[0].id, insertIndex);
+        });
+      }
     }
   }
 

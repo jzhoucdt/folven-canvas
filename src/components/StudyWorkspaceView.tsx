@@ -150,11 +150,6 @@ interface ResourceBlob {
   error?: string;
 }
 
-type PptxToastState =
-  | { kind: 'converting'; name: string; percent: number }
-  | { kind: 'error'; message: string }
-  | null;
-
 const authExpiredMessage = '登录已过期，请重新登录';
 
 function mb(bytes: number): string {
@@ -388,8 +383,6 @@ interface StudyWorkspaceViewProps {
   allowedResourceIds?: ReadonlySet<string> | null;
   readOnly?: boolean;
   onCanvasZoom?(zoom: number): void;
-  pptxToast?: PptxToastState;
-  onDismissPptxToast?(): void;
   callbacks?: StudyWorkspaceCallbacks;
   /** Preloaded document source (from a loader outside the workspace) for a resource doc. */
   preloadedSource?: { id: string; name: string; bytes: Uint8Array; sha256?: string } | null;
@@ -563,7 +556,7 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
 });
 
 export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDoc, documents: allDocuments,
-  pptxToast, onDismissPptxToast, preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
+  preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
   registerFit, onAuthExpired, onExportPages, readOnly: readOnlyProp = false, onCanvasZoom, renderDockTabActions, popout,
   incomingNavigation, enablePopout = false, allowedResourceIds, shareScopeKey }: StudyWorkspaceViewProps) {
   const workspaceDocs = useWorkspaceDocuments(rootDoc, allDocuments);
@@ -1487,15 +1480,6 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           <button type="button" onClick={goBack} title="返回上一个位置 (Alt+←)" aria-label={`返回 ${returnEntry.label}`}>
             <ArrowLeft size={13} strokeWidth={1.5} aria-hidden="true" /><span className="sr-only" aria-hidden="true">← </span><span>返回 · {returnEntry.label}</span>
           </button>
-        </LiquidSurface>}
-        {pptxToast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill study-pptx-toast">
-          {pptxToast.kind === 'converting' && <>
-            <span>正在转换「{pptxToast.name}」…</span>
-            <progress value={pptxToast.percent} max={100} aria-label="转换进度" />
-          </>}
-          {pptxToast.kind === 'error' && <span role="alert" style={{ color: 'var(--ink-text-secondary)' }}>{pptxToast.message}</span>}
-          {onDismissPptxToast && <button type="button" className="study-pptx-toast-dismiss" title="关闭" aria-label="关闭"
-            onClick={onDismissPptxToast}><X size={12} strokeWidth={1.5} /></button>}
         </LiquidSurface>}
       </div>
       {pendingHandoff && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-handoff-pill" role="status">

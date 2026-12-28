@@ -465,7 +465,8 @@ html.dark .zen-exit-pill.lg-control {
   gap: 8px;
   pointer-events: none;
 }
-.ink-folder-import-pill {
+.ink-folder-import-pill,
+.ink-import-warning-pill {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -475,8 +476,11 @@ html.dark .zen-exit-pill.lg-control {
   color: var(--ink-text-secondary);
   font-size: 12px;
 }
-.ink-folder-import-pill > :is([role="status"], [role="alert"]) { min-width: 0; overflow-wrap: anywhere; }
-.ink-folder-import-pill > .lg-pill-button { flex: none; pointer-events: auto; }
+.ink-folder-import-pill > :is([role="status"], [role="alert"]),
+.ink-import-warning-pill > [role="alert"] { min-width: 0; overflow-wrap: anywhere; }
+.ink-folder-import-pill > .lg-pill-button,
+.ink-import-warning-pill > .lg-pill-button { flex: none; pointer-events: auto; }
+.ink-import-warning-icon { flex: none; color: var(--warn); }
 .ink-activity-percent { flex: none; font-variant-numeric: tabular-nums; }
 .ink-pptx-shelf-pill > svg { flex: none; animation: ink-pptx-page 1.8s var(--ease-settling) infinite; }
 

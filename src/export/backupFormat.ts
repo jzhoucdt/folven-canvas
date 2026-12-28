@@ -203,9 +203,101 @@ export async function makeWorkspacePackage(workspace: WorkspaceTransfer, sources
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }) as Promise<Uint8Array<ArrayBuffer>>;
 }
 
+export type BackupReadStage = 'reading' | 'verifying';
+
+export interface BackupReadProgress {
+  stage: BackupReadStage;
+  percent: number;
+  completed?: number;
+  total?: number;
+}
+
+export interface ReadInkOSPackageOptions {
+  onProgress?: (progress: BackupReadProgress) => void;
+}
+
+export interface ZipExtractProgress {
+  stage: 'reading' | 'unpacking';
+  percent: number;
+  completed?: number;
+  total?: number;
+  currentName?: string;
+}
+
+export interface ExtractZipOptions {
+  onProgress?: (progress: ZipExtractProgress) => void;
+  maxEntries?: number;
+}
+
+async function readBinaryInput(input: Blob | ArrayBuffer | Uint8Array): Promise<ArrayBuffer | Uint8Array> {
+  if (!(input instanceof Blob)) return input;
+  if (typeof input.arrayBuffer === 'function') return input.arrayBuffer();
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error('无法读取文件'));
+    reader.readAsArrayBuffer(input);
+  });
+}
+
+const MAX_ZIP_BACKUP_ENTRIES = 200;
+
+export async function extractInkOSPackagesFromZip(
+  input: Blob | ArrayBuffer | Uint8Array,
+  options?: ExtractZipOptions,
+): Promise<File[]> {
+  options?.onProgress?.({ stage: 'reading', percent: 10 });
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(await readBinaryInput(input));
+  } catch {
+    throw new Error('无法读取 .zip 压缩包，文件可能已损坏或格式不受支持');
+  }
+  const entries = Object.values(zip.files).filter((entry) => {
+    if (entry.dir) return false;
+    const normalized = entry.name.replace(/\\/g, '/');
+    if (normalized.startsWith('__MACOSX/') || normalized.includes('/__MACOSX/')) return false;
+    const baseName = normalized.split('/').pop() ?? '';
+    if (!baseName || baseName.startsWith('._')) return false;
+    return /\.inkos$/i.test(baseName);
+  });
+  if (!entries.length) {
+    throw new Error('ZIP 压缩包中未包含 .inkos 工作区备份文件');
+  }
+  const limit = options?.maxEntries ?? MAX_ZIP_BACKUP_ENTRIES;
+  if (entries.length > limit) {
+    throw new Error(`ZIP 压缩包内备份数量过多（超过 ${limit} 个上限）`);
+  }
+  const extracted: File[] = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    const baseName = entry.name.replace(/\\/g, '/').split('/').pop() || entry.name;
+    options?.onProgress?.({
+      stage: 'unpacking',
+      percent: 15 + Math.round((80 * index) / entries.length),
+      completed: index,
+      total: entries.length,
+      currentName: baseName,
+    });
+    const bytes = await entry.async('uint8array') as Uint8Array<ArrayBuffer>;
+    extracted.push(new File([bytes], baseName, { type: 'application/octet-stream' }));
+  }
+  options?.onProgress?.({
+    stage: 'unpacking',
+    percent: 100,
+    completed: entries.length,
+    total: entries.length,
+  });
+  return extracted;
+}
+
 type RestoredBackup = InkOSBackup & { frames: unknown[]; clusters: unknown[] };
 
-async function readWorkspacePackage(zip: JSZip, manifest: Record<string, unknown>): Promise<RestoredBackup> {
+async function readWorkspacePackage(
+  zip: JSZip,
+  manifest: Record<string, unknown>,
+  onProgress?: (progress: BackupReadProgress) => void,
+): Promise<RestoredBackup> {
   const { rootDoc: document, childDocs, spatialLinks } = manifest;
   const content = validateSelection(manifest);
   if (!isDocument(document) || !Array.isArray(childDocs) || !childDocs.every(isDocument)
@@ -213,7 +305,11 @@ async function readWorkspacePackage(zip: JSZip, manifest: Record<string, unknown
   const workspace = { document, childDocs, content, spatialLinks };
   validateWorkspace(workspace);
   const sources = new Map<string, Uint8Array<ArrayBuffer>>();
-  for (const [hash, path] of sourcePaths(workspace)) {
+  const entries = [...sourcePaths(workspace).entries()];
+  const total = entries.length;
+  onProgress?.({ stage: 'verifying', percent: 35, completed: 0, total });
+  for (let index = 0; index < entries.length; index++) {
+    const [hash, path] = entries[index];
     const file = zip.file(path);
     if (!file) throw new Error('备份缺少原始文档文件');
     const bytes = await file.async('uint8array') as Uint8Array<ArrayBuffer>;
@@ -221,17 +317,30 @@ async function readWorkspacePackage(zip: JSZip, manifest: Record<string, unknown
       throw new Error('备份中的原始文档校验失败');
     }
     sources.set(hash, bytes);
+    onProgress?.({
+      stage: 'verifying',
+      percent: 35 + Math.round((60 * (index + 1)) / Math.max(1, total)),
+      completed: index + 1,
+      total,
+    });
   }
+  onProgress?.({ stage: 'verifying', percent: 100, completed: total, total });
   return { ...workspace, sources, layers: normalizeLayers(document.layers), paper: document.paper,
     frames: document.frames ?? [], clusters: document.clusters ?? [] };
 }
 
-export async function readInkOSPackage(input: Blob | ArrayBuffer | Uint8Array): Promise<RestoredBackup> {
-  const zip = await JSZip.loadAsync(input instanceof Blob ? await input.arrayBuffer() : input);
+export async function readInkOSPackage(
+  input: Blob | ArrayBuffer | Uint8Array,
+  options?: ReadInkOSPackageOptions,
+): Promise<RestoredBackup> {
+  const onProgress = options?.onProgress;
+  onProgress?.({ stage: 'reading', percent: 10 });
+  const zip = await JSZip.loadAsync(await readBinaryInput(input));
   const entry = zip.file('manifest.json');
   if (!entry) throw new Error('备份缺少 manifest.json');
+  onProgress?.({ stage: 'reading', percent: 25 });
   const manifest: unknown = JSON.parse(await entry.async('string'));
-  if (isRecord(manifest) && manifest.schemaVersion === '2.0') return readWorkspacePackage(zip, manifest);
+  if (isRecord(manifest) && manifest.schemaVersion === '2.0') return readWorkspacePackage(zip, manifest, onProgress);
   if (!isRecord(manifest) || manifest.schemaVersion !== '1.0' || !isDocument(manifest.document)
     || !isLayers(manifest.layers) || (manifest.paper !== undefined && !isPaper(manifest.paper))
     || !Array.isArray(manifest.frames) || !Array.isArray(manifest.clusters) || manifest.sourceSha256 !== manifest.document.sourceSha256) {
@@ -245,13 +354,16 @@ export async function readInkOSPackage(input: Blob | ArrayBuffer | Uint8Array): 
   }
   let sourceBytes: Uint8Array<ArrayBuffer> | undefined;
   if (document.kind !== 'board') {
+    onProgress?.({ stage: 'verifying', percent: 45, completed: 0, total: 1 });
     const source = zip.file(`source/${document.sourceSha256}.${document.kind}`);
     if (!source) throw new Error('备份缺少原始文档文件');
     sourceBytes = await source.async('uint8array') as Uint8Array<ArrayBuffer>;
     if (await sha256Bytes(sourceBytes) !== document.sourceSha256) {
       throw new Error('备份中的原始文档校验失败');
     }
+    onProgress?.({ stage: 'verifying', percent: 95, completed: 1, total: 1 });
   }
+  onProgress?.({ stage: 'verifying', percent: 100 });
   return {
     document: document.layers ? { ...document, layers: normalizeLayers(document.layers) } : document,
     content, layers: normalizeLayers(layers), sourceBytes, paper, frames, clusters,

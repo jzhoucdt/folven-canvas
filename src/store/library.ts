@@ -1478,15 +1478,25 @@ export async function hashSource(bytes: ArrayBuffer): Promise<string> {
   return sha256Bytes(bytes);
 }
 
+export type SourceImportStage = 'reading' | 'verifying' | 'saving';
+
+export interface SourceImportProgress {
+  stage: SourceImportStage;
+  percent: number;
+}
+
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,
   sourceType: 'pdf' | 'docx' | 'pptx' = kind, originalSourceSha256?: string,
-  options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string } = {}): Promise<InkDocument> {
+  options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string; onProgress?: (progress: SourceImportProgress) => void } = {}): Promise<InkDocument> {
   const generation = accountSessionGeneration();
+  options.onProgress?.({ stage: 'reading', percent: 15 });
   await flushLibrary();
+  options.onProgress?.({ stage: 'verifying', percent: 40 });
   const hash = await hashImportContent(source);
   if (inkDb === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration())) {
     throw new DOMException('账号会话已切换', 'AbortError');
   }
+  options.onProgress?.({ stage: 'saving', percent: 75 });
   const created = await enqueue(() => inkDb.transaction('rw', [inkDb.documents, inkDb.blobs, inkDb.syncOps], async () => {
     if (!(await inkDb.blobs.get(hash))) await inkDb.blobs.put({ sha256: hash, blob: source });
     // The sample document has a stable public ID referenced by bundled clips.
@@ -1518,6 +1528,7 @@ export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blo
   store.setState(({ documents }) => ({ documents: [...documents.filter((entry) => entry.id !== root.id), ...created] }));
   const imported = created.at(-1);
   if (imported?.sourceSha256 === hash) queueImportedThumbnails(imported, source);
+  options.onProgress?.({ stage: 'saving', percent: 100 });
   openTab(root.id);
   return root;
 }

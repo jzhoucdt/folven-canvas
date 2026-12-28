@@ -3,7 +3,8 @@ import { emptySelection } from '../../canvas/geometry';
 import { MAX_PDF_MARGIN_PX } from '../../pdf/margin';
 import { defaultReadingState } from '../../store/libraryState';
 import type { CanvasPageFrame, DocRefCard, InkDocument, InkSelection } from '../../types/ink';
-import { makeInkOSPackage, readInkOSPackage } from '../backupFormat';
+import JSZip from 'jszip';
+import { extractInkOSPackagesFromZip, makeInkOSPackage, readInkOSPackage, type BackupReadProgress, type ZipExtractProgress } from '../backupFormat';
 import { computeContentBounds, generateSvg } from '../vectorExport';
 
 const sourceBytes = new TextEncoder().encode('Source document');
@@ -97,4 +98,43 @@ it('preserves a page frame reference and exports its geometry when its source is
   expect(placeholder).toContain('rotate(45)');
   const svg = generateSvg(content, bounds!, undefined, 1, undefined, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
   expect(svg).toContain('width="240" height="144" preserveAspectRatio="xMidYMid meet"');
+});
+
+describe('readInkOSPackage progress and .zip backup extraction', () => {
+  it('emits reading and verifying progress callbacks while unpacking a .inkos backup', async () => {
+    const backup = await makeBackup('pdf', defaultReadingState);
+    const updates: BackupReadProgress[] = [];
+    await readInkOSPackage(backup, { onProgress: (progress) => updates.push(progress) });
+    expect(updates.some((u) => u.stage === 'reading')).toBe(true);
+    expect(updates.some((u) => u.stage === 'verifying')).toBe(true);
+    expect(updates.at(-1)?.percent).toBe(100);
+  });
+
+  it('extracts top-level and nested .inkos entries from a .zip while skipping macOS metadata', async () => {
+    const first = await makeBackup('pdf', defaultReadingState);
+    const second = await makeBackup('docx', defaultReadingState);
+    const zip = new JSZip();
+    zip.file('first.inkos', first);
+    zip.file('folder/second.inkos', second);
+    zip.file('__MACOSX/._first.inkos', new Uint8Array([1, 2, 3]));
+    zip.file('notes.txt', 'ignored');
+    const archive = await zip.generateAsync({ type: 'uint8array' }) as Uint8Array<ArrayBuffer>;
+
+    const updates: ZipExtractProgress[] = [];
+    const files = await extractInkOSPackagesFromZip(archive, { onProgress: (p) => updates.push(p) });
+    expect(files.map((f) => f.name).sort()).toEqual(['first.inkos', 'second.inkos']);
+    expect(updates.some((u) => u.stage === 'reading')).toBe(true);
+    expect(updates.some((u) => u.stage === 'unpacking')).toBe(true);
+    expect(updates.at(-1)?.percent).toBe(100);
+  });
+
+  it('reports a clear error when a .zip archive contains no .inkos backups or is malformed', async () => {
+    const emptyZip = new JSZip();
+    emptyZip.file('notes.txt', 'hello');
+    const archive = await emptyZip.generateAsync({ type: 'uint8array' }) as Uint8Array<ArrayBuffer>;
+    await expect(extractInkOSPackagesFromZip(archive)).rejects.toThrow('ZIP 压缩包中未包含 .inkos 工作区备份文件');
+
+    const corrupt = new TextEncoder().encode('not-a-zip-file');
+    await expect(extractInkOSPackagesFromZip(corrupt)).rejects.toThrow('无法读取 .zip 压缩包');
+  });
 });

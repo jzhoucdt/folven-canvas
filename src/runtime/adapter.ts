@@ -115,7 +115,7 @@ function pickPdfFile(includeMedia = false): Promise<File | null> {
     input.accept = [
       'application/pdf', '.pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.docx', '.inkos',
       '.pptx', '.ppt', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'application/vnd.ms-powerpoint',
-      ...(includeMedia ? ['image/*', 'video/*'] : []),
+      ...(includeMedia ? ['image/*', 'video/*'] : ['.zip', 'application/zip', 'application/x-zip-compressed']),
     ].join(',');
     input.hidden = true;
 

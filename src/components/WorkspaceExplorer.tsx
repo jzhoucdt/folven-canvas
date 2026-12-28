@@ -18,10 +18,12 @@ import {
 } from '../store/useInkStore';
 import {
   canMoveWorkspaceGroupToParent, DEFAULT_GLOBAL_CANVAS_TITLE, filterAuthorizedResources, getDockResources, getVisiblePanes, getWorkspaceGroupResources,
-  isDocumentResource, mediaFileKind, resolveCanvasTargetId, resourceForDockTab,
+  isDocumentResource, resolveCanvasTargetId, resourceForDockTab,
 } from '../store/workspaceModel';
 import type { ExternalFileOrigin, InkDocument, StudyWorkspaceConfig, WorkspaceResource, WorkspaceResourceGroup } from '../types/ink';
+import { useImportActivityStore } from '../store/importActivity';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
+import { classifyDropFiles } from '../utils/importFileClassifier';
 import { randomUuid } from '../utils/randomUuid';
 import { configuredCloudSync } from '../sync/workspaceCloudState';
 import { syncWorkspace, waitForWorkspaceSyncIdle } from '../sync/workspaceSync';
@@ -44,10 +46,8 @@ type FolderDrag = { workspaceId: string; groupId: string };
 type Transfer = DataTransfer | null | undefined;
 const resourceDragRef: { current: ResourceDrag | null } = { current: null };
 const folderDragRef: { current: FolderDrag | null } = { current: null };
-const supportedFile = /\.(pdf|pptx?|docx)$/i;
-
 export function getWorkspaceDropFiles(transfer: Transfer): File[] {
-  return Array.from(transfer?.files ?? []).filter((file) => supportedFile.test(file.name) || file.type === 'application/pdf' || mediaFileKind(file));
+  return classifyDropFiles(Array.from(transfer?.files ?? []), 'workspace-resource').accepted.map(({ file }) => file);
 }
 
 export function hasWorkspaceFileDrag(transfer: Transfer): boolean {
@@ -419,12 +419,15 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
         setDrop((old) => old?.groupId === groupId && old.rowId === rowId && old.side === side ? old : { groupId, rowId, side });
       },
       onDrop(event: DragEvent<HTMLElement>) {
-        const files = getWorkspaceDropFiles(event.dataTransfer);
         const dragged = readWorkspaceResourceDrag(event.dataTransfer, workspaceId);
         const folder = readWorkspaceFolderDrag(event.dataTransfer, workspaceId);
+        const rawFiles = !dragged && !folder ? Array.from(event.dataTransfer?.files ?? []) : [];
+        const classified = rawFiles.length ? classifyDropFiles(rawFiles, 'workspace-resource') : null;
+        const files = classified?.accepted.map(({ file }) => file) ?? [];
+        const rejected = classified?.rejected ?? [];
         const captured = !dragged && !folder && onImportFolders && hasWorkspaceFileDrag(event.dataTransfer)
           ? captureFolderDrop(event.dataTransfer) : undefined;
-        if (!captured?.hasFolders && (!files.length || (!onAttachFiles && !onImportFolders)) && !dragged && !folder) return;
+        if (!captured?.hasFolders && ((!files.length && !rejected.length) || (!onAttachFiles && !onImportFolders)) && !dragged && !folder) return;
         event.preventDefault();
         event.stopPropagation();
         setDrop(null);
@@ -432,8 +435,12 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
         folderDragRef.current = null;
         if (folder) run(() => moveWorkspaceGroupToParent(workspaceId, folder, groupId));
         else if (captured && onImportFolders && (captured.hasFolders || !onAttachFiles)) run(() => onImportFolders(extractFolderDrop(captured), groupId));
-        else if (files.length && onAttachFiles) run(() => onAttachFiles(files, groupId));
-        else if (dragged && dragged !== row?.id) {
+        else if (files.length || rejected.length) {
+          if (rejected.length && classified) {
+            useImportActivityStore.getState().reportSkippedDrop(rejected, classified.acceptedFormatsLabel);
+          }
+          if (files.length && onAttachFiles) run(() => onAttachFiles(files, groupId));
+        } else if (dragged && dragged !== row?.id) {
           const beforeId = row ? sideFor(event) === 'before' ? row.id : nextId : undefined;
           run(() => moveWorkspaceResourceToGroup(workspaceId, dragged, groupId, beforeId));
         }

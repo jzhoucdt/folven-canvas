@@ -43,7 +43,9 @@ import { Popover } from './Popover';
 import { AccountBadge, AppSwitcher, openFolvenAccountSettings } from './SuiteControls';
 import { TransferStatusPill } from './TransferStatusPill';
 import { WindowControls, WindowDragRegion } from './WindowControls';
-import { getWorkspaceDropFiles, hasWorkspaceFileDrag } from './WorkspaceExplorer';
+import { useImportActivityStore } from '../store/importActivity';
+import { classifyDropFiles } from '../utils/importFileClassifier';
+import { hasWorkspaceFileDrag } from './WorkspaceExplorer';
 import { WorkspaceInitMorphCard } from './WorkspaceInitMorphCard';
 import { triggerWorkspaceExpandTransition, type RectLike } from './workspaceTransitionMotion';
 import './libraryView.css';
@@ -550,12 +552,18 @@ function DocumentCard({ doc, view, selecting, selected, syncEnabled, cloudOnly, 
       }
       if (!(onAttachFiles || onAttachFolders) || !hasWorkspaceFileDrag(event.dataTransfer)) return;
       const captured = onAttachFolders && captureFolderDrop(event.dataTransfer);
-      const files = getWorkspaceDropFiles(event.dataTransfer);
-      if (!captured?.hasFolders && !files.length) return;
+      const classified = classifyDropFiles(Array.from(event.dataTransfer.files ?? []), 'workspace-resource');
+      const files = classified.accepted.map(({ file }) => file);
+      if (!captured?.hasFolders && !files.length && !classified.rejected.length) return;
       event.preventDefault();
       event.stopPropagation();
       if (captured?.hasFolders && onAttachFolders) void onAttachFolders(doc.id, extractFolderDrop(captured)).catch(reportError);
-      else if (files.length) void onAttachFiles?.(doc.id, files).catch(reportError);
+      else {
+        if (classified.rejected.length) {
+          useImportActivityStore.getState().reportSkippedDrop(classified.rejected, classified.acceptedFormatsLabel);
+        }
+        if (files.length) void onAttachFiles?.(doc.id, files).catch(reportError);
+      }
     },
   } : {};
   const dropBadge = dropKind && <span className="ink-library-file-drop-badge">
