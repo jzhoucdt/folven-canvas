@@ -64,7 +64,7 @@ function createProbe() {
       try {
         const source = worker ? undefined : blob;
         if (!worker) {
-          worker = new Worker(new URL('./pdfShading.worker.ts', import.meta.url), { type: 'module' });
+          worker = new Worker(new URL('./pdfShading.worker.ts', import.meta.url));
           worker.onerror = worker.onmessageerror = fail;
           worker.onmessage = onmessage;
         }

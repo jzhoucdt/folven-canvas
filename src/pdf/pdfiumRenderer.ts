@@ -31,7 +31,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
   const context = canvas?.getContext('2d');
   if (!canvas || !context) throw new Error('Missing raster canvas');
   clearTimeout(idle);
-  const target = worker ??= new Worker(new URL('./pdfium.worker.ts', import.meta.url), { type: 'module' });
+  const target = worker ??= new Worker(new URL('./pdfium.worker.ts', import.meta.url));
   const request: PdfiumRequest = {
     id: ++sequence, pageIndex: page.pageNumber - 1, view: page.view, rotation: page.rotate,
     width: canvas.width, height: canvas.height, matrix: deviceMatrix(params),

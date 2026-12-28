@@ -71,7 +71,7 @@ function getWorker(): Worker | null {
     return null;
   }
   try {
-    worker = new Worker(new URL('./inkRaster.worker.ts', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./inkRaster.worker.ts', import.meta.url));
     worker.onmessage = ({ data }: MessageEvent<InkRasterResponse>) => {
       if (data?.kind === 'missing') {
         const operation = pending.get(data.id);

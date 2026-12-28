@@ -1,9 +1,17 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { pdfjsClassicWorkerPlugin, pdfjsWasmAssetsPlugin } from './scripts/pdfjsCompatPlugin.mjs';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), pdfjsClassicWorkerPlugin(), pdfjsWasmAssetsPlugin()],
+  build: {
+    target: 'es2020',
+  },
+  worker: {
+    format: 'iife',
+    plugins: () => [pdfjsClassicWorkerPlugin()],
+  },
   server: {
     port: 5173,
     strictPort: true,
