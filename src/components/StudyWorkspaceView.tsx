@@ -22,6 +22,7 @@ import { guestDockLayoutDiffers, guestDockStorageKey, getGuestDockOverride, init
   resetGuestDockOverride, subscribeGuestDockOverride } from '../store/guestDockLayout';
 import { documentReferenceWorkspace, openDocumentReference, openResourceAnchor } from '../store/spatialLinkNavigation';
 import { BlockDocumentPane } from '../blocknote/blockWorkspace';
+import { addBlockDocument } from '../store/blockDocuments';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
 import { buildWorkspaceVideoPlaylist, resolveAdjacentVideo, type WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
@@ -236,6 +237,7 @@ interface PaneContentProps {
   onClosePane?(paneId: string, tabId?: string): void;
   registerFit?(fit: (() => void) | null): void;
   onExportPages?(docId: string, pages: number[]): void;
+  onImportMedia?(): Promise<WorkspaceResource | undefined> | void;
   onImportPageFrames?(docId: string, pages: readonly ImportPageSize[]): Promise<void>;
   onShowImportCanvas?(paneId: string): Promise<void>;
   onCanvasZoom?(zoom: number): void;
@@ -271,7 +273,7 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
 });
 
 const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
-  organizerOpen, onOrganizerToggle, onRetryBlob, onClosePane, registerFit, onExportPages, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
+  organizerOpen, onOrganizerToggle, onRetryBlob, onClosePane, registerFit, onExportPages, onImportMedia, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
   resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
   const docId = doc?.id ?? resource?.docId ?? resource?.id ?? '';
@@ -302,7 +304,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
 
   if (resource.kind === 'blockdoc') {
     return <div className="study-pane-content" onPointerDownCapture={onFocus} onFocusCapture={onFocus}>
-      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing} />
+      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing}
+        onImportMedia={!readOnly && !previewing ? onImportMedia : undefined} />
     </div>;
   }
   if (resource.kind === 'video' || resource.kind === 'image' || resource.kind === 'web') {
@@ -1315,6 +1318,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onFocus={actions.focus} resolveClipTarget={resolveClipTarget}
       onRetryBlob={retryBlob} onClosePane={handleClosePane} registerFit={registerReaderFit} thumbnailConcurrency={thumbnailConcurrency}
       onExportPages={onExportPages ? exportPanePages : undefined}
+      onImportMedia={!browseOnly && !previewing ? onImport : undefined}
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
       organizerOpen={organizerOpen} onOrganizerToggle={actions.toggleOrganizer} />;
@@ -1408,6 +1412,10 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
                 void addNamedCanvasToWorkspace(doc.id, DEFAULT_GLOBAL_CANVAS_TITLE)
                   .then((resource) => focusOrOpenDockResource(doc.id, resource.id)).catch(() => notify('无法新建画布'));
               }}><Plus size={15} />新建画布</LiquidPillButton>
+              <LiquidPillButton variant="subtle" onClick={() => {
+                void addBlockDocument(doc.id)
+                  .then((resource) => focusOrOpenDockResource(doc.id, resource.id)).catch(() => notify('无法新建块文档'));
+              }}><Plus size={15} />新建块文档</LiquidPillButton>
             </div>}
             </div> : <DockViewport root={config.dockRoot} preset={config.dockPreset} renderGroup={renderGroup} onResize={resize} layoutReadOnly={false} />}
         </div>

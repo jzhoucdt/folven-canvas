@@ -20,7 +20,8 @@ export interface BlockDocWorkspaceProps {
   onJumpToMedia?: (ref: MediaRef) => void;
   mediaSources?: { id: string; label: string; kind: MediaRef['kind'] }[];
   captureMedia?: (resourceId: string, position?: number) => Promise<MediaRef>;
-  captureCanvas?: () => CanvasEmbed | undefined;
+  onImportMedia?: () => Promise<unknown> | void;
+  captureCanvas?: () => CanvasEmbed | undefined | Promise<CanvasEmbed | undefined>;
   renderCanvasPreview?: (embed: CanvasEmbed) => ReactNode;
   focusBlockId?: string;
   viewportKey?: string;
@@ -30,19 +31,43 @@ export interface BlockDocWorkspaceProps {
 interface MenuState {
   id: string;
   anchor: HTMLElement;
+  slashIndex?: number;
 }
 
 const languages = { typescript: 'TypeScript', javascript: 'JavaScript', python: 'Python', rust: 'Rust', text: '纯文本' };
+const quickInsertTypes: readonly { label: string; type: BlockType }[] = [
+  { label: '标题', type: 'heading2' },
+  { label: '待办', type: 'todo' },
+  { label: '公式', type: 'math' },
+  { label: '嵌入画布', type: 'canvasEmbed' },
+];
 
-function MediaPicker({ mediaSources = [], captureMedia, onCapture }:
-  Pick<BlockDocWorkspaceProps, 'mediaSources' | 'captureMedia'> & { onCapture: (ref: MediaRef) => void }) {
+function MediaPicker({ mediaSources = [], captureMedia, onImportMedia, onCapture }:
+  Pick<BlockDocWorkspaceProps, 'mediaSources' | 'captureMedia' | 'onImportMedia'> & { onCapture: (ref: MediaRef) => void }) {
   const [resourceId, setResourceId] = useState('');
   const [position, setPosition] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const source = mediaSources.find(({ id }) => id === resourceId) ?? mediaSources[0];
   const isPdf = source?.kind === 'pdf';
-  if (!source || !captureMedia) return <p className="block-hint">请先在工作区添加 PDF、视频或图片</p>;
+  if (!source || !captureMedia) {
+    return <div className="block-empty-card">
+      <span className="block-hint">当前工作区暂无 PDF、视频或图片</span>
+      {onImportMedia && <button type="button" className="block-empty-action" disabled={pending} onClick={async () => {
+        if (pending) return;
+        setPending(true);
+        setError('');
+        try {
+          await onImportMedia();
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : '无法导入资料，请重试');
+        } finally {
+          setPending(false);
+        }
+      }}>{pending ? '导入中…' : '导入 PDF / 图片 / 视频'}</button>}
+      {error && <p role="alert">{error}</p>}
+    </div>;
+  }
   return <form className="block-picker" onSubmit={async (event) => {
     event.preventDefault();
     if (pending) return;
@@ -68,6 +93,22 @@ function MediaPicker({ mediaSources = [], captureMedia, onCapture }:
     <button type="submit" disabled={pending}>{pending ? '截取中…' : '插入引用'}</button>
     {error && <p role="alert">{error}</p>}
   </form>;
+}
+
+function CanvasEmbedEmptyCard({ onCapture }: { onCapture: () => Promise<void> | void }) {
+  const [pending, setPending] = useState(false);
+  return <div className="block-empty-card">
+    <span className="block-hint">将画布当前视野嵌入到此文档</span>
+    <button type="button" className="block-empty-action" disabled={pending} onClick={async () => {
+      if (pending) return;
+      setPending(true);
+      try {
+        await onCapture();
+      } finally {
+        setPending(false);
+      }
+    }}>{pending ? '正在准备画布…' : '新建并嵌入画布'}</button>
+  </div>;
 }
 
 function focusBlock(root: HTMLElement | null, id: string, jump = false) {
@@ -112,6 +153,7 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
   const [menu, setMenu] = useState<MenuState>();
   const [actions, setActions] = useState<string>();
   const pendingFocus = useRef<string | undefined>(undefined);
+  const composing = useRef(false);
   const latest = useRef(props);
   const cardsByBlock = useMemo(() => {
     const grouped = new Map<string, BlockQuoteCardData[]>();
@@ -140,18 +182,46 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
     onChange?.(next);
   }
 
-  function insert(type: BlockType) {
-    setMenu(undefined);
-    const current = data.blocks.find((block) => block.id === menu?.id);
-    if (!current) return;
-    const embed = type === 'canvasEmbed' ? captureCanvas?.() : undefined;
-    const block = embed ? createCanvasEmbedBlock(embed) : createBlock(type);
-    if (current.type === 'paragraph' && !current.text) {
-      block.id = current.id;
-      activate(block, updateBlock(data, current.id, block));
-    } else {
-      activate(block, insertBlockAfter(data, current.id, block));
+  function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
+    return typeof (value as Promise<T> | null | undefined)?.then === 'function';
+  }
+
+  function attachCanvasEmbed(blockId: string, pendingEmbed: Promise<CanvasEmbed | undefined>) {
+    return pendingEmbed.then((canvasEmbed) => {
+      const current = latest.current;
+      if (!canvasEmbed || !root.current || current.readOnly
+        || !current.data.blocks.some((item) => item.id === blockId && item.type === 'canvasEmbed')) return;
+      current.onChange?.(updateBlock(current.data, blockId, { canvasEmbed }));
+    }).catch(() => undefined);
+  }
+
+  function insertAt(target: BlockNode, type: BlockType, slashIndex?: number) {
+    const rawEmbed = type === 'canvasEmbed' ? captureCanvas?.() : undefined;
+    const syncEmbed = rawEmbed && !isPromise(rawEmbed) ? rawEmbed : undefined;
+    const block = syncEmbed ? createCanvasEmbedBlock(syncEmbed) : createBlock(type);
+    let base = data;
+    let currentText = target.text;
+    if (slashIndex != null && target.text[slashIndex] === '/') {
+      currentText = target.text.slice(0, slashIndex) + target.text.slice(slashIndex + 1);
+      base = updateBlock(data, target.id, { text: currentText });
     }
+    if (target.type === 'paragraph' && !currentText) {
+      block.id = target.id;
+      activate(block, updateBlock(base, target.id, block));
+    } else {
+      activate(block, insertBlockAfter(base, target.id, block));
+    }
+    if (type === 'canvasEmbed' && rawEmbed && isPromise(rawEmbed)) {
+      void attachCanvasEmbed(block.id, rawEmbed);
+    }
+  }
+
+  function insert(type: BlockType) {
+    const activeMenu = menu;
+    setMenu(undefined);
+    const current = data.blocks.find((block) => block.id === activeMenu?.id);
+    if (!current) return;
+    insertAt(current, type, activeMenu?.slashIndex);
   }
 
   function remove(block: BlockNode, index: number) {
@@ -161,11 +231,12 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
   }
 
   function editKey(event: KeyboardEvent<HTMLTextAreaElement>, block: BlockNode, index: number) {
-    if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+    if (event.nativeEvent.isComposing || composing.current || event.defaultPrevented) return;
     const field = event.currentTarget;
     const { selectionStart, selectionEnd } = field;
     const multiline = block.type === 'code' || block.type === 'math';
-    if (event.key === '/' && selectionStart === 0 && !multiline) {
+    const atSlashTrigger = selectionStart === 0 || /\s/.test(block.text[selectionStart - 1] ?? '');
+    if (event.key === '/' && !multiline && !event.ctrlKey && !event.metaKey && !event.altKey && atSlashTrigger) {
       event.preventDefault();
       setMenu({ id: block.id, anchor: field });
     } else if (event.key === 'Backspace' && !block.text && !block.details && (data.blocks.length > 1 || block.type !== 'paragraph')) {
@@ -192,18 +263,21 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
         onJumpToCanvas={props.onJumpToCanvas} renderCanvasPreview={props.renderCanvasPreview} />;
     }
     if (type === 'mediaRef') {
-      return <MediaPicker mediaSources={props.mediaSources} captureMedia={props.captureMedia} onCapture={(mediaRef) => {
-        // A frame may finish decoding after other edits or after this row has been removed.
-        const current = latest.current;
-        if (!root.current || current.readOnly || !current.data.blocks.some((item) => item.id === id && item.type === 'mediaRef')) return;
-        current.onChange?.(updateBlock(current.data, id, { mediaRef }));
-      }} />;
+      return <MediaPicker mediaSources={props.mediaSources} captureMedia={props.captureMedia}
+        onImportMedia={props.onImportMedia} onCapture={(mediaRef) => {
+          // A frame may finish decoding after other edits or after this row has been removed.
+          const current = latest.current;
+          if (!root.current || current.readOnly || !current.data.blocks.some((item) => item.id === id && item.type === 'mediaRef')) return;
+          current.onChange?.(updateBlock(current.data, id, { mediaRef }));
+        }} />;
     }
     if (type === 'canvasEmbed') {
-      return <button type="button" onClick={() => {
-        const canvasEmbed = captureCanvas?.();
-        if (canvasEmbed) patch({ canvasEmbed });
-      }}>请打开画布后点此嵌入当前视野</button>;
+      return <CanvasEmbedEmptyCard onCapture={() => {
+        const raw = captureCanvas?.();
+        if (!raw) return;
+        if (isPromise(raw)) return attachCanvasEmbed(id, raw);
+        patch({ canvasEmbed: raw });
+      }} />;
     }
     if (type === 'table' && rows) {
       return <>
@@ -239,12 +313,20 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
           {code && <CodePreview text={text} language={block.language} />}
           <textarea aria-label={blockLabel(type)} rows={1} spellCheck={code || type === 'math' ? false : undefined}
             value={text} placeholder={type === 'paragraph' ? '输入 / 选择块类型' : blockLabel(type)}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
             onKeyDown={(event) => editKey(event, block, index)}
             onChange={(event) => {
               const value = event.target.value;
-              if (!text && value === '/' && !code && type !== 'math') {
-                setMenu({ id, anchor: event.target });
-              } else patch({ text: value });
+              const isComposing = composing.current || Boolean((event.nativeEvent as InputEvent).isComposing);
+              const caret = event.target.selectionStart ?? value.length;
+              const slashIndex = caret - 1;
+              const singleSlashInserted = !code && type !== 'math' && !isComposing
+                && value.length === text.length + 1 && slashIndex >= 0 && value[slashIndex] === '/'
+                && (value.slice(0, slashIndex) + value.slice(slashIndex + 1)) === text
+                && (slashIndex === 0 || /\s/.test(value[slashIndex - 1] ?? ''));
+              patch({ text: value });
+              if (singleSlashInserted) setMenu({ id, anchor: event.target, slashIndex });
             }} />
         </div>
       </div>
@@ -277,8 +359,8 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
           {!readOnly && <div className="block-tools" onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget)) setActions(undefined);
           }}>
-            {onSendToCanvas && <button type="button" aria-label="发送到画布为实时卡片" title="发送到画布为实时卡片"
-              onClick={() => onSendToCanvas(block)}><PanelsTopLeft size={16} /></button>}
+            {onSendToCanvas && <button type="button" className="block-send-canvas" aria-label="发送到画布为实时卡片" title="发送到画布为实时卡片"
+              onClick={() => onSendToCanvas(block)}><PanelsTopLeft size={15} aria-hidden /><span className="block-send-label">发到画布</span></button>}
             <button type="button" aria-label="块操作" title="块操作" aria-expanded={actions === block.id}
               onClick={() => setActions(actions === block.id ? undefined : block.id)}><Ellipsis size={16} /></button>
             {actions === block.id && <div className="block-actions ink-material-l2">
@@ -293,10 +375,24 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
           </div>}
         </div>;
       })}
-      {!readOnly && <button type="button" className="block-tail" onClick={() => {
-        const block = createBlock();
-        activate(block, insertBlockAfter(data, null, block));
-      }}><Plus size={16} aria-hidden />添加段落</button>}
+      {!readOnly && <div className="block-tail-strip" role="group" aria-label="快速插入块">
+        <button type="button" className="block-tail-chip" aria-label="添加段落" title="添加段落" onClick={() => {
+          const block = createBlock();
+          activate(block, insertBlockAfter(data, null, block));
+        }}>+ 段落</button>
+        {quickInsertTypes.map(({ label, type }) => <button key={type} type="button" className="block-tail-chip" onClick={() => {
+          const last = data.blocks[data.blocks.length - 1];
+          if (last) insertAt(last, type);
+          else {
+            const block = createBlock(type);
+            activate(block, insertBlockAfter(data, null, block));
+          }
+        }}>{label}</button>)}
+        <button type="button" className="block-tail-chip" onClick={(event) => {
+          const last = data.blocks[data.blocks.length - 1];
+          if (last) setMenu({ id: last.id, anchor: event.currentTarget });
+        }}>更多 /</button>
+      </div>}
     </div>
     {menu && !readOnly && <SlashCommandMenu anchor={menu.anchor}
       onSelect={insert} onClose={() => { setMenu(undefined); focusBlock(root.current, menu.id); }} />}

@@ -112,6 +112,55 @@ describe('slash editing', () => {
     expect(screen.getAllByRole('cell')).toHaveLength(9);
     expect(screen.getByDisplayValue('A2')).toBeTruthy();
   });
+
+  it('opens slash menu after whitespace mid-line, strips trigger slash on selection, and ignores URLs and IME composition', () => {
+    render(<Editor />);
+    const input = screen.getByRole('textbox', { name: '正文' }) as HTMLTextAreaElement;
+
+    // Typing a URL must not open the slash menu.
+    fireEvent.change(input, { target: { value: 'https:', selectionStart: 6, selectionEnd: 6 } });
+    fireEvent.keyDown(input, { key: '/' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    fireEvent.change(input, { target: { value: 'https:/', selectionStart: 7, selectionEnd: 7 } });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    fireEvent.change(input, { target: { value: 'https://example.com', selectionStart: 19, selectionEnd: 19 } });
+    expect(screen.queryByRole('listbox')).toBeNull();
+
+    // IME composition must not open the slash menu.
+    fireEvent.change(input, { target: { value: 'hello ', selectionStart: 6, selectionEnd: 6 } });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: '/' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    fireEvent.compositionEnd(input);
+
+    // Mid-line '/' after whitespace via onChange opens all 14 block types and strips '/' on selection.
+    fireEvent.change(input, { target: { value: 'hello /', selectionStart: 7, selectionEnd: 7 } });
+    expect(screen.getAllByRole('option')).toHaveLength(14);
+    fireEvent.click(screen.getByRole('option', { name: '二级标题' }));
+    expect((screen.getByRole('textbox', { name: '正文' }) as HTMLTextAreaElement).value).toBe('hello ');
+    expect(screen.getByRole('textbox', { name: '二级标题' })).toBeTruthy();
+
+    // Mid-line '/' after whitespace via keyDown also opens menu.
+    const heading = screen.getByRole('textbox', { name: '二级标题' }) as HTMLTextAreaElement;
+    fireEvent.change(heading, { target: { value: 'section ', selectionStart: 8, selectionEnd: 8 } });
+    heading.setSelectionRange(8, 8);
+    fireEvent.keyDown(heading, { key: '/' });
+    expect(screen.getAllByRole('option')).toHaveLength(14);
+    fireEvent.keyDown(screen.getByRole('combobox', { name: '搜索块类型' }), { key: 'Escape' });
+  });
+
+  it('inserts blocks from the inline quick-insert chip strip and opens slash menu via 更多 /', () => {
+    const { container } = render(<Editor />);
+    const strip = screen.getByRole('group', { name: '快速插入块' });
+    fireEvent.click(within(strip).getByRole('button', { name: '标题' }));
+    expect(container.querySelector('.block-body[data-type="heading2"]')).toBeTruthy();
+    fireEvent.click(within(strip).getByRole('button', { name: '待办' }));
+    expect(container.querySelector('.block-body[data-type="todo"]')).toBeTruthy();
+    fireEvent.click(within(strip).getByRole('button', { name: '公式' }));
+    expect(container.querySelector('.block-body[data-type="math"]')).toBeTruthy();
+    fireEvent.click(within(strip).getByRole('button', { name: '更多 /' }));
+    expect(screen.getAllByRole('option')).toHaveLength(14);
+  });
 });
 
 describe('references', () => {
@@ -158,6 +207,24 @@ describe('references', () => {
     expect(screen.queryByRole('img')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '跳转到画布' }));
     expect(onJumpToCanvas).toHaveBeenCalledExactlyOnceWith(embed);
+  });
+
+  it('renders an inline import button in empty MediaPicker and populates async canvas embeds', async () => {
+    const onImportMedia = vi.fn();
+    let finishCanvas!: (value: CanvasEmbed) => void;
+    const captureCanvas = vi.fn(() => new Promise<CanvasEmbed>((resolve) => { finishCanvas = resolve; }));
+    render(<Editor onImportMedia={onImportMedia} captureCanvas={captureCanvas} onSendToCanvas={vi.fn()} />);
+
+    expect(screen.getByText('发到画布')).toBeTruthy();
+
+    command('media');
+    fireEvent.click(screen.getByRole('button', { name: '导入 PDF / 图片 / 视频' }));
+    expect(onImportMedia).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole('button', { name: '嵌入画布' }));
+    expect(captureCanvas).toHaveBeenCalledOnce();
+    await act(async () => finishCanvas(embed));
+    expect(screen.getByRole('img').getAttribute('src')).toBe(embed.snapshot);
   });
 });
 

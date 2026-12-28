@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { StudyWorkspaceView } from '../../components/StudyWorkspaceView';
@@ -11,10 +11,10 @@ import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import { embedCanvasSelection } from '../blockWorkspace';
 
-function Workspace() {
+function Workspace({ onImport }: { onImport?: () => void }) {
   const documents = useInkStore((state) => state.documents);
   return <CanvasInteractionProvider onOpenPdf={() => undefined}>
-    <StudyWorkspaceView doc={documents[0]} documents={documents} />
+    <StudyWorkspaceView doc={documents[0]} documents={documents} onImport={onImport} />
   </CanvasInteractionProvider>;
 }
 
@@ -77,4 +77,47 @@ it('creates a block document for a canvas selection and focuses the same world c
     expect(focus?.style.width).toBe('222px');
     expect(focus?.style.height).toBe('101px');
   });
+});
+
+it('creates a Block Doc from an empty workspace, exposes media import, and auto-creates 全局画布 on canvas embed', async () => {
+  // Strip all resources so the workspace starts completely empty (0 resources, 0 canvases).
+  const current = useInkStore.getState().documents[0];
+  const emptyDoc = {
+    ...current,
+    workspace: { ...current.workspace!, resources: [], dockRoot: undefined },
+  };
+  await inkDb.documents.put(emptyDoc);
+  useInkStore.setState({ documents: [emptyDoc] });
+
+  const onImport = vi.fn();
+  const { container } = render(<Workspace onImport={onImport} />);
+
+  // Empty workspace renders all 3 action pills.
+  const emptyState = within(container.querySelector<HTMLElement>('.study-empty-workspace')!);
+  expect(emptyState.getByRole('button', { name: '添加 PDF / DOCX' })).toBeTruthy();
+  expect(emptyState.getByRole('button', { name: '新建画布' })).toBeTruthy();
+  const createBlockDocBtn = emptyState.getByRole('button', { name: '新建块文档' });
+  expect(createBlockDocBtn).toBeTruthy();
+
+  // Clicking 新建块文档 creates and opens a Block Doc.
+  fireEvent.click(createBlockDocBtn);
+  const paragraph = await screen.findByPlaceholderText('输入 / 选择块类型');
+  expect(paragraph).toBeTruthy();
+
+  // Inserting 媒体引用 in a media-less workspace renders an inline import button wired to onImport.
+  fireEvent.keyDown(paragraph, { key: '/' });
+  fireEvent.click(screen.getByRole('option', { name: '媒体引用' }));
+  const importMediaBtn = await screen.findByRole('button', { name: '导入 PDF / 图片 / 视频' });
+  fireEvent.click(importMediaBtn);
+  expect(onImport).toHaveBeenCalledOnce();
+
+  // Clicking 嵌入画布 in a canvas-less workspace auto-creates 全局画布, splits the pane, and embeds its viewport.
+  fireEvent.click(screen.getByRole('button', { name: '嵌入画布' }));
+  await waitFor(() => {
+    const resources = blockWorkspace('study').resources;
+    expect(resources.some((r) => r.kind === 'canvas' && r.label === '全局画布')).toBe(true);
+    const blockDoc = resources.find((r) => r.kind === 'blockdoc')?.blockDoc;
+    expect(blockDoc?.blocks.some((b) => b.type === 'canvasEmbed' && b.canvasEmbed?.title === '全局画布')).toBe(true);
+  });
+  await waitFor(() => expect(container.querySelectorAll('.study-dock-frame')).toHaveLength(2));
 });

@@ -66,7 +66,8 @@ export async function embedCanvasSelection(workspaceId: string, targetId: Canvas
   await openResourceAnchor(workspaceId, sourceAnchor(workspaceId, resourceId, block.id));
 }
 
-export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: ResourcePaneProps) {
+export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly, onImportMedia }:
+  ResourcePaneProps & { onImportMedia?: () => Promise<WorkspaceResource | undefined> | void }) {
   const { getActiveTarget, getCanvasCenter, getCanvasCamera, notify } = useCanvasSurfaceCommands();
   const context = useSpatialLinkContext();
   const pages = useFocusedPages();
@@ -109,16 +110,31 @@ export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: R
     return canvas && target ? { canvas, target } : undefined;
   }
 
-  function currentView(): CanvasEmbed | undefined {
-    const destinationCanvas = destination();
-    if (!destinationCanvas) return;
-    const { canvas, target } = destinationCanvas;
+  function buildCanvasEmbed(canvas: WorkspaceResource, target: CanvasTargetId): CanvasEmbed {
     const owner = useInkStore.getState().documents.find((doc) => doc.id === documentIdForTarget(target));
     const camera = getCanvasCamera(target) ?? readCanvasCamera(target, owner);
     const view = Array.from(document.querySelectorAll<HTMLElement>('.ink-canvas')).find((node) => node.dataset.targetId === target);
     const bounds = { x: -camera.x / camera.zoom, y: -camera.y / camera.zoom,
       width: (view?.clientWidth || 720) / camera.zoom, height: (view?.clientHeight || 480) / camera.zoom };
     return { resourceId: canvas.id, targetId: target, title: canvas.label, bounds };
+  }
+
+  function currentView(): CanvasEmbed | Promise<CanvasEmbed | undefined> {
+    const destinationCanvas = destination();
+    if (destinationCanvas) return buildCanvasEmbed(destinationCanvas.canvas, destinationCanvas.target);
+    return (async () => {
+      try {
+        const canvas = await addNamedCanvasToWorkspace(workspaceId, DEFAULT_GLOBAL_CANVAS_TITLE);
+        const target = resolveCanvasTargetId(canvas);
+        if (!target) return undefined;
+        const config = blockWorkspace(workspaceId);
+        if (config.layout === 'single') await openWorkspaceResourceInNextPane(workspaceId, canvas.id);
+        return buildCanvasEmbed(canvas, target);
+      } catch {
+        notify('无法新建并嵌入画布');
+        return undefined;
+      }
+    })();
   }
 
   function jump(anchor: SpatialAnchor) {
@@ -168,6 +184,7 @@ export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: R
     onSendToCanvas={(block) => void send(block).catch(() => notify('无法创建画布卡片'))}
     onJumpToCard={(card) => showCanvas(card.canvasResourceId, card.bounds, card.targetId)}
     captureCanvas={currentView}
+    onImportMedia={onImportMedia}
     renderCanvasPreview={(embed) => <CanvasPreview embed={embed} target={canvasTarget(resources, embed.resourceId, embed.targetId)} />}
     onJumpToCanvas={(embed) => showCanvas(embed.resourceId, embed.bounds, embed.targetId)}
     mediaSources={Array.from(sources, ([id, { resource: item, clip }]) => ({
