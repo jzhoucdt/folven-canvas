@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { placeSelectionPanel, placeSelectionToolbar } from '../selectionToolbarPlacement';
+import {
+  clampCropActionBarTop,
+  placeSelectionPanel,
+  placeSelectionToolbar,
+  SELECTION_TOOLBAR_BOTTOM_INSET,
+  SELECTION_TOOLBAR_TOP_INSET,
+} from '../selectionToolbarPlacement';
 
 const size = { width: 300, height: 44 };
 const margin = 6;
@@ -15,16 +21,38 @@ describe('selection toolbar viewport placement', () => {
     expect(placed.left + size.width / 2).toBe(640 - margin);
   });
 
-  it('places the toolbar below a selection near the top edge', () => {
-    const placed = placeSelectionToolbar({ x: 320, aboveBottom: 48, belowBottom: 94 }, size, { width: 640, height: 480 });
-    expect(placed.top).toBeGreaterThanOrEqual(margin);
-    expect(placed.top).toBe(94 - size.height);
+  it('places the toolbar below a selection near the top edge when below clears the safe top inset', () => {
+    const placed = placeSelectionToolbar({ x: 320, aboveBottom: 48, belowBottom: 160 }, size, { width: 640, height: 480 });
+    expect(placed.top).toBeGreaterThanOrEqual(SELECTION_TOOLBAR_TOP_INSET);
+    expect(placed.top).toBe(160 - size.height);
   });
 
-  it('places the toolbar above a selection near the bottom edge', () => {
+  it('clamps fallback top to default minTop (100) and custom minTop (146) when neither above nor below fits', () => {
+    const defaultClamped = placeSelectionToolbar({ x: 320, aboveBottom: 48, belowBottom: 94 }, size, { width: 640, height: 480 });
+    expect(defaultClamped.top).toBe(SELECTION_TOOLBAR_TOP_INSET);
+    expect(defaultClamped.bottom).toBe(SELECTION_TOOLBAR_TOP_INSET + size.height);
+
+    const workspaceClamped = placeSelectionToolbar({ x: 320, aboveBottom: 90, belowBottom: 170 }, size, { width: 640, height: 480 }, 146);
+    expect(workspaceClamped.top).toBe(146);
+    expect(workspaceClamped.bottom).toBe(146 + size.height);
+  });
+
+  it('places the toolbar above a selection near the bottom edge and clamps to viewport.height - 84', () => {
     const placed = placeSelectionToolbar({ x: 320, aboveBottom: 360, belowBottom: 470 }, size, { width: 640, height: 480 });
     expect(placed.top).toBe(360 - size.height);
-    expect(placed.top + size.height).toBeLessThanOrEqual(480 - margin);
+    expect(placed.bottom).toBeLessThanOrEqual(480 - SELECTION_TOOLBAR_BOTTOM_INSET);
+
+    const clamped = placeSelectionToolbar({ x: 320, aboveBottom: 450, belowBottom: 475 }, size, { width: 640, height: 480 });
+    expect(clamped.bottom).toBe(480 - SELECTION_TOOLBAR_BOTTOM_INSET);
+    expect(clamped.top).toBe(480 - SELECTION_TOOLBAR_BOTTOM_INSET - size.height);
+  });
+
+  it('clamps safely on short viewports where maxTop < minTop without inverted bounds', () => {
+    const shortViewport = { width: 640, height: 160 };
+    const placed = placeSelectionToolbar({ x: 320, aboveBottom: 20, belowBottom: 150 }, size, shortViewport, 146);
+    expect(placed.top).toBeGreaterThanOrEqual(margin);
+    expect(placed.bottom).toBe(shortViewport.height - SELECTION_TOOLBAR_BOTTOM_INSET);
+    expect(placed.top).toBe(placed.bottom - size.height);
   });
 
   it.each([
@@ -52,5 +80,20 @@ describe('selection toolbar viewport placement', () => {
     expect(panelLeft + placement.width).toBeLessThanOrEqual(viewport.width);
     expect(placement.maxHeight).toBeGreaterThanOrEqual(0);
     expect(placement.maxHeight).toBeLessThanOrEqual(viewport.height);
+  });
+});
+
+describe('crop action bar vertical clamping', () => {
+  it('clamps between safe top inset (100) and bottom inset (viewport.height - 84)', () => {
+    expect(clampCropActionBarTop(10, 900)).toBe(SELECTION_TOOLBAR_TOP_INSET);
+    expect(clampCropActionBarTop(48, 900)).toBe(SELECTION_TOOLBAR_TOP_INSET);
+    expect(clampCropActionBarTop(320, 900)).toBe(320);
+    expect(clampCropActionBarTop(860, 900)).toBe(900 - SELECTION_TOOLBAR_BOTTOM_INSET);
+  });
+
+  it('guards very short viewports where maxBottom < minTop', () => {
+    expect(clampCropActionBarTop(10, 150)).toBe(150 - SELECTION_TOOLBAR_BOTTOM_INSET);
+    expect(clampCropActionBarTop(200, 150)).toBe(150 - SELECTION_TOOLBAR_BOTTOM_INSET);
+    expect(clampCropActionBarTop(50, 40)).toBe(0);
   });
 });

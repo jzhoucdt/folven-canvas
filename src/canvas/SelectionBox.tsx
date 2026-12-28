@@ -12,7 +12,7 @@ import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { applyMatrix, boxCorners, center, screen } from './geometry';
 import type { Camera, Matrix, Point } from './geometry';
 import { isMixedSelection, spatialAnchorSelectionId } from './selection';
-import { placeSelectionPanel, placeSelectionToolbar } from './selectionToolbarPlacement';
+import { placeSelectionPanel, placeSelectionToolbar, SELECTION_TOOLBAR_TOP_INSET } from './selectionToolbarPlacement';
 
 const brushKinds = penKinds.map((value) => ({ value, label: brushLabels[value] }));
 export const handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const;
@@ -150,7 +150,7 @@ function TransferDocuments({ targetId, onTransfer }: {
   </>;
 }
 
-export function SelectionBox({ box, targetId, camera, preview, selection, anchors, rotationDegrees, scalePercent, isTransforming, lockStrokeWidth, onToggleLockStrokeWidth, onFlipHorizontal, onFlipVertical, viewport, toolbarTop = 38, onStart,
+export function SelectionBox({ box, targetId, camera, preview, selection, anchors, rotationDegrees, scalePercent, isTransforming, lockStrokeWidth, onToggleLockStrokeWidth, onFlipHorizontal, onFlipVertical, viewport, toolbarTop = SELECTION_TOOLBAR_TOP_INSET, onStart,
   brushDraft, onBrushPreview, onBrushChange, onCrop, onEditNote, onDocRefUpdate, onKeepForeground, onDuplicate, onCopy, onCut, onDelete, onTransfer, onEmbedBlock, onLink, lifted = false }: Props) {
   const [open, setOpen] = useState<'brush' | 'colors' | 'transfer' | 'doc-ref' | null>(null);
   const colors = useInkStore((state) => state.selectionColors);
@@ -163,18 +163,19 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
   const transferToggle = useRef<HTMLButtonElement>(null);
   const docRefToggle = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (open !== 'transfer' && open !== 'doc-ref' && open !== 'colors') return;
+    if (!open) return;
     const closeOutside = (event: globalThis.PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node) || toolbar.current?.contains(target)) return;
       const select = toolbar.current?.querySelector('[role="combobox"][aria-controls]');
       const menuId = select?.getAttribute('aria-controls');
       if (menuId && document.getElementById(menuId)?.contains(target)) return;
+      if (open === 'brush') onBrushPreview(null);
       setOpen(null);
     };
     window.addEventListener('pointerdown', closeOutside, true);
     return () => window.removeEventListener('pointerdown', closeOutside, true);
-  }, [open]);
+  }, [open, onBrushPreview]);
   const position = (p: Point) => screen(applyMatrix(p, preview), camera);
   const corners = boxCorners(box).map(position);
   const top = position(handlePoint(box, 'n'));

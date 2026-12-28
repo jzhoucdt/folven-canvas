@@ -344,7 +344,7 @@
   inset: 0;
   pointer-events: none;
 }
-.ink-selection, .ink-crop { z-index: 2; }
+.ink-selection, .ink-crop { z-index: 42; }
 .ink-selection-outline { stroke: none; fill: none; }
 .ink-guide-line {
   stroke: rgba(100, 108, 120, 0.24);
@@ -493,7 +493,7 @@
   overscroll-behavior: contain;
   flex-wrap: wrap;
   justify-content: center;
-  z-index: 2;
+  z-index: 42;
   transform: translate(-50%, -100%);
   display: flex;
   align-items: center;
