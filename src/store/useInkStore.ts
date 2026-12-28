@@ -175,11 +175,20 @@ type SpatialLinkEdit = {
   inserted: Positioned<SpatialLink>[];
 };
 type LayerSnapshot = Pick<InkDocument, 'layers' | 'layerMode' | 'activeLayerId'>;
+type LayerDeltaAdded = { layer: LayerMeta; index: number };
+type LayerDeltaRemoved = { layer: LayerMeta; index: number };
+type LayerDeltaPatched = { id: LayerId; before: LayerMeta; after: LayerMeta };
+type LayerDeltaReordered = { id: LayerId; fromIndex: number; toIndex: number };
 type LayerStateEdit = {
   collection: 'layers';
   docId: string | null;
-  before: LayerSnapshot;
-  after: LayerSnapshot;
+  added: LayerDeltaAdded[];
+  removed: LayerDeltaRemoved[];
+  patched: LayerDeltaPatched[];
+  reordered?: LayerDeltaReordered;
+  layerMode?: { before: InkDocument['layerMode']; after: InkDocument['layerMode'] };
+  activeLayerId?: { before: InkDocument['activeLayerId']; after: InkDocument['activeLayerId'] };
+  affectedLayerIds: LayerId[];
   coalesceKey?: string;
   timestamp?: number;
 };
@@ -514,6 +523,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   hydrateWorkspace(workspaceId: string, options?: { force?: boolean; protectWorkspaceIds?: readonly string[] }): Promise<void>;
   applyRemoteWorkspaceBatch(workspaceId: string, batch: RemoteWorkspaceBatch): void;
   applyRoomStrokes(workspaceId: string, targetId: CanvasTargetId, changes: ReadonlyMap<string, Stroke | null>): boolean;
+  pruneLayerHistory(changedLayersByDoc: ReadonlyMap<string, ReadonlySet<LayerId>>): void;
   finishRemoteWorkspaceBatches(workspaceId: string): void;
   beginRemoteWorkspaceBatches(workspaceId: string): void;
   hasUnflushedWorkspaceEdit(workspaceId: string, collection: RemoteWorkspaceBatch['collection'], id: string): boolean;
@@ -966,6 +976,154 @@ function layerSnapshot(state: InkStore, docId: string | null): LayerSnapshot {
   return { layers: selectDocumentLayers(state, docId), layerMode, activeLayerId };
 }
 
+function diffLayerLists(beforeLayers: readonly LayerMeta[], afterLayers: readonly LayerMeta[]): Set<LayerId> {
+  const beforeMap = new Map(beforeLayers.map((layer) => [layer.id, layer]));
+  const afterMap = new Map(afterLayers.map((layer) => [layer.id, layer]));
+  const changed = new Set<LayerId>();
+  for (const [id, layer] of beforeMap) {
+    if (!afterMap.has(id) || !sameValue(layer, afterMap.get(id))) changed.add(id);
+  }
+  for (const id of afterMap.keys()) {
+    if (!beforeMap.has(id)) changed.add(id);
+  }
+  return changed;
+}
+
+function computeLayerDelta(docId: string | null, before: LayerSnapshot, after: LayerSnapshot, coalesceKey?: string): LayerStateEdit {
+  const beforeLayers = before.layers ?? [];
+  const afterLayers = after.layers ?? [];
+  const beforeById = new Map(beforeLayers.map((layer, index) => [layer.id, { layer, index }]));
+  const afterById = new Map(afterLayers.map((layer, index) => [layer.id, { layer, index }]));
+  const added: LayerDeltaAdded[] = [];
+  const removed: LayerDeltaRemoved[] = [];
+  const patched: LayerDeltaPatched[] = [];
+  for (let index = 0; index < afterLayers.length; index++) {
+    const layer = afterLayers[index];
+    const prev = beforeById.get(layer.id);
+    if (!prev) added.push({ layer, index });
+    else if (!sameValue(prev.layer, layer)) patched.push({ id: layer.id, before: prev.layer, after: layer });
+  }
+  for (let index = 0; index < beforeLayers.length; index++) {
+    const layer = beforeLayers[index];
+    if (!afterById.has(layer.id)) removed.push({ layer, index });
+  }
+  let reordered: LayerDeltaReordered | undefined;
+  if (!added.length && !removed.length && beforeLayers.length === afterLayers.length) {
+    let lo = 0;
+    while (lo < beforeLayers.length && beforeLayers[lo].id === afterLayers[lo].id) lo++;
+    let hi = beforeLayers.length - 1;
+    while (hi > lo && beforeLayers[hi].id === afterLayers[hi].id) hi--;
+    if (lo < hi) {
+      if (beforeLayers[lo].id === afterLayers[hi].id) {
+        reordered = { id: beforeLayers[lo].id, fromIndex: lo, toIndex: hi };
+      } else if (beforeLayers[hi].id === afterLayers[lo].id) {
+        reordered = { id: beforeLayers[hi].id, fromIndex: hi, toIndex: lo };
+      }
+    }
+  }
+  const affected = new Set<LayerId>();
+  for (const { layer } of added) affected.add(layer.id);
+  for (const { layer } of removed) affected.add(layer.id);
+  for (const { id } of patched) affected.add(id);
+  if (reordered) affected.add(reordered.id);
+  return {
+    collection: 'layers',
+    docId,
+    added,
+    removed,
+    patched,
+    ...(reordered ? { reordered } : {}),
+    ...(before.layerMode !== after.layerMode ? { layerMode: { before: before.layerMode, after: after.layerMode } } : {}),
+    ...(before.activeLayerId !== after.activeLayerId ? { activeLayerId: { before: before.activeLayerId, after: after.activeLayerId } } : {}),
+    affectedLayerIds: [...affected],
+    ...(coalesceKey ? { coalesceKey, timestamp: Date.now() } : {}),
+  };
+}
+
+function isEmptyLayerEdit(edit: LayerStateEdit): boolean {
+  return !edit.added.length && !edit.removed.length && !edit.patched.length && !edit.reordered &&
+    !edit.layerMode && !edit.activeLayerId;
+}
+
+function coalesceLayerEdit(last: LayerStateEdit, next: LayerStateEdit): LayerStateEdit {
+  const patchedById = new Map<LayerId, LayerDeltaPatched>(last.patched.map((entry) => [entry.id, entry]));
+  for (const entry of next.patched) {
+    const prev = patchedById.get(entry.id);
+    patchedById.set(entry.id, prev ? { id: entry.id, before: prev.before, after: entry.after } : entry);
+  }
+  const patched = [...patchedById.values()].filter((entry) => !sameValue(entry.before, entry.after));
+  const affected = new Set<LayerId>([...last.affectedLayerIds, ...next.affectedLayerIds]);
+  const layerMode = last.layerMode || next.layerMode
+    ? { before: (last.layerMode ?? next.layerMode)!.before, after: (next.layerMode ?? last.layerMode)!.after }
+    : undefined;
+  const activeLayerId = last.activeLayerId || next.activeLayerId
+    ? { before: (last.activeLayerId ?? next.activeLayerId)!.before, after: (next.activeLayerId ?? last.activeLayerId)!.after }
+    : undefined;
+  return {
+    ...next,
+    added: [...last.added, ...next.added],
+    removed: [...last.removed, ...next.removed],
+    patched,
+    reordered: next.reordered ?? last.reordered,
+    ...(layerMode && layerMode.before !== layerMode.after ? { layerMode } : {}),
+    ...(activeLayerId && activeLayerId.before !== activeLayerId.after ? { activeLayerId } : {}),
+    affectedLayerIds: [...affected],
+  };
+}
+
+function applyLayerDelta(current: LayerSnapshot, edit: LayerStateEdit, reverse: boolean): LayerSnapshot {
+  let layers = [...(current.layers ?? [])];
+  let layersChanged = false;
+  const toRemove = reverse ? edit.added : edit.removed;
+  const toInsert = reverse ? edit.removed : edit.added;
+  if (toRemove.length) {
+    const removeIds = new Set(toRemove.map(({ layer }) => layer.id));
+    layers = layers.filter(({ id }) => !removeIds.has(id));
+    layersChanged = true;
+  }
+  if (toInsert.length) {
+    const sorted = [...toInsert].sort((a, b) => a.index - b.index);
+    for (const { layer, index } of sorted) {
+      if (!layers.some(({ id }) => id === layer.id)) {
+        layers.splice(Math.min(Math.max(0, index), layers.length), 0, layer);
+        layersChanged = true;
+      }
+    }
+  }
+  if (edit.patched.length) {
+    const patchById = new Map(edit.patched.map((entry) => [entry.id, reverse ? entry.before : entry.after]));
+    layers = layers.map((layer) => patchById.get(layer.id) ?? layer);
+    layersChanged = true;
+  }
+  if (edit.reordered) {
+    const { id, fromIndex, toIndex } = edit.reordered;
+    const targetIndex = reverse ? fromIndex : toIndex;
+    const currentIndex = layers.findIndex((layer) => layer.id === id);
+    if (currentIndex >= 0) {
+      const [moved] = layers.splice(currentIndex, 1);
+      layers.splice(Math.min(Math.max(0, targetIndex), layers.length), 0, moved);
+      layersChanged = true;
+    }
+  }
+  const patch: LayerSnapshot = {};
+  if (layersChanged) patch.layers = layers;
+  if (edit.layerMode) patch.layerMode = reverse ? edit.layerMode.before : edit.layerMode.after;
+  if (edit.activeLayerId) {
+    const desired = reverse ? edit.activeLayerId.before : edit.activeLayerId.after;
+    patch.activeLayerId = desired === undefined || layers.some(({ id }) => id === desired)
+      ? desired : resolveManualLayer(layers)?.id;
+  } else if (current.activeLayerId && toRemove.some(({ layer }) => layer.id === current.activeLayerId)) {
+    patch.activeLayerId = resolveManualLayer(layers)?.id;
+  }
+  return patch;
+}
+
+function layerEditConflicts(edit: LayerStateEdit, changedLayersByDoc?: ReadonlyMap<string, ReadonlySet<LayerId>>): boolean {
+  if (!changedLayersByDoc?.size || !edit.docId || !edit.affectedLayerIds.length) return false;
+  const changed = changedLayersByDoc.get(edit.docId);
+  return Boolean(changed && edit.affectedLayerIds.some((id) => changed.has(id)));
+}
+
 function toolSnapshot({ activeTool, activeBrushPreset, activeWheelSlotIndex }: InkStore): ToolSnapshot {
   return { activeTool, activeBrushPreset, activeWheelSlotIndex };
 }
@@ -1162,6 +1320,7 @@ interface WorkspaceCacheEntry {
   deleted?: boolean;
   remoteRows?: PendingEntities;
   remoteDocumentIds?: Set<string>;
+  layersByDoc?: Map<string, LayerMeta[]>;
 }
 
 interface WorkspaceCache {
@@ -1578,18 +1737,22 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   function saveLayers(docId: string | null, patch: LayerSnapshot, staged?: Partial<InkStore>): void {
     if (docId && (staged?.documents ?? get().documents).some((doc) => doc.id === docId)) {
       saveDocumentPatch(docId, patch, staged);
+      if (patch.layers) {
+        for (const entry of workspaceCache().entries.values()) {
+          if (entry.layersByDoc?.has(docId)) entry.layersByDoc.set(docId, patch.layers);
+        }
+      }
     } else savePreferences({ ...patch, ...('layerMode' in patch && { layerMode: patch.layerMode ?? 'auto' }) }, staged);
   }
 
   function layerEdit(docId: string | null, patch: LayerSnapshot, coalesceKey?: string): LayerStateEdit {
     const before = layerSnapshot(get(), docId);
-    return { collection: 'layers', docId, before, after: { ...before, ...patch },
-      ...(coalesceKey && { coalesceKey, timestamp: Date.now() }) };
+    return computeLayerDelta(docId, before, { ...before, ...patch }, coalesceKey);
   }
 
   function commitLayers(docId: string | null, patch: LayerSnapshot, coalesceKey?: string): void {
     const edit = layerEdit(docId, patch, coalesceKey);
-    if (sameValue(edit.before, edit.after)) return;
+    if (isEmptyLayerEdit(edit)) return;
     const state = get();
     commitWorkspace(docId ? workspaceIdForDocument(state.documents, docId) : historyWorkspaceId(state), [edit]);
   }
@@ -1774,7 +1937,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     for (const edit of ordered) {
       if (edit.collection === 'spatialLinks') continue;
       if (edit.collection === 'layers') {
-        saveLayers(edit.docId, reverse ? edit.before : edit.after, staged);
+        const current = layerSnapshot({ ...get(), ...staged }, edit.docId);
+        const patch = applyLayerDelta(current, edit, reverse);
+        if (Object.keys(patch).length) saveLayers(edit.docId, patch, staged);
         continue;
       }
       if (edit.collection === 'pdfPages') {
@@ -1936,7 +2101,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function commit(targetId: CanvasTargetId, ...edits: TargetBatchEdit[]): void {
     if (!canEditWorkspaceContent()) return;
-    const batch = edits.filter((edit) => !('removed' in edit) || edit.removed.length || edit.inserted.length);
+    const batch = edits.filter((edit) => edit.collection === 'layers'
+      ? !isEmptyLayerEdit(edit)
+      : !('removed' in edit) || edit.removed.length || edit.inserted.length);
     if (!batch.length) return;
     const before = get().spatialLinks;
     const changes = applyBatch(targetId, batch);
@@ -1956,7 +2123,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const coalesce = edit?.collection === 'layers' && last?.collection === 'layers' && edit.coalesceKey
       && edit.docId === last.docId && edit.coalesceKey === last.coalesceKey && batchSeq.get(previous!) === seq - 1
       && edit.timestamp! - last.timestamp! <= 800;
-    const entry = coalesce ? [{ ...edit, before: last.before }] : batch;
+    const entry = coalesce ? [coalesceLayerEdit(last, edit)] : batch;
     batchSeq.set(entry, seq);
     const redo = { ...redoByTarget };
     for (const target of Object.keys(redo) as CanvasTargetId[]) {
@@ -2289,6 +2456,18 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       clipsByTarget: clips.prefixLengths, docRefsByTarget: docRefs.prefixLengths, imagesByTarget: images.prefixLengths,
       pageFramesByTarget: pageFrames.prefixLengths,
     };
+    const changedLayersByDoc = new Map<string, Set<LayerId>>();
+    if (!firstLoad && entry.layersByDoc) {
+      for (const doc of state.documents) {
+        if (!data.scope.docIds.has(doc.id)) continue;
+        const prevLayers = entry.layersByDoc.get(doc.id);
+        if (!prevLayers) continue;
+        const nextLayers = doc.layers ?? [];
+        if (sameValue(prevLayers, nextLayers)) continue;
+        const changed = diffLayerLists(prevLayers, nextLayers);
+        if (changed.size) changedLayersByDoc.set(doc.id, changed);
+      }
+    }
     const unchanged = (target: CanvasTargetId) => (Object.keys(content) as InkCollection[])
       .every((key) => state[key][target] === content[key][target]);
     function validHistory(history: Record<string, TargetBatchEdit[][]>, targetScoped: boolean) {
@@ -2296,6 +2475,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return Object.fromEntries(Object.entries(history)
         .filter(([target]) => !targetScoped || unchanged(target as CanvasTargetId))
         .map(([key, batches]) => [key, batches.filter((batch) => batch.every((edit) => {
+          if (edit.collection === 'layers') return !layerEditConflicts(edit, changedLayersByDoc);
           const target = editTarget(edit);
           return !target || unchanged(target);
         }))]));
@@ -2309,6 +2489,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }
     entry.scope = data.scope;
     entry.targets = targets;
+    const nextLayersByDoc = new Map<string, LayerMeta[]>();
+    for (const doc of state.documents) {
+      if (data.scope.docIds.has(doc.id)) nextLayersByDoc.set(doc.id, doc.layers ?? []);
+    }
+    entry.layersByDoc = nextLayersByDoc;
     set({
       ...content,
       spatialLinks: [...state.spatialLinks.filter((link) => link.workspaceId !== workspaceId), ...workspaceLinks],
@@ -2786,16 +2971,27 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     if (batches.length) writePopoutInkCheckpoint(popoutCheckpoint, batches);
   }
 
-  function unaffectedHistory(state: InkStore, changedEntityIds: Set<string>) {
+  function unaffectedHistory(
+    state: InkStore,
+    changedEntityIds: Set<string>,
+    changedLayersByDoc?: ReadonlyMap<string, ReadonlySet<LayerId>>,
+  ) {
     function validHistory(history: Record<string, TargetBatchEdit[][]>) {
       return Object.fromEntries(Object.entries(history).map(([target, batches]) => {
-        const unaffected = batches.filter((batch) => batch.every((edit) =>
-          !('inserted' in edit) || [...edit.inserted, ...edit.removed].every(({ entity }) => !changedEntityIds.has(entity.id))));
+        const unaffected = batches.filter((batch) => batch.every((edit) => {
+          if (edit.collection === 'layers') return !layerEditConflicts(edit, changedLayersByDoc);
+          return !('inserted' in edit) || [...edit.inserted, ...edit.removed].every(({ entity }) => !changedEntityIds.has(entity.id));
+        }));
         return [target, unaffected];
       }));
     }
     return { undoByTarget: validHistory(state.undoByTarget), redoByTarget: validHistory(state.redoByTarget),
       workspaceUndoById: validHistory(state.workspaceUndoById), workspaceRedoById: validHistory(state.workspaceRedoById) };
+  }
+
+  function pruneLayerHistory(changedLayersByDoc: ReadonlyMap<string, ReadonlySet<LayerId>>): void {
+    if (!changedLayersByDoc.size) return;
+    set((state) => unaffectedHistory(state, new Set(), changedLayersByDoc));
   }
 
   function applyRoomStrokes(workspaceId: string, targetId: CanvasTargetId, changes: ReadonlyMap<string, Stroke | null>): boolean {
@@ -4010,6 +4206,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     hydrateWorkspace,
     applyRemoteWorkspaceBatch,
     applyRoomStrokes,
+    pruneLayerHistory,
     finishRemoteWorkspaceBatches,
     beginRemoteWorkspaceBatches,
     hasUnflushedWorkspaceEdit,

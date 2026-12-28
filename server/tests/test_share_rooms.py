@@ -2113,3 +2113,101 @@ def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypa
         assert len(frame_calls) == 1
 
     asyncio.run(exercise())
+
+
+def test_share_http_op_persists_oversized_guest_stroke_and_notifies_peers_to_resync(room_client):
+    client, _db = room_client
+    created = create_share(client, permission="edit")
+    token = created["token"]
+    share_id = created["share"]["id"]
+    big_stroke = operation(
+        "strokes",
+        "huge-guest-stroke",
+        timestamp=500,
+        value={
+            "targetId": f"board:{WORKSPACE}",
+            "layerId": "tool:gel",
+            "label": "笔" * 25_000,
+            "points": [{"x": 1, "y": 2, "pressure": 0.5, "timestamp": 1}],
+        },
+    )
+
+    with (
+        client.websocket_connect(f"/api/shares/{share_id}/ws?nickname=Owner", headers=OWNER) as owner_ws,
+        client.websocket_connect(f"/api/share/{token}/ws?nickname=Guest") as guest_ws,
+    ):
+        owner_welcome = owner_ws.receive_json()
+        guest_welcome = guest_ws.receive_json()
+        assert owner_welcome["type"] == "welcome"
+        assert guest_welcome["type"] == "welcome"
+        # Drain initial presence updates.
+        while owner_ws.receive_json()["type"] != "presence":
+            pass
+        while guest_ws.receive_json()["type"] != "presence":
+            pass
+
+        resp = client.post(
+            f"/api/share/{token}/ops",
+            json={"op": big_stroke, "clientId": guest_welcome["clientId"], "nickname": "Guest"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["opId"] == big_stroke["opId"]
+        assert body["cursor"] > owner_welcome["cursor"]
+
+        # Owner receives compact resync-required control frame instead of a silent drop.
+        msg = owner_ws.receive_json()
+        while msg["type"] == "presence":
+            msg = owner_ws.receive_json()
+        assert msg == {"type": "resync-required", "cursor": body["cursor"], "reason": "frame-too-large"}
+
+    # Operation is persisted and visible in bootstrap.
+    boot = client.get(f"/api/share/{token}/bootstrap")
+    assert boot.status_code == 200
+    assert any(s["id"] == "huge-guest-stroke" for s in boot.json()["strokes"])
+
+
+def test_share_http_op_enforces_readonly_private_layer_and_workspace_scope_rules(room_client):
+    client, _db = room_client
+    readonly = create_share(client, permission="view")
+    stroke_op = operation("strokes", "s-readonly", value={"targetId": f"board:{WORKSPACE}", "points": [{"x": 0, "y": 0}]})
+    resp = client.post(f"/api/share/{readonly['token']}/ops", json={"op": stroke_op})
+    assert resp.status_code == 403
+
+    editable = create_share(client, permission="edit")
+    private_layer_op = operation(
+        "documents",
+        WORKSPACE,
+        timestamp=600,
+        value={"title": "Shared", "kind": "workspace", "layers": [{"id": "priv-1", "name": "Priv", "visibility": "private"}]},
+    )
+    resp = client.post(f"/api/share/{editable['token']}/ops", json={"op": private_layer_op})
+    assert resp.status_code == 403
+
+    outside_op = operation("strokes", "s-outside", document_id="other-workspace", value={"targetId": "board:other-workspace"})
+    resp = client.post(f"/api/share/{editable['token']}/ops", json={"op": outside_op})
+    assert resp.status_code == 403
+
+
+def test_oversized_broadcast_frame_sends_resync_required_instead_of_dropping():
+    async def check():
+        service = share_rooms.ShareService(None)
+        author = share_rooms._Participant("author", "A", "#123456", "owner", compact_strokes=True)
+        legacy_peer = share_rooms._Participant("legacy", "B", "#123456", "guest", compact_strokes=False)
+        room = share_rooms._Room({"id": "one"}, None, cursor=1, peers={"author": author, "legacy": legacy_peer})
+        oversized_op = {
+            **operation(
+                "strokes",
+                "big-broadcast",
+                value={"targetId": f"board:{WORKSPACE}", "label": "笔" * 25_000, "points": [{"x": 1, "y": 2}]},
+            ),
+            "cursor": 2,
+        }
+        service._broadcast_room_op(room, oversized_op, client_id="author", cursor=2, except_peer=author)
+        queued_frame, queued_code = legacy_peer.queue.get_nowait()
+        assert queued_code is None
+        assert json.loads(queued_frame.text) == {"type": "resync-required", "cursor": 2, "reason": "frame-too-large"}
+        assert author.queue.empty()
+
+    asyncio.run(check())

@@ -249,6 +249,29 @@ export function fetchShareBootstrap(serverUrl: string, token: string, sessionTok
   }, undefined, SHARE_BOOTSTRAP_TIMEOUT_MS);
 }
 
+export function submitShareOp(
+  serverUrl: string,
+  token: string,
+  op: SyncOperation,
+  options?: { sessionToken?: string; clientId?: string; nickname?: string; signal?: AbortSignal },
+) {
+  return request<{ ok: true; opId: string; cursor: number }>(
+    { serverUrl },
+    `${sharePath(token)}/ops`,
+    {
+      method: 'POST',
+      credentials: 'omit',
+      signal: options?.signal,
+      headers: options?.sessionToken ? { 'X-InkOS-Share-Session': options.sessionToken } : undefined,
+    },
+    {
+      op,
+      ...(options?.clientId ? { clientId: options.clientId } : {}),
+      ...(options?.nickname ? { nickname: options.nickname } : {}),
+    },
+  );
+}
+
 export function fetchShareSkeleton(serverUrl: string, token: string, sessionToken?: string, signal?: AbortSignal,
   onProgress?: (progress: ShareSkeletonProgress) => void) {
   const headers = new Headers();
@@ -344,6 +367,7 @@ export interface CollabEvents {
   laser: LaserEvent;
   op: { type: 'op'; clientId: string; op: RemoteOperation };
   'op-ack': { type: 'op-ack'; opId: string; cursor: number };
+  'resync-required': { type: 'resync-required'; cursor: number; reason?: string };
   'send-ready': { type: 'send-ready' };
   viewport: RemoteViewportEvent;
   viewport_request: { type: 'viewport_request'; clientId: string; targetClientId?: string };
@@ -370,7 +394,7 @@ const sendRetryMs = 75;
 const frameEncoder = new TextEncoder();
 const maxPointsPerFrame = 512;
 const clientEvents = new Set([
-  'welcome', 'presence', 'cursor', 'stroke-live', 'laser', 'op', 'op-ack', 'viewport',
+  'welcome', 'presence', 'cursor', 'stroke-live', 'laser', 'op', 'op-ack', 'resync-required', 'viewport',
   'viewport_request', 'spotlight', 'follow_state', 'presentation_state',
   'room-config', 'room-closed', 'error',
 ]);
@@ -408,6 +432,10 @@ export class CollabRoomClient {
 
   setCursor(cursor: number): void {
     if (this.options.mode === 'guest' && Number.isSafeInteger(cursor) && cursor >= 0) this.bootstrapCursor = cursor;
+  }
+
+  getClientId(): string {
+    return this.identity.clientId;
   }
 
   on<K extends keyof CollabEvents>(type: K, listener: (event: CollabEvents[K]) => void): () => void {

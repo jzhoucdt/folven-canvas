@@ -9,7 +9,7 @@ import { newDocument, updateDocument, updateReadingState } from '../../store/lib
 import { getIncrementalStrokeChanges, useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { CanvasPageFrame, MarkdownNote, SpatialLink, Stroke } from '../../types/ink';
-import { mountGuestCollabRoom, mountOwnerCollabRoom, prepareGuestCollabRoom } from '../collabBridge';
+import { leaveActiveGuestRoom, mountGuestCollabRoom, mountOwnerCollabRoom, prepareGuestCollabRoom } from '../collabBridge';
 import { MAX_ROOM_BUFFERED_BYTES, MAX_ROOM_PENDING_ACKS, type CollabEvents, type ShareBootstrap, type ShareSummary } from '../collabClient';
 import { cacheShareToken, readShareToken } from '../collabShareLink';
 import * as workspaceSync from '../workspaceSync';
@@ -926,4 +926,119 @@ it('retries owner operations after transient preparation failure when the queue 
   const outside = createSyncOperation('notes', unrelated.id, 'outside-retry', note('outside-retry', 'Other', `board:${unrelated.id}`));
   await personalDb.syncOps.put(outside);
   await vi.waitFor(() => expect(socket.sent.flatMap(({ op }) => op ? [op] : [])).toEqual([operation]));
+});
+
+it('does not resurrect a live-deleted stroke when a late Stage-2 target chunk arrives', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const skeletonBoot: ShareBootstrap = { ...bootstrap, strokes: [], notes: [], spatialLinks: [], versions: undefined };
+  const room = await prepareGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap: skeletonBoot });
+  dispose = room.leave;
+  room.connect(skeletonBoot.cursor, 'bundle');
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, cursor: skeletonBoot.cursor });
+
+  const deletedStroke = stroke('late-deleted', 25, 100);
+  const keptStroke = stroke('late-kept', 45, 100);
+  const liveDelete = createSyncOperation('strokes', workspaceId, deletedStroke.id, undefined, 200);
+  socket.receive({ type: 'op', clientId: 'peer', op: { ...liveDelete, cursor: skeletonBoot.cursor + 1 } });
+  await vi.waitFor(async () => expect(await inkDb.syncVersions.get(`guest:strokes:${deletedStroke.id}`)).toMatchObject({ deleted: true }));
+
+  await room.hydrateTargetChunk({
+    targetId,
+    strokes: [deletedStroke as unknown as Record<string, unknown>, keptStroke as unknown as Record<string, unknown>],
+    notes: [], clips: [], images: [], docRefs: [], pageFrames: [],
+  });
+  expect(await inkDb.strokes.get(deletedStroke.id)).toBeUndefined();
+  expect(await inkDb.strokes.get(keptStroke.id)).toEqual(keptStroke);
+});
+
+it('does not overwrite or resurrect live spatial link edits and deletions when applyMetaChunk runs', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const skeletonBoot: ShareBootstrap = { ...bootstrap, strokes: [], notes: [], spatialLinks: [], versions: undefined };
+  const room = await prepareGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap: skeletonBoot });
+  dispose = room.leave;
+  room.connect(skeletonBoot.cursor, 'bundle');
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, cursor: skeletonBoot.cursor });
+
+  const baseAnchor = { kind: 'region' as const, docId: workspaceId, targetId, bbox: { minX: 0, minY: 0, maxX: 10, maxY: 10 } };
+  const staleEditedLink = { id: 'link-edit', workspaceId, from: baseAnchor, to: baseAnchor, label: 'Old', createdAt: 100 };
+  const liveEditedLink = { ...staleEditedLink, label: 'Live Updated', createdAt: 100 };
+  const staleDeletedLink = { id: 'link-delete', workspaceId, from: baseAnchor, to: baseAnchor, label: 'Gone', createdAt: 100 };
+  const untouchedLink = { id: 'link-keep', workspaceId, from: baseAnchor, to: baseAnchor, label: 'Keep', createdAt: 100 };
+
+  const livePut = createSyncOperation('spatialLinks', workspaceId, liveEditedLink.id, liveEditedLink, 200);
+  const liveDel = createSyncOperation('spatialLinks', workspaceId, staleDeletedLink.id, undefined, 210);
+  socket.receive({ type: 'op', clientId: 'peer', op: { ...livePut, cursor: skeletonBoot.cursor + 1 } });
+  socket.receive({ type: 'op', clientId: 'peer', op: { ...liveDel, cursor: skeletonBoot.cursor + 2 } });
+  await vi.waitFor(async () => expect(await inkDb.syncVersions.get(`guest:spatialLinks:${staleDeletedLink.id}`)).toMatchObject({ deleted: true }));
+
+  await room.applyMetaChunk({ spatialLinks: [staleEditedLink, staleDeletedLink, untouchedLink], blobHashes: [] });
+  expect(await inkDb.spatialLinks.get(liveEditedLink.id)).toEqual(liveEditedLink);
+  expect(await inkDb.spatialLinks.get(staleDeletedLink.id)).toBeUndefined();
+  expect(await inkDb.spatialLinks.get(untouchedLink.id)).toEqual(untouchedLink);
+});
+
+it('commits an oversized guest stroke via the share HTTP op endpoint without a local-queue notice', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const submitted: Array<{ url: string; body: Record<string, unknown> }> = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/ops')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      submitted.push({ url, body });
+      const op = body.op as { opId: string };
+      return Response.json({ ok: true, opId: op.opId, cursor: bootstrap.cursor + 1 });
+    }
+    return Response.json(bootstrap);
+  }));
+  const room = await prepareGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap });
+  dispose = room.leave;
+  room.connect(bootstrap.cursor, 'bootstrap');
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, cursor: bootstrap.cursor });
+
+  const large = { ...stroke('large-http', 20, 1), label: '笔'.repeat(25_000) };
+  const largeOp = createSyncOperation('strokes', workspaceId, large.id, large);
+  await inkDb.strokes.put(large);
+  await inkDb.syncOps.put(largeOp);
+
+  await vi.waitFor(() => expect(submitted).toHaveLength(1));
+  await vi.waitFor(async () => expect(await inkDb.syncOps.get(largeOp.opId)).toBeUndefined());
+  expect(submitted[0].url).toContain(`/api/share/${token}/ops`);
+  expect(await inkDb.syncVersions.get(`guest:strokes:${large.id}`)).toMatchObject({ opId: largeOp.opId });
+  expect(useCollabStore.getState().operationNotice).toBeNull();
+});
+
+it('triggers guest bootstrap reload and owner HTTP catch-up on resync-required', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const updatedStroke = stroke('resynced-stroke', 99, 500);
+  const updatedBootstrap: ShareBootstrap = { ...bootstrap, cursor: bootstrap.cursor + 5, strokes: [updatedStroke] };
+  const fetchBootstrap = vi.fn(async () => Response.json(updatedBootstrap));
+  vi.stubGlobal('fetch', fetchBootstrap);
+  const room = await prepareGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap });
+  dispose = room.leave;
+  room.connect(bootstrap.cursor, 'bundle');
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, cursor: bootstrap.cursor });
+
+  socket.receive({ type: 'resync-required', cursor: bootstrap.cursor + 5, reason: 'frame-too-large' });
+  await vi.waitFor(async () => expect(await inkDb.strokes.get(updatedStroke.id)).toEqual(updatedStroke));
+  expect(fetchBootstrap).toHaveBeenCalledOnce();
+
+  await leaveActiveGuestRoom();
+  dispose = undefined;
+
+  const ownerSync = vi.spyOn(workspaceSync, 'syncWorkspace').mockResolvedValue({ cursor: 20, changed: true });
+  const ownerSocket = connectOwner();
+  ownerSocket.receive({ type: 'resync-required', cursor: 20, reason: 'frame-too-large' });
+  await vi.waitFor(() => expect(ownerSync).toHaveBeenCalledOnce());
 });

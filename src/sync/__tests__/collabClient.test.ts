@@ -3,7 +3,7 @@ import { publishRoomViewport } from '../../canvas/collabViewport';
 import { bindCollabRoom, getGuestShareAuthHeaders, useCollabStore } from '../../store/collabStore';
 import {
   CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
-  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, unlockShare, updateWorkspaceShare, type CollabEvents,
+  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, submitShareOp, unlockShare, updateWorkspaceShare, type CollabEvents,
 } from '../collabClient';
 import { createSyncOperation } from '../syncClient';
 import type { StrokePoint } from '../../types/ink';
@@ -482,5 +482,29 @@ describe('room state', () => {
     expect(useCollabStore.getState()).toMatchObject({ connectionStatus: 'closed', closedReason: 'rotated', followingClientId: null });
     vi.advanceTimersByTime(30_000);
     expect(RoomSocket.instances).toHaveLength(1);
+  });
+
+  it('emits resync-required events and submits share operations over HTTP', async () => {
+    const { client, socket } = joinedRoom();
+    const resyncs: CollabEvents['resync-required'][] = [];
+    client.on('resync-required', (event) => resyncs.push(event));
+    socket.receive(welcome);
+    expect(client.getClientId()).toBe('self');
+    socket.receive({ type: 'resync-required', cursor: 42, reason: 'frame-too-large' });
+    expect(resyncs).toEqual([{ type: 'resync-required', cursor: 42, reason: 'frame-too-large' }]);
+
+    const op = createSyncOperation('strokes', share.workspaceId, 'big-stroke', { id: 'big-stroke', targetId });
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, opId: op.opId, cursor: 43 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await submitShareOp(serverUrl, 'public-token', op, {
+      sessionToken: 'session', clientId: 'self', nickname: '墨',
+    });
+    expect(result).toEqual({ ok: true, opId: op.opId, cursor: 43 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://ink.example.test/sync/api/share/public-token/ops');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-InkOS-Share-Session')).toBe('session');
+    expect(JSON.parse(String(init.body))).toEqual({ op, clientId: 'self', nickname: '墨' });
   });
 });
