@@ -74,6 +74,9 @@ export async function encodeStoredWorkspaceSnapshot(snapshot: WorkspaceSnapshot,
   if (json === undefined) {
     const encodeChunked = () => encodeWorkspaceSnapshotInWorker(snapshot.payload);
     const encoded = await (Dexie.currentTransaction ? Dexie.waitFor(encodeChunked()) : encodeChunked());
+    if (encoded.rawByteSize < gzipMinSize || encoded.compressedByteSize >= encoded.rawByteSize) {
+      return snapshot;
+    }
     const { payload: _, ...metadata } = snapshot;
     return { ...metadata, payloadFormat: SNAPSHOT_NDJSON_FORMAT, payloadChunks: encoded.chunks };
   }
