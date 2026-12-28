@@ -5,6 +5,7 @@ import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, 
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { generateSamplePdfBytes } from '../engine/samplePdf';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
 import { multiWindowSync } from '../sync/multiWindowSync';
@@ -698,6 +699,83 @@ export async function createStudyWorkspace(
 
 export function addBoard(folderId: string | null = null): Promise<InkDocument> {
   return createStudyWorkspace('未命名工作区', folderId);
+}
+
+export interface CreateSampleWorkspaceOptions {
+  folderId?: string | null;
+  locale?: 'zh' | 'en';
+  open?: boolean;
+  reuseExisting?: boolean;
+}
+
+const SAMPLE_PDF_PAGES = 12;
+let pendingSampleWorkspace: Promise<InkDocument> | null = null;
+
+function nextNumberedWorkspaceTitle(baseTitle: string, documents: readonly InkDocument[]): string {
+  const existing = new Set(documents.filter((doc) => !doc.parentWorkspaceId && doc.trashedAt === null).map((doc) => doc.title.trim()));
+  if (!existing.has(baseTitle)) return baseTitle;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${baseTitle} ${index}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+}
+
+export function createSampleStudyWorkspace(options?: CreateSampleWorkspaceOptions): Promise<InkDocument> {
+  if (pendingSampleWorkspace) return pendingSampleWorkspace;
+  const run = (async () => {
+    const english = options?.locale === 'en';
+    const shouldOpen = options?.open !== false;
+    const reuseExisting = options?.reuseExisting !== false;
+    const bytes = generateSamplePdfBytes(SAMPLE_PDF_PAGES);
+    const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
+    const sampleSha256 = await hashImportContent(blob);
+
+    if (reuseExisting) {
+      const documents = store.getState().documents;
+      const sampleChild = documents.find((doc) =>
+        doc.kind === 'pdf' && doc.trashedAt === null && doc.sourceSha256 === sampleSha256 && doc.parentWorkspaceId,
+      );
+      const existingWorkspace = sampleChild
+        ? documents.find((doc) => doc.id === sampleChild.parentWorkspaceId && isTopLevelWorkspace(doc) && doc.trashedAt === null)
+        : undefined;
+      if (existingWorkspace) {
+        if (shouldOpen) openTab(existingWorkspace.id);
+        return existingWorkspace;
+      }
+    }
+
+    const baseTitle = english ? 'Sample Paper' : '论文精读示例';
+    const title = nextNumberedWorkspaceTitle(baseTitle, store.getState().documents);
+    const description = english
+      ? 'Built-in 12-page research paper paired with an infinite canvas'
+      : '内置 12 页研究论文与无限推导画布';
+    const pdfTitle = english ? 'Active Reading Sample Paper.pdf' : 'Active Reading 示例论文.pdf';
+
+    const workspace = await createStudyWorkspace(title, options?.folderId ?? null, { description, open: false });
+    const pdfResource = await addResourceToWorkspace(workspace.id, {
+      kind: 'pdf',
+      title: pdfTitle,
+      blob,
+      sourceType: 'pdf',
+    });
+    if (pdfResource.docId) {
+      await updateDocument(pdfResource.docId, { pageCount: SAMPLE_PDF_PAGES }, false);
+    }
+
+    const latestDocuments = store.getState().documents;
+    const latestWorkspace = latestDocuments.find(({ id }) => id === workspace.id) ?? workspace;
+    const resolved = resolveStudyWorkspace(latestWorkspace, latestDocuments);
+    await dropDockResource(workspace.id, resolved.activeGroupId, 'left', pdfResource.id);
+
+    if (shouldOpen) openTab(workspace.id);
+    return store.getState().documents.find(({ id }) => id === workspace.id) ?? latestWorkspace;
+  })();
+
+  const pending = run.finally(() => {
+    if (pendingSampleWorkspace === pending) pendingSampleWorkspace = null;
+  });
+  pendingSampleWorkspace = pending;
+  return pending;
 }
 
 export interface WorkspaceStructureSnapshot {

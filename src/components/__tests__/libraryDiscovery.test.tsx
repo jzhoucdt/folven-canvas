@@ -45,33 +45,40 @@ describe('local-first bookshelf discovery', () => {
     })));
   }
 
-  it('offers a local welcome footer and persistent sidebar card that both open sync settings', async () => {
+  it('replaces the welcome sync footer with starter templates while keeping the sidebar sync card', async () => {
     await render();
-    const discovery = mount.querySelector('.fv-welcome-discovery')!;
-    expect(discovery.previousElementSibling?.className).toBe('fv-welcome-actions');
-    expect(discovery.textContent).toContain('需要多端同步、多人实时协作，或接入 AI MCP？');
-    expect(discovery.textContent).toContain('配置同步与 AI →');
-    await act(() => discovery.querySelector('button')!.click());
+    expect(mount.querySelector('.fv-welcome-discovery')).toBeNull();
+    expect(mount.querySelector('.fv-welcome-primary')?.textContent).toContain('体验示例工作区');
+    const templates = mount.querySelector('.fv-welcome-templates')!;
+    expect(templates.previousElementSibling?.className).toBe('fv-welcome-actions');
+    expect(templates.textContent).toContain('论文精读示例');
+    expect(templates.textContent).toContain('空白无限画布');
+    expect(templates.textContent).toContain('结构化阅读笔记');
+
     const status = mount.querySelector<HTMLButtonElement>('#library-sidebar .lib-sidebar-sync-card')!;
     expect(status.nextElementSibling?.className).toBe('lib-sidebar-footer');
     expect(status.textContent).toContain('仅本机运行');
     expect(status.textContent).toContain('开启同步 · 协作 · AI MCP →');
     expect(status.querySelector('svg')?.getAttribute('width')).toBe('15');
     await act(() => status.click());
-    expect(settingsOpened).toHaveBeenCalledTimes(2);
+    expect(settingsOpened).toHaveBeenCalledTimes(1);
+
     await act(() => mount.querySelector<HTMLButtonElement>('[aria-label="关闭欢迎"]')!.click());
-    expect(mount.querySelector('.fv-welcome-discovery')).toBeNull();
+    expect(mount.querySelector('.fv-welcome')).toBeNull();
+    expect(mount.querySelector('.lib-empty')?.textContent).toContain('体验示例工作区');
+    expect(mount.querySelector('.fv-empty-templates')?.textContent).toContain('论文精读示例');
     expect(mount.querySelector('.lib-sidebar-sync-card')).toBeTruthy();
   });
 
-  it('removes welcome discovery after creating a document while keeping the status card', async () => {
+  it('removes welcome card after creating a document while keeping the status card', async () => {
     await render();
     await act(() => useInkStore.setState({ documents: [newDocument('board', '本机笔记')] }));
+    expect(mount.querySelector('.fv-welcome')).toBeNull();
     expect(mount.querySelector('.fv-welcome-discovery')).toBeNull();
     expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toContain('仅本机运行');
   });
 
-  it.each(['cloud', 'self-hosted', 'hydrating'] as const)('hides the welcome footer in %s state', async (state) => {
+  it.each(['cloud', 'self-hosted', 'hydrating'] as const)('omits sync discovery footer in %s state', async (state) => {
     useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings,
       syncEnabled: true, syncMode: state === 'self-hosted' ? 'self-hosted' : 'cloud',
       authToken: 'token', serverUrl: '',
@@ -112,11 +119,14 @@ describe('local-first bookshelf discovery', () => {
     expect(mount.querySelector('.lib-sidebar-sync-card [role="alert"]')).toBeNull();
   });
 
-  it('uses English discovery copy when the document language is English', async () => {
+  it('uses English starter copy and sidebar status when the document language is English', async () => {
     document.documentElement.lang = 'en-US';
     await render();
-    expect(mount.querySelector('.fv-welcome-discovery')?.textContent).toContain('Need multi-device sync, live collaboration, or AI MCP?');
-    expect(mount.querySelector('.fv-welcome-discovery button')?.textContent).toBe('Set up sync & AI →');
+    expect(mount.querySelector('.fv-welcome-discovery')).toBeNull();
+    expect(mount.querySelector('.fv-welcome-primary')?.textContent).toContain('Try sample workspace');
+    expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Sample Paper');
+    expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Blank Canvas');
+    expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Reading Notes');
     expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toBe('Local-onlySync · Collab · AI MCP →');
   });
 });

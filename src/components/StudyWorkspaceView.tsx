@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, Minus, Plus, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, FilePlus2, FileText, LayoutGrid, Link2, Minus, PenTool, Plus, X } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands, useWritingState } from '../canvas/canvasInteraction';
@@ -21,6 +21,7 @@ import {
 import { guestDockLayoutDiffers, guestDockStorageKey, getGuestDockOverride, initializeGuestDockOverride,
   resetGuestDockOverride, subscribeGuestDockOverride } from '../store/guestDockLayout';
 import { documentReferenceWorkspace, openDocumentReference, openResourceAnchor } from '../store/spatialLinkNavigation';
+import { addBlockDocument } from '../store/blockDocuments';
 import { BlockDocumentPane } from '../blocknote/blockWorkspace';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
@@ -61,6 +62,7 @@ import { composeWorkspaceCover, createWorkspaceCoverTriggers } from '../export/w
 import type { ImportFolders } from './FolderImportPicker';
 import { hasWorkspaceFileDrag, WorkspaceExplorer } from './WorkspaceExplorer';
 import { ExternalDriveModal } from './ExternalDriveModal';
+import { resolveLibraryWelcomeLocale } from './libraryWelcomeState';
 import './spatialLink.css';
 import './timeMachine.css';
 import './studyWorkspace.css';
@@ -239,14 +241,20 @@ interface PaneContentProps {
   onImportPageFrames?(docId: string, pages: readonly ImportPageSize[]): Promise<void>;
   onShowImportCanvas?(paneId: string): Promise<void>;
   onCanvasZoom?(zoom: number): void;
+  onQuickStartImport?(): void;
+  onQuickStartBlockNote?(): void;
+  onEmptyPaneImport?(paneId: string): void;
+  onEmptyPaneCanvas?(paneId: string): void;
+  onEmptyPaneBlockNote?(paneId: string): void;
   resolveClipTarget(docId: string, pageId: number): CanvasTargetId;
   thumbnailConcurrency: number;
 }
 
-const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetId, paneId, isFocused, readOnly, paperOverride, artboard, onFocus, onClipSource, onCanvasZoom }: {
+const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetId, paneId, isFocused, readOnly, paperOverride, artboard, onFocus, onClipSource, onCanvasZoom, onQuickStartImport, onQuickStartBlockNote }: {
   workspaceId: string; targetId: CanvasTargetId; paneId: string; isFocused: boolean; readOnly: boolean;
   paperOverride?: WorkspaceResource['paperOverride']; artboard?: WorkspaceResource['artboard']; onFocus(): void;
   onClipSource(docId: string, page: number): void; onCanvasZoom?(zoom: number): void;
+  onQuickStartImport?(): void; onQuickStartBlockNote?(): void;
 }) {
   const ownerId = documentIdForTarget(targetId);
   const owner = useInkStore((state) => state.documents.find(({ id }) => id === ownerId)
@@ -256,10 +264,27 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
     : resolveBoardPaper(state, targetId.startsWith('board:') ? owner : undefined));
   const baseVisible = useInkStore((state) => selectDocumentLayers(state, owner?.id ?? workspaceId)
     .some((layer) => layer.id === 'base' && layer.visible));
+  const hasContent = useInkStore((state) => Boolean(
+    state.strokesByTarget[targetId]?.length ||
+    state.notesByTarget[targetId]?.length ||
+    state.clipsByTarget[targetId]?.length ||
+    state.docRefsByTarget[targetId]?.length ||
+    state.pageFramesByTarget[targetId]?.length ||
+    state.imagesByTarget[targetId]?.length,
+  ));
+  const [hintDismissed, setHintDismissed] = useState(false);
+  const quickStartRef = useRef<HTMLDivElement>(null);
+  const showQuickStart = !readOnly && !scratch && !hasContent && !hintDismissed;
+  const english = resolveLibraryWelcomeLocale(document.documentElement.lang || navigator.language) === 'en';
+  const handlePointerDownCapture = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    if (!showQuickStart) return;
+    if (event.target instanceof Element && event.target.closest('[data-quickstart-action]')) return;
+    quickStartRef.current?.setAttribute('data-writing', 'true');
+  }, [showQuickStart]);
   const rootBoard = targetId === `board:${owner?.id}`;
   const [camera] = useState(() => readCanvasCamera(targetId, owner, paneId));
   const persistCamera = useCallback((next: typeof camera) => saveCanvasCamera(targetId, next, paneId), [paneId, targetId]);
-  return <StudyPaneSurface isFocused={isFocused} onPointerDown={onFocus}>
+  return <StudyPaneSurface isFocused={isFocused} onPointerDown={onFocus} onPointerDownCapture={handlePointerDownCapture}>
     <InkCanvas targetId={targetId} paper={baseVisible ? paperOverride ?? paper : undefined}
       artboard={artboard ?? (rootBoard ? owner?.artboard : undefined)}
       readOnly={readOnly} paneId={paneId} collabFocused={isFocused}
@@ -267,11 +292,42 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
       initialOrigin={camera}
       onCameraChange={!readOnly ? persistCamera : undefined}
       onZoomChange={isFocused ? onCanvasZoom : undefined} />
+    {showQuickStart && <div ref={quickStartRef} className="study-canvas-quickstart" data-testid="canvas-quickstart-overlay" role="region"
+      aria-label={english ? 'Canvas quick-start' : '画布快速开始'}>
+      <div className="study-canvas-quickstart-card">
+        <button type="button" className="study-canvas-quickstart-dismiss" data-quickstart-action
+          aria-label={english ? 'Dismiss quick-start hints' : '关闭引导提示'}
+          title={english ? 'Dismiss' : '关闭'}
+          onClick={() => setHintDismissed(true)}>
+          <X size={14} strokeWidth={1.6} aria-hidden="true" />
+        </button>
+        <p className="study-canvas-quickstart-title">
+          {english ? 'Start writing anywhere on the canvas' : '在画布任意位置直接落笔开始'}
+        </p>
+        <div className="study-canvas-quickstart-cues">
+          <span className="study-canvas-quickstart-cue">
+            <PenTool size={13} strokeWidth={1.6} aria-hidden="true" />
+            {english ? 'Draw with the pen wheel' : '使用底部笔轮切换笔触书写'}
+          </span>
+          {onQuickStartImport && <button type="button" className="study-canvas-quickstart-btn" data-quickstart-action
+            onClick={() => { setHintDismissed(true); onQuickStartImport(); }}>
+            <FilePlus2 size={13} strokeWidth={1.6} aria-hidden="true" />
+            {english ? 'Import PDF' : '导入 PDF / 资料'}
+          </button>}
+          {onQuickStartBlockNote && <button type="button" className="study-canvas-quickstart-btn" data-quickstart-action
+            onClick={() => { setHintDismissed(true); onQuickStartBlockNote(); }}>
+            <FileText size={13} strokeWidth={1.6} aria-hidden="true" />
+            {english ? 'Add block note' : '新建块笔记'}
+          </button>}
+        </div>
+      </div>
+    </div>}
   </StudyPaneSurface>;
 });
 
 const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
   organizerOpen, onOrganizerToggle, onRetryBlob, onClosePane, registerFit, onExportPages, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
+  onQuickStartImport, onQuickStartBlockNote, onEmptyPaneImport, onEmptyPaneCanvas, onEmptyPaneBlockNote,
   resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
   const docId = doc?.id ?? resource?.docId ?? resource?.id ?? '';
@@ -297,7 +353,24 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   const showImportCanvas = useCallback(async () => { await onShowImportCanvas?.(paneId); }, [onShowImportCanvas, paneId]);
   const fit = isFocused && registerFit ? registerFit : noop;
   if (!resource) {
-    return <div className="study-pane-content study-pane-status">打开标签以使用此窗格</div>;
+    const english = resolveLibraryWelcomeLocale(document.documentElement.lang || navigator.language) === 'en';
+    return <div className="study-pane-content study-pane-status study-empty-pane" data-testid="empty-dock-pane">
+      <span>{english ? 'Open a tab to use this pane' : '打开标签以使用此窗格'}</span>
+      {!readOnly && !previewing && <div className="study-empty-pane-actions">
+        {onEmptyPaneImport && <LiquidPillButton variant="prominent" size="sm" onClick={() => onEmptyPaneImport(paneId)}>
+          <FilePlus2 size={14} strokeWidth={1.6} aria-hidden="true" />
+          {english ? 'Import file' : '导入资料'}
+        </LiquidPillButton>}
+        {onEmptyPaneCanvas && <LiquidPillButton variant="subtle" size="sm" onClick={() => onEmptyPaneCanvas(paneId)}>
+          <Plus size={14} strokeWidth={1.6} aria-hidden="true" />
+          {english ? 'New canvas' : '新建画布'}
+        </LiquidPillButton>}
+        {onEmptyPaneBlockNote && <LiquidPillButton variant="subtle" size="sm" onClick={() => onEmptyPaneBlockNote(paneId)}>
+          <FileText size={14} strokeWidth={1.6} aria-hidden="true" />
+          {english ? 'New block note' : '新建块笔记'}
+        </LiquidPillButton>}
+      </div>}
+    </div>;
   }
 
   if (resource.kind === 'blockdoc') {
@@ -355,7 +428,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   if (!targetId || (resource.kind === 'companion' && !targetId.startsWith('pdf-scratch-page:'))) return null;
   return <CanvasPaneContent key={targetId} workspaceId={workspaceId} targetId={targetId} paneId={paneId} isFocused={isFocused}
     readOnly={readOnly} paperOverride={resource.paperOverride} artboard={resource.artboard}
-    onFocus={onFocus} onClipSource={onClipSource} onCanvasZoom={onCanvasZoom} />;
+    onFocus={onFocus} onClipSource={onClipSource} onCanvasZoom={onCanvasZoom}
+    onQuickStartImport={onQuickStartImport} onQuickStartBlockNote={onQuickStartBlockNote} />;
 }, (previous, next) => {
   const { doc: before, ...previousView } = previous;
   const { doc: after, ...nextView } = next;
@@ -1263,6 +1337,34 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     }).catch(() => notify('无法切换视频，请重试'));
   };
 
+  const handleQuickStartImport = useCallback(() => {
+    if (!onImport) return;
+    void Promise.resolve(onImport()).then((added) => added && openWorkspaceResourceInNextPane(doc.id, added.id))
+      .catch(() => notify('无法添加资料'));
+  }, [doc.id, notify, onImport]);
+
+  const handleQuickStartBlockNote = useCallback(() => {
+    void addBlockDocument(doc.id).then((added) => openWorkspaceResourceInNextPane(doc.id, added.id))
+      .catch(() => notify('无法新建块笔记'));
+  }, [doc.id, notify]);
+
+  const handleEmptyPaneImport = useCallback((paneId: string) => {
+    if (!onImport) return;
+    void Promise.resolve(onImport()).then((added) => added && dropDockResource(doc.id, paneId, 'center', added.id))
+      .catch(() => notify('无法添加资料'));
+  }, [doc.id, notify, onImport]);
+
+  const handleEmptyPaneCanvas = useCallback((paneId: string) => {
+    void addNamedCanvasToWorkspace(doc.id, DEFAULT_GLOBAL_CANVAS_TITLE)
+      .then((added) => dropDockResource(doc.id, paneId, 'center', added.id))
+      .catch(() => notify('无法新建画布'));
+  }, [doc.id, notify]);
+
+  const handleEmptyPaneBlockNote = useCallback((paneId: string) => {
+    void addBlockDocument(doc.id).then((added) => dropDockResource(doc.id, paneId, 'center', added.id))
+      .catch(() => notify('无法新建块笔记'));
+  }, [doc.id, notify]);
+
   const renderGroup = (group: DockTabGroupNode, isLowerPane = false) => {
     const active = group.tabs.find(({ id }) => id === group.activeTabId);
     const focused = config.activeGroupId === group.id;
@@ -1317,6 +1419,11 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onExportPages={onExportPages ? exportPanePages : undefined}
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
+      onQuickStartImport={!browseOnly && onImport ? handleQuickStartImport : undefined}
+      onQuickStartBlockNote={!browseOnly ? handleQuickStartBlockNote : undefined}
+      onEmptyPaneImport={!browseOnly && onImport ? handleEmptyPaneImport : undefined}
+      onEmptyPaneCanvas={!browseOnly ? handleEmptyPaneCanvas : undefined}
+      onEmptyPaneBlockNote={!browseOnly ? handleEmptyPaneBlockNote : undefined}
       organizerOpen={organizerOpen} onOrganizerToggle={actions.toggleOrganizer} />;
     if (config.mode === 'quick-pdf' && !popout) return <div className="study-quick-pdf">
       {content}

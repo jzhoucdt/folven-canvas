@@ -977,3 +977,127 @@ html.dark .study-handoff-dismiss:is(:hover, :focus-visible) {
   font-size: 16px;
   font-weight: 600;
 }
+
+.study-empty-pane {
+  gap: 12px;
+}
+
+.study-empty-pane-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* ── Empty-canvas quick-start overlay (pointer-events passthrough) ─────── */
+
+.study-canvas-quickstart {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.study-canvas-quickstart[data-writing='true'] {
+  opacity: 0;
+}
+
+.study-canvas-quickstart-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: min(440px, 100%);
+  padding: 18px 22px;
+  border: 1px solid color-mix(in srgb, var(--ink-border) 80%, transparent);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--fv-bg-canvas, #fff) 84%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+  text-align: center;
+  pointer-events: none;
+  user-select: none;
+}
+
+:is(html.dark, [data-theme='dark']) .study-canvas-quickstart-card {
+  background: color-mix(in srgb, #161719 82%, transparent);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+}
+
+.study-canvas-quickstart-dismiss {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--ink-text-muted);
+  pointer-events: auto;
+}
+
+.study-canvas-quickstart-dismiss:hover {
+  background: var(--ink-subtle);
+  color: var(--ink-text-primary);
+}
+
+.study-canvas-quickstart-title {
+  margin: 0;
+  padding-inline: 18px;
+  color: var(--ink-text-primary);
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.study-canvas-quickstart-cues {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.study-canvas-quickstart-cue,
+.study-canvas-quickstart-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border: 1px solid var(--ink-border);
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.study-canvas-quickstart-cue {
+  background: color-mix(in srgb, var(--ink-subtle) 75%, transparent);
+  color: var(--ink-text-secondary);
+  pointer-events: none;
+}
+
+.study-canvas-quickstart-btn {
+  background: var(--fv-bg-canvas, #fff);
+  color: var(--ink-text-primary);
+  font-weight: 500;
+  pointer-events: auto;
+  transition: background-color 140ms ease;
+}
+
+:is(html.dark, [data-theme='dark']) .study-canvas-quickstart-btn {
+  background: #1f2126;
+}
+
+.study-canvas-quickstart-btn:hover {
+  background: var(--ink-subtle);
+}
+
+.study-canvas-quickstart-btn:focus-visible,
+.study-canvas-quickstart-dismiss:focus-visible {
+  outline: 2px solid var(--ink-text-muted);
+  outline-offset: 2px;
+}

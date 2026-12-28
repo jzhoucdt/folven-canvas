@@ -13,7 +13,8 @@ import { inkDb } from '../db/inkDb';
 import { cacheCoverDataUrl, coverSyncConnection, fetchCoverThumbnail, readLocalCoverThumbnail } from '../services/coverThumbnailSync';
 import { DOC_REF_MIME } from '../store/docRefCards';
 import { useInkStore } from '../store/useInkStore';
-import { closeTab, deleteFolder, documentOrder, duplicateWorkspace, openTab,
+import { createReadingNotesWorkspace } from '../store/blockDocuments';
+import { closeTab, createSampleStudyWorkspace, createStudyWorkspace, deleteFolder, documentOrder, duplicateWorkspace, openTab,
   removeRecent, reorderTabs, saveFolder, showLibrary, updateDocument } from '../store/library';
 import { formatTransferBytes, selectActiveUploadForWorkspace, useTransferStore } from '../store/transferStore';
 import { isDocumentResource, resolveStudyWorkspace } from '../store/workspaceModel';
@@ -996,6 +997,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   const springLensRef = useRef<ReturnType<typeof mountSpringLens>>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
   const [workspaceInit, setWorkspaceInit] = useState<{ originRect: RectLike; activeFolderId?: string } | null>(null);
+  const [creatingStarter, setCreatingStarter] = useState<'sample' | 'blank' | 'reading-notes' | null>(null);
   const [folderContextMenu, setFolderContextMenu] = useState<FolderContextMenuState | null>(null);
   const [docRefSource, setDocRefSource] = useState<InkDocument | null>(null);
   const [backlinkDocument, setBacklinkDocument] = useState<InkDocument | null>(null);
@@ -1175,6 +1177,20 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   };
   const welcomeLocale = resolveLibraryWelcomeLocale(document.documentElement.lang || navigator.language);
   const welcome = libraryWelcomeCopy[welcomeLocale];
+  const launchStarter = (kind: 'sample' | 'blank' | 'reading-notes') => {
+    if (creatingStarter) return;
+    setError('');
+    setCreatingStarter(kind);
+    const folderId = activeFolder?.id ?? null;
+    const task = kind === 'sample'
+      ? createSampleStudyWorkspace({ folderId, locale: welcomeLocale })
+      : kind === 'reading-notes'
+        ? createReadingNotesWorkspace({ folderId, locale: welcomeLocale })
+        : createStudyWorkspace(welcomeLocale === 'en' ? 'Blank Canvas' : '空白画布', folderId);
+    void task.catch(reportError).finally(() => {
+      setCreatingStarter((current) => current === kind ? null : current);
+    });
+  };
   const welcomeState = resolveLibraryWelcomeState({ syncEnabled, syncMode, serverUrl, isInitialCloudHydrating,
     syncStatus, officialServerUrl: suiteConfig.cloud?.defaultServerUrl, origin: window.location.origin });
   const welcomeHydrating = welcomeState === 'hydrating';
@@ -1472,15 +1488,57 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
                 <p className="fv-welcome-copy">{welcome.hydrating}</p>
               </> : <>
                 <button type="button" className="fv-welcome-dismiss" aria-label={welcome.dismiss} title={welcome.dismiss} onClick={dismissWelcome}><X size={16} strokeWidth={1.5} /></button>
-                <BrandMark variant="canvas" size={52} className="fv-welcome-mark" />
+                <BrandMark variant="canvas" size={44} className="fv-welcome-mark" />
                 <p className="fv-welcome-copy">{welcome[welcomeState]}</p>
                 <div className="fv-welcome-actions">
-                  <button type="button" className="fv-welcome-primary" onClick={createWorkspace}><Plus size={15} strokeWidth={1.5} />{welcome.create}</button>
-                  <button type="button" className="fv-welcome-secondary" onClick={onOpen}><FilePlus2 size={15} strokeWidth={1.5} />{welcome.import}</button>
+                  <button type="button" className="fv-welcome-primary" disabled={creatingStarter !== null}
+                    onClick={() => launchStarter('sample')}>
+                    <BookOpen size={15} strokeWidth={1.6} aria-hidden="true" />
+                    {creatingStarter === 'sample' ? welcome.trySampleBusy : welcome.trySample}
+                  </button>
+                  <button type="button" className="fv-welcome-secondary" disabled={creatingStarter !== null} onClick={onOpen}>
+                    <FilePlus2 size={15} strokeWidth={1.6} aria-hidden="true" />{welcome.import}
+                  </button>
+                  <button type="button" className="fv-welcome-secondary" disabled={creatingStarter !== null} onClick={createWorkspace}>
+                    <Plus size={15} strokeWidth={1.6} aria-hidden="true" />{welcome.create}
+                  </button>
                 </div>
-                {welcomeState === 'local' && <div className="fv-welcome-discovery">
-                  <span>{welcome.discovery}</span><button type="button" onClick={openFolvenAccountSettings}>{welcome.discoveryAction}</button>
-                </div>}
+                <div className="fv-welcome-templates" aria-label={welcome.templatesHeading}>
+                  <div className="fv-welcome-templates-heading">{welcome.templatesHeading}</div>
+                  <div className="fv-welcome-template-grid">
+                    <button type="button" className="fv-welcome-template is-featured" disabled={creatingStarter !== null}
+                      onClick={() => launchStarter('sample')}>
+                      <span className="fv-welcome-template-preview" aria-hidden="true">
+                        <span className="fv-welcome-preview-pdf">
+                          <span className="fv-welcome-preview-line is-title" />
+                          <span className="fv-welcome-preview-line" />
+                          <span className="fv-welcome-preview-line is-short" />
+                        </span>
+                        <span className="fv-welcome-preview-canvas">
+                          <Pencil size={13} strokeWidth={1.6} />
+                        </span>
+                      </span>
+                      <span className="fv-welcome-template-title">{welcome.templates.samplePaper.title}</span>
+                      <span className="fv-welcome-template-desc">{welcome.templates.samplePaper.description}</span>
+                    </button>
+                    <button type="button" className="fv-welcome-template" disabled={creatingStarter !== null}
+                      onClick={() => launchStarter('blank')}>
+                      <span className="fv-welcome-template-icon" aria-hidden="true">
+                        <LayoutGrid size={14} strokeWidth={1.6} />
+                      </span>
+                      <span className="fv-welcome-template-title">{welcome.templates.blankCanvas.title}</span>
+                      <span className="fv-welcome-template-desc">{welcome.templates.blankCanvas.description}</span>
+                    </button>
+                    <button type="button" className="fv-welcome-template" disabled={creatingStarter !== null}
+                      onClick={() => launchStarter('reading-notes')}>
+                      <span className="fv-welcome-template-icon" aria-hidden="true">
+                        <FileText size={14} strokeWidth={1.6} />
+                      </span>
+                      <span className="fv-welcome-template-title">{welcome.templates.readingNotes.title}</span>
+                      <span className="fv-welcome-template-desc">{welcome.templates.readingNotes.description}</span>
+                    </button>
+                  </div>
+                </div>
               </>}
             </section>}
             {filter.kind === 'shared' && !sharedLoading && detachedDrafts.length > 0 && <section className="lib-detached-drafts-banner" aria-label="已脱离的私有草稿">
@@ -1537,10 +1595,30 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
                 </p>
               </>}
               {filter.kind !== 'trash' && !query && <div className="mt-4 flex flex-wrap justify-center gap-2">
-                <LiquidPillButton variant="prominent" size="md" className="lib-create-workspace" onClick={createWorkspace}>
-                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />新建工作区
+                {live.length === 0 && <LiquidPillButton variant="prominent" size="md" disabled={creatingStarter !== null}
+                  onClick={() => launchStarter('sample')}>
+                  <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {creatingStarter === 'sample' ? welcome.trySampleBusy : welcome.trySample}
+                </LiquidPillButton>}
+                <LiquidPillButton variant={live.length === 0 ? 'subtle' : 'prominent'} size="md" className="lib-create-workspace"
+                  disabled={creatingStarter !== null} onClick={createWorkspace}>
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />{welcome.create}
                 </LiquidPillButton>
-                <GlassAction size="md" onClick={onOpen}><FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.5} />导入</GlassAction>
+                <GlassAction size="md" disabled={creatingStarter !== null} onClick={onOpen}><FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.5} />导入</GlassAction>
+              </div>}
+              {filter.kind !== 'trash' && !query && live.length === 0 && <div className="fv-empty-templates" aria-label={welcome.templatesHeading}>
+                <button type="button" className="fv-empty-template-chip" disabled={creatingStarter !== null}
+                  onClick={() => launchStarter('sample')}>
+                  <BookOpen size={13} strokeWidth={1.5} aria-hidden="true" />{welcome.templates.samplePaper.title}
+                </button>
+                <button type="button" className="fv-empty-template-chip" disabled={creatingStarter !== null}
+                  onClick={() => launchStarter('blank')}>
+                  <LayoutGrid size={13} strokeWidth={1.5} aria-hidden="true" />{welcome.templates.blankCanvas.title}
+                </button>
+                <button type="button" className="fv-empty-template-chip" disabled={creatingStarter !== null}
+                  onClick={() => launchStarter('reading-notes')}>
+                  <FileText size={13} strokeWidth={1.5} aria-hidden="true" />{welcome.templates.readingNotes.title}
+                </button>
               </div>}
             </div> : <>
               {childFolders.length > 0 && <section className="lib-child-folders" aria-label="子文件夹">
