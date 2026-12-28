@@ -7,9 +7,14 @@ import { LocalPdfResources } from './pdfResources';
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 GlobalWorkerOptions.rendererSrc = pdfRendererUrl;
 
-export function loadPdf(source: Uint8Array | PDFDataRangeTransport) {
+export function loadPdf(source: Uint8Array | PDFDataRangeTransport, password?: string) {
   const input = source instanceof PDFDataRangeTransport
     ? { range: source, rangeChunkSize: RANGE_CHUNK_SIZE, disableAutoFetch: true, disableStream: true }
     : { data: source };
-  return getDocument({ ...input, BinaryDataFactory: LocalPdfResources, enableHWA: true });
+  return getDocument({
+    ...input,
+    ...(password !== undefined ? { password } : {}),
+    BinaryDataFactory: LocalPdfResources,
+    enableHWA: true,
+  });
 }

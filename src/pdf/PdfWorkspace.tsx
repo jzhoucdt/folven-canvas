@@ -8,6 +8,7 @@ import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocum
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta, ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { CompanionScratchpad, ScratchpadExpandTab } from '../components/CompanionScratchpad';
+import { DocumentErrorCard } from '../components/DocumentErrorCard';
 import { computePdfBarDodgeOffset, getPenWheelObstacle, rectsOverlap, subscribePenWheelObstacle, type PenWheelObstacle } from '../components/penWheelGeometryBus';
 import { createScratchpadCameraMemory } from '../components/scratchpadCamera';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
@@ -50,7 +51,9 @@ interface PdfWorkspaceProps extends PdfDocumentOptions {
   zoom: number;
   setZoom: (zoom: number) => void;
   registerFit: (fit: (() => void) | null) => void;
-  onOpen: () => void;
+  onOpen?: () => void;
+  onRetry?: () => void;
+  onRelink?: () => void;
   /** When true: hides internal CompanionScratchpad and floating 页面管理 button (pane header provides them). */
   embeddedInMultiPane?: boolean;
   /** Short label for the PDF resource, used in clip-mode toggle pill. */
@@ -178,16 +181,34 @@ export function createLayout(pages: readonly OrderedPdfPage[], defaultSize: Page
   return { frames, width: widest + sideInset * 2, height: top - pageGap / 2 };
 }
 
-export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, registerFit, onOpen,
+export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, registerFit, onOpen, onRetry, onRelink,
   embeddedInMultiPane, isFocusedPane = true, docLabel, onFocusPane, onPageChange, organizerOpen, onOrganizerChange,
   resolveClipTarget, onSpatialLinkJump, onPdfLinkRegion, readOnly = false, ...options }: PdfWorkspaceProps) {
-  const [load, setLoad] = useState<{ source: PdfSource; loaded?: LoadedPdf; error?: string } | null>(null);
+  const [load, setLoad] = useState<{
+    source: PdfSource;
+    loaded?: LoadedPdf;
+    error?: string;
+    requiresPassword?: boolean;
+    incorrectPassword?: boolean;
+  } | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const [passwordAttempt, setPasswordAttempt] = useState<{ sourceId: string; password: string; nonce: number } | null>(null);
   const loadedForFocus = useRef<LoadedPdf | null>(null);
+  const sourceId = source?.id;
+  useEffect(() => {
+    setPasswordAttempt((current) => current?.sourceId === sourceId ? current : null);
+    return () => {
+      setPasswordAttempt(null);
+    };
+  }, [sourceId]);
+  const activePassword = passwordAttempt && source && passwordAttempt.sourceId === source.id ? passwordAttempt.password : undefined;
+  const passwordNonce = passwordAttempt && source && passwordAttempt.sourceId === source.id ? passwordAttempt.nonce : 0;
   useEffect(() => {
     if (!source || (embeddedInMultiPane && !isFocusedPane)) return;
     const state = useInkStore.getState();
     if (state.activePdfDocId !== source.id) state.setActivePdf(source.name, source.id, loadedForFocus.current?.pdf.numPages);
   }, [source, embeddedInMultiPane, isFocusedPane]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retryCount and passwordNonce intentionally re-trigger PDF loading.
   useEffect(() => {
     setLoad(null);
     if (!source) return;
@@ -195,6 +216,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     const range = source.rangeTransport instanceof InkPdfRangeTransport ? source.rangeTransport.fork() : source.rangeTransport;
     let task: ReturnType<typeof loadPdf> | undefined;
     let releaseRaster: (() => void) | undefined;
+    const isPasswordException = (error: unknown) => error instanceof Error && error.name === 'PasswordException';
     const destroyTask = () => {
       releaseRaster?.();
       releaseRaster = undefined;
@@ -206,7 +228,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       const { loadPdf } = await import('./pdfLoader');
       controller.signal.throwIfAborted();
       // pdf.js transfers the input buffer to its worker. Sibling panes reuse the original.
-      task = loadPdf(input instanceof Uint8Array ? input.slice() : input);
+      task = loadPdf(input instanceof Uint8Array ? input.slice() : input, activePassword);
       const pdf = await task.promise;
       controller.signal.throwIfAborted();
       const blob = input instanceof Uint8Array && prepareRasterBlob(input);
@@ -214,7 +236,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       return { pdf, firstPage: await pdf.getPage(1), transport: input instanceof InkPdfRangeTransport ? input : undefined };
     }
     const fallback = async (error: unknown) => {
-      if (!range || !source.fallbackDownload || controller.signal.aborted) throw error;
+      if (!range || !source.fallbackDownload || controller.signal.aborted || isPasswordException(error)) throw error;
       range.abort();
       await destroyTask();
       controller.signal.throwIfAborted();
@@ -254,14 +276,39 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       if (controller.signal.aborted) return;
       range?.abort();
       void destroyTask();
-      const requiresPassword = error instanceof Error && error.name === 'PasswordException';
-      setLoad({ source, error: requiresPassword ? '这份 PDF 需要密码，请打开已解锁的文件。' : '无法打开 PDF，请重新选择文件。' });
+      const requiresPassword = isPasswordException(error);
+      const incorrectPassword = requiresPassword && (activePassword !== undefined || (error as { code?: number }).code === 2);
+      setLoad({
+        source,
+        error: requiresPassword
+          ? (incorrectPassword ? '密码不正确，请重试' : '这份 PDF 需要密码，请解锁后继续阅读。')
+          : '无法打开 PDF，请重新选择文件。',
+        requiresPassword,
+        incorrectPassword,
+      });
     });
     return () => {
       controller.abort(new Error('已关闭文档'));
       range?.abort();
       void destroyTask();
     };
+  }, [source, retryCount, activePassword, passwordNonce]);
+
+  const handleRetry = useCallback(() => {
+    setLoad(null);
+    setPasswordAttempt(null);
+    setRetryCount((count) => count + 1);
+    onRetry?.();
+  }, [onRetry]);
+
+  const handlePasswordSubmit = useCallback((password: string) => {
+    if (!source) return;
+    setLoad(null);
+    setPasswordAttempt((previous) => ({
+      sourceId: source.id,
+      password,
+      nonce: (previous?.nonce ?? 0) + 1,
+    }));
   }, [source]);
 
   const current = load?.source === source ? load : null;
@@ -276,7 +323,6 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
   const loaded = current?.loaded;
   loadedForFocus.current = loaded ?? null;
   const loadedPdf = loaded?.pdf;
-  const sourceId = source?.id;
   useEffect(() => {
     if (!loadedPdf || !sourceId || readOnly) return;
     const controller = new AbortController();
@@ -290,14 +336,24 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     resolveClipTarget={resolveClipTarget} onSpatialLinkJump={onSpatialLinkJump} onPdfLinkRegion={onPdfLinkRegion} />;
   const loading = Boolean(source && !current?.error);
   return <div className="pdf-empty">
-    {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label="正在打开 PDF"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface> : <div className="pdf-empty-body">
-      <LiquidSurface tier="control" className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
-      <h1>PDF 精读</h1>
-      {current?.error && <p role="alert">{current.error}</p>}
-      {!readOnly && <div className="pdf-empty-actions">
-        <button type="button" className="pdf-open-button" onClick={onOpen}><FileUp size={16} strokeWidth={1.5} aria-hidden="true" />打开 PDF</button>
+    {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label="正在打开 PDF"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+      : current?.error ? <DocumentErrorCard
+        title="PDF 精读"
+        message={current.requiresPassword ? '这份 PDF 需要密码，请解锁后继续阅读。' : current.error}
+        onRetry={handleRetry}
+        onRelink={!readOnly ? (onRelink ?? onOpen) : undefined}
+        passwordPrompt={current.requiresPassword ? {
+          resetKey: sourceId,
+          error: current.incorrectPassword ? '密码不正确，请重试' : undefined,
+          onSubmit: handlePasswordSubmit,
+        } : undefined}
+      /> : <div className="pdf-empty-body">
+        <LiquidSurface tier="control" className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+        <h1>PDF 精读</h1>
+        {!readOnly && onOpen && <div className="pdf-empty-actions">
+          <button type="button" className="pdf-open-button" onClick={onOpen}><FileUp size={16} strokeWidth={1.5} aria-hidden="true" />打开 PDF</button>
+        </div>}
       </div>}
-    </div>}
   </div>;
 });
 
