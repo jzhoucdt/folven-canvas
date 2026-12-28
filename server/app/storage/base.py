@@ -125,10 +125,12 @@ def backup_key(owner: str, backup_id: str) -> str:
     return f"{storage_prefix()}/backups/{_segment(owner)}/{_segment(backup_id)}.inkos"
 
 
-def thumbnail_key(sha256: str, batch_index: int | None = None) -> str:
+def thumbnail_key(sha256: str, batch_index: int | None = None, owner: str | None = None) -> str:
     if not SHA256.fullmatch(sha256) or (batch_index is not None and batch_index < 0):
         raise ValueError("Invalid thumbnail key")
     name = "manifest.json" if batch_index is None else f"{batch_index:04d}.webp-pack"
+    if owner is not None:
+        return f"{storage_prefix()}/thumbnails/{_segment(owner)}/{sha256}/{name}"
     return f"{storage_prefix()}/thumbnails/{sha256}/{name}"
 
 

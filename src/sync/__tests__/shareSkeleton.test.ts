@@ -123,4 +123,44 @@ describe('fetchShareSkeletonBundle', () => {
     ]);
     expect(onSnapshot).toHaveBeenCalledOnce();
   });
+
+  it('fetches presigned skeleton chunks without forwarding X-InkOS-Share-* headers', async () => {
+    const meta = await chunk('{}');
+    const pageA = await targetChunk('page-a');
+    const skeleton = makeSkeleton([{ targetId: 'page-a', chunks: [pageA.hash], bytes: pageA.length, entityCount: 0 }], meta);
+    const signedByHash = new Map([
+      [meta.hash, `https://cdn.example.test/chunks/${meta.hash}.identity?sig=1`],
+      [pageA.hash, `https://cdn.example.test/chunks/${pageA.hash}.identity?sig=2`],
+    ]);
+    const bytesBySignedUrl = new Map([
+      [signedByHash.get(meta.hash)!, meta.bytes],
+      [signedByHash.get(pageA.hash)!, pageA.bytes],
+    ]);
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      if (bytesBySignedUrl.has(input)) {
+        expect(init?.redirect).toBe('error');
+        expect(init?.headers).toBeUndefined();
+        return new Response(bytesBySignedUrl.get(input));
+      }
+      const url = new URL(input);
+      expect(init?.redirect).toBe('error');
+      if (url.pathname.endsWith('/skeleton')) return Response.json(skeleton);
+      expect(url.searchParams.get('presign')).toBe('1');
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Token')).toBe(token);
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Session')).toBe('sess-1');
+      const hash = url.pathname.split('/').at(-1)!;
+      return Response.json({ direct: true, url: signedByHash.get(hash), expires_at: Math.floor(Date.now() / 1000) + 120 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const receivedTargets: string[] = [];
+    await expect(fetchShareSkeletonBundle(serverUrl, token, 'sess-1', undefined, {
+      onSnapshot: async () => undefined,
+      onSkeleton: async () => undefined,
+      onTarget: async ({ targetId }) => { receivedTargets.push(targetId); },
+      onMeta: async () => undefined,
+      onIncremental: async () => undefined,
+    })).resolves.toMatchObject({ cursor: 20, skeleton: true });
+    expect(receivedTargets).toEqual(['page-a']);
+  });
 });

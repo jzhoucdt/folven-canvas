@@ -51,6 +51,33 @@ describe('presentation conversion', () => {
     expect(progress.mock.calls).toEqual([[0], [100]]);
   });
 
+  it('fetches presigned PPTX PDF URLs without forwarding X-Filename or Authorization headers', async () => {
+    const file = new File(['slides'], 'Deck.pptx', { type: 'application/zip' });
+    const progress = vi.fn();
+    const signedUrl = 'https://cdn.example.test/inkos/converted/pptx/ab/abc.pdf?X-Amz-Signature=sig';
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json(
+        { direct: true, url: signedUrl, expires_at: Math.floor(Date.now() / 1000) + 1800, converter: 'powerpoint' },
+        { status: 200, headers: { 'X-InkOS-Converter': 'powerpoint' } },
+      ))
+      .mockResolvedValueOnce(new Response('%PDF-1.7-remote', {
+        status: 200, headers: { 'Content-Type': 'application/pdf' },
+      }));
+    vi.stubGlobal('fetch', fetch);
+
+    const result = await convertPptxToPdf(file, { serverUrl, authToken: 'secret-token', onProgress: progress });
+    expect(result).toMatchObject({ ok: true, converter: 'powerpoint' });
+    if (result.ok) expect(await result.blob.text()).toBe('%PDF-1.7-remote');
+    expect(progress.mock.calls).toEqual([[0], [100]]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: 'POST', redirect: 'error' });
+    expect(fetch.mock.calls[1]?.[0]).toBe(signedUrl);
+    expect(fetch.mock.calls[1]?.[1]).toMatchObject({
+      method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+    });
+    expect(fetch.mock.calls[1]?.[1]?.headers).toBeUndefined();
+  });
+
   it.each([[501, 'NOT_IMPLEMENTED'], [413, 'ERROR'], [422, 'ERROR'], [200, 'ERROR']] as const)(
     'uses same-origin conversion and maps HTTP %i to %s', async (status, code) => {
       vi.stubGlobal('location', { origin: serverUrl });

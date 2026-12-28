@@ -17,6 +17,7 @@ import zstandard
 from server.app import pptx_converter
 from server.app.db import Database
 from server.app.main import create_app
+from server.app.share_rooms import share_signed_url_ttl_seconds
 from server.app.storage import (
     DualWriteStorage, LocalDiskStorage, PresignedDownload, PresignedUpload, S3CompatibleStorage,
     backup_key, converted_pdf_key, share_bundle_chunk_key, share_bundle_manifest_key, thumbnail_key,
@@ -40,23 +41,44 @@ class FakeRemoteStorage(LocalDiskStorage):
 
     def __init__(self, root: Path):
         super().__init__(root)
-        self.presigned_downloads: list[tuple[str, str | None]] = []
-        self.presigned_uploads: list[tuple[str, bool]] = []
+        self.presigned_downloads: list[tuple[str, str | None, int, str | None]] = []
+        self.presigned_uploads: list[tuple[str, str, bool]] = []
         self.put_keys: list[str] = []
+        self.verify_calls: list[str] = []
 
     def put_bytes(self, key, data, content_type="application/octet-stream", content_md5=None, forbid_overwrite=False):
         self.put_keys.append(key)
         super().put_bytes(key, data, content_type=content_type, content_md5=content_md5, forbid_overwrite=forbid_overwrite)
 
+    def verify_object(self, key, expected_size=None, expected_sha256=None):
+        self.verify_calls.append(key)
+        return super().verify_object(key, expected_size=expected_size, expected_sha256=expected_sha256)
+
     def presign_upload(self, key, size, content_type, content_md5=None, forbid_overwrite=True, ttl=900):
-        self.presigned_uploads.append((key, forbid_overwrite))
-        headers = {"Content-MD5": content_md5} if content_md5 else {}
+        self.presigned_uploads.append((key, content_type, forbid_overwrite))
+        headers = {"Content-Type": content_type}
+        if content_md5:
+            headers["Content-MD5"] = content_md5
         if forbid_overwrite:
             headers["x-oss-forbid-overwrite"] = "true"
         return PresignedUpload(f"https://cdn.example.test/upload/{key}", time.time() + ttl, headers, direct=True)
 
+    def presign_download(self, key, ttl=1800, filename=None, supports_range=True, *, content_encoding=None):
+        self.presigned_downloads.append((key, filename, ttl, content_encoding))
+        params = []
+        if filename:
+            params.append(f"filename={filename}")
+        if content_encoding:
+            params.append(f"encoding={content_encoding}")
+        suffix = f"?{'&'.join(params)}" if params else ""
+        return PresignedDownload(f"https://cdn.example.test/{key}{suffix}", time.time() + ttl, supports_range, direct=True)
+
+
+class FakeRemoteStorageNoContentEncoding(FakeRemoteStorage):
+    """Custom remote MediaStorage backend that does NOT support content_encoding on presign_download."""
+
     def presign_download(self, key, ttl=1800, filename=None, supports_range=True):
-        self.presigned_downloads.append((key, filename))
+        self.presigned_downloads.append((key, filename, ttl, None))
         suffix = f"?filename={filename}" if filename else ""
         return PresignedDownload(f"https://cdn.example.test/{key}{suffix}", time.time() + ttl, supports_range, direct=True)
 
@@ -151,54 +173,78 @@ def test_thumbnails_offload_and_local_fallback_with_share_auth(tmp_path, mode):
         assert client.put(f"/api/blobs/{PDF_SHA256}", headers=ALICE, content=PDF_DATA).status_code == 200
 
         # Presign upload plan: direct in remote/dual mode with MD5, proxy in local mode.
+        # Caller-supplied unsafe content_type is ignored in favor of fixed safe media types.
+        alice_manifest_key = thumbnail_key(PDF_SHA256, owner="alice")
+        alice_batch_key = thumbnail_key(PDF_SHA256, 0, owner="alice")
         plan_res = client.post(
             f"/api/thumbnails/{PDF_SHA256}/batches/0/presign-upload",
             headers=ALICE,
-            json={"size": len(BATCH_BYTES), "content_md5": _md5(BATCH_BYTES)},
+            json={"size": len(BATCH_BYTES), "content_md5": _md5(BATCH_BYTES), "content_type": "text/html"},
         )
         assert plan_res.status_code == 200
         plan = plan_res.json()
         if mode in ("remote", "dual"):
             assert plan["direct"] is True
-            assert plan["storage_key"] == thumbnail_key(PDF_SHA256, 0)
-            assert plan["url"] == f"https://cdn.example.test/upload/{thumbnail_key(PDF_SHA256, 0)}"
+            assert plan["storage_key"] == alice_batch_key
+            assert plan["url"] == f"https://cdn.example.test/upload/{alice_batch_key}"
+            assert plan["required_headers"]["Content-Type"] == "application/octet-stream"
         else:
             assert plan["direct"] is False
             assert plan["url"] == f"/api/thumbnails/{PDF_SHA256}/batches/0"
 
+        manifest_plan = client.post(
+            f"/api/thumbnails/{PDF_SHA256}/manifest/presign-upload",
+            headers=ALICE,
+            json={"size": len(MANIFEST_BYTES), "content_md5": _md5(MANIFEST_BYTES), "content_type": "image/svg+xml"},
+        ).json()
+        if mode in ("remote", "dual"):
+            assert manifest_plan["required_headers"]["Content-Type"] == "application/json"
+
         # Upload manifest and batch 0.
         put_m = client.put(f"/api/thumbnails/{PDF_SHA256}/manifest", headers=ALICE, content=MANIFEST_BYTES)
         assert put_m.status_code == 200
-        assert put_m.json()["storage_key"] == thumbnail_key(PDF_SHA256)
+        assert put_m.json()["storage_key"] == alice_manifest_key
         put_b = client.put(f"/api/thumbnails/{PDF_SHA256}/batches/0", headers=ALICE, content=BATCH_BYTES)
         assert put_b.status_code == 200
-        assert put_b.json()["storage_key"] == thumbnail_key(PDF_SHA256, 0)
+        assert put_b.json()["storage_key"] == alice_batch_key
 
-        # Bob cannot access Alice's thumbnails.
+        # Bob cannot access Alice's thumbnails, and even if Bob uploads the same PDF blob,
+        # Bob's thumbnails are isolated under Bob's owner scope and cannot poison Alice's.
         assert client.get(f"/api/thumbnails/{PDF_SHA256}/manifest", headers=BOB, follow_redirects=False).status_code == 404
         assert client.get(f"/api/thumbnails/{PDF_SHA256}/batches/0", headers=BOB, follow_redirects=False).status_code == 404
+        assert client.put(f"/api/blobs/{PDF_SHA256}", headers=BOB, content=PDF_DATA).status_code == 200
+        bob_put = client.put(f"/api/thumbnails/{PDF_SHA256}/manifest", headers=BOB, content=b'{"pages":999}')
+        assert bob_put.status_code == 200
+        assert bob_put.json()["storage_key"] == thumbnail_key(PDF_SHA256, owner="bob")
+        if mode in ("remote", "dual"):
+            assert remote.get_bytes(alice_manifest_key) == MANIFEST_BYTES
 
         # HEAD always returns 200 with Content-Length (never redirects HEAD to GET-signed URL).
         head_m = client.head(f"/api/thumbnails/{PDF_SHA256}/manifest", headers=ALICE, follow_redirects=False)
         assert head_m.status_code == 200
         assert head_m.headers["content-length"] == str(len(MANIFEST_BYTES))
 
-        # GET redirects to presigned URL when remote/dual, or serves bytes locally.
+        # GET redirects to presigned attachment URL when remote/dual, or serves bytes locally.
+        if remote is not None:
+            remote.verify_calls.clear()
         get_m = client.get(f"/api/thumbnails/{PDF_SHA256}/manifest", headers=ALICE, follow_redirects=False)
         get_b = client.get(f"/api/thumbnails/{PDF_SHA256}/batches/0", headers=ALICE, follow_redirects=False)
         if mode in ("remote", "dual"):
             assert get_m.status_code == 302
-            assert get_m.headers["location"] == f"https://cdn.example.test/{thumbnail_key(PDF_SHA256)}"
+            assert get_m.headers["location"] == f"https://cdn.example.test/{alice_manifest_key}?filename=manifest.json"
             assert get_m.headers["cache-control"] == "private, no-store"
             assert get_b.status_code == 302
-            assert get_b.headers["location"] == f"https://cdn.example.test/{thumbnail_key(PDF_SHA256, 0)}"
-            assert remote.get_bytes(thumbnail_key(PDF_SHA256)) == MANIFEST_BYTES
-            assert remote.get_bytes(thumbnail_key(PDF_SHA256, 0)) == BATCH_BYTES
+            assert get_b.headers["location"] == f"https://cdn.example.test/{alice_batch_key}?filename=0000.webp-pack"
+            assert remote.get_bytes(alice_manifest_key) == MANIFEST_BYTES
+            assert remote.get_bytes(alice_batch_key) == BATCH_BYTES
+            # DualWriteStorage must only HEAD primary once per GET (no duplicate verify_object).
+            assert remote.verify_calls == [alice_manifest_key, alice_batch_key]
+            assert remote.presigned_downloads[-1][2] == 1800
         else:
             assert get_m.status_code == 200 and get_m.content == MANIFEST_BYTES
             assert get_b.status_code == 200 and get_b.content == BATCH_BYTES
 
-        # Share guest authorization: share workspace referencing PDF_SHA256.
+        # Share guest authorization: share workspace referencing PDF_SHA256 uses short share TTL.
         _seed_shared_workspace(client, ALICE, workspace_id="ws-thumb", doc_sha256=PDF_SHA256)
         share_token = client.post("/api/shares", headers=ALICE, json={"workspaceId": "ws-thumb"}).json()["token"]
         guest_res = client.get(
@@ -208,7 +254,9 @@ def test_thumbnails_offload_and_local_fallback_with_share_auth(tmp_path, mode):
         )
         if mode in ("remote", "dual"):
             assert guest_res.status_code == 302
-            assert guest_res.headers["location"] == f"https://cdn.example.test/{thumbnail_key(PDF_SHA256, 0)}"
+            assert guest_res.headers["location"] == f"https://cdn.example.test/{alice_batch_key}?filename=0000.webp-pack"
+            assert remote.presigned_downloads[-1][2] == share_signed_url_ttl_seconds()
+            assert remote.presigned_downloads[-1][2] <= 120
         else:
             assert guest_res.status_code == 200 and guest_res.content == BATCH_BYTES
         assert guest_res.headers["referrer-policy"] == "no-referrer"
@@ -283,10 +331,12 @@ def test_pptx_convert_offloads_to_object_storage_and_falls_back_locally(tmp_path
         )
         expected_key = converted_pdf_key(PDF_SHA256)
         if mode == "remote":
-            assert res.status_code == 303
-            assert res.headers["location"] == f"https://cdn.example.test/{expected_key}?filename=Quarterly.pdf"
+            assert res.status_code == 200
+            payload = res.json()
+            assert payload["direct"] is True
+            assert payload["url"] == f"https://cdn.example.test/{expected_key}?filename=Quarterly.pdf"
+            assert payload["converter"] == "powerpoint"
             assert res.headers["x-inkos-converter"] == "powerpoint"
-            assert res.headers["content-disposition"] == 'inline; filename="Quarterly.pdf"'
             assert res.headers["cache-control"] == "private, no-store"
             assert remote.get_bytes(expected_key) == PDF_DATA
 
@@ -297,8 +347,8 @@ def test_pptx_convert_offloads_to_object_storage_and_falls_back_locally(tmp_path
                 content=PPTX_DATA,
                 follow_redirects=False,
             )
-            assert res2.status_code == 303
-            assert res2.headers["location"] == res.headers["location"]
+            assert res2.status_code == 200
+            assert res2.json()["url"] == payload["url"]
         else:
             assert res.status_code == 200
             assert res.content == PDF_DATA
@@ -324,8 +374,11 @@ def test_pptx_local_engine_conversion_also_offloads_when_remote_configured(tmp_p
             follow_redirects=False,
         )
     expected_key = converted_pdf_key(PDF_SHA256)
-    assert res.status_code == 303
-    assert res.headers["location"] == f"https://cdn.example.test/{expected_key}?filename=Deck.pdf"
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["direct"] is True
+    assert payload["url"] == f"https://cdn.example.test/{expected_key}?filename=Deck.pdf"
+    assert payload["converter"] == "libreoffice"
     assert res.headers["x-inkos-converter"] == "libreoffice"
     assert remote.get_bytes(expected_key) == PDF_DATA
 
@@ -357,7 +410,7 @@ def test_share_bundle_offloads_chunks_cold_start_manifest_and_enforces_auth(tmp_
         bundle_store = app.state.share_bundle_store
         assert all(not pub.chunks for pub in bundle_store._skeletons.values())
 
-        # GET chunk redirects (302) for gzip, identity, and zstd encodings.
+        # GET chunk redirects (302) by default, and returns JSON presigned URL with presign=1.
         for encoding in ("gzip", "identity", "zstd"):
             chunk_res = client.get(
                 f"{base}/bundle/chunk/{digest}?encoding={encoding}",
@@ -366,8 +419,21 @@ def test_share_bundle_offloads_chunks_cold_start_manifest_and_enforces_auth(tmp_
             )
             assert chunk_res.status_code == 302
             expected_key = share_bundle_chunk_key(share_id, digest, encoding)
-            assert chunk_res.headers["location"] == f"https://cdn.example.test/{expected_key}"
+            expected_suffix = f"?encoding={encoding}" if encoding in ("gzip", "zstd") else ""
+            assert chunk_res.headers["location"] == f"https://cdn.example.test/{expected_key}{expected_suffix}"
             assert chunk_res.headers["cache-control"] == "private, no-store"
+
+            presign_res = client.get(
+                f"{base}/bundle/chunk/{digest}?encoding={encoding}&presign=1",
+                headers=headers,
+                follow_redirects=False,
+            )
+            assert presign_res.status_code == 200
+            assert presign_res.json()["direct"] is True
+            assert presign_res.json()["url"] == f"https://cdn.example.test/{expected_key}{expected_suffix}"
+            assert presign_res.json()["encoding"] == encoding
+            assert presign_res.headers["cache-control"] == "private, no-store"
+
             stored = remote.get_bytes(expected_key)
             assert stored is not None
             if encoding == "gzip":
@@ -412,7 +478,7 @@ def test_share_bundle_offloads_chunks_cold_start_manifest_and_enforces_auth(tmp_
             follow_redirects=False,
         )
         assert cold_chunk.status_code == 302
-        assert cold_chunk.headers["location"] == f"https://cdn.example.test/{gzip_key}"
+        assert cold_chunk.headers["location"] == f"https://cdn.example.test/{gzip_key}?encoding=gzip"
 
         # 3. Full /bundle checkpoint also offloads chunks and redirects.
         monkeypatch.setattr(service, "scope", original_scope)
@@ -425,7 +491,9 @@ def test_share_bundle_offloads_chunks_cold_start_manifest_and_enforces_auth(tmp_
             follow_redirects=False,
         )
         assert snap_res.status_code == 302
-        assert snap_res.headers["location"] == f"https://cdn.example.test/{share_bundle_chunk_key(share_id, snap_digest, 'gzip')}"
+        assert snap_res.headers["location"] == (
+            f"https://cdn.example.test/{share_bundle_chunk_key(share_id, snap_digest, 'gzip')}?encoding=gzip"
+        )
 
         # 4. Revoking/replacing share invalidates old share chunks.
         client.post("/api/shares", headers=ALICE, json={"workspaceId": "ws-share"})
@@ -440,7 +508,63 @@ def test_share_bundle_local_fallback_serves_bytes_directly(tmp_path):
         base = f"/api/share/{token}"
         skel = client.get(f"{base}/skeleton").json()
         digest = skel["bundle"]["targets"][0]["chunks"][0]
-        res = client.get(f"{base}/bundle/chunk/{digest}?encoding=identity", follow_redirects=False)
+        res = client.get(f"{base}/bundle/chunk/{digest}?encoding=identity&presign=1", follow_redirects=False)
         assert res.status_code == 200
         assert hashlib.sha256(res.content).hexdigest() == digest
         assert res.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def test_share_bundle_custom_remote_without_content_encoding_falls_back_to_origin(tmp_path):
+    db = Database(f"sqlite:///{tmp_path / 'app.db'}")
+    local = LocalDiskStorage(tmp_path / "blobs")
+    remote = FakeRemoteStorageNoContentEncoding(tmp_path / "remote")
+    app = create_app(
+        db,
+        require_auth=True,
+        resolve_bearer={"alice": "alice"}.get,
+        blob_dir=local.root,
+        media_storage=remote,
+    )
+    with TestClient(app) as client:
+        _seed_shared_workspace(client, ALICE, workspace_id="ws-no-ce")
+        created = client.post("/api/shares", headers=ALICE, json={"workspaceId": "ws-no-ce"}).json()
+        token = created["token"]
+        share_id = created["share"]["id"]
+        base = f"/api/share/{token}"
+        skel = client.get(f"{base}/skeleton").json()
+        digest = skel["bundle"]["targets"][0]["chunks"][0]
+
+        # gzip and zstd must fall back to origin so Content-Encoding is set properly.
+        for encoding in ("gzip", "zstd"):
+            res = client.get(f"{base}/bundle/chunk/{digest}?encoding={encoding}", follow_redirects=False)
+            assert res.status_code == 200
+            assert res.headers["content-encoding"] == encoding
+
+        # identity does not require Content-Encoding and still offloads via presigned URL.
+        id_res = client.get(f"{base}/bundle/chunk/{digest}?encoding=identity&presign=1", follow_redirects=False)
+        assert id_res.status_code == 200
+        assert id_res.json()["direct"] is True
+        assert id_res.json()["url"] == f"https://cdn.example.test/{share_bundle_chunk_key(share_id, digest, 'identity')}"
+
+
+def test_local_stored_object_get_avoids_verify_object_double_read(tmp_path, monkeypatch):
+    app, _db, _remote, local = _make_app(tmp_path, remote=False, require_auth=True)
+    verify_calls = []
+    original_verify = local.verify_object
+
+    def tracked_verify(*args, **kwargs):
+        verify_calls.append(args[0])
+        return original_verify(*args, **kwargs)
+
+    monkeypatch.setattr(local, "verify_object", tracked_verify)
+    with TestClient(app) as client:
+        assert client.put("/api/backups/fast-read", headers=ALICE, content=BACKUP_BYTES).status_code == 200
+        verify_calls.clear()
+        head_res = client.head("/api/backups/fast-read", headers=ALICE)
+        assert head_res.status_code == 200
+        assert int(head_res.headers["content-length"]) == len(BACKUP_BYTES)
+        get_res = client.get("/api/backups/fast-read", headers=ALICE)
+        assert get_res.status_code == 200
+        assert get_res.content == BACKUP_BYTES
+        assert verify_calls == []
+

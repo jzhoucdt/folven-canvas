@@ -71,13 +71,15 @@ from .compute.queue import ComputeJobQueue, build_compute_queue_from_env
 from .compute.router import register_compute_routes
 from .db import SHARE_ANNOTATIONS, OperationConflictError, SNAPSHOT_COLLECTION, Database, SeatLimitError, SnapshotConflict
 from .p2p_signaling import P2PSignalingHub, register_p2p_routes
-from .share_rooms import SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes
+from .share_rooms import (
+    SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes, share_signed_url_ttl_seconds,
+)
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
 from .snapshot_store import InvalidSnapshotId, SnapshotStore, validate_snapshot_id
 from .storage import (
-    MediaStorage, backup_key, converted_pdf_key, create_storage, is_remote_storage, thumbnail_key,
-    validate_content_md5,
+    DualWriteStorage, LocalDiskStorage, MediaStorage, backup_key, converted_pdf_key, create_storage,
+    is_remote_storage, thumbnail_key, validate_content_md5,
 )
 
 Id = Annotated[str, Field(min_length=1, max_length=512)]
@@ -1026,12 +1028,16 @@ def create_app(
 
             signed = await run_in_threadpool(_offload_pdf)
             if signed.direct:
-                return RedirectResponse(
-                    signed.url,
-                    status_code=303,
+                return JSONResponse(
+                    {
+                        "direct": True,
+                        "url": signed.url,
+                        "expires_at": signed.expires_at,
+                        "converter": backend,
+                    },
+                    status_code=200,
                     headers={
                         "X-InkOS-Converter": backend,
-                        "Content-Disposition": upload.content_disposition,
                         "Cache-Control": "private, no-store",
                     },
                 )
@@ -1211,7 +1217,9 @@ def create_app(
             raise HTTPException(400, empty_detail)
         return bytes(buf)
 
-    def _presign_object_upload(key: str, body: PresignObject, proxy_url: str, extra: dict[str, Any]) -> dict[str, Any]:
+    def _presign_object_upload(
+        key: str, body: PresignObject, proxy_url: str, extra: dict[str, Any], *, content_type: str,
+    ) -> dict[str, Any]:
         if body.size > _configured_blob_cap():
             raise HTTPException(413, "Upload exceeds size limit")
         if is_remote_storage(storage) and body.content_md5:
@@ -1220,7 +1228,7 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(400, "Invalid Content-MD5") from exc
             signed = storage.presign_upload(
-                key, body.size, body.content_type, content_md5=body.content_md5, forbid_overwrite=False,
+                key, body.size, content_type, content_md5=body.content_md5, forbid_overwrite=False,
             )
             if signed.direct:
                 return {**asdict(signed), "mode": "single", "storage_key": key, **extra}
@@ -1234,18 +1242,53 @@ def create_app(
         not_found_detail: str,
         filename: str | None = None,
         local_cache_control: str = "private, no-store",
+        ttl: int = 1800,
     ) -> Response:
-        meta = storage.verify_object(key)
-        if meta is None:
-            raise HTTPException(404, not_found_detail)
         headers: dict[str, str] = {"Cache-Control": local_cache_control}
         if filename:
             headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        is_local = isinstance(storage, LocalDiskStorage) and storage.backend == "local"
         if head_only:
-            headers["Content-Length"] = str(meta.size)
+            if is_local:
+                try:
+                    size = storage.path_for(key).stat().st_size
+                except FileNotFoundError:
+                    raise HTTPException(404, not_found_detail) from None
+            else:
+                meta = storage.verify_object(key)
+                if meta is None:
+                    raise HTTPException(404, not_found_detail)
+                size = meta.size
+            headers["Content-Length"] = str(size)
             headers["Cache-Control"] = "private, no-store"
             return Response(media_type=media_type, headers=headers)
-        signed = storage.presign_download(key, ttl=1800, filename=filename, supports_range=True)
+        if is_local:
+            data = storage.get_bytes(key)
+            if data is None:
+                raise HTTPException(404, not_found_detail)
+            return Response(content=data, media_type=media_type, headers=headers)
+        if isinstance(storage, DualWriteStorage):
+            target: MediaStorage = storage.primary
+            if target.verify_object(key) is None:
+                target = storage.legacy
+                if isinstance(target, LocalDiskStorage) and target.backend == "local":
+                    data = target.get_bytes(key)
+                    if data is None:
+                        raise HTTPException(404, not_found_detail)
+                    return Response(content=data, media_type=media_type, headers=headers)
+                if target.verify_object(key) is None:
+                    raise HTTPException(404, not_found_detail)
+            signed = target.presign_download(key, ttl=ttl, filename=filename, supports_range=True)
+            if signed.direct:
+                return RedirectResponse(signed.url, status_code=302, headers={"Cache-Control": "private, no-store"})
+            data = target.get_bytes(key)
+            if data is None:
+                raise HTTPException(404, not_found_detail)
+            return Response(content=data, media_type=media_type, headers=headers)
+        meta = storage.verify_object(key)
+        if meta is None:
+            raise HTTPException(404, not_found_detail)
+        signed = storage.presign_download(key, ttl=ttl, filename=filename, supports_range=True)
         if signed.direct:
             return RedirectResponse(signed.url, status_code=302, headers={"Cache-Control": "private, no-store"})
         data = storage.get_bytes(key)
@@ -1257,7 +1300,7 @@ def create_app(
         if not await run_in_threadpool(db.existing_blobs, account, [sha256]):
             raise HTTPException(404, "Blob not found")
         data = await _read_bounded_body(request, _configured_blob_cap(), "Thumbnail payload is empty")
-        key = thumbnail_key(sha256, batch_index)
+        key = thumbnail_key(sha256, batch_index, owner=account)
         content_type = "application/json" if batch_index is None else "application/octet-stream"
         await run_in_threadpool(storage.put_bytes, key, data, content_type)
         return {
@@ -1286,8 +1329,11 @@ def create_app(
     def presign_thumbnail_manifest(sha256: Sha256, body: PresignObject, account: Annotated[str, Depends(owner)]):
         if not db.existing_blobs(account, [sha256]):
             raise HTTPException(404, "Blob not found")
-        key = thumbnail_key(sha256, None)
-        return _presign_object_upload(key, body, f"/api/thumbnails/{sha256}/manifest", {"sha256": sha256, "batchIndex": None})
+        key = thumbnail_key(sha256, None, owner=account)
+        return _presign_object_upload(
+            key, body, f"/api/thumbnails/{sha256}/manifest", {"sha256": sha256, "batchIndex": None},
+            content_type="application/json",
+        )
 
     @app.post("/api/thumbnails/{sha256}/batches/{batch_index}/presign-upload")
     def presign_thumbnail_batch(
@@ -1298,9 +1344,10 @@ def create_app(
     ):
         if not db.existing_blobs(account, [sha256]):
             raise HTTPException(404, "Blob not found")
-        key = thumbnail_key(sha256, batch_index)
+        key = thumbnail_key(sha256, batch_index, owner=account)
         return _presign_object_upload(
             key, body, f"/api/thumbnails/{sha256}/batches/{batch_index}", {"sha256": sha256, "batchIndex": batch_index},
+            content_type="application/octet-stream",
         )
 
     @app.head("/api/thumbnails/{sha256}/manifest")
@@ -1308,12 +1355,15 @@ def create_app(
     def get_thumbnail_manifest(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
         if not db.existing_blobs(account, [sha256]):
             raise HTTPException(404, "Thumbnail manifest not found")
+        ttl = share_signed_url_ttl_seconds() if getattr(request.state, "share_authenticated", False) else 1800
         return _serve_stored_object(
-            thumbnail_key(sha256, None),
+            thumbnail_key(sha256, None, owner=account),
             head_only=request.method == "HEAD",
             media_type="application/json",
             not_found_detail="Thumbnail manifest not found",
+            filename="manifest.json",
             local_cache_control="private, max-age=31536000, immutable",
+            ttl=ttl,
         )
 
     @app.head("/api/thumbnails/{sha256}/batches/{batch_index}")
@@ -1326,12 +1376,15 @@ def create_app(
     ):
         if not db.existing_blobs(account, [sha256]):
             raise HTTPException(404, "Thumbnail batch not found")
+        ttl = share_signed_url_ttl_seconds() if getattr(request.state, "share_authenticated", False) else 1800
         return _serve_stored_object(
-            thumbnail_key(sha256, batch_index),
+            thumbnail_key(sha256, batch_index, owner=account),
             head_only=request.method == "HEAD",
             media_type="application/octet-stream",
             not_found_detail="Thumbnail batch not found",
+            filename=f"{batch_index:04d}.webp-pack",
             local_cache_control="private, max-age=31536000, immutable",
+            ttl=ttl,
         )
 
     @app.put("/api/backups/{backup_id}")
@@ -1352,7 +1405,10 @@ def create_app(
     def presign_backup_upload(backup_id: str, body: PresignObject, account: Annotated[str, Depends(owner)]):
         validate_snapshot_id(backup_id)
         key = backup_key(account, backup_id)
-        return _presign_object_upload(key, body, f"/api/backups/{backup_id}", {"backupId": backup_id})
+        return _presign_object_upload(
+            key, body, f"/api/backups/{backup_id}", {"backupId": backup_id},
+            content_type="application/octet-stream",
+        )
 
     @app.head("/api/backups/{backup_id}")
     @app.get("/api/backups/{backup_id}")

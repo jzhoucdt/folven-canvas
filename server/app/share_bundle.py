@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 import gzip
+import inspect
 import json
 import logging
 import os
@@ -695,11 +696,23 @@ class ShareBundleStore:
                 return data
         raise HTTPException(404, "Share chunk not found")
 
+    @staticmethod
+    def _supports_content_encoding(storage: MediaStorage) -> bool:
+        if isinstance(storage, S3CompatibleStorage):
+            return True
+        try:
+            params = inspect.signature(storage.presign_download).parameters
+        except (TypeError, ValueError):
+            return False
+        return "content_encoding" in params
+
     def presign_chunk(
         self, share: dict, digest: str, encoding: str, viewer=None, *, ttl: int = 1800,
     ) -> PresignedDownload | None:
         memory_gzip = self._authorize_chunk(share, digest, viewer)
         if self._remote is None:
+            return None
+        if encoding in ("gzip", "zstd") and not self._supports_content_encoding(self._remote):
             return None
         target_key = share_bundle_chunk_key(share["id"], digest, encoding)
         if encoding == "gzip":
@@ -717,7 +730,7 @@ class ShareBundleStore:
                 raw = gzip.decompress(gz_data)
                 encoded = _zstandard().ZstdCompressor().compress(raw) if encoding == "zstd" else raw
                 _put_immutable(self._remote, target_key, encoded)
-        if isinstance(self._remote, S3CompatibleStorage) and encoding in ("gzip", "zstd"):
+        if encoding in ("gzip", "zstd"):
             signed = self._remote.presign_download(target_key, ttl=ttl, supports_range=True, content_encoding=encoding)
         else:
             signed = self._remote.presign_download(target_key, ttl=ttl, supports_range=True)

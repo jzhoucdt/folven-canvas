@@ -2048,7 +2048,9 @@ def register_share_routes(
     @app.head("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
     @app.get("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
     def share_bundle_chunk(
-        token: str, sha256: str, request: Request, encoding: Literal["identity", "gzip", "zstd"] | None = None,
+        token: str, sha256: str, request: Request,
+        encoding: Literal["identity", "gzip", "zstd"] | None = None,
+        presign: bool = False,
     ):
         share = service.authorize_share(request, token=token)
         viewer = request.state.share_viewer
@@ -2058,6 +2060,17 @@ def register_share_routes(
                 share, sha256, selected, viewer, ttl=share_signed_url_ttl_seconds(),
             )
             if signed is not None:
+                if presign:
+                    return JSONResponse(
+                        {
+                            "direct": True,
+                            "url": signed.url,
+                            "expires_at": signed.expires_at,
+                            "supports_range": signed.supports_range,
+                            "encoding": selected,
+                        },
+                        headers={"Vary": _VARY, "Cache-Control": "private, no-store"},
+                    )
                 from fastapi.responses import RedirectResponse
 
                 representation = sha256 if selected == "identity" else f"{sha256}-{selected}"

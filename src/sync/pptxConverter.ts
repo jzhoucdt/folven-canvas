@@ -73,12 +73,33 @@ export async function convertPptxToPdf(file: File, config: PptxConvertConfig): P
   try {
     reportProgress(0);
     const response = await fetch(`${base}/api/convert/pptx?filename=${filename}`, {
-      method: 'POST', headers, body: file, credentials: 'omit', redirect: 'follow', cache: 'no-store',
+      method: 'POST', headers, body: file, credentials: 'omit', redirect: 'error', cache: 'no-store',
     });
-    if (response.status === 200 && /^application\/pdf(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+    const responseType = response.headers.get('Content-Type') ?? '';
+    if (response.status === 200 && /^application\/pdf(?:\s*;|$)/i.test(responseType)) {
       const blob = await response.blob();
       reportProgress(100);
       return { ok: true, blob, converter: response.headers.get('X-InkOS-Converter') ?? undefined };
+    }
+    if (response.status === 200 && /^application\/json(?:\s*;|$)/i.test(responseType)) {
+      const plan = await response.json() as { direct?: boolean; url?: string; converter?: string };
+      if (plan?.direct && typeof plan.url === 'string' && plan.url) {
+        const pdfResponse = await fetch(plan.url, {
+          method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+        });
+        if (pdfResponse.status === 200 && /^application\/pdf(?:\s*;|$)/i.test(pdfResponse.headers.get('Content-Type') ?? '')) {
+          const blob = await pdfResponse.blob();
+          reportProgress(100);
+          return {
+            ok: true,
+            blob,
+            converter: typeof plan.converter === 'string'
+              ? plan.converter
+              : response.headers.get('X-InkOS-Converter') ?? undefined,
+          };
+        }
+        return { ok: false, code: 'ERROR', message: `课件转换失败（${pdfResponse.status}），请重试或将课件导出为 PDF 后导入。` };
+      }
     }
     if ([404, 405, 501].includes(response.status)) {
       return { ok: false, code: 'NOT_IMPLEMENTED', message: '当前服务端未启用 PPTX 转换引擎，请先将课件导出为 PDF 后导入。' };

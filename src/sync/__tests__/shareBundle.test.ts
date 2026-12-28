@@ -185,4 +185,36 @@ describe('fetchShareBundle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(callbacks.onIncremental).not.toHaveBeenCalled();
   });
+
+  it('fetches presigned chunk URLs in a second request without X-InkOS-Share-* headers and with redirect: error', async () => {
+    const [snapshots] = await Promise.all([split(JSON.stringify(snapshot), chunkBytes)]);
+    const hash = snapshots.hashes[0];
+    const signedUrl = `https://cdn.example.test/inkos/share-bundles/share/${hash}.identity?X-Amz-Signature=sig`;
+    const manifest = {
+      shareId: snapshot.share.id, workspaceId: snapshot.workspace.id, cursor: 10,
+      snapshotChunks: snapshots.hashes, opChunks: [],
+      snapshotBytes: snapshots.bytes, opBytes: 0, encoding: 'identity', chunkBytes, createdAt: 100,
+    };
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      if (input === signedUrl) {
+        expect(init?.redirect).toBe('error');
+        expect(init?.headers).toBeUndefined();
+        return new Response(snapshots.chunks.get(hash));
+      }
+      const url = new URL(input);
+      expect(init?.redirect).toBe('error');
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Token')).toBe(token);
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Session')).toBe(sessionToken);
+      if (url.pathname === bundlePath) return Response.json(manifest);
+      expect(url.searchParams.get('presign')).toBe('1');
+      return Response.json({ direct: true, url: signedUrl, expires_at: Math.floor(Date.now() / 1000) + 120 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const callbacks = { onSnapshot: vi.fn(), onIncremental: vi.fn() };
+    await expect(fetchShareBundle(serverUrl, token, sessionToken, undefined, callbacks))
+      .resolves.toEqual({ cursor: 10, source: 'bundle' });
+    expect(callbacks.onSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });
