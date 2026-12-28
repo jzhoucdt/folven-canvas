@@ -31,9 +31,20 @@ describe('Time Machine drawer', () => {
   const onRestore = vi.fn();
   const onClose = vi.fn();
   const backups = Array.from({ length: 5 }, (_, i) => snapshot(`backup-${i}`, `版本 ${i}`, i === 4 ? 'safety' : 'auto', i));
+  const addedDialogMethods: ('showModal' | 'close')[] = [];
 
   beforeEach(async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    addedDialogMethods.length = 0;
+    for (const method of ['showModal', 'close'] as const) {
+      if (!(method in HTMLDialogElement.prototype)) {
+        addedDialogMethods.push(method);
+        Object.defineProperty(HTMLDialogElement.prototype, method, {
+          configurable: true,
+          value(this: HTMLDialogElement) { this.open = method === 'showModal'; },
+        });
+      }
+    }
     await inkDb.open();
     useInkStore.setState(useInkStore.getInitialState(), true);
     onRestore.mockClear();
@@ -46,6 +57,9 @@ describe('Time Machine drawer', () => {
     await act(() => root.unmount());
     await inkDb.delete();
     mount.remove();
+    for (const method of addedDialogMethods) {
+      delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>)[method];
+    }
     vi.unstubAllGlobals();
   });
 
@@ -123,7 +137,7 @@ describe('Time Machine drawer', () => {
     expect(onRestore).toHaveBeenCalledExactlyOnceWith(milestone.id);
   });
 
-  it('expands all backups without milestones and previews and deletes a safety backup', async () => {
+  it('expands all backups without milestones and requires two-step inline confirmation before deleting a safety backup', async () => {
     await render(backups);
 
     expect(mount.querySelector('.tm-milestone-empty')?.textContent).toBe('尚无命名里程碑，可在重要节点手动保存');
@@ -136,12 +150,55 @@ describe('Time Machine drawer', () => {
     });
     expect(button('预览 版本 4').getAttribute('aria-pressed')).toBe('true');
 
+    // First click reveals inline confirmation without deleting
+    await act(() => button('删除 版本 4').click());
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    expect(useInkStore.getState().workspaceSnapshots).toHaveLength(5);
+
+    // Canceling inline confirmation leaves the backup intact
+    await act(() => button('取消删除 版本 4').click());
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    expect(button('删除 版本 4')).toBeDefined();
+
+    // Confirming inline deletion removes the backup and exits preview
+    await act(() => button('删除 版本 4').click());
     await act(async () => {
-      button('删除 版本 4').click();
+      button('确认删除 版本 4').click();
       await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(4));
     });
     expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeUndefined();
     expect(useInkStore.getState().timeMachinePreview).toBeNull();
     expect(autoHeading().textContent).toContain('自动备份 · 4 / 40');
+  });
+
+  it('requires Dialog confirmation before permanently deleting a named manual milestone', async () => {
+    const milestone = snapshot('milestone-cloud', '定稿版本', 'manual', 10);
+    await render([milestone]);
+
+    // Delete trigger is separated from Restore
+    const deleteSlot = button('删除 定稿版本').closest('.tm-snapshot-delete-slot');
+    expect(deleteSlot?.classList.contains('is-separated')).toBe(true);
+
+    // First click opens confirmation Dialog without deleting
+    await act(() => button('删除 定稿版本').click());
+    const dialog = mount.querySelector<HTMLDialogElement>('dialog');
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.textContent).toContain('定稿版本');
+    expect(dialog?.textContent).toContain('云端硬盘');
+    expect(await inkDb.workspaceSnapshots.get('milestone-cloud')).toBeDefined();
+
+    // Canceling closes the Dialog and leaves the milestone untouched
+    await act(() => button('取消').click());
+    expect(mount.querySelector('dialog')).toBeNull();
+    expect(await inkDb.workspaceSnapshots.get('milestone-cloud')).toBeDefined();
+
+    // Confirming permanently deletes the milestone
+    await act(() => button('删除 定稿版本').click());
+    await act(async () => {
+      button('永久删除').click();
+      await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(0));
+    });
+    expect(await inkDb.workspaceSnapshots.get('milestone-cloud')).toBeUndefined();
+    expect(mount.querySelector('dialog')).toBeNull();
   });
 });
