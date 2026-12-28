@@ -519,3 +519,106 @@ def test_account_purge_repairs_shared_head_for_surviving_collaborators(env):
         head = env.db.entity_history(run, OWNER_ID, "strokes", "shared-ink", WS, document_id=WS)
     assert (head["cursor"], head["winner_author"]) == (winner, OWNER_ID)
     assert (head["latest_cursor"], head["latest_author"]) == (latest, CAROL_ID)
+
+
+def test_explicit_acl_role_takes_precedence_over_weaker_link_modes(env):
+    client = env.client
+    invite(env, BOB_EMAIL, role="editor")
+    assert client.post(
+        f"/api/acl/nodes/workspace/{WS}/entries",
+        headers=OWNER,
+        json={"principalId": CAROL_ID, "principalKind": "user", "role": "admin"},
+    ).status_code == 200
+
+    for mode in ("public_view", "auth_view"):
+        share = policy(env, mode)
+        base = share_api(share)
+        bob_boot = client.get(base + "/bootstrap", headers=BOB)
+        assert bob_boot.status_code == 200 and bob_boot.json()["share"]["permission"] == "edit"
+        carol_boot = client.get(base + "/bootstrap", headers=CAROL)
+        assert carol_boot.status_code == 200 and carol_boot.json()["share"]["permission"] == "edit"
+        if mode == "public_view":
+            anon_boot = client.get(base + "/bootstrap")
+            assert anon_boot.status_code == 200 and anon_boot.json()["share"]["permission"] == "view"
+
+    invited = policy(env, "invited_only")
+    base = share_api(invited)
+    assert client.get(base + "/bootstrap").status_code == 403
+    assert client.get(base + "/bootstrap", headers=BOB).json()["share"]["permission"] == "edit"
+
+
+def test_live_acl_grant_and_invite_push_room_config_without_disconnect(env):
+    client = env.client
+    invite(env, BOB_EMAIL, role="editor")
+    share = policy(env, "invited_only", allow_fork_export=False, protect_owner_layer=False)
+
+    with ExitStack() as stack:
+        bob = room(env, share, stack, "bob-live", BOB)
+        welcome, _ = initial(bob)
+        assert welcome["permission"] == "edit"
+        assert welcome["allow_fork_export"] is False
+        assert welcome["protect_owner_layer"] is False
+
+        # Downgrade Bob to viewer via ACL grant endpoint; connection stays open and receives room-config.
+        response = client.post(
+            f"/api/acl/nodes/workspace/{WS}/entries",
+            headers=OWNER,
+            json={"principalId": BOB_ID, "principalKind": "user", "role": "viewer"},
+        )
+        assert response.status_code == 200
+        cfg = events(bob, "room-config")
+        assert cfg["permission"] == "view"
+
+        # Immediately after downgrade, stroke-live and laser frames must be rejected by stale-proof peer.role.
+        bob.send_json({
+            "type": "stroke-live",
+            "strokeId": "s-1",
+            "targetId": WS,
+            "phase": "start",
+            "points": [{"x": 1, "y": 2}],
+            "tool": "pen",
+            "strokeColor": "#000000",
+            "opacity": 1.0,
+            "size": 2,
+            "ts": 1000,
+        })
+        assert events(bob, "error")["code"] == "forbidden"
+        bob.send_json({
+            "type": "laser",
+            "trailId": "l-1",
+            "targetId": WS,
+            "points": [{"x": 1, "y": 2}],
+            "strokeColor": "#ff0000",
+            "size": 2,
+            "ts": 1001,
+        })
+        assert events(bob, "error")["code"] == "forbidden"
+        ping(bob)
+
+        # Upgrade Bob back to editor via invite_member endpoint; receives room-config and can persist ops.
+        invite(env, BOB_EMAIL, role="editor")
+        upgraded = events(bob, "room-config")
+        assert upgraded["permission"] == "edit"
+        op = stroke("bob-after-upgrade", timestamp=30)
+        send(bob, op)
+        assert events(bob, "op-ack")["opId"] == op["opId"]
+
+        # Live policy flag toggle pushes allow_fork_export and protect_owner_layer.
+        policy(env, "invited_only", allow_fork_export=True, protect_owner_layer=True)
+        policy_cfg = events(bob, "room-config")
+        assert policy_cfg["allow_fork_export"] is True
+        assert policy_cfg["protect_owner_layer"] is True
+
+        # Expiring Bob's ACL entry under invited_only closes the peer.
+        expired = client.post(
+            f"/api/acl/nodes/workspace/{WS}/entries",
+            headers=OWNER,
+            json={"principalId": BOB_ID, "principalKind": "user", "role": "viewer", "expiresAt": int(time.time()) - 10},
+        )
+        assert expired.status_code == 200
+        closed = events(bob, "room-closed")
+        assert closed["reason"] == "member_removed"
+        with pytest.raises(WebSocketDisconnect) as exc:
+            bob.receive_json()
+        assert exc.value.code == 4403
+

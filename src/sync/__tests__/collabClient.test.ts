@@ -483,4 +483,51 @@ describe('room state', () => {
     vi.advanceTimersByTime(30_000);
     expect(RoomSocket.instances).toHaveLength(1);
   });
+
+  it('applies room-config policy flags and shows a read-only notice on edit-to-view downgrade', () => {
+    const { client, socket } = joinedRoom();
+    cleanup = bindCollabRoom(client, serverUrl, {
+      mode: 'guest',
+      share: { ...share, permission: 'edit', allow_fork_export: false, protect_owner_layer: false },
+      token: 'public-token',
+      participants: [],
+    });
+    socket.receive({ ...welcome, permission: 'edit', allow_fork_export: false, protect_owner_layer: false });
+    expect(useCollabStore.getState()).toMatchObject({
+      permission: 'edit',
+      allowForkExport: false,
+      protectOwnerLayer: false,
+      operationNotice: null,
+    });
+
+    socket.receive({
+      type: 'room-config',
+      permission: 'view',
+      allowMathOcr: false,
+      expiresAt: null,
+      allow_fork_export: true,
+      protect_owner_layer: true,
+    });
+    expect(useCollabStore.getState()).toMatchObject({
+      permission: 'view',
+      allowForkExport: true,
+      protectOwnerLayer: true,
+    });
+    expect(useCollabStore.getState().operationNotice).toContain('只读');
+
+    socket.receive({
+      type: 'room-config',
+      permission: 'edit',
+      allowMathOcr: false,
+      expiresAt: null,
+      allow_fork_export: false,
+      protect_owner_layer: false,
+    });
+    expect(useCollabStore.getState()).toMatchObject({
+      permission: 'edit',
+      allowForkExport: false,
+      protectOwnerLayer: false,
+      operationNotice: null,
+    });
+  });
 });

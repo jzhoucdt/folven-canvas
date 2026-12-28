@@ -32,13 +32,13 @@ interface ShareConfig {
   permission: SharePermission;
   allowMathOcr: boolean;
   expiresAt: number | null;
+  allow_fork_export?: boolean;
+  protect_owner_layer?: boolean;
 }
 
 interface ShareState extends ShareConfig {
   workspaceId: string;
   activeCount: number;
-  allow_fork_export?: boolean;
-  protect_owner_layer?: boolean;
 }
 
 export interface ShareSummary extends ShareState {

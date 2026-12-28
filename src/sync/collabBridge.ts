@@ -614,9 +614,15 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
     error: () => undefined,
   });
   const subscriptions = [
-    client.on('welcome', ({ cursor, catchUpTruncated }) => {
+    client.on('welcome', ({ cursor, catchUpTruncated, allow_fork_export, protect_owner_layer }) => {
       hasCurrentBundle = hydratedCursor !== undefined && !catchUpTruncated && cursor !== undefined && cursor >= hydratedCursor;
       hydratedCursor = undefined;
+      if (allow_fork_export !== undefined || protect_owner_layer !== undefined) {
+        useInkStore.getState().setCollaborationPolicy({
+          ...(allow_fork_export !== undefined ? { allowForkExport: allow_fork_export } : {}),
+          ...(protect_owner_layer !== undefined ? { protectOwnerLayer: protect_owner_layer } : {}),
+        });
+      }
     }),
     client.on('status', ({ status }) => {
       if (status !== 'connected') {
@@ -637,8 +643,29 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
       });
     }),
     client.on('send-ready', queuePump),
-    client.on('room-config', ({ permission }) => {
-      if (permission === 'edit') pump();
+    client.on('room-config', ({ permission, allow_fork_export, protect_owner_layer }) => {
+      if (allow_fork_export !== undefined || protect_owner_layer !== undefined) {
+        useInkStore.getState().setCollaborationPolicy({
+          ...(allow_fork_export !== undefined ? { allowForkExport: allow_fork_export } : {}),
+          ...(protect_owner_layer !== undefined ? { protectOwnerLayer: protect_owner_layer } : {}),
+        });
+      }
+      if (permission === 'edit') {
+        pump();
+      } else if (!owner) {
+        clearTimeout(pumpTimer);
+        waitingForCapacity = false;
+        sent.clear();
+        seenOpIds.clear();
+        acknowledged.clear();
+        rejected.clear();
+        enqueue(async () => {
+          if (!active || inkDb !== db) return;
+          await useInkStore.getState().flushPersistence();
+          if (!active || inkDb !== db || useCollabStore.getState().permission !== 'view') return;
+          await db.syncOps.clear();
+        });
+      }
     }),
     client.on('op-ack', ({ opId }) => {
       const operation = sent.get(opId);
@@ -910,6 +937,19 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
           if (lifetime.signal.aborted) return;
           canonicalDocs = await writeGuestBootstrap(db, remote, true);
           if (lifetime.signal.aborted) return;
+          useCollabStore.setState({
+            permission: remote.share.permission,
+            allowMathOcr: remote.share.allowMathOcr,
+            expiresAt: remote.share.expiresAt,
+            hasPassword: remote.share.hasPassword,
+            ...(remote.share.allow_fork_export !== undefined ? { allowForkExport: remote.share.allow_fork_export } : {}),
+            ...(remote.share.protect_owner_layer !== undefined ? { protectOwnerLayer: remote.share.protect_owner_layer } : {}),
+          });
+          store.getState().setCollaborationPolicy({
+            isSharedWorkspace: true,
+            protectOwnerLayer: remote.share.protect_owner_layer ?? false,
+            allowForkExport: remote.share.allow_fork_export ?? true,
+          });
           await refreshLibrary();
           if (lifetime.signal.aborted) return;
           await store.getState().hydrateWorkspace(workspace.id, { force: true });

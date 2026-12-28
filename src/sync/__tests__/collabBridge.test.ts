@@ -927,3 +927,91 @@ it('retries owner operations after transient preparation failure when the queue 
   await personalDb.syncOps.put(outside);
   await vi.waitFor(() => expect(socket.sent.flatMap(({ op }) => op ? [op] : [])).toEqual([operation]));
 });
+
+it('clears unsent guest syncOps and syncs policy flags when room-config downgrades to view', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(bootstrap)));
+  dispose = await mountGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap });
+  const socket = RoomSocket.socket;
+  const guestDb = inkDb;
+  socket.open();
+  socket.receive({ ...welcome, permission: 'edit', allow_fork_export: false, protect_owner_layer: false });
+  await vi.waitFor(() => expect(useCollabStore.getState().connectionStatus).toBe('connected'));
+  expect(useInkStore.getState()).toMatchObject({ allowForkExport: false, protectOwnerLayer: false });
+
+  // Queue an unsent local op while socket buffer is temporarily full so it stays in syncOps.
+  const stale = note('stale-before-downgrade', 'Should be discarded');
+  await guestDb.syncOps.put(createSyncOperation('notes', workspaceId, stale.id, stale, 5_000));
+  expect(await guestDb.syncOps.count()).toBe(1);
+
+  socket.receive({
+    type: 'room-config',
+    permission: 'view',
+    allowMathOcr: false,
+    expiresAt: null,
+    allow_fork_export: true,
+    protect_owner_layer: true,
+  });
+  await vi.waitFor(async () => expect(await guestDb.syncOps.count()).toBe(0));
+  expect(useCollabStore.getState()).toMatchObject({ permission: 'view', allowForkExport: true, protectOwnerLayer: true });
+  expect(useCollabStore.getState().operationNotice).toContain('只读');
+  expect(useInkStore.getState()).toMatchObject({ allowForkExport: true, protectOwnerLayer: true });
+
+  // Re-upgrading to edit must not flush the discarded op.
+  const sentBeforeUpgrade = socket.sent.length;
+  socket.receive({
+    type: 'room-config',
+    permission: 'edit',
+    allowMathOcr: false,
+    expiresAt: null,
+    allow_fork_export: false,
+    protect_owner_layer: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(socket.sent.slice(sentBeforeUpgrade).filter(({ op }) => op?.entityId === stale.id)).toEqual([]);
+  expect(useInkStore.getState()).toMatchObject({ allowForkExport: false, protectOwnerLayer: false });
+});
+
+it('syncs permission and collaboration policy flags during replaceBootstrap after a 403 race', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const downgradedBootstrap: ShareBootstrap = {
+    ...bootstrap,
+    share: {
+      ...bootstrap.share,
+      permission: 'view',
+      allow_fork_export: false,
+      protect_owner_layer: true,
+    },
+  };
+  const fetchBootstrap = vi.fn(async () => Response.json(downgradedBootstrap));
+  vi.stubGlobal('fetch', fetchBootstrap);
+  const room = await prepareGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap });
+  dispose = room.leave;
+  room.connect(bootstrap.cursor, 'bundle');
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, cursor: bootstrap.cursor, permission: 'edit', allow_fork_export: true, protect_owner_layer: false });
+  await vi.waitFor(() => expect(useCollabStore.getState().connectionStatus).toBe('connected'));
+
+  const racing = note('racing-edit', 'Raced with downgrade');
+  useInkStore.getState().addNote(racing);
+  await useInkStore.getState().flushPersistence();
+  await vi.waitFor(() => expect(socket.sent.some(({ type, op }) => type === 'op' && op?.entityId === racing.id)).toBe(true));
+  const sentOp = socket.sent.find(({ type, op }) => type === 'op' && op?.entityId === racing.id)!.op!;
+  socket.receive({ type: 'error', code: 'forbidden', opId: sentOp.opId, detail: 'This share is read-only' });
+
+  await vi.waitFor(() => expect(fetchBootstrap).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(useCollabStore.getState().permission).toBe('view'));
+  expect(useCollabStore.getState()).toMatchObject({
+    permission: 'view',
+    allowForkExport: false,
+    protectOwnerLayer: true,
+  });
+  expect(useInkStore.getState()).toMatchObject({
+    allowForkExport: false,
+    protectOwnerLayer: true,
+  });
+  expect(useInkStore.getState().addNote(note('blocked-after-reload', 'Blocked'))).toBe(false);
+});

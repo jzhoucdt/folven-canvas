@@ -217,11 +217,12 @@ export function ForkWorkspaceButton({ workspaceId, title, serverUrl, shareToken,
   </LiquidPillButton>;
 }
 
-function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, allowForkExport, onOpenWorkspace }: {
+function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, onOpenWorkspace }: {
   doc: InkDocument; documents: InkDocument[]; loading: boolean; allowedResourceIds?: ReadonlySet<string> | null;
-  serverUrl: string; shareToken: string; shareSessionToken?: string; allowForkExport: boolean; onOpenWorkspace?: (workspaceId: string) => void;
+  serverUrl: string; shareToken: string; shareSessionToken?: string; onOpenWorkspace?: (workspaceId: string) => void;
 }) {
   const permission = useCollabStore((state) => state.permission);
+  const allowForkExport = useCollabStore((state) => state.allowForkExport);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
   const connectionStatus = useCollabStore((state) => state.connectionStatus);
   const mathNotice = useCollabStore((state) => state.mathServiceNotice);
@@ -457,8 +458,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   const doc = joinedId ? documents.find(({ id }) => id === joinedId) : undefined;
   if (doc) return <CanvasInteractionProvider onOpenPdf={noop}>
     <GuestWorkspace doc={doc} documents={documents} loading={joining && !skeletonEntered} allowedResourceIds={allowedResourceIds}
-      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken}
-      allowForkExport={info?.allow_fork_export === true} onOpenWorkspace={onOpenWorkspace} />
+      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken} onOpenWorkspace={onOpenWorkspace} />
   </CanvasInteractionProvider>;
   if (issue?.kind === 'missing') return <ShareCard title="分享链接已失效"><p className="shared-message" role="status">{issue.message}</p></ShareCard>;
   if (issue?.kind === 'login_required') return <>

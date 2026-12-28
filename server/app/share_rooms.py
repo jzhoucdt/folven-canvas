@@ -1185,6 +1185,38 @@ class ShareService:
                         if peer.user_id == account:
                             peer.close(4403, {"type": "room-closed", "reason": "member_removed"})
 
+    async def refresh_member_role(self, workspace_id, account):
+        if not account or not hasattr(self.hub, "rooms"):
+            return
+        for share_id, room in tuple(self.hub.rooms.items()):
+            if room.share["workspace_id"] != workspace_id:
+                continue
+            async with self._room_changes(share_id):
+                room = self.hub.rooms.get(share_id)
+                if room is None:
+                    continue
+                peers = [peer for peer in room.peers.values() if peer.user_id == account and not peer.closing]
+                if not peers:
+                    continue
+                current = await run_in_threadpool(self.db.current_workspace_share, room.share["owner"], workspace_id)
+                if current is not None and current["id"] == share_id:
+                    room.share = current
+                share = room.share
+                role = await run_in_threadpool(self._role, share, account)
+                if not _active(share) and role != "owner":
+                    closed_frame = _encode_frame({"type": "room-closed", "reason": "link_closed"})
+                    for peer in peers:
+                        peer.close(4404, closed_frame)
+                elif role is None:
+                    closed_frame = _encode_frame({"type": "room-closed", "reason": "member_removed"})
+                    for peer in peers:
+                        peer.close(4403, closed_frame)
+                else:
+                    config_frame = _encode_frame({"type": "room-config", **_viewer_config(share, role)})
+                    for peer in peers:
+                        peer.role = role
+                        peer.send(config_frame)
+
     async def configure_workspace_share(self, share):
         if not hasattr(self.hub, "rooms"):
             return
