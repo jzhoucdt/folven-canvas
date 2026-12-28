@@ -86,7 +86,7 @@ async def build_folder_tree(
         try:
             entries = await asyncio.wait_for(list_directory(current_path),
                                              timeout=max(0.001, deadline - time.monotonic()))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             truncated = True
             break
         for item in entries:

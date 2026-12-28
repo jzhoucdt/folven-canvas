@@ -229,7 +229,7 @@ class P2PSignalingHub:
         waiters.count += 1
         try:
             await asyncio.wait_for(waiters.event.wait(), timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         finally:
             waiters.count -= 1

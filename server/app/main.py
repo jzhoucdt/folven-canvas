@@ -436,7 +436,7 @@ def create_app(
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=3600)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 try:
                     await run_in_threadpool(collect)
                     await run_in_threadpool(upload_store.cleanup_expired)
@@ -447,7 +447,7 @@ def create_app(
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=0.5)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 try:
                     await share_service.catch_up_external_mcp()
                 except Exception as exc:
@@ -1088,7 +1088,7 @@ def create_app(
                         client.post(upstream_url, content=upload.data, headers=headers),
                         timeout=timeout_s,
                     )
-            except (httpx.TimeoutException, asyncio.TimeoutError):
+            except (httpx.TimeoutException, TimeoutError):
                 upstream_failure = HTTPException(504, "Upstream presentation conversion timed out")
             except (httpx.HTTPError, httpx.InvalidURL):
                 upstream_failure = HTTPException(502, "Upstream presentation conversion failed")

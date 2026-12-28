@@ -55,7 +55,7 @@ class LocalGPUProvider:
                         client.post(f"{self._url}/{endpoint}", headers=headers, json=payload),
                         timeout=self._timeout,
                     )
-            except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            except (TimeoutError, httpx.TimeoutException) as exc:
                 raise ProviderUnavailableError("Local GPU timed out") from exc
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 raise ProviderUnavailableError("Local GPU is unreachable") from exc

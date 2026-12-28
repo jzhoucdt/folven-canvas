@@ -49,7 +49,7 @@ class CloudAPIProvider:
                 transport=self._transport, timeout=self._timeout, trust_env=False,
             ) as client:
                 return await asyncio.wait_for(operation(client, request), timeout=self._timeout)
-        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise ProviderUnavailableError("Cloud API timed out") from exc
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ProviderUnavailableError("Cloud API is unreachable") from exc
