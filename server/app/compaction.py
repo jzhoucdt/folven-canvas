@@ -18,7 +18,7 @@ def backfill_retired_cursors(db, *, before_cursor=None, keep_tail_cursors=20000,
         for start in range(1, cutoff, batch_size):
             end = min(cutoff, start + batch_size)
             if db.postgres:
-                rows = run("""SELECT series.cursor FROM generate_series(?, ?) AS series(cursor)
+                rows = run("""SELECT series.cursor FROM generate_series(?::bigint, ?::bigint) AS series(cursor)
                              LEFT JOIN operations o ON o.cursor = series.cursor
                              LEFT JOIN retired_operation_cursors r ON r.cursor = series.cursor
                              WHERE o.cursor IS NULL AND r.cursor IS NULL ORDER BY series.cursor""",
