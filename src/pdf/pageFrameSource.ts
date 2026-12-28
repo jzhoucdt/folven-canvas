@@ -5,7 +5,7 @@ import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
 import type { InkPdfRangeTransport } from './inkPdfRangeTransport';
 import type { loadPdf } from './pdfLoader';
-import { prepareRasterBlob, registerPdfRasterSource } from './pdfRasterBackend';
+import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
 
 interface FrameSource {
   docId: string;
@@ -49,11 +49,11 @@ async function openSource(options: FrameSource, signal: AbortSignal, update: Lis
   async function open(input: Parameters<typeof loadPdf>[0], original?: Blob) {
     const { loadPdf } = await import('./pdfLoader');
     signal.throwIfAborted();
-    const blob = input instanceof Uint8Array && prepareRasterBlob(input, original);
+    const raster = input instanceof Uint8Array ? prepareRasterSource(input, original) : undefined;
     task = loadPdf(input);
     const pdf = await task.promise;
     signal.throwIfAborted();
-    if (blob) releaseRaster = registerPdfRasterSource(pdf, blob, options.sha256);
+    if (raster) releaseRaster = registerPdfRasterSource(pdf, raster);
     return pdf;
   }
 
