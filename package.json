@@ -22,7 +22,8 @@
     "tauri:build": "tauri build",
     "generate:icons": "node scripts/generate-icons.mjs",
     "check:cnipa": "folven-guard cnipa",
-    "check:csp": "folven-guard csp dist"
+    "check:csp": "folven-guard csp dist",
+    "check:licenses": "node scripts/verify-license-texts.mjs"
   },
   "dependencies": {
     "@embedpdf/pdfium": "2.15.1",

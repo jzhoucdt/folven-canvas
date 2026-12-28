@@ -27,6 +27,8 @@ jobs:
         run: npm ci
       - name: Type-check and lint
         run: npm run lint
+      - name: Verify third-party license texts
+        run: npm run check:licenses
       - name: Run unit tests
         run: npm test
 
