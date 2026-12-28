@@ -381,7 +381,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   saveCurrentAsToolSet(name: string): ToolSet | undefined;
   renameToolSet(id: string, name: string): void;
   deleteToolSet(id: string): void;
-  setTimeMachineOpen(open: boolean): void;
+  setTimeMachineOpen(open: boolean, options?: { keepPreview?: boolean }): void;
   enterTimeMachinePreview(snapshot: WorkspaceSnapshotEntry): Promise<void>;
   toggleTimeMachineDiff(): void;
   exitTimeMachinePreview(): void;
@@ -3136,9 +3136,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       saveToolSet(toolSet, true);
     },
-    setTimeMachineOpen: (timeMachineOpen) => {
-      if (!timeMachineOpen) previewRequest++;
-      set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+    setTimeMachineOpen: (timeMachineOpen, options) => {
+      const clearPreview = !timeMachineOpen && !options?.keepPreview;
+      if (clearPreview) previewRequest++;
+      set({ timeMachineOpen, ...(clearPreview && { timeMachinePreview: null }) });
       if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {

@@ -190,9 +190,17 @@
 .tm-milestone-card,
 .tm-auto-row {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   border-radius: 12px;
   transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.tm-snapshot-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
 }
 
 .tm-milestone-card {
@@ -308,9 +316,56 @@
 }
 
 .tm-active-preview {
+  margin-inline-start: 2px;
   color: color-mix(in srgb, var(--accent) 72%, var(--ink-text-primary));
   font-size: 10.5px;
+  font-weight: 600;
   white-space: nowrap;
+}
+
+.tm-restore-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0 9px 9px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--set-divider);
+}
+
+.tm-restore-confirm-note {
+  margin: 0;
+  color: var(--ink-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.tm-restore-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tm-restore-confirm-actions .lg-pill-button {
+  padding-inline: 10px;
+  font-size: 11.5px;
+}
+
+.tm-restore-confirm-cancel {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tm-restore-confirm-cancel:hover:not(:disabled) {
+  background: var(--lg-well-hover);
+  color: var(--ink-text-primary);
 }
 
 .tm-snapshot-delete {
@@ -368,6 +423,14 @@
   transform: rotate(90deg);
 }
 
+.tm-auto-rule {
+  flex: none;
+  margin: 0 14px 6px;
+  color: var(--ink-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .tm-auto-content {
   padding: 0 14px 8px;
 }
@@ -415,6 +478,7 @@
 
 .tm-auto-empty {
   padding: 4px 2px;
+  line-height: 1.5;
 }
 
 .tm-drawer-footer,
