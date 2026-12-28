@@ -726,9 +726,7 @@ def test_deletion_uses_indexed_cursors_without_history_reconciliation(cloud, mon
             assert cloud.db.purge_inkos(ALICE_ID, now=now)["deleted_workspaces"] == 1
 
     assert any("SEARCH operations" in plan for plan in plans), plans
-    if action != "account":
-        for index in ("operations_purge_document", "operations_purge_workspace", "operations_purge_entity"):
-            assert any(index in plan for plan in plans), plans
+    # Retention no longer relies on the write-amplifying JSON-expression indexes.
     assert row(cloud.db, "SELECT 1 FROM retired_operation_cursors WHERE cursor = ?", (chosen,))
     assert row(cloud.db, "SELECT 1 FROM operations WHERE cursor = ?", (chosen,)) is None
     assert row(cloud.db, "SELECT COUNT(*) AS count FROM operations WHERE cursor >= 1000")["count"] == 1000
