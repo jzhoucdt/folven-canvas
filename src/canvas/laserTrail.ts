@@ -2,7 +2,7 @@ import type { LaserToolConfig } from '../types/ink';
 import type { Point } from './geometry';
 
 interface TrailPoint extends Point { timestamp: number }
-export interface LaserTrail { config: LaserToolConfig; points: TrailPoint[] }
+export interface LaserTrail { id?: string; config: LaserToolConfig; points: TrailPoint[] }
 
 export const LASER_TRAIL_DURATION = 1800;
 

@@ -300,7 +300,7 @@ interface LiveIdentity {
 export interface CollabPoint { x: number; y: number; p?: number; t?: number }
 
 export interface CursorEvent extends LiveIdentity {
-  type: 'cursor'; targetId: CanvasTargetId; x: number; y: number; tool: string; active?: boolean; page?: number;
+  type: 'cursor'; targetId: CanvasTargetId; x: number; y: number; tool: string; active?: boolean; visible?: boolean; page?: number;
 }
 
 export interface StrokeLiveEvent extends LiveIdentity {
@@ -581,7 +581,18 @@ export class CollabRoomClient {
   }
 
   sendCursor(event: LiveInput<CursorEvent>): void {
+    if (event.visible === false) {
+      clearTimeout(this.cursorClock.timer);
+      this.cursorClock.timer = undefined;
+      this.cursorClock.last = -Infinity;
+      this.sendLive('cursor', event);
+      return;
+    }
     this.throttle(this.cursorClock, 33, () => this.sendLive('cursor', event));
+  }
+
+  sendCursorLeave(targetId: CanvasTargetId, tool: string, page?: number): void {
+    this.sendCursor({ targetId, x: 0, y: 0, tool, active: false, visible: false, page });
   }
 
   rememberViewport(event: LiveInput<RemoteViewportEvent>): void {

@@ -15,7 +15,7 @@ export type RemoteLiveStroke = Omit<StrokeLiveEvent, 'points'> & {
   blocks: readonly (readonly CollabPoint[])[];
   tail: readonly CollabPoint[];
 };
-export type RemoteLaserTrail = LaserEvent & { receivedAt: number };
+export type RemoteLaserTrail = LaserEvent & { receivedAt: number; version?: number };
 
 type TargetSnapshots<T> = Readonly<Record<string, Readonly<Record<string, T>>>>;
 
@@ -71,6 +71,40 @@ class PreviewBuckets<T extends { targetId: CanvasTargetId }> {
 
 const STROKE_BLOCK_POINTS = 128;
 const PENDING_COMMIT_TIMEOUT_MS = 5000;
+const CURSOR_STALE_MS = 10_000;
+const LIVE_STROKE_STALE_MS = 30_000;
+const LASER_TRAIL_DURATION_MS = 1800;
+const MAX_LASER_TRAIL_POINTS = 2048;
+
+interface LaserDraft {
+  targetId: CanvasTargetId;
+  details: Omit<RemoteLaserTrail, 'points'> & { version: number };
+  entries: Array<{ point: CollabPoint; receivedAt: number }>;
+  snapshot?: RemoteLaserTrail;
+  snapshotVersion?: number;
+}
+
+function appendLaserPoints(trail: LaserDraft, points: readonly CollabPoint[], now: number): void {
+  for (const point of points) {
+    const last = trail.entries.at(-1)?.point;
+    if (last && last.x === point.x && last.y === point.y &&
+      (point.t === undefined || last.t === undefined || last.t === point.t)) continue;
+    trail.entries.push({ point, receivedAt: now });
+  }
+  const cutoff = now - LASER_TRAIL_DURATION_MS;
+  let expired = 0;
+  while (expired < trail.entries.length - 1 && trail.entries[expired].receivedAt <= cutoff) expired++;
+  if (expired) trail.entries.splice(0, expired);
+  if (trail.entries.length > MAX_LASER_TRAIL_POINTS) {
+    trail.entries.splice(0, trail.entries.length - MAX_LASER_TRAIL_POINTS);
+  }
+}
+
+function snapshotLaser(trail: LaserDraft): RemoteLaserTrail {
+  if (trail.snapshot && trail.snapshotVersion === trail.details.version) return trail.snapshot;
+  trail.snapshotVersion = trail.details.version;
+  return trail.snapshot = { ...trail.details, points: trail.entries.map(({ point }) => point) };
+}
 interface StrokeDraft {
   targetId: CanvasTargetId;
   details: Omit<RemoteLiveStroke, 'blocks' | 'tail'>;
@@ -308,7 +342,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
 
   const cursors = new PreviewBuckets<RemoteCursorState>();
   const strokes = new PreviewBuckets<StrokeDraft>();
-  const lasers = new PreviewBuckets<RemoteLaserTrail>();
+  const lasers = new PreviewBuckets<LaserDraft>();
   let cancelFrame: (() => void) | undefined;
   function scheduleFrame() {
     if (cancelFrame || !(cursors.hasChanges || strokes.hasChanges || lasers.hasChanges)) return;
@@ -317,7 +351,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       state.setState((current) => ({
         remoteCursorsByTarget: cursors.publish(current.remoteCursorsByTarget, (cursor) => cursor),
         remoteLiveStrokesByTarget: strokes.publish(current.remoteLiveStrokesByTarget, snapshotStroke),
-        remoteLasersByTarget: lasers.publish(current.remoteLasersByTarget, (laser) => laser),
+        remoteLasersByTarget: lasers.publish(current.remoteLasersByTarget, snapshotLaser),
       }));
     };
     if (typeof requestAnimationFrame === 'function') {
@@ -328,12 +362,30 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       cancelFrame = () => clearTimeout(timer);
     }
   }
+  const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const strokeExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function clearLaserExpiry(key: string) {
+    clearTimeout(expiryTimers.get(key));
+    expiryTimers.delete(key);
+  }
+  function clearStrokeExpiry(key: string) {
+    clearTimeout(strokeExpiryTimers.get(key));
+    strokeExpiryTimers.delete(key);
+  }
   function setRoomPresence(participants: CollabParticipant[]) {
     const connected = new Set(participants.map(({ clientId }) => clientId));
     const keep = ({ clientId }: { clientId: string }) => connected.has(clientId);
     cursors.retain(keep);
-    strokes.retain(({ details }) => keep(details));
-    lasers.retain(keep);
+    strokes.retain(({ details }, key) => {
+      if (keep(details)) return true;
+      clearStrokeExpiry(key);
+      return false;
+    });
+    lasers.retain(({ details }, key) => {
+      if (keep(details)) return true;
+      clearLaserExpiry(key);
+      return false;
+    });
     scheduleFrame();
     for (const clientId of lastViewports.keys()) if (!connected.has(clientId)) lastViewports.delete(clientId);
     const current = state.getState();
@@ -354,12 +406,6 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }
   }
 
-  const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const strokeExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  function clearStrokeExpiry(key: string) {
-    clearTimeout(strokeExpiryTimers.get(key));
-    strokeExpiryTimers.delete(key);
-  }
   function removePreviews(matches: (stroke: StrokeDraft) => boolean) {
     let removed = false;
     strokes.retain((stroke, key) => {
@@ -373,9 +419,15 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }));
   }
   const staleCutoff = setInterval(() => {
-    const cutoff = Date.now() - 10_000;
-    cursors.retain(({ receivedAt }) => receivedAt > cutoff);
-    strokes.retain(({ details }) => details.receivedAt > cutoff);
+    const now = Date.now();
+    const cursorCutoff = now - CURSOR_STALE_MS;
+    const strokeCutoff = now - LIVE_STROKE_STALE_MS;
+    cursors.retain(({ receivedAt }) => receivedAt > cursorCutoff);
+    strokes.retain(({ details }, key) => {
+      if (details.receivedAt > strokeCutoff) return true;
+      clearStrokeExpiry(key);
+      return false;
+    });
     scheduleFrame();
   }, 1000);
   function receiveViewport(event: RemoteViewportEvent) {
@@ -418,7 +470,10 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       state.setState({ connectionStatus: status, closedReason: reason ?? null });
       if (status === 'closed' || status === 'disconnected') setRoomPresence([]);
       else if (status === 'connecting') {
-        cursors.retain(() => false); strokes.retain(() => false); lasers.retain(() => false); scheduleFrame();
+        cursors.retain(() => false);
+        strokes.retain((_, key) => { clearStrokeExpiry(key); return false; });
+        lasers.retain((_, key) => { clearLaserExpiry(key); return false; });
+        scheduleFrame();
         state.setState({ participants: [], followers: [], spotlight: null });
       }
     }),
@@ -432,6 +487,14 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }),
     client.on('cursor', (event) => {
       if (event.clientId === state.getState().selfClientId) return;
+      if (event.visible === false) {
+        const existing = cursors.get(event.clientId);
+        if (existing && existing.targetId === event.targetId) {
+          cursors.delete(event.clientId);
+          scheduleFrame();
+        }
+        return;
+      }
       cursors.set(event.clientId, { ...event, receivedAt: Date.now() });
       scheduleFrame();
     }),
@@ -462,18 +525,29 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
         scheduleFrame();
       }, details.pendingCommit ? PENDING_COMMIT_TIMEOUT_MS : 100));
     }),
-    client.on('laser', (event) => {
+    client.on('laser', ({ points, ...event }) => {
       if (event.clientId === state.getState().selfClientId) return;
       const key = `${event.clientId}:${event.trailId}`;
-      lasers.delete(key);
-      lasers.set(key, { ...event, receivedAt: Date.now() });
+      const now = Date.now();
+      const previous = lasers.get(key);
+      const version = (previous?.details.version ?? 0) + 1;
+      const details = { ...event, receivedAt: now, version };
+      const trail: LaserDraft = previous && previous.targetId === event.targetId
+        ? previous : { targetId: event.targetId, details, entries: [] };
+      trail.details = details;
+      appendLaserPoints(trail, points, now);
+      if (!trail.entries.length) return;
+      lasers.set(key, trail);
       scheduleFrame();
-      clearTimeout(expiryTimers.get(key));
+      clearLaserExpiry(key);
       expiryTimers.set(key, setTimeout(() => {
         expiryTimers.delete(key);
         lasers.delete(key);
         scheduleFrame();
-      }, 1800));
+      }, LASER_TRAIL_DURATION_MS));
+    }),
+    client.on('error', () => {
+      removePreviews(({ details }) => details.pendingCommit);
     }),
     client.on('op', ({ op }) => {
       // An immediate undo can supersede a put before it reaches the canvas.

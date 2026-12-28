@@ -2053,9 +2053,20 @@ def test_mixed_codec_room_operation_and_http_catchup_serialize_once_per_codec(ro
         serialized.clear()
         d1_a.send_json({"type": "cursor", "targetId": target, "x": 3, "y": 4, "tool": "pen", "ts": 1})
         received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
-        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" for msg in received)
+        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" and "visible" not in msg for msg in received)
         broadcast_cursor_calls = [msg for msg in serialized if msg.get("type") == "cursor" and "clientId" in msg]
         assert len(broadcast_cursor_calls) == 1
+
+        # Explicit cursor-leave (visible: False) is validated and broadcast to peers.
+        d1_a.send_json({
+            "type": "cursor", "targetId": target, "x": 0, "y": 0, "tool": "pen",
+            "active": False, "visible": False, "ts": 2,
+        })
+        leave_received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
+        assert all(
+            msg["type"] == "cursor" and msg["clientId"] == "d1-a" and msg["visible"] is False and msg["active"] is False
+            for msg in leave_received
+        )
 
 
 def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypatch):

@@ -602,6 +602,7 @@ class Position(BaseModel):
     y: FiniteFloat
     tool: Id
     active: bool | None = None
+    visible: bool | None = None
     page: int | None = None
     ts: FiniteFloat
 

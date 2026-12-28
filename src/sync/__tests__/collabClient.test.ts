@@ -176,6 +176,18 @@ describe('room socket', () => {
     expect(socket.frames.at(-1)).toMatchObject({ type: 'cursor', x: 3, clientId: 'self' });
     vi.advanceTimersByTime(117);
     expect(socket.frames.at(-1)).toMatchObject({ type: 'viewport', viewport: { x: 3, zoom: 2 } });
+
+    // Cursor leave cancels any pending throttled move and sends immediately with visible: false.
+    const beforeLeave = socket.frames.length;
+    client.sendCursor({ targetId, x: 10, y: 20, tool: 'pen' });
+    client.sendCursor({ targetId, x: 11, y: 21, tool: 'pen' });
+    client.sendCursorLeave(targetId, 'pen');
+    expect(socket.frames.slice(beforeLeave)).toMatchObject([
+      { type: 'cursor', x: 10, y: 20 },
+      { type: 'cursor', visible: false, active: false, targetId },
+    ]);
+    vi.advanceTimersByTime(50);
+    expect(socket.frames).toHaveLength(beforeLeave + 2);
   });
 
   it('batches incremental stroke points and flushes the move before pen-up', () => {

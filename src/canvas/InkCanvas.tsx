@@ -56,7 +56,7 @@ import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneA
 import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
-import { CollabOverlay } from './CollabOverlay';
+import { applyCursorEdgeFlip, CollabOverlay } from './CollabOverlay';
 import { canvasViewport, fitCanvasViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useFollowCamera } from './collabViewport';
 import { applyMatrix, applyStrokeBrushPatch, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, invertMatrix, multiplyMatrix, objectCorners,
   pointInPolygon, rotateAround, scaleAround, screen, snapRotationRadians, strokeBounds, strokeDisplayBounds, transformSelection, translate, world } from './geometry';
@@ -446,6 +446,26 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const room = useCollabStore.getState();
     return workspaceId && room.workspaceId === workspaceId && room.connectionStatus === 'connected' ? getCollabRoomClient() : null;
   }, [workspaceId]);
+  const cursorPublishedRef = useRef(false);
+  const sendCursorLeave = useCallback((leaveTargetId = targetId, leavePage = collabPage) => {
+    if (!cursorPublishedRef.current) return;
+    cursorPublishedRef.current = false;
+    const activeTool = useInkStore.getState().activeTool || 'pen';
+    liveRoom()?.sendCursorLeave(leaveTargetId, activeTool, leavePage);
+  }, [collabPage, liveRoom, targetId]);
+  useEffect(() => {
+    const onBlur = () => sendCursorLeave();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') sendCursorLeave();
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      sendCursorLeave();
+    };
+  }, [sendCursorLeave]);
   const sendLiveInk = useCallback((stroke: Stroke, phase: 'start' | 'move' | 'end' | 'cancel', points: readonly StrokePoint[] = []) => {
     const { kind, color, size, opacity } = stroke.brush;
     liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
@@ -1121,6 +1141,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   const commitPendingCamera = useCallback((includeLocalState = true) => {
+    const collab = root.current?.querySelector<HTMLElement>('.collab-overlay');
+    if (collab) delete collab.dataset.panning;
     const pending = pendingCamera.current;
     if (!pending) return;
     pendingCamera.current = null;
@@ -1200,11 +1222,16 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         element.style.transform = `translate(${live.x}px, ${live.y}px) scale(${live.zoom})`;
       }
       const collab = root.current?.querySelector<HTMLElement>('.collab-overlay');
-      collab?.querySelector<SVGGElement>('.collab-ink > g')?.setAttribute('transform',
-        `translate(${live.x} ${live.y}) scale(${live.zoom})`);
-      for (const cursor of collab?.querySelectorAll<HTMLElement>('.collab-cursor') ?? []) {
-        const x = Number(cursor.dataset.worldX), y = Number(cursor.dataset.worldY);
-        cursor.style.transform = `translate(${live.x + x * live.zoom}px, ${live.y + y * live.zoom}px)`;
+      if (collab) {
+        collab.dataset.panning = 'true';
+        collab.querySelector<SVGGElement>('.collab-ink > g')?.setAttribute('transform',
+          `translate(${live.x} ${live.y}) scale(${live.zoom})`);
+        for (const cursor of collab.querySelectorAll<HTMLElement>('.collab-cursor')) {
+          const x = Number(cursor.dataset.worldX), y = Number(cursor.dataset.worldY);
+          const sx = live.x + x * live.zoom, sy = live.y + y * live.zoom;
+          cursor.style.transform = `translate(${sx}px, ${sy}px)`;
+          applyCursorEdgeFlip(cursor, sx, sy, viewportRef.current);
+        }
       }
       repaintStatic.current?.(live);
       const now = performance.now();
@@ -2547,7 +2574,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       e.preventDefault();
       makeNote(at);
     } else if (activeTool === 'laser') {
-      const trail = { config: { ...state.laserConfig }, points: [] };
+      const trail: LaserTrail = { id: crypto.randomUUID(), config: { ...state.laserConfig }, points: [] };
       const laserGesture: Extract<Gesture, { kind: 'laser' }> = { kind: 'laser', trail, lastPublishedAt: -Infinity };
       gesture.current = laserGesture;
       appendLaserPoint(laserTrails.current, trail, at, performance.now());
@@ -2623,7 +2650,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const first = points.findIndex(({ timestamp }) => timestamp > current.lastPublishedAt);
     if (first < 0) return;
     current.lastPublishedAt = now;
-    liveRoom()?.sendLaser({ trailId: crypto.randomUUID(), targetId, strokeColor: config.color, size: config.size,
+    const trailId = current.trail.id ?? (current.trail.id = crypto.randomUUID());
+    liveRoom()?.sendLaser({ trailId, targetId, strokeColor: config.color, size: config.size,
       points: points.slice(Math.max(0, first - 1)).map(({ x, y, timestamp }) => ({ x, y, t: timestamp })) });
   }
 
@@ -3072,7 +3100,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     if (isValidCoalescedPoint(e.nativeEvent)) {
       const cursor = world(local(e), liveCamera.current);
-      liveRoom()?.sendCursor({ targetId, ...cursor, tool, active: Boolean(gesture.current || touches.has(e.pointerId)), page: collabPage });
+      const room = liveRoom();
+      if (room) {
+        cursorPublishedRef.current = true;
+        room.sendCursor({ targetId, ...cursor, tool, active: Boolean(gesture.current || touches.has(e.pointerId)), page: collabPage });
+      }
     }
     if (touches.has(e.pointerId)) {
       if (!isValidCoalescedPoint(e.nativeEvent)) return;
@@ -3249,7 +3281,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       publishLaser(current, true);
     }
     finish(at, cancel, !cancel, event ?? undefined);
-    if (at) liveRoom()?.sendCursor({ targetId, ...at, tool, active: false, page: collabPage });
+    if (at) {
+      const room = liveRoom();
+      if (room) {
+        cursorPublishedRef.current = true;
+        room.sendCursor({ targetId, ...at, tool, active: false, page: collabPage });
+      }
+    }
     if (root.current?.hasPointerCapture?.(e.pointerId)) root.current.releasePointerCapture(e.pointerId);
   }
 
@@ -3751,6 +3789,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       resetNibLocate(nibLocate.current);
       if (maskHover.current?.pointerId === e.pointerId) resetMaskHover();
       if (pointerId.current !== null) return;
+      sendCursorLeave();
       lastPointer.current = null;
       if (motion.current?.event.pointerId === e.pointerId) motion.current = null;
       setNibVisible(false);
@@ -3813,7 +3852,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       <div className="ink-object-world" style={{ transform: worldTransform }}>
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest} />
       </div>}
-    {roomConnected && <CollabOverlay targetId={targetId} camera={camera} />}
+    {roomConnected && <CollabOverlay targetId={targetId} camera={objectCamera} cameraRef={liveCamera} viewport={viewport} />}
     {stylusHint && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-stylus-hint" role="status">
       <span>{stylusHint === 'ink-hint' ? WINDOWS_INK_HINT : `鼠标绘制已关闭。${WINDOWS_INK_HINT}`}</span>
       {stylusHint === 'allow-hint' && <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {

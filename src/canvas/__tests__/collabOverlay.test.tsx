@@ -338,4 +338,266 @@ describe('multiplayer overlays', () => {
       useInkStore.setState(previous);
     }
   });
+
+  it('syncs live camera during pan without snapping back and suppresses cursor transition while panning', () => {
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const board = `board:${workspaceId}` as const;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly cb: ResizeObserverCallback) {}
+      observe(el: Element) {
+        this.cb([{ target: el, contentRect: { width: 800, height: 600 } as DOMRectReadOnly } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'pan' });
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}>
+      <SpatialLinkContext value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+        <InkCanvas targetId={board} zoom={1} collabFocused paneId="left" />
+      </SpatialLinkContext>
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    receive(
+      { ...cursor, targetId: board, x: 100, y: 120 },
+      { ...stroke, targetId: board, phase: 'start', points: [{ x: 10, y: 20 }] },
+    );
+    const overlay = () => mount.querySelector<HTMLElement>('.collab-overlay')!;
+    expect(overlay().dataset.panning).toBeUndefined();
+    expect(styles).toContain(".collab-overlay[data-panning='true'] .collab-cursor");
+
+    // Start local pan drag (camera moves by +60, +40) without waiting for the 120ms settle timer.
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse',
+        pointerId: 1, button: 0, buttons: 1, clientX: 50, clientY: 50, isPrimary: true }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse',
+        pointerId: 1, buttons: 1, clientX: 110, clientY: 90, isPrimary: true }));
+    });
+    publishFrame();
+    expect(overlay().dataset.panning).toBe('true');
+    expect(mount.querySelector<SVGGElement>('.collab-ink > g')?.getAttribute('transform')).toBe('translate(60 40) scale(1)');
+    expect(mount.querySelector<HTMLElement>('.collab-cursor')?.style.transform).toBe('translate(160px, 160px)');
+
+    // Receive 30Hz remote cursor and live-ink updates while still panning: must NOT snap back to (0, 0).
+    receive(
+      { ...cursor, targetId: board, x: 105, y: 125 },
+      { ...stroke, targetId: board, phase: 'move', points: [{ x: 15, y: 25 }] },
+    );
+    expect(overlay().dataset.panning).toBe('true');
+    expect(mount.querySelector<SVGGElement>('.collab-ink > g')?.getAttribute('transform')).toBe('translate(60 40) scale(1)');
+    expect(mount.querySelector<HTMLElement>('.collab-cursor')?.style.transform).toBe('translate(165px, 165px)');
+
+    // After 120ms settle timer, panning attribute is cleared so idle cursor transitions resume.
+    act(() => vi.advanceTimersByTime(120));
+    expect(overlay().dataset.panning).toBeUndefined();
+  });
+
+  it('flips cursor name pills inward near viewport right and bottom edges during render and pan', () => {
+    act(() => root.render(
+      <CollabOverlay targetId={targetId} camera={{ x: 0, y: 0, zoom: 1 }} viewport={{ width: 600, height: 400 }} />,
+    ));
+    receive({ ...cursor, x: 100, y: 100 });
+    const nib = () => mount.querySelector<HTMLElement>('.collab-cursor')!;
+    expect(nib().dataset.flipX).toBeUndefined();
+    expect(nib().dataset.flipY).toBeUndefined();
+
+    // Near right edge
+    receive({ ...cursor, x: 520, y: 100 });
+    expect(nib().dataset.flipX).toBe('true');
+    expect(nib().dataset.flipY).toBeUndefined();
+
+    // Near bottom edge
+    receive({ ...cursor, x: 100, y: 380 });
+    expect(nib().dataset.flipX).toBeUndefined();
+    expect(nib().dataset.flipY).toBe('true');
+
+    // Near bottom-right corner
+    receive({ ...cursor, x: 550, y: 390 });
+    expect(nib().dataset.flipX).toBe('true');
+    expect(nib().dataset.flipY).toBe('true');
+    expect(styles).toContain(".collab-cursor[data-flip-x='true'] .collab-cursor-name");
+    expect(styles).toContain(".collab-cursor[data-flip-y='true'] .collab-cursor-name");
+  });
+
+  it('accumulates a 3-second remote laser gesture into one trail, deduplicates seam points, trims old points, and reuses stable trailId in InkCanvas', () => {
+    // 3 seconds of 33ms chunks (~91 ticks) with overlapping seam points and the same trailId.
+    const totalTicks = 91;
+    for (let i = 0; i < totalTicks; i++) {
+      const prev = { x: i * 5, y: i * 2, t: i * 33 };
+      const next = { x: (i + 1) * 5, y: (i + 1) * 2, t: (i + 1) * 33 };
+      act(() => {
+        room.receive({
+          ...teammate, type: 'laser', targetId, trailId: 'stable-trail', strokeColor: '#f44', size: 4,
+          points: i === 0 ? [prev, next] : [prev, next],
+        });
+        vi.advanceTimersByTime(33);
+      });
+    }
+    const stored = useCollabStore.getState().remoteLasersByTarget[targetId];
+    expect(Object.keys(stored)).toEqual(['teammate:stable-trail']);
+    const lasers = mount.querySelectorAll('.collab-laser');
+    expect(lasers).toHaveLength(1);
+    // Single tip rendered as 2 concentric circles (outer glow + inner white core).
+    expect(lasers[0].querySelectorAll('circle')).toHaveLength(2);
+    // Old points (>1800ms) trimmed and seam points deduplicated.
+    const trailPoints = Object.values(stored)[0].points;
+    expect(trailPoints.length).toBeLessThan(totalTicks + 1);
+    expect(trailPoints.length).toBeGreaterThan(20);
+    for (let i = 1; i < trailPoints.length; i++) {
+      expect(trailPoints[i].x === trailPoints[i - 1].x && trailPoints[i].y === trailPoints[i - 1].y).toBe(false);
+    }
+    // Expires 1800ms after the last chunk.
+    act(() => vi.advanceTimersByTime(1800));
+    publishFrame();
+    expect(mount.querySelector('.collab-laser')).toBeNull();
+
+    // Verify InkCanvas reuses one stable trailId across multiple 33ms publishLaser ticks.
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const board = `board:${workspaceId}` as const;
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'laser' });
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}>
+      <SpatialLinkContext value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+        <InkCanvas targetId={board} zoom={1} collabFocused paneId="left" />
+      </SpatialLinkContext>
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 10, isPrimary: true }));
+    });
+    for (let step = 1; step <= 4; step++) {
+      act(() => {
+        vi.advanceTimersByTime(40);
+        canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'pen',
+          pointerId: 1, buttons: 1, clientX: 10 + step * 15, clientY: 10 + step * 10, isPrimary: true }));
+      });
+    }
+    act(() => {
+      vi.advanceTimersByTime(40);
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'pen',
+        pointerId: 1, button: 0, buttons: 0, clientX: 90, clientY: 60, isPrimary: true }));
+    });
+    const laserFrames = room.messages.filter((m): m is { type: 'laser'; trailId: string } => m.type === 'laser');
+    expect(laserFrames.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(laserFrames.map((f) => f.trailId)).size).toBe(1);
+  });
+
+  it('removes peer cursors immediately on visible:false and emits cursor-leave on leave, blur, visibilitychange, target switch, and unmount', () => {
+    receive(cursor);
+    expect(mount.querySelector('.collab-cursor')).toBeTruthy();
+    // Stale cursor-leave for another target does not remove current cursor.
+    receive({ ...cursor, targetId: 'pdf-page:document:8', visible: false });
+    expect(mount.querySelector('.collab-cursor')).toBeTruthy();
+    // Matching target cursor-leave removes cursor immediately without waiting 10s.
+    receive({ ...cursor, visible: false });
+    expect(mount.querySelector('.collab-cursor')).toBeNull();
+
+    // Now test InkCanvas emitting cursor-leave events.
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const boardA = `board:${workspaceId}` as const;
+    const boardB = 'pdf-page:document:2' as const;
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'gel' });
+    const renderBoard = (tId: typeof boardA | typeof boardB) => act(() => root.render(
+      <CanvasInteractionProvider onOpenPdf={() => undefined}>
+        <SpatialLinkContext value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+          <InkCanvas targetId={tId} zoom={1} collabFocused paneId="left" />
+        </SpatialLinkContext>
+      </CanvasInteractionProvider>,
+    ));
+    renderBoard(boardA);
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const leaveMessages = () => room.messages.filter(
+      (m): m is { type: 'cursor'; targetId: string; visible?: boolean } => m.type === 'cursor' && (m as { visible?: boolean }).visible === false,
+    );
+
+    // 1. pointerleave when idle emits cursor-leave (React synthesizes onPointerLeave from pointerout)
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 25, clientY: 35 }));
+      canvas.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 25, clientY: 35, relatedTarget: null }));
+    });
+    expect(leaveMessages()).toHaveLength(1);
+    expect(leaveMessages()[0].targetId).toBe(boardA);
+
+    // 2. pointerleave during an active pointer capture drag does NOT emit cursor-leave
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 2, button: 0, buttons: 1, clientX: 25, clientY: 35, isPrimary: true }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'pen',
+        pointerId: 2, buttons: 1, clientX: 40, clientY: 45, isPrimary: true }));
+      canvas.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'pen',
+        pointerId: 2, buttons: 1, clientX: 40, clientY: 45, relatedTarget: null }));
+    });
+    expect(leaveMessages()).toHaveLength(0);
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'pen',
+        pointerId: 2, button: 0, buttons: 0, clientX: 40, clientY: 45, isPrimary: true }));
+    });
+
+    // 3. window blur emits cursor-leave
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 30, clientY: 40 }));
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(leaveMessages()).toHaveLength(1);
+
+    // 4. hidden document.visibilitychange emits cursor-leave
+    room.messages = [];
+    const visibilitySpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 32, clientY: 42 }));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilitySpy.mockRestore();
+    expect(leaveMessages()).toHaveLength(1);
+
+    // 5. target switch emits cursor-leave for previous target
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 35, clientY: 45 }));
+    });
+    renderBoard(boardB);
+    expect(leaveMessages()).toHaveLength(1);
+    expect(leaveMessages()[0].targetId).toBe(boardA);
+
+    // 6. unmount emits cursor-leave for current target
+    room.messages = [];
+    const canvasB = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    act(() => {
+      canvasB.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', pointerId: 1, clientX: 35, clientY: 45 }));
+    });
+    act(() => root.render(null));
+    expect(leaveMessages()).toHaveLength(1);
+    expect(leaveMessages()[0].targetId).toBe(boardB);
+  });
+
+  it('separates cursor staleness from live-stroke staleness, clears timers, and clears pending previews on room error', () => {
+    receive(cursor, { ...stroke, phase: 'start', points: [{ x: 1, y: 2 }] });
+    // After 10 seconds, idle cursor expires but paused in-progress live stroke remains visible.
+    act(() => vi.advanceTimersByTime(10_000));
+    publishFrame();
+    expect(mount.querySelector('.collab-cursor')).toBeNull();
+    expect(mount.querySelector('[data-live-stroke="stroke-1"]')).toBeTruthy();
+
+    // After 30 seconds total, orphaned live stroke is swept.
+    act(() => vi.advanceTimersByTime(20_000));
+    publishFrame();
+    expect(mount.querySelector('[data-live-stroke="stroke-1"]')).toBeNull();
+
+    // Room op error immediately clears ended pending-commit live-stroke previews without waiting 5 seconds.
+    receive(
+      { ...stroke, strokeId: 'stroke-err', phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, strokeId: 'stroke-err', phase: 'end', points: [{ x: 4, y: 5 }] },
+    );
+    expect(mount.querySelector('[data-live-stroke="stroke-err"]')).toBeTruthy();
+    receive({ type: 'error', code: 'forbidden', opId: 'op-1', detail: 'Access denied' });
+    expect(mount.querySelector('[data-live-stroke="stroke-err"]')).toBeNull();
+    expect(useCollabStore.getState().remoteLiveStrokesByTarget[targetId]).toBeUndefined();
+  });
 });
