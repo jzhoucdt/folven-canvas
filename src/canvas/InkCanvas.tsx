@@ -10,7 +10,7 @@ import { buildPredictedStrokePoints } from '../engine/inkPrediction';
 import { getWorkspaceOcrBackend } from '../engine/localOcr';
 import type { MathNoteResult } from '../engine/mathNotes';
 import { learnHandwritingFromAcceptedMath } from '../engine/personalGlyphBank';
-import { snapBoundsTranslation, snapLine, type MagneticSnapGuide, type MagneticSnapOptions } from '../engine/magneticSnap';
+import { snapBoundsTranslation, snapLine, type BoundsSnapGuides, type MagneticSnapGuide, type MagneticSnapOptions } from '../engine/magneticSnap';
 import { maximumStrokeRadius, rulerSmoothingThreshold } from '../engine/pressure';
 import { pointInShapeFill, rotateShapePoint, shapeDragPreview, shapeMaskBadge, shapeStrokePoints } from '../engine/shapeStroke';
 import { computePointsBBox } from '../engine/spatialIndex';
@@ -170,7 +170,7 @@ type Gesture =
       startClient?: Point; lifted?: boolean; dragRequested?: boolean; nativeStarted?: boolean }
   | { kind: 'selection-outside'; startClient: Point; startWorld: Point; moved: boolean; preview: SelectionTransform };
 
-interface SelectionTransform { matrix: Matrix; angle: number | null; scale: number | null }
+interface SelectionTransform { matrix: Matrix; angle: number | null; scale: number | null; snapGuides?: BoundsSnapGuides }
 interface SnapFeedback { guide: MagneticSnapGuide; point: Point; expiresAt?: number }
 interface WheelTransform {
   selectionIds: string[];
@@ -190,6 +190,7 @@ const fullCrop: Crop = { x: 0, y: 0, width: 1, height: 1 };
 const shapeNames = { line: '直线', arrow: '箭头', circle: '圆', ellipse: '椭圆', rectangle: '矩形', square: '正方形', triangle: '三角形' };
 const holdGuideDuration = 450;
 const holdGuideFade = 150;
+const liftGhostExitDuration = 160;
 const noStrokes: Stroke[] = [];
 const noSelectionIds: string[] = [];
 const noDocRefs: DocRefCard[] = [];
@@ -520,6 +521,38 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const liftStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
   const liftGhost = useRef<HTMLDivElement>(null);
   const [liftGhostUrl, setLiftGhostUrl] = useState<string | null>(null);
+  const liftGhostUrlRef = useRef<string | null>(null);
+  liftGhostUrlRef.current = liftGhostUrl;
+  const [liftGhostExiting, setLiftGhostExiting] = useState(false);
+  const liftGhostExitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearLiftGhostNow = useCallback(() => {
+    if (liftGhostExitTimer.current) {
+      clearTimeout(liftGhostExitTimer.current);
+      liftGhostExitTimer.current = null;
+    }
+    setLiftGhostExiting(false);
+    setLiftGhostUrl(null);
+  }, []);
+  const showLiftGhost = useCallback((blob: Blob) => {
+    if (liftGhostExitTimer.current) {
+      clearTimeout(liftGhostExitTimer.current);
+      liftGhostExitTimer.current = null;
+    }
+    setLiftGhostExiting(false);
+    setLiftGhostUrl(URL.createObjectURL(blob));
+  }, []);
+  const dismissLiftGhost = useCallback(() => {
+    if (!liftGhostUrlRef.current) return;
+    const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion) {
+      clearLiftGhostNow();
+      return;
+    }
+    if (liftGhostExitTimer.current) return;
+    setLiftGhostExiting(true);
+    liftGhostExitTimer.current = setTimeout(clearLiftGhostNow, liftGhostExitDuration);
+  }, [clearLiftGhostNow]);
   const suppressLostCaptureRef = useRef(false);
   const selectionHoldSequence = useRef(0);
   const selectionHoldStageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -534,6 +567,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useEffect(() => () => {
     if (liftTimer.current) clearTimeout(liftTimer.current);
     if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
+    if (liftGhostExitTimer.current) clearTimeout(liftGhostExitTimer.current);
     if (selectionHoldStageTimer.current) clearTimeout(selectionHoldStageTimer.current);
     if (selectionHoldTimer.current) clearTimeout(selectionHoldTimer.current);
     selectionHoldAbort.current?.abort();
@@ -550,8 +584,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, []);
   useEffect(() => () => { if (liftGhostUrl) URL.revokeObjectURL(liftGhostUrl); }, [liftGhostUrl]);
   useLayoutEffect(() => {
-    if (liftGhostUrl && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
-  }, [liftGhostUrl]);
+    if (liftGhostUrl && !liftGhostExiting && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
+  }, [liftGhostUrl, liftGhostExiting]);
   const pointerId = useRef<number | null>(null);
   const lassoOwner = useRef(Symbol(targetId)).current;
   const selectionTracking = useRef<AbortController | null>(null);
@@ -572,7 +606,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       gesture.current = null;
       pointerId.current = null;
       setSelectionLifted(false);
-      setLiftGhostUrl(null);
+      dismissLiftGhost();
       stopSelectionTracking();
       void endPointerDragPreview();
     };
@@ -580,7 +614,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     window.addEventListener('blur', cancel);
     window.addEventListener('keydown', onEscape);
     return () => { window.removeEventListener('blur', cancel); window.removeEventListener('keydown', onEscape); };
-  }, [stopSelectionTracking]);
+  }, [stopSelectionTracking, dismissLiftGhost]);
   const lastPointer = useRef<Point | null>(null);
   const lastCanvasPointer = useRef<{ id: number; type: string; x: number; y: number; time: number; moved: boolean; maskId?: string } | null>(null);
   const motion = useRef<PointerMotionSample<PointerEvent> | null>(null);
@@ -2450,7 +2484,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       liftStaged.current = null;
       liftCapture.current = null;
       setSelectionLifted(false);
-      setLiftGhostUrl(null);
+      dismissLiftGhost();
     }
     predicted.current = [];
     const previousIds = current?.kind === 'select' && current.buttonLasso ? buttonLassoPreviousIds.current : undefined;
@@ -2800,7 +2834,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     pointerId.current = null;
     setTransform(null);
     setSelectionLifted(false);
-    setLiftGhostUrl(null);
+    dismissLiftGhost();
     liftPng.current = null;
     liftStaged.current = null;
     clearSelectionHoldAtB();
@@ -2817,7 +2851,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     pointerId.current = null;
     setTransform(null);
     setSelectionLifted(false);
-    setLiftGhostUrl(null);
+    dismissLiftGhost();
     liftPng.current = null;
     liftStaged.current = null;
     clearSelectionHoldAtB();
@@ -2926,7 +2960,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         const blob = await startPrepare();
         if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
         liftOrigin.current = { clientX: origin.x, clientY: origin.y, pointerType: event.pointerType };
-        if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
+        if (!isTauri()) showLiftGhost(blob);
         const staged = await (selectionHoldStaged.current ?? stageSelectionNativeDrag(blob));
         if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
         if (isTauri() && (event.pointerType === 'pen' || event.pointerType === 'touch')) {
@@ -2962,7 +2996,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         suppressLostCaptureRef.current = false;
         if (pointerDragSessionRef.current?.pointerId !== event.pointerId) {
           setSelectionLifted(false);
-          setLiftGhostUrl(null);
+          dismissLiftGhost();
           clearSelectionHoldAtB();
         }
       }
@@ -3218,8 +3252,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   function moveSelection(start: Point, at: Point): SelectionTransform {
     const delta = { x: at.x - start.x, y: at.y - start.y };
-    const { x, y } = snapTargetBounds.length ? snapBoundsTranslation(movingFrameBounds, snapTargetBounds, delta, liveCamera.current.zoom) : delta;
-    return { matrix: translate(x, y), angle: null, scale: null };
+    if (!snapTargetBounds.length) return { matrix: translate(delta.x, delta.y), angle: null, scale: null };
+    const { x, y, guides } = snapBoundsTranslation(movingFrameBounds, snapTargetBounds, delta, liveCamera.current.zoom);
+    const snapGuides = guides.vertical.length || guides.horizontal.length ? guides : undefined;
+    return { matrix: translate(x, y), angle: null, scale: null, snapGuides };
   }
 
   function updateOutsideTransform(current: Extract<Gesture, { kind: 'selection-outside' }>, event: PointerEvent, at: Point): void {
@@ -3342,7 +3378,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         try {
           const blob = await startPrepare();
           if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
-          if (!isTauri()) setLiftGhostUrl(URL.createObjectURL(blob));
+          if (!isTauri()) showLiftGhost(blob);
           const staged = await (liftStaged.current ?? stageSelectionNativeDrag(blob));
           if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
           if (isTauri() && (origin?.pointerType === 'pen' || origin?.pointerType === 'touch')) {
@@ -3390,7 +3426,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
               setTransform(null);
             }
             setSelectionLifted(false);
-            setLiftGhostUrl(null);
+            dismissLiftGhost();
             liftPng.current = null;
             liftStaged.current = null;
           }
@@ -3925,7 +3961,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       </> : <MathAnswerConfirmation answer={mathAnswer} onToggle={toggleMathAnswerFormat} onAccept={acceptMathAnswer}
         onEdit={() => setEditingMath(true)} onDismiss={dismissMathAnswer} />}
     </LiquidSurface>}
-    {liftGhostUrl && <div ref={liftGhost} className="ink-lift-ghost" aria-hidden="true">
+    {liftGhostUrl && <div ref={liftGhost} className={`ink-lift-ghost${liftGhostExiting ? ' is-exiting' : ''}`}
+      data-exiting={liftGhostExiting ? 'true' : undefined} aria-hidden="true"
+      onAnimationEnd={(event) => {
+        if (liftGhostExiting && event.target === event.currentTarget) clearLiftGhostNow();
+      }}>
       <img src={liftGhostUrl} alt="" draggable={false} onLoad={(event) => {
         const image = event.currentTarget;
         if (image.naturalWidth && image.naturalHeight) image.parentElement?.style.setProperty('aspect-ratio', `${image.naturalWidth} / ${image.naturalHeight}`);
@@ -3934,6 +3974,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }} />
     </div>}
     {hasSelection && box && <SelectionBox box={box} targetId={targetId} camera={camera} preview={transform?.matrix ?? identity}
+      snapGuides={transform?.snapGuides}
       toolbarTop={!finite && workspaceId ? 146 : undefined}
       anchors={selectedAnchors}
       selection={selection} rotationDegrees={transform?.angle ?? null} isTransforming={Boolean(transform)}
