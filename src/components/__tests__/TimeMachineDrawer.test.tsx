@@ -8,6 +8,10 @@ import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { SnapshotKind, WorkspaceSnapshot } from '../../types/ink';
 import { TimeMachineDrawer, type TimeMachineRestoreStatus } from '../TimeMachineDrawer';
+import floatingPenBoxCss from '../floatingPenBox.css?raw';
+import radialWheelCss from '../radialWheel.css?raw';
+import timeMachineCss from '../timeMachine.css?raw';
+import workspaceCss from '../../workspace.css?raw';
 
 const doc = newDocument('board', '热学笔记', 'time-machine-drawer');
 
@@ -143,5 +147,69 @@ describe('Time Machine drawer', () => {
     expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeUndefined();
     expect(useInkStore.getState().timeMachinePreview).toBeNull();
     expect(autoHeading().textContent).toContain('自动备份 · 4 / 40');
+  });
+
+  it('dismisses on Escape when idle and ignores Escape when restoring, defaultPrevented, or composing', async () => {
+    await render([]);
+
+    const enterEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    await act(() => {
+      window.dispatchEvent(enterEvent);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(enterEvent.defaultPrevented).toBe(false);
+
+    const preventedEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    preventedEvent.preventDefault();
+    await act(() => {
+      window.dispatchEvent(preventedEvent);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const composingEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true });
+    await act(() => {
+      window.dispatchEvent(composingEvent);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(composingEvent.defaultPrevented).toBe(false);
+
+    await act(async () => {
+      root.render(<TimeMachineDrawer doc={doc} onClose={onClose} restoring={true} onRestore={onRestore} />);
+    });
+    const restoringEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(() => {
+      window.dispatchEvent(restoringEvent);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(restoringEvent.defaultPrevented).toBe(false);
+
+    await act(async () => {
+      root.render(<TimeMachineDrawer doc={doc} onClose={onClose} restoring={false} onRestore={onRestore} />);
+    });
+    const escapeEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(() => {
+      window.dispatchEvent(escapeEvent);
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(escapeEvent.defaultPrevented).toBe(true);
+  });
+
+  it('stacks .tm-drawer-overlay below .ink-top-bar and above floating pen overlays', () => {
+    const readZIndex = (css: string, selector: string) => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = css.match(new RegExp(`${escaped}\\s*\\{[^}]*z-index:\\s*(\\d+)`));
+      expect(match, `z-index for ${selector}`).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    const drawerZIndex = readZIndex(timeMachineCss, '.tm-drawer-overlay');
+    const topBarZIndex = readZIndex(workspaceCss, '.ink-top-bar[data-workspace-stage="true"]');
+    const radialWheelZIndex = readZIndex(radialWheelCss, '.rpw-root');
+    const penBoxZIndex = readZIndex(floatingPenBoxCss, '.ink-pen-box');
+
+    expect(drawerZIndex).toBe(50);
+    expect(drawerZIndex).toBeLessThan(topBarZIndex);
+    expect(drawerZIndex).toBeGreaterThan(radialWheelZIndex);
+    expect(drawerZIndex).toBeGreaterThan(penBoxZIndex);
   });
 });

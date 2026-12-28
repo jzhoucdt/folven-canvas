@@ -81,6 +81,16 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
     void refreshWorkspaceSnapshots(doc.id).catch(() => setError('无法加载快照'));
   }, [doc.id, refreshWorkspaceSnapshots]);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || restoring) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, restoring]);
+
   async function handleSave() {
     if (saving) return;
     setSaving(true);
