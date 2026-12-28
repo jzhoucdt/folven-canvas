@@ -314,7 +314,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const readOnly = readOnlyProp || previewing;
   const selectedTool = useInkStore((s) => s.activeTool);
   const tool = readOnly ? 'pan' : selectedTool;
-  const darkTheme = useInkStore((s) => s.themeSettings.mode === 'dark');
+  const themeMode = useInkStore((s) => s.themeSettings.mode);
+  const themeAccentColor = useInkStore((s) => s.themeSettings.accentColor);
+  const themeUiScale = useInkStore((s) => s.themeSettings.uiScale);
+  const darkTheme = themeMode === 'dark';
   const paper = useMemo(() => configuredPaper && resolvePaperForTheme(configuredPaper, darkTheme), [configuredPaper, darkTheme]);
   const darkPaper = darkPaperOverride ?? (paper ? isDarkPaper(paper) : !finite && darkTheme);
   const wheelZoomSensitivity = useInkStore((s) => s.workspaceSettings.wheelZoomSensitivity);
@@ -502,6 +505,54 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, []);
   const sidePill = useRef<HTMLDivElement>(null);
   const snapPill = useRef<HTMLDivElement>(null);
+  const snapPillCache = useRef<{
+    label: string | undefined;
+    message: string;
+    hidden: boolean;
+    width: number;
+    height: number;
+    left: string;
+    top: string;
+    opacity: string;
+    uiScale: number;
+  }>({
+    label: undefined,
+    message: '',
+    hidden: true,
+    width: 0,
+    height: 0,
+    left: '',
+    top: '',
+    opacity: '',
+    uiScale: themeUiScale,
+  });
+  const lassoColorsCache = useRef<{ accent: string; accentSoft: string } | null>(null);
+  const lastLassoTheme = useRef(`${themeMode}:${themeAccentColor}`);
+  useLayoutEffect(() => {
+    if (snapPillCache.current.uiScale === themeUiScale) return;
+    snapPillCache.current.uiScale = themeUiScale;
+    snapPillCache.current.width = 0;
+    snapPillCache.current.height = 0;
+  }, [themeUiScale]);
+  useLayoutEffect(() => {
+    const nextTheme = `${themeMode}:${themeAccentColor}`;
+    if (lastLassoTheme.current === nextTheme) return;
+    lastLassoTheme.current = nextTheme;
+    lassoColorsCache.current = null;
+  }, [themeMode, themeAccentColor]);
+  useLayoutEffect(() => {
+    const target = document.documentElement;
+    if (!target || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver((mutations) => {
+      lassoColorsCache.current = null;
+      if (mutations.some((m) => m.attributeName === 'style' || m.attributeName === 'data-ui-scale')) {
+        snapPillCache.current.width = 0;
+        snapPillCache.current.height = 0;
+      }
+    });
+    observer.observe(target, { attributes: true, attributeFilter: ['class', 'data-theme', 'style', 'data-ui-scale'] });
+    return () => observer.disconnect();
+  }, []);
   const writingLock = useInkWritingLock();
   const writingStroke = useRef(false);
   const exitWritingLock = useCallback(() => {
@@ -1498,21 +1549,49 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const camera = liveCamera.current;
     const pill = snapPill.current;
     if (pill) {
+      const cache = snapPillCache.current;
       const label = feedback?.guide.label;
       const message = label ?? (!magnetic && snapped ? `已规整 ${shapeNames[snapped.shape.kind]} · 拖动微调` : '');
-      if (label) pill.dataset.snapGuideLabel = label;
-      else delete pill.dataset.snapGuideLabel;
-      pill.hidden = !message;
+      const hidden = !message;
+      if (cache.label !== label) {
+        if (label) pill.dataset.snapGuideLabel = label;
+        else delete pill.dataset.snapGuideLabel;
+        cache.label = label;
+      }
+      if (cache.hidden !== hidden) {
+        pill.hidden = hidden;
+        cache.hidden = hidden;
+      }
       if (message) {
-        pill.textContent = message;
+        const messageChanged = cache.message !== message;
+        if (messageChanged) {
+          pill.textContent = message;
+          cache.message = message;
+        }
+        const width = viewport.width || canvas?.clientWidth || 0;
+        if (messageChanged || cache.width === 0 || cache.height === 0) {
+          cache.width = pill.offsetWidth;
+          cache.height = pill.offsetHeight;
+        }
         const point = screen(feedback?.point ?? snapped!.label, camera);
-        const width = canvas?.clientWidth || viewport.width;
         const right = point.x + 12;
-        const left = right + pill.offsetWidth + 4 <= width ? right : point.x - pill.offsetWidth - 12;
+        const left = right + cache.width + 4 <= width ? right : point.x - cache.width - 12;
         const above = point.y - 10;
-        pill.style.left = `${Math.max(4, left)}px`;
-        pill.style.top = `${above >= pill.offsetHeight + 4 ? above : point.y + pill.offsetHeight + 10}px`;
-        pill.style.opacity = String(opacity);
+        const nextLeft = `${Math.max(4, left)}px`;
+        const nextTop = `${above >= cache.height + 4 ? above : point.y + cache.height + 10}px`;
+        const nextOpacity = String(opacity);
+        if (cache.left !== nextLeft) {
+          pill.style.left = nextLeft;
+          cache.left = nextLeft;
+        }
+        if (cache.top !== nextTop) {
+          pill.style.top = nextTop;
+          cache.top = nextTop;
+        }
+        if (cache.opacity !== nextOpacity) {
+          pill.style.opacity = nextOpacity;
+          cache.opacity = nextOpacity;
+        }
       }
     }
     const answer = mathAnswerRef.current;
@@ -1580,15 +1659,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (current?.kind === 'select' && !current.lifted) {
       const points = current.rect ? boxCorners(computePointsBBox([current.points[0], current.points.at(-1)!])) : current.points;
       if (!points.length) return;
-      const style = getComputedStyle(document.documentElement);
+      let colors = lassoColorsCache.current;
+      if (!colors) {
+        const style = getComputedStyle(document.documentElement);
+        colors = {
+          accent: style.getPropertyValue('--accent'),
+          accentSoft: style.getPropertyValue('--accent-soft'),
+        };
+        lassoColorsCache.current = colors;
+      }
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
       for (const p of points.slice(1)) ctx.lineTo(p.x, p.y);
       ctx.closePath();
       ctx.lineWidth = 1 / z;
       ctx.setLineDash([4 / z, 3 / z]);
-      ctx.strokeStyle = style.getPropertyValue('--accent');
-      ctx.fillStyle = style.getPropertyValue('--accent-soft');
+      ctx.strokeStyle = colors.accent;
+      ctx.fillStyle = colors.accentSoft;
       ctx.fill('evenodd');
       ctx.stroke();
       ctx.setLineDash([]);
@@ -2464,6 +2551,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       snapPill.current.hidden = true;
       delete snapPill.current.dataset.snapGuideLabel;
     }
+    snapPillCache.current.hidden = true;
+    snapPillCache.current.label = undefined;
     if (current?.kind === 'select') stopSelectionTracking();
     cancel ||= editsBlockedRef.current;
     const additive = Boolean(event && (event.shiftKey || event.ctrlKey || event.metaKey));
