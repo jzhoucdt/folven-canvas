@@ -436,9 +436,10 @@ class SyncService(WorkspaceOperations):
             if annotate:
                 group = op.get("batchId") or (retry and retry["batch_id"]) or batch_id
                 op.update(authorUserId=actor.user_id, via=actor.via, batchId=group)
+            keep_previous = actor.via == "mcp" or bool(op.get("batchId"))
             return (
                 actor.user_id, actor.via, op.get("batchId") or batch_id, base,
-                json.dumps(previous) if previous is not None else None,
+                json.dumps(previous) if previous is not None and keep_previous else None,
                 "shared" if workspace else "personal", workspace or actor.user_id, nickname,
             )
 

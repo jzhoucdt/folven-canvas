@@ -39,6 +39,16 @@ def _canvas_items(value, collections, collection=None):
                 yield from _canvas_items(child, collections, key)
 
 
+def _has_private_marker(value):
+    if isinstance(value, dict):
+        if value.get('privateOwnerUserId') is not None or value.get('visibility') == 'private':
+            return True
+        return any(_has_private_marker(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_has_private_marker(child) for child in value)
+    return False
+
+
 def _remap_canvas(value, ids, key=None):
     if isinstance(value, dict):
         return {ids.get(name, name): _remap_canvas(child, ids, name) for name, child in value.items()}
@@ -94,6 +104,37 @@ class CollaborationDatabaseMixin:
         run("""CREATE TABLE IF NOT EXISTS workspace_private_canvas (
             owner TEXT NOT NULL, document_id TEXT NOT NULL, PRIMARY KEY (owner, document_id)
         )""")
+        run("""CREATE TABLE IF NOT EXISTS private_canvas_operations (
+            cursor BIGINT PRIMARY KEY, owner TEXT NOT NULL, document_id TEXT NOT NULL,
+            ops_namespace TEXT NOT NULL DEFAULT 'personal', namespace_id TEXT NOT NULL
+        )""")
+        run("CREATE INDEX IF NOT EXISTS private_canvas_ops_owner_doc ON private_canvas_operations(owner, document_id, cursor)")
+        run("CREATE INDEX IF NOT EXISTS private_canvas_ops_shared ON private_canvas_operations(ops_namespace, namespace_id, cursor)")
+        migration = "private_canvas_ops_v1"
+        if not run("SELECT 1 FROM schema_migrations WHERE name = ?", (migration,)).fetchone():
+            if run("SELECT 1 FROM workspace_private_canvas LIMIT 1").fetchone():
+                private_owners = {}
+                with closing(run("SELECT owner, document_id FROM workspace_private_canvas", stream=True)) as rows:
+                    while page := rows.fetchmany(256):
+                        for row in page:
+                            private_owners.setdefault(row["document_id"], row["owner"])
+                with closing(run("""SELECT cursor, owner, ops_namespace, namespace_id, payload
+                                   FROM operations ORDER BY cursor""", stream=True)) as rows:
+                    while page := rows.fetchmany(256):
+                        for row in page:
+                            operation = json.loads(row["payload"])
+                            if not _has_private_marker(operation):
+                                continue
+                            namespace = row["ops_namespace"] or "personal"
+                            namespace_id = row["namespace_id"] or row["owner"]
+                            document_id = operation.get("documentId") or namespace_id
+                            private_owner = operation.get("privateOwnerUserId") or private_owners.get(document_id) or row["owner"]
+                            run("""INSERT INTO private_canvas_operations
+                                   (cursor, owner, document_id, ops_namespace, namespace_id)
+                                   VALUES (?, ?, ?, ?, ?) ON CONFLICT (cursor) DO NOTHING""",
+                                (row["cursor"], private_owner, document_id, namespace, namespace_id))
+            run("INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                (migration, int(time.time())))
         run("""CREATE TABLE IF NOT EXISTS detached_private_drafts (
             id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, workspace_title TEXT NOT NULL,
             owner_user_id TEXT NOT NULL, source_workspace_owner TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -490,6 +531,10 @@ class CollaborationDatabaseMixin:
             former_op = privacy.filter_op({**op, 'value': previous}, keep_private) if previous is not None else None
             new_previous = former_op.get('value') if former_op else None
             if filtered != op or new_previous != previous:
+                # Rewrites that strip the last privacy marker must also remove
+                # the indexed marker before the operation can be exposed again.
+                if not _has_private_marker(filtered):
+                    run("DELETE FROM private_canvas_operations WHERE cursor = ?", (row['cursor'],))
                 run('UPDATE operations SET payload = ?, previous_value = ? WHERE cursor = ?',
                     (json.dumps(filtered), json.dumps(new_previous) if new_previous is not None else None, row['cursor']))
         if retired:
