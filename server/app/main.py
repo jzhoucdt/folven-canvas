@@ -38,11 +38,13 @@ from starlette.concurrency import run_in_threadpool
 
 try:
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 except ModuleNotFoundError as exc:
     if exc.name != "sidecar":
         raise
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 
 from . import pptx_converter
 from .ocr_upstream import load_upstream, validate_png_base64
@@ -160,10 +162,31 @@ class PreferencesPatch(BaseModel):
 
 class OcrRequest(BaseModel):
     clusterId: str = Field(min_length=1, max_length=256)
-    engine: Literal["rapidocr", "pix2text", "rapid-latex-ocr", "auto"] = "rapidocr"
-    mode: Literal["auto", "formula", "text"] | None = None
+    engine: OcrEngine = "rapidocr"
+    mode: OcrMode | None = None
     imageBase64: str = Field(min_length=1, max_length=ocr_worker.MAX_IMAGE_BASE64)
     evaluate: bool | None = None
+
+
+class MathEvalResult(BaseModel):
+    exact: str | None = None
+    numeric: str | None = None
+    latex: str | None = None
+    approximate: bool | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
+
+
+class OcrResponse(BaseModel):
+    clusterId: str = Field(min_length=1, max_length=256)
+    engine: OcrEngine | None = None
+    text: str
+    latex: str | None = None
+    available: bool | None = None
+    detail: str | None = None
+    evaluated: MathEvalResult | dict[str, Any] | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
 
 
 class MathEvalRequest(BaseModel):
@@ -273,7 +296,6 @@ def token_digest(token):
 
 
 def recognize_ocr(body: OcrRequest):
-    response = {"clusterId": body.clusterId, "engine": body.engine}
     try:
         result = ocr_worker.recognize(body.model_dump(exclude_none=True))
     except (ImportError, FileNotFoundError):
@@ -284,18 +306,31 @@ def recognize_ocr(body: OcrRequest):
                 raise ValueError("Empty base64 payload")
         except ValueError as exc:
             raise HTTPException(422, "Invalid OCR image base64") from exc
-        response.update(text="", latex=None, available=False, detail="OCR backend dependency not installed")
+        unavailable_fields: dict[str, Any] = {
+            "clusterId": body.clusterId,
+            "engine": body.engine,
+            "text": "",
+            "latex": None,
+            "available": False,
+            "detail": "OCR backend dependency not installed",
+        }
         if body.evaluate is True:
-            response.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
-        return response
+            unavailable_fields.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
+        return OcrResponse(**unavailable_fields).model_dump(exclude_unset=True)
     except (ValueError, OSError, SyntaxError) as exc:
         raise HTTPException(422, "Invalid OCR image") from exc
-    response.update(text=result["text"], latex=result.get("latex"), available=True)
+    response_fields: dict[str, Any] = {
+        "clusterId": body.clusterId,
+        "engine": body.engine,
+        "text": result["text"],
+        "latex": result.get("latex"),
+        "available": True,
+    }
     if body.evaluate is True:
-        response.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
+        response_fields.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
     if "evaluated" in result:
-        response["evaluated"] = result["evaluated"]
-    return response
+        response_fields["evaluated"] = result["evaluated"]
+    return OcrResponse(**response_fields).model_dump(exclude_unset=True)
 
 
 async def read_presentation_upload(
@@ -464,6 +499,10 @@ def create_app(
                     await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
                 except Exception as exc:
                     logger.warning("OCR prewarm failed: %s", exc)
+                try:
+                    await run_in_threadpool(ocr_worker.warm_math_worker)
+                except Exception as exc:
+                    logger.warning("Math worker prewarm failed: %s", exc)
             async with AsyncExitStack() as stack:
                 if mcp_session_manager is not None:
                     await stack.enter_async_context(mcp_session_manager.run())
