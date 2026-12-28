@@ -31,8 +31,17 @@
     "active": true,
     "targets": ["nsis"],
     "createUpdaterArtifacts": false,
+    "license": "AGPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "copyright": "Copyright (c) Zheyue (Nanjing) Technology Co., Ltd.",
     "icon": ["icons/icon.png", "icons/icon.ico"],
-    "resources": { "../sidecar/ocr_worker.py": "sidecar/ocr_worker.py" },
+    "resources": {
+      "../sidecar/ocr_worker.py": "sidecar/ocr_worker.py",
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../ACKNOWLEDGEMENTS.md": "ACKNOWLEDGEMENTS.md",
+      "../dist/notices/": "notices/"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

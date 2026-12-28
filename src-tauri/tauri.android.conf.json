@@ -17,7 +17,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": [],
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../ACKNOWLEDGEMENTS.md": "ACKNOWLEDGEMENTS.md",
+      "../dist/notices/": "notices/"
+    },
     "icon": ["icons/icon.png"],
     "android": { "minSdkVersion": 24 },
     "fileAssociations": [

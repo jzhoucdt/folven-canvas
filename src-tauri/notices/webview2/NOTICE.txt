@@ -1,0 +1,13 @@
+Microsoft Edge WebView2 SDK Static Loader Notice
+
+Windows MSVC builds of Folven Canvas statically link `WebView2LoaderStatic.lib`
+from the Microsoft Edge WebView2 SDK via the `webview2-com-sys` crate.
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Use and redistribution of the WebView2 SDK loader component are subject to the
+Microsoft Edge WebView2 SDK license included alongside this notice in
+`LICENSE.txt`.
+
+The Rust bindings crate (`webview2-com`) is licensed under the MIT License
+(Copyright (c) 2021 Bill Avery).

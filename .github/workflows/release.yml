@@ -78,6 +78,8 @@ jobs:
             }
             $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $out 'latest.json')
           }
+      - name: Verify NSIS release notices
+        run: node scripts/verify-release-notices.mjs --target nsis
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
@@ -97,12 +99,14 @@ jobs:
         run: |
           npm ci
           npm run build
-          tar -czf folven-canvas-web.tar.gz dist
+          tar -czf folven-canvas-web.tar.gz LICENSE THIRD_PARTY_NOTICES.md ACKNOWLEDGEMENTS.md dist
       - name: Validate and package self-host server and MCP server
         run: |
           python -m compileall -q server/app mcp
-          tar -czf folven-canvas-self-host.tar.gz server/app server/migrations server/scripts server/requirements.txt server/requirements-postgres.txt mcp
+          tar -czf folven-canvas-self-host.tar.gz LICENSE THIRD_PARTY_NOTICES.md ACKNOWLEDGEMENTS.md dist/notices server/app server/migrations server/scripts server/requirements.txt server/requirements-postgres.txt mcp
           sha256sum folven-canvas-web.tar.gz folven-canvas-self-host.tar.gz > SHA256SUMS
+      - name: Verify web, self-host, and Docker release notices
+        run: node scripts/verify-release-notices.mjs --target web --web-tarball folven-canvas-web.tar.gz --target self-host --self-host-tarball folven-canvas-self-host.tar.gz --target docker
       - uses: actions/upload-artifact@v4
         with:
           name: web-self-host-release

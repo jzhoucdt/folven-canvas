@@ -91,6 +91,8 @@ try {
             throw 'Invalid APK, missing manifest or executable.'
         }
     } finally { $archive.Dispose() }
+    node scripts/verify-release-notices.mjs --target android --apk $apk.FullName
+    if ($LASTEXITCODE) { throw "Android APK license notice verification failed (exit $LASTEXITCODE)." }
     Write-Host "APK $($apk.FullName) ($($apk.Length) bytes)"
     if ($UploadR2) {
         $signer = Get-ChildItem -LiteralPath (Join-Path $env:ANDROID_HOME 'build-tools') -Recurse -Filter 'apksigner.bat' |

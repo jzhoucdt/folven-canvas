@@ -14,7 +14,9 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/stage-notices.mjs",
+    "stage:notices": "node scripts/stage-notices.mjs",
+    "verify:notices": "node scripts/verify-release-notices.mjs",
     "lint": "tsc --noEmit && biome lint src",
     "test": "vitest run",
     "tauri": "tauri",

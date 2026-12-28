@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r /tmp/server-requirements.txt \
 COPY server/ ./server/
 COPY mcp/ ./mcp/
 COPY sidecar/ ./sidecar/
+COPY --from=frontend /src/LICENSE /src/THIRD_PARTY_NOTICES.md /src/ACKNOWLEDGEMENTS.md ./
 COPY --from=frontend /src/dist/ ./dist/
 ENV HOST=0.0.0.0 \
     PORT=8000 \
