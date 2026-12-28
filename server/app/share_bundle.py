@@ -19,6 +19,7 @@ from .blob_transfer import SHA256_RE, build_blob_response
 from .stroke_codec import compact_stroke_value
 from .collab_canvas import canvas_authorship, canvas_privacy
 from .db import SHARE_ANNOTATIONS
+from .http_encoding import is_encoding_accepted, parse_accept_encoding
 from .share_rooms import (
     SHARE_SESSION_HEADER, ShareService, WorkspaceScope, _bootstrap_share, _resources, build_workspace_bootstrap,
     validate_share_operation,
@@ -93,21 +94,9 @@ def negotiate_share_encoding(accept_encoding: str, requested: str | None = None)
         return requested
     if requested == "zstd" and _zstandard() is not None:
         return "zstd"
-    qualities = {}
-    for item in accept_encoding.lower().split(","):
-        coding, *params = item.split(";")
-        quality = 1.0
-        for param in params:
-            name, _, value = param.partition("=")
-            if name.strip() == "q":
-                try:
-                    quality = float(value)
-                except ValueError:
-                    quality = 0.0
-        qualities[coding.strip()] = quality
+    qualities = parse_accept_encoding(accept_encoding)
     for coding in ("zstd", "gzip"):
-        quality = qualities.get(coding, qualities.get("*", 0.0))
-        if 0 < quality <= 1 and (coding != "zstd" or _zstandard() is not None):
+        if is_encoding_accepted(qualities, coding) and (coding != "zstd" or _zstandard() is not None):
             return coding
     return "identity"
 

@@ -70,6 +70,7 @@ from .blob_transfer import (
 from .compute.queue import ComputeJobQueue, build_compute_queue_from_env
 from .compute.router import register_compute_routes
 from .db import SHARE_ANNOTATIONS, OperationConflictError, SNAPSHOT_COLLECTION, Database, SeatLimitError, SnapshotConflict
+from .http_encoding import is_encoding_accepted, parse_accept_encoding
 from .p2p_signaling import P2PSignalingHub, register_p2p_routes
 from .share_rooms import SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
@@ -242,19 +243,7 @@ def _bootstrap_response(payload, accept_encoding, encoding):
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
-    qualities = {}
-    for entry in accept_encoding.split(","):
-        coding, *parameters = entry.strip().lower().split(";")
-        quality = 1.0
-        for parameter in parameters:
-            name, _, value = parameter.strip().partition("=")
-            if name.strip() == "q":
-                try:
-                    quality = float(value)
-                except ValueError:
-                    quality = 0.0
-        qualities[coding.strip()] = quality
-    return 0 < qualities.get("gzip", qualities.get("*", 0)) <= 1
+    return is_encoding_accepted(parse_accept_encoding(accept_encoding), "gzip")
 
 
 def _compact_json_line(value):
