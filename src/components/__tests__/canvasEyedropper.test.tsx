@@ -133,7 +133,7 @@ it('samples the PDF annotation pigment using current scroll position, zoom and p
   const { container } = render(<div className="ink-workspace">
     <CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame pdf={pdf} docId={pdfDoc.id} pageNumber={3} isActive orderedPage={{ id: 4 }}
-        frame={{ top: 500, contentWidth: 320, contentHeight: 260, width: 392, height: 260 }} zoom={2} marginPx={18}
+        scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 500, contentWidth: 320, contentHeight: 260, width: 392, height: 260 }} zoom={2} marginPx={18}
         pulse={null} onPulseEnd={noop} onReadingStateChange={noop} onMeasure={noop} onActivate={noop} onPan={noop}
         onZoomChange={noop} onClip={noop} onClipSource={noop} />
       <CanvasEyedropper active onPick={pick} onCancel={noop} />

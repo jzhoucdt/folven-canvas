@@ -40,7 +40,7 @@ function pageFrameElement(pdf: PDFDocumentProxy, docId: string, pageId: number, 
     pageNumber={pageId}
     isActive={options?.rasterPriority === PdfRasterPriority.FocusedPage}
     orderedPage={{ id: pageId }}
-    frame={{ top: 0, contentWidth: width, contentHeight: height, width, height }}
+    scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: width, contentHeight: height, width, height }}
     zoom={zoom}
     marginPx={0}
     pulse={null}
