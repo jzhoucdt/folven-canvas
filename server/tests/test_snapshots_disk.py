@@ -334,3 +334,57 @@ def test_document_snapshot_routes_offload_state_and_prune_extras(snapshot_api):
     assert {file.name for file in owner_dir(root).iterdir()} == {f"{item}.json.gz" for item in expected_ids}
     with gzip.open(owner_dir(root) / "auto-44.json.gz", "rt", encoding="utf-8") as file:
         assert json.load(file)["state"] == autos[-1]["state"]
+
+
+def test_metadata_only_snapshot_list_skips_privacy_traversal_and_payloads(snapshot_api, monkeypatch):
+    from server.app import collab_canvas
+
+    client, _database, _root = snapshot_api
+    doc_id = "doc-history-40"
+    url = f"/api/documents/{doc_id}/snapshots"
+    padding = "x" * 4096
+    for index in range(40):
+        response = client.post(url, json={
+            "id": f"auto-{index:02}",
+            "createdAt": 1_700_000_000_000 + index,
+            "state": {
+                "document": {"id": doc_id, "title": f"Rev {index}"},
+                "strokes": [{"id": f"s-{index}", "blob": padding}],
+            },
+        })
+        assert response.status_code == 201
+
+    privacy_calls = []
+    original_init = collab_canvas.CanvasPrivacy.__init__
+
+    def tracked_init(self, *args, **kwargs):
+        privacy_calls.append((args, kwargs))
+        return original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(collab_canvas.CanvasPrivacy, "__init__", tracked_init)
+
+    list_response = client.get("/api/snapshots", params={"docId": doc_id, "includePayload": "false"})
+    assert list_response.status_code == 200
+    assert privacy_calls == []
+    assert len(list_response.content) < 10 * 1024
+    items = list_response.json()["snapshots"]
+    assert len(items) == 40
+    for item in items:
+        assert "payload" not in item
+        assert "state" not in item
+        assert item["workspaceId"] == doc_id
+        assert isinstance(item["id"], str)
+        assert isinstance(item["createdAt"], int)
+
+    single = client.get("/api/snapshots/auto-39", params={"docId": doc_id})
+    assert single.status_code == 200
+    body = single.json()
+    assert body["id"] == "auto-39"
+    assert body["payload"]["document"]["title"] == "Rev 39"
+    assert len(privacy_calls) > 0
+
+    legacy = client.get(url)
+    assert legacy.status_code == 200
+    assert len(legacy.json()["snapshots"]) == 40
+    assert legacy.json()["snapshots"][0]["state"]["document"]["title"] == "Rev 39"
+
