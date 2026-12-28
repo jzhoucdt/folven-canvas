@@ -983,11 +983,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   }, [isMobile]);
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
-    if (isMobile) {
-      buttons.current[selected]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-    }
+    buttons.current[selected]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     railLens.current?.sync(true);
-  }, [selected, isMobile]);
+  }, [selected]);
   const contents = [
     <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />, <PerformanceSettings />,
     <SyncSettings onSync={onSync} syncStatus={syncStatus} onCloudAuth={onCloudAuth} externalDriveWorkspace={externalDriveWorkspace}

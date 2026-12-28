@@ -140,6 +140,35 @@ describe('SettingsModal mobile vs desktop layout', () => {
     expect(footer?.textContent).toContain(`v${APP_VERSION}`);
   });
 
+  it('scrolls the active rail tab into view on desktop tab selection and keyboard navigation', () => {
+    createMockMatchMedia(false);
+    const prevScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      render(<SettingsModal initialTab="about" onClose={vi.fn()} />);
+
+      const aboutTab = screen.getByRole('tab', { name: '关于与许可证' });
+      expect(aboutTab.getAttribute('aria-selected')).toBe('true');
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(aboutTab);
+
+      scrollIntoView.mockClear();
+      const syncTab = screen.getByRole('tab', { name: '云同步与服务器' });
+      fireEvent.click(syncTab);
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(syncTab);
+
+      scrollIntoView.mockClear();
+      const tablist = screen.getByRole('tablist', { name: '设置分类' });
+      fireEvent.keyDown(tablist, { key: 'End' });
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(aboutTab);
+    } finally {
+      Element.prototype.scrollIntoView = prevScrollIntoView;
+    }
+  });
+
   it('switches cleanly between desktop and mobile across the 40rem breakpoint without losing the active tab', () => {
     const media = createMockMatchMedia(false);
     const { container } = render(<SettingsModal initialTab="sync" onClose={vi.fn()} />);
