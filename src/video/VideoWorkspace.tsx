@@ -18,7 +18,9 @@ import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { acquireVideoElement, clearVideoElementSource, createVideoElement, releaseVideoElement } from './videoElementPool';
 import { createExternalVideoRangeSource, createVideoRangeSource } from './videoRangeSource';
 import { readVideoAutoplayPreference, subscribeVideoAutoplayPreference, writeVideoAutoplayPreference } from './videoAutoplayPreference';
-import { readVideoVolumePreference, writeVideoVolumePreference } from './videoVolumePreference';
+import {
+  readVideoPlaybackRatePreference, readVideoVolumePreference, writeVideoPlaybackRatePreference, writeVideoVolumePreference,
+} from './videoVolumePreference';
 import {
   clearVideoResumePosition, getVideoResumeKeys, isNearVideoEnd, readVideoResumePosition, saveVideoResumePosition,
 } from './videoResumeMemory';
@@ -180,7 +182,9 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   const [buffered, setBuffered] = useState<{ start: number; end: number }[]>([]);
   const [volume, setVolume] = useState(readVideoVolumePreference);
   const [muted, setMuted] = useState(false);
-  const [rate, setRate] = useState(1);
+  const [rate, setRate] = useState(() => readVideoPlaybackRatePreference(1));
+  const preferredRateRef = useRef(rate);
+  preferredRateRef.current = rate;
   const [a, setA] = useState<number>();
   const [b, setB] = useState<number>();
   const [loop, setLoop] = useState(false);
@@ -440,6 +444,11 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     return () => window.clearTimeout(timer);
   }, [resumeToast]);
 
+  const enforcePreferredRate = useCallback((video: HTMLVideoElement, desired = preferredRateRef.current) => {
+    if (video.defaultPlaybackRate !== desired) video.defaultPlaybackRate = desired;
+    if (desired !== 1 && video.playbackRate !== desired) video.playbackRate = desired;
+  }, []);
+
   const play = useCallback(async (video: HTMLVideoElement) => {
     cancelCountdown();
     autoplayPending.current = false;
@@ -464,13 +473,14 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (video !== player.current) return;
     video.preload = 'auto';
     if (standby.current) standby.current.preload = 'auto';
+    enforcePreferredRate(video);
     void video.play().then(() => { pausedAtRef.current = null; }).catch(() => {
       if (video === player.current) {
         if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) clearLoading();
         setFeedback('请点击播放继续');
       }
     });
-  }, [cancelCountdown, clearLoading, showLoading]);
+  }, [cancelCountdown, clearLoading, enforcePreferredRate, showLoading]);
 
   const tryAutoplay = useCallback((video: HTMLVideoElement) => {
     if (!autoplayPending.current || !video.hasAttribute('src') || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
@@ -502,6 +512,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         url.searchParams.set('r', String(++recoverySequence.current));
         const restored = () => {
           if (video !== player.current) return;
+          enforcePreferredRate(video);
           if (currentTime > 0 && Number.isFinite(video.duration) && currentTime < video.duration) {
             video.currentTime = currentTime;
             lastValidTime.current = currentTime;
@@ -510,6 +521,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
           if (wasPlaying) void video.play().catch(() => undefined);
         };
         video.addEventListener('loadedmetadata', restored, { once: true });
+        enforcePreferredRate(video);
         video.preload = 'auto';
         video.src = url.href;
         video.load();
@@ -620,6 +632,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (!entry.src) {
       entry.src = url;
       showLoading('buffering');
+      enforcePreferredRate(entry.video);
       entry.video.preload = 'auto';
       entry.video.src = url;
       setHasSource(true);
@@ -628,6 +641,9 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     // Warm the new source in parallel so renewal keeps the current decoder playing.
     const next = createVideoElement(container.ownerDocument);
     next.setAttribute('aria-hidden', 'true');
+    const targetRate = preferredRateRef.current !== 1 ? preferredRateRef.current : (player.current?.playbackRate ?? 1);
+    next.defaultPlaybackRate = targetRate;
+    next.playbackRate = targetRate;
     next.preload = player.current?.paused ? 'metadata' : 'auto';
     standby.current = next;
     container.append(next);
@@ -669,7 +685,9 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     const previous = player.current;
     const entry = pooled.current;
     if (!previous || !entry || standby.current !== next || !next.paused) return;
-    next.playbackRate = previous.playbackRate;
+    const targetRate = preferredRateRef.current !== 1 ? preferredRateRef.current : previous.playbackRate;
+    next.defaultPlaybackRate = targetRate;
+    next.playbackRate = targetRate;
     if (!previous.paused) {
       // Keep the old decoder audible until the replacement has actually started.
       next.muted = true;
@@ -690,7 +708,9 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (previous.paused && !next.paused) next.pause();
     next.volume = previous.volume;
     next.muted = previous.muted;
-    next.playbackRate = previous.playbackRate;
+    next.defaultPlaybackRate = targetRate;
+    next.playbackRate = targetRate;
+    entry.playbackRate = targetRate;
     standby.current = null;
     entry.video = next;
     entry.src = next.getAttribute('src') ?? next.src;
@@ -757,12 +777,14 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (target !== player.current) return;
     switch (type) {
       case 'loadstart':
+        enforcePreferredRate(target);
         if (target.hasAttribute('src')) {
           setBuffered([]);
           showBuffering();
         }
         break;
       case 'loadedmetadata':
+        enforcePreferredRate(target);
         if (!jump(target)) applySavedResume(target);
         updateBuffered(target);
         setDuration(Number.isFinite(target.duration) ? target.duration : 0);
@@ -797,8 +819,10 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       case 'play':
         target.preload = 'auto';
         if (standby.current) standby.current.preload = 'auto';
+        enforcePreferredRate(target);
         cancelCountdown(); playbackIntended.current = true; setPlaying(true); break;
       case 'playing':
+        enforcePreferredRate(target);
         pausedAtRef.current = null;
         playbackIntended.current = true;
         window.clearTimeout(stallTimer.current);
@@ -842,6 +866,11 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         } else startCountdown();
         break;
       case 'ratechange':
+        if (preferredRateRef.current !== 1 && target.playbackRate === 1 && target.defaultPlaybackRate === preferredRateRef.current) {
+          target.playbackRate = preferredRateRef.current;
+        }
+        updateAudio(target);
+        break;
       case 'volumechange': updateAudio(target); break;
       case 'click':
         cancelCountdown();
@@ -863,7 +892,11 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     pooled.current = entry;
     container.append(video);
     if (video.currentTime !== currentTime) video.currentTime = currentTime;
-    if (video.playbackRate !== playbackRate) video.playbackRate = playbackRate;
+    const preferredRate = readVideoPlaybackRatePreference(playbackRate);
+    preferredRateRef.current = preferredRate;
+    video.defaultPlaybackRate = preferredRate;
+    if (video.playbackRate !== preferredRate) video.playbackRate = preferredRate;
+    entry.playbackRate = preferredRate;
     const preferredVolume = readVideoVolumePreference(volume);
     if (video.volume !== preferredVolume) video.volume = preferredVolume;
     entry.volume = preferredVolume;
@@ -1206,7 +1239,17 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         <LiquidSelect value={String(rate)} aria-label="播放速度" size="sm" className="video-speed-select-trigger"
           menuClassName="video-speed-select-menu" options={rates} onChange={(selected) => {
           const value = Number(selected);
-          if (player.current) player.current.playbackRate = value;
+          preferredRateRef.current = value;
+          writeVideoPlaybackRatePreference(value);
+          if (pooled.current) pooled.current.playbackRate = value;
+          if (player.current) {
+            player.current.defaultPlaybackRate = value;
+            player.current.playbackRate = value;
+          }
+          if (standby.current) {
+            standby.current.defaultPlaybackRate = value;
+            standby.current.playbackRate = value;
+          }
           setRate(value);
         }} />
         <div className="video-loop">

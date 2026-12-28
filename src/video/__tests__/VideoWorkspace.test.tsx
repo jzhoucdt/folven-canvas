@@ -718,4 +718,35 @@ describe('VideoWorkspace', () => {
     expect(videos[0].currentTime).toBe(20);
     expect(videos[1].currentTime).toBe(25);
   });
+
+  it('persists playback speed across episodes and restores it if Chromium resets playbackRate after reload', async () => {
+    const first = render(<VideoWorkspace workspaceId={workspaceId} paneId="p-rate" resource={resource} />);
+    const video = first.container.querySelector('video')!;
+    fireEvent.click(first.getByRole('combobox', { name: '播放速度' }));
+    fireEvent.click(first.getByRole('option', { name: '1.5×' }));
+    expect(video.defaultPlaybackRate).toBe(1.5);
+    expect(video.playbackRate).toBe(1.5);
+    expect(first.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
+
+    // Simulate Chromium resetting playbackRate to 1.0 during a stall recovery reload.
+    video.playbackRate = 1;
+    fireEvent.loadStart(video);
+    expect(video.playbackRate).toBe(1.5);
+    video.playbackRate = 1;
+    fireEvent.loadedMetadata(video);
+    expect(video.playbackRate).toBe(1.5);
+    video.playbackRate = 1;
+    fireEvent.playing(video);
+    expect(video.playbackRate).toBe(1.5);
+    expect(first.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
+
+    // Switching to the next episode / remounting carries over the persisted 1.5x speed.
+    first.unmount();
+    const nextEpisode = { ...resource, id: `${resource.id}-next-ep`, label: 'Episode 2.mp4' };
+    const second = render(<VideoWorkspace workspaceId={workspaceId} paneId="p-rate" resource={nextEpisode} />);
+    const nextVideo = second.container.querySelector('video')!;
+    expect(nextVideo.defaultPlaybackRate).toBe(1.5);
+    expect(nextVideo.playbackRate).toBe(1.5);
+    expect(second.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
+  });
 });
