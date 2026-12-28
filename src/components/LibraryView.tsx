@@ -32,6 +32,7 @@ import { BrandMark } from './BrandMark';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { SkipLink } from '../ui/SkipLink';
 import { Dialog } from './Dialog';
 import { DocRefDestinationDialog, insertDocRefOnWorkspaceCanvas } from './DocRefDestinationDialog';
 import { DocumentBacklinksDialog } from './DocumentBacklinksDialog';
@@ -1188,6 +1189,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
     || (filter.kind === 'recent' && visible.some((doc) => !doc.pinned));
 
   return <div className="lib-screen">
+    <SkipLink />
     <LiquidSurface as="aside" tier="surface" bucket="lg-refract-sidebar" id="library-sidebar" aria-label="书架筛选"
       className={`lib-sidebar${sidebarOpen ? ' is-open' : ''}`}>
       <div className="lib-sidebar-brand">
@@ -1284,7 +1286,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
       </div>
     </LiquidSurface>
     {sidebarOpen && <div className="lib-sidebar-scrim" aria-hidden="true" onClick={() => setSidebarOpen(false)} />}
-    <main className="lib-fullbleed-stage" onDragOver={(event) => {
+    <div className="lib-fullbleed-stage" onDragOver={(event) => {
       if (onImportFolders && hasWorkspaceFileDrag(event.dataTransfer)) event.preventDefault();
     }} onDrop={(event) => {
       if (!onImportFolders || !hasWorkspaceFileDrag(event.dataTransfer)) return;
@@ -1373,7 +1375,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
         </div>
         <WindowControls />
       </header>
-      <div className="lib-fullbleed-scroll">
+      <main id="main-content" tabIndex={-1} className="lib-fullbleed-scroll">
         <div className="lib-ambient-ribbon">
           <div className="lib-content">
             <div className="lib-filter-bar">
@@ -1580,7 +1582,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
             </>}
           </div>
         </div>
-      </div>
+      </main>
       {selecting && chosen.length > 0 && <LiquidSurface tier="control" bucket="lg-refract-pill-lg" role="region" aria-label="批量操作"
         className="lib-batch-bar">
         <span className="font-mono-tabular text-[12px] font-medium whitespace-nowrap">已选 {chosen.length} 项</span>
@@ -1609,7 +1611,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
         </>}
         <GlassAction iconOnly onClick={exitSelect} aria-label="关闭" title="关闭"><X className="h-3.5 w-3.5" strokeWidth={1.5} /></GlassAction>
       </LiquidSurface>}
-    </main>
+    </div>
     {folderContextMenu && <FolderContextMenu state={folderContextMenu} items={folderMenuItems(folderContextMenu.folder)}
       close={closeFolderContextMenu} />}
     {edit && <EditLibrary edit={edit} folders={folders} close={() => setEdit(null)} onFolderDeleted={(folder) => {

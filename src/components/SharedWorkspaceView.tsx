@@ -19,6 +19,7 @@ import { emitCloudQuotaNotice } from '../sync/cloudQuotaNotice';
 import type { InkDocument, WorkspaceSettings } from '../types/ink';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { SkipLink } from '../ui/SkipLink';
 import { CloudAuthModal } from './CloudAuthModal';
 import { CollabFollowStatus, CollabPresence } from './CollabPresence';
 import { FloatingPenBox } from './FloatingPenBox';
@@ -123,7 +124,7 @@ function SharePermissionBadge({ permission }: { permission: SharePermission }) {
 }
 
 function ShareCard({ title, children, busy = false }: { title: string; children?: ReactNode; busy?: boolean }) {
-  return <main className="shared-landing">
+  return <main id="main-content" tabIndex={-1} className="shared-landing">
     <LiquidSurface as="section" tier="modal" bucket="lg-refract-card" className="shared-card" aria-label={title} aria-busy={busy}>
       <div className="shared-card-brand"><InkMark size={24} /> 素幅 <span className="shared-brand-context">协作空间</span></div>
       <h1>{title}</h1>
@@ -307,7 +308,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
         </button>}
       </LiquidSurface>}
     </header>
-    <main className="ink-workspace">
+    <main id="main-content" tabIndex={-1} className="ink-workspace">
       <CollabFollowStatus workspaceId={doc.id} />
       <WorkspaceOcrSubscription targetId={activeTarget} ready={!readOnly && connectionStatus === 'connected'} />
       <StudyWorkspaceView doc={doc} documents={documents} allowedResourceIds={allowedResourceIds}
@@ -519,6 +520,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
 
 export function SharedWorkspaceView({ token, serverUrl = window.location.origin, embedded = false, onOpenWorkspace }: SharedWorkspaceViewProps) {
   return <div className={embedded ? 'shared-embedded' : 'shared-standalone-shell'}>
+    {!embedded && <SkipLink />}
     {!embedded && <><WindowDragRegion /><WindowControls className="shared-window-controls" /></>}
     <meta name="referrer" content="no-referrer" />
     <meta name="robots" content="noindex, nofollow" />

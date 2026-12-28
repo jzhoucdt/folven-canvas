@@ -23,6 +23,7 @@ import { TopBar } from './components/TopBar';
 import { VersionUpdateBanner } from './components/VersionUpdateBanner';
 import { WindowControls, WindowDragRegion } from './components/WindowControls';
 import { WorkspaceExpandOverlay } from './components/WorkspaceExpandOverlay';
+import { SkipLink } from './ui/SkipLink';
 import { bindWorkspaceSidebarShortcut, hasWorkspaceFileDrag } from './components/WorkspaceExplorer';
 import { suiteConfig, useAppTheme } from './config/suiteConfig';
 import { allowsSingleKeyShortcuts, boardTarget, CanvasInteractionProvider, isEditing, isShortcutBlocked, useCanvasInteraction } from './canvas/canvasInteraction';
@@ -1250,8 +1251,11 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     <MobileReaderCapture key={docId} onDesktop={showDesktop} onAuthExpired={showCloudAuth} />
     {loginDialog}
   </div>;
+  const libraryMounted = libraryReady && !doc;
+  const WorkspaceShellTag = libraryMounted ? 'div' : 'main';
   return <SyncDisplayContext value={syncDisplay.store}><div className="ink-app" data-handedness={settings.handedness}
     onDragOver={(event) => { if (hasWorkspaceFileDrag(event.dataTransfer)) event.preventDefault(); }} onDrop={drop}>
+    {doc && <SkipLink />}
     {exitGuard}
     {logoutDialog}
     <IdbQuotaToast />
@@ -1307,7 +1311,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       onSyncForShare={syncForShare}
       onSettings={() => setModal('settings')} onAbout={() => setModal('about')} onExport={exportActive} onCommand={() => setModal('command')}
       onCloudAuth={showCloudAuth} onAttachResource={doc ? () => void attachToWorkspace(doc.id) : undefined} />
-    <main className="ink-workspace" onContextMenuCapture={(event) => {
+    <WorkspaceShellTag id={doc ? 'main-content' : undefined} tabIndex={doc ? -1 : undefined} className="ink-workspace" onContextMenuCapture={(event) => {
       if (event.target instanceof Element && event.target.closest('[data-spatial-link-badge], [data-dock-tab-id], [data-wheel-slot], [data-folder-context-trigger]')) return;
       suppressBrowserClick(event);
     }} onAuxClickCapture={suppressBrowserClick}>
@@ -1360,7 +1364,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
         {status || `无法保存工作区 · ${error}`}
       </LiquidSurface>}
-    </main>
+    </WorkspaceShellTag>
     {updater.available && updater.showBanner && !modal && !shouldShowCloudAuth && !exportRequest &&
       <VersionUpdateBanner updater={updater} onDismiss={updater.dismissBanner} />}
     {(folderImportStatus || (!doc && pptxToast)) && <div className="ink-workspace-activity">
@@ -1699,6 +1703,7 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
   </div>;
   return <CanvasInteractionProvider onOpenPdf={importFile}>
     {navigation.activeShare || navigation.switching ? <div className="ink-collab-shell">
+      <SkipLink />
       <LiquidSurface tier="control" className="ink-collab-shell-bar folven-window-drag-host">
         <WindowDragRegion />
         <WindowControls className="ink-collab-window-controls" />
