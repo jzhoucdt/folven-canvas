@@ -5,7 +5,7 @@ import { canEditWorkspaceContent } from '../store/collabStore';
 import { resolveFocusedContext } from '../store/focusedContext';
 import type { BBox, BrushPreset, CanvasTargetId, InkSelection, Stroke, WorkspaceSettings } from '../types/ink';
 import type { Camera, Point } from './geometry';
-import { PalmRejectionController } from './palmRejection';
+import { PalmRejectionController, PalmRejectionHintController, readStylusSeenSession, writeStylusSeenSession } from './palmRejection';
 
 export const boardTarget = 'board:default';
 export interface CanvasCommands {
@@ -240,19 +240,23 @@ type CanvasTargetCommands = Pick<ReturnType<typeof useInteraction>,
 const CanvasTargetInteraction = createContext<(CanvasTargetCommands & {
   signals: ReturnType<typeof createTargetSignals>;
   palm: PalmRejectionController;
+  palmHint: PalmRejectionHintController;
 }) | null>(null);
 
 export function CanvasInteractionProvider({ children, onOpenPdf }: { children: ReactNode; onOpenPdf: (file: File) => void }) {
   const interaction = useInteraction(onOpenPdf);
-  const [palm] = useState(() => new PalmRejectionController());
+  const [palm] = useState(() => new PalmRejectionController(350, readStylusSeenSession()));
+  const [palmHint] = useState(() => new PalmRejectionHintController());
   useEffect(() => {
     // Capture before selection tools consume the event, including releases outside a pane.
     const observe = (event: PointerEvent) => palm.observe(event);
     const reset = () => palm.reset();
+    const unsubscribeStylusSeen = palm.onStylusSeen(() => writeStylusSeenSession(true));
     const types = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const;
     for (const type of types) window.addEventListener(type, observe, true);
     window.addEventListener('blur', reset);
     return () => {
+      unsubscribeStylusSeen();
       for (const type of types) window.removeEventListener(type, observe, true);
       window.removeEventListener('blur', reset);
     };
@@ -261,8 +265,8 @@ export function CanvasInteractionProvider({ children, onOpenPdf }: { children: R
     signals, register, setWriting, spaceHeld, clearSearchFocus, reportSelection } = interaction;
   const commands = useMemo(() => ({ setActiveTarget, getActiveTarget, isWriting, subscribeWriting, registerLazyTarget, getCanvasCenter, getCanvasCamera, fitCanvas, zoomCanvas, revealSearchResult, notify }),
     [setActiveTarget, getActiveTarget, isWriting, subscribeWriting, registerLazyTarget, getCanvasCenter, getCanvasCamera, fitCanvas, zoomCanvas, revealSearchResult, notify]);
-  const targetCommands = useMemo(() => ({ signals, palm, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, clearSearchFocus, reportSelection }),
-    [signals, palm, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, clearSearchFocus, reportSelection]);
+  const targetCommands = useMemo(() => ({ signals, palm, palmHint, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, clearSearchFocus, reportSelection }),
+    [signals, palm, palmHint, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, clearSearchFocus, reportSelection]);
   return <CanvasInteraction value={interaction}>
     <CanvasSurfaceInteraction value={commands}>
       <CanvasTargetInteraction value={targetCommands}>{children}</CanvasTargetInteraction>

@@ -361,8 +361,8 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       </Row>
       <Slider label="笔迹平滑（One-Euro）" min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
-      <Toggle label="防误触（手掌拒绝）" desc="书写时忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
-      <Toggle label="允许鼠标和触摸书写" checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
+      <Toggle label="防误触（手掌拒绝）" desc="检测到触控笔后自动启用，将单指触摸转为平移画布以防手掌误触" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
+      <Toggle label="允许鼠标和触摸书写" desc="未检测到触控笔或关闭防误触时，允许使用鼠标与单指直接书写" checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
       <Toggle label="停顿时规整图形" desc="画完后按住不动，自动识别直线、圆、矩形等" checked={stylus.holdToSnapEnabled}
         change={(holdToSnapEnabled) => setStylus({ holdToSnapEnabled })} />
       <Slider label="规整延迟" min={200} max={1200} step={25} value={stylus.holdToSnapDelayMs}

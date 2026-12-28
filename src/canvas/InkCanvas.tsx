@@ -69,7 +69,7 @@ import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer,
 import type { MathAnswer, MathAnswerContext } from './mathAnswerBubble';
 import { handwrittenMathOptions, MathAnswerEditor } from './MathAnswerEditor';
 import { notePlacementOnPaper } from './notePaper';
-import { TouchNavigation } from './palmRejection';
+import { isPalmRejectionActive, TouchNavigation } from './palmRejection';
 import { createPaperSnapResolver, getArtboardBounds, isDarkPaper, renderArtboard, renderPaper, resolvePaperForTheme } from './paperRenderer';
 import { applyModifierSelection, areaSelectionIds, areaSpatialAnchorIds, backgroundCardsInPaintOrder, foregroundSelectionIds, getSpatialSelectionBounds, selectedElementIds,
   spatialAnchorSelectionId, transformSpatialSelection } from './selection';
@@ -304,7 +304,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const releasePen = useRef<(() => void) | undefined>(undefined);
   const offscreen = offscreenProp || paneOffscreen;
   const { active, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, searchFocus, clearSearchFocus,
-    reportSelection, selectionBrushDraft, palm } = useCanvasTargetInteraction(targetId);
+    reportSelection, selectionBrushDraft, palm, palmHint } = useCanvasTargetInteraction(targetId);
   const timeMachinePreview = useInkStore((s) => {
     const preview = s.timeMachinePreview;
     return preview && targetBelongsToWorkspace(targetId, preview.workspaceId, collectWorkspaceDocIds(preview.workspaceId, s.documents))
@@ -322,6 +322,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const selectionLockStrokeWidth = useInkStore((s) => s.selectionLockStrokeWidth);
   const brush = useInkStore((s) => s.activeBrushPreset);
   const previewLegacyWithV2 = useInkStore((s) => s.stylusSettings.previewLegacyWithV2 ?? false);
+  const palmRejectionEnabled = useInkStore((s) => s.stylusSettings.palmRejection);
   const magneticSnapEnabled = useInkStore((s) => s.magneticSnapEnabled);
   const personalMathEnabled = useInkStore((s) => inlineMathEnabled(s.workspaceSettings));
   const guest = useCollabStore((state) => state.mode === 'guest');
@@ -346,6 +347,19 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   } | null>(null);
   const [stylusHardware, setStylusHardware] = useState({ tabletHardwareDetected: false, wintabInstalled: false, platform: 'web' });
   const [stylusHint, setStylusHint] = useState<'ink-hint' | 'allow-hint' | null>(null);
+  const [palmRejectionHintVisible, setPalmRejectionHintVisible] = useState(false);
+  const palmRejectionHintTimer = useRef(0);
+  const showPalmRejectionHint = useCallback(() => {
+    if (!palmHint.tryShow()) return;
+    setPalmRejectionHintVisible(true);
+    window.clearTimeout(palmRejectionHintTimer.current);
+    palmRejectionHintTimer.current = window.setTimeout(() => setPalmRejectionHintVisible(false), 7000);
+  }, [palmHint]);
+  const hidePalmRejectionHint = useCallback(() => {
+    window.clearTimeout(palmRejectionHintTimer.current);
+    setPalmRejectionHintVisible(false);
+  }, []);
+  useEffect(() => () => window.clearTimeout(palmRejectionHintTimer.current), []);
   const stylusHintTracker = useRef(new StylusHintTracker());
   const stylusHintPreference = useRef(readStylusHintPreference(localStorage));
   const allowHintPreference = useRef(readStylusHintPreference(localStorage, STYLUS_ALLOW_HINT_STORAGE_KEY));
@@ -589,6 +603,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const paintedLive = useRef(false);
   const paintedFeedback = useRef(false);
   const [touches] = useState(() => new TouchNavigation());
+  const activeTouchPoint = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
   const activeSideButtonRef = useRef<{ pointerId: number; held: HeldStylusButton } | null>(null);
   const holdTimer = useRef(0);
   const activeFrame = useRef(0);
@@ -2636,6 +2651,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   const cancelTouch = useEffectEvent(() => {
     touches.clear();
+    activeTouchPoint.current = null;
     // A palm can land a frame before the nib, including on an adjacent page.
     if (pointerId.current !== null && lastCanvasPointer.current?.type === 'touch') {
       const id = pointerId.current;
@@ -3025,16 +3041,36 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       e.target.matches('.ink-selection-interior, .ink-transform-handle');
     if (disabled || (e.target !== root.current && !selectionPan) || (e.pointerType !== 'pen' && e.button === 2)) return;
     if (e.pointerType === 'pen' && pointerId.current === e.pointerId) { move(e); return; }
-    if (pointerId.current !== null) return;
-    const state = useInkStore.getState();
-    const settings = state.stylusSettings;
     const latest = readMotion(e.nativeEvent).at(-1);
     if (!latest) return;
     const { event } = latest;
+    if (e.pointerType === 'touch' && pointerId.current !== null && pointerId.current !== e.pointerId &&
+      activeTouchPoint.current?.pointerId === pointerId.current) {
+      const firstTouch = activeTouchPoint.current;
+      activeTouchPoint.current = null;
+      pointerId.current = null;
+      finish(undefined, true);
+      touches.clear();
+      touches.start(firstTouch);
+      if (!touches.start(event)) return;
+      root.current!.focus({ preventScroll: true });
+      setActiveTarget(targetId);
+      lastCanvasPointer.current = null;
+      capturePointer(e.pointerId);
+      return;
+    }
+    if (pointerId.current !== null) return;
+    const state = useInkStore.getState();
+    const settings = state.stylusSettings;
     const p = local(event);
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
     if (e.pointerType === 'touch' && (readOnly || touches.size || palm.route(e, settings) === 'navigate')) {
+      const firstTouch = touches.size === 0;
       if (!touches.start(event)) return;
+      if (firstTouch && !readOnly && !hasSelection && (brushKinds.has(tool) || tool === 'shape') &&
+        isPalmRejectionActive(settings, palm.stylusSeen) && settings.allowMouseAndTouchDraw) {
+        showPalmRejectionHint();
+      }
       root.current!.focus({ preventScroll: true });
       setActiveTarget(targetId);
       if (touches.size > 1) lastCanvasPointer.current = null;
@@ -3058,7 +3094,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const { action, changed } = pen && !readOnly ? penButton(e.nativeEvent, contact, p) : { action: null, changed: false };
     if (action === 'undo' && changed) state.undo(targetId);
     positionNib(e, p, action);
-    if (contact) begin(e, latest, p, offset, action);
+    if (contact) {
+      activeTouchPoint.current = e.pointerType === 'touch'
+        ? { pointerId: e.pointerId, clientX: event.clientX, clientY: event.clientY }
+        : null;
+      begin(e, latest, p, offset, action);
+    }
   }
 
   function move(e: ReactPointerEvent<HTMLDivElement>): void {
@@ -3105,6 +3146,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const contact = !pen || isPenContact(e.nativeEvent, locked);
     const { action, changed, wasHeld } = pen && !readOnly ? penButton(e.nativeEvent, contact, p) : { action: null, changed: false, wasHeld: false };
     if (!latest || !event || !p) return;
+    if (e.pointerType === 'touch' && activeTouchPoint.current?.pointerId === e.pointerId) {
+      activeTouchPoint.current = { pointerId: e.pointerId, clientX: event.clientX, clientY: event.clientY };
+    }
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
     lastPointer.current = p;
     positionNib(e, p, action);
@@ -3231,6 +3275,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   function endPointer(e: ReactPointerEvent, event: PointerEvent | null, cancel = false): void {
     pointerId.current = null;
+    if (activeTouchPoint.current?.pointerId === e.pointerId) activeTouchPoint.current = null;
     const p = event ? local(event) : null;
     const at = p ? world(p, liveCamera.current) : undefined;
     const current = gesture.current;
@@ -3704,11 +3749,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       flushCameraFrame();
       flushWheelTransform();
       if (e.target instanceof Element && e.target.closest('.ink-math-answer')) return;
-      if ((e.pointerType === 'touch' && palm.penActive) || (pointerId.current !== null && pointerId.current !== e.pointerId)) {
+      const secondTouch = e.pointerType === 'touch' && !palm.penActive && pointerId.current !== null &&
+        pointerId.current !== e.pointerId && activeTouchPoint.current?.pointerId === pointerId.current;
+      if ((e.pointerType === 'touch' && palm.penActive) || (pointerId.current !== null && pointerId.current !== e.pointerId && !secondTouch)) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
+      if (secondTouch) return;
       const maskTool = tool === 'shape' || tool === 'pan' || isSelect(tool) || (brushKinds.has(tool) && tool !== 'eraser');
       const maskTarget = e.target === root.current || (e.target instanceof Element && e.target.matches('.ink-selection-interior'));
       const maskId = !editsBlocked && maskTool && maskTarget && e.button === 0 && !spaceHeld.current && isValidCoalescedPoint(e.nativeEvent)
@@ -3839,6 +3887,21 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         else stylusHintPreference.current = readStylusHintPreference(localStorage);
         setStylusHint(null);
       }}>×</button>
+    </LiquidSurface>}
+    {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
+      className="ink-palm-rejection-hint" role="status" data-palm-rejection-hint="true"
+      onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+      <span className="ink-palm-rejection-hint-text">已开启防误触，手指仅用于平移</span>
+      <button type="button" className="ink-palm-rejection-hint-action" data-enable-finger-draw-btn="true"
+        onClick={() => {
+          useInkStore.getState().setStylusSettings({ palmRejection: false });
+          hidePalmRejectionHint();
+        }}>开启手指书写</button>
+      <button type="button" className="ink-palm-rejection-hint-close" aria-label="关闭提示" title="关闭"
+        onClick={() => {
+          palmHint.dismiss();
+          hidePalmRejectionHint();
+        }}>×</button>
     </LiquidSurface>}
     {hasSelection && <canvas ref={selectionCanvas} className="ink-static-canvas ink-selected-strokes" style={finiteCanvasStyle} {...canvasProps} />}
     {focus?.bbox && <div key={focus.nonce} className="ink-search-focus" aria-hidden="true" style={{
