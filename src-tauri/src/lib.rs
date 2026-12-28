@@ -29,43 +29,6 @@ mod web_pane;
 #[cfg(any(target_os = "windows", test))]
 mod win_menu_guard;
 
-/// A tile rectangle in raster pixels for a zero-based PDF page.
-pub struct PdfTileRequest {
-    pub page_index: u32,
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub scale: f64,
-}
-
-/// Implementations can be shared with Tauri's blocking thread pool.
-pub trait PdfiumTileRenderer: Send + Sync {
-    type Error;
-
-    /// Returns tightly packed RGBA pixels in row-major order.
-    fn render_tile(&self, pdf: &[u8], request: PdfTileRequest) -> Result<Vec<u8>, Self::Error>;
-}
-
-/// A rectangle in the target's world coordinates.
-pub struct ViewportBounds {
-    pub min_x: f64,
-    pub min_y: f64,
-    pub max_x: f64,
-    pub max_y: f64,
-}
-
-pub trait SqliteViewportChunkStore: Send + Sync {
-    type Chunk;
-    type Error;
-
-    fn read_viewport_chunks(
-        &self,
-        target_id: &str,
-        bounds: ViewportBounds,
-    ) -> Result<Vec<Self::Chunk>, Self::Error>;
-}
-
 #[derive(Serialize)]
 struct RuntimeCapabilities {
     pdfium: bool,
