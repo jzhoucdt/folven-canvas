@@ -1,4 +1,5 @@
 import type { DockTab } from '../store/dockLayout';
+import { runtimeAdapter } from './adapter';
 
 export interface PopoutParams {
   workspaceId: string;
@@ -72,6 +73,12 @@ export function isTauriDesktopRuntime(): boolean {
   const { userAgent, platform, maxTouchPoints } = window.navigator;
   const iPadDesktopMode = platform === 'MacIntel' && maxTouchPoints > 1;
   return !iPadDesktopMode && !/Android|iPhone|iPad|iPod/i.test(userAgent);
+}
+
+export function isWindowsTauriDesktopRuntime(): boolean {
+  if (!isTauriDesktopRuntime()) return false;
+  const { platform, userAgent } = window.navigator;
+  return /^Win/i.test(platform) || /\bWindows\b/i.test(userAgent);
 }
 
 async function showNativeWindow(window: Pick<import('@tauri-apps/api/webviewWindow').WebviewWindow, 'show' | 'unminimize' | 'setFocus'>) {
@@ -150,6 +157,7 @@ export async function focusMainWindow(): Promise<void> {
 export async function closeCurrentPopoutWindow(): Promise<void> {
   if (isTauriRuntime()) {
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    await runtimeAdapter.webPane?.closeAll().catch(() => undefined);
     closingProgrammatically = true;
     try {
       await getCurrentWebviewWindow().close();

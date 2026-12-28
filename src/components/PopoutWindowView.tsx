@@ -4,6 +4,7 @@ import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canva
 import { installGlobalWheelRouter } from '../canvas/wheelRouter';
 import { useAppTheme } from '../config/suiteConfig';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { runtimeAdapter } from '../runtime/adapter';
 import { restoreHandwritingFont } from '../runtime/handwritingFont';
 import { buildPopoutUrl, closeCurrentPopoutWindow, focusMainWindow, onPopoutCloseRequested, type PopoutParams } from '../runtime/windowManager';
 import { findTabLocation, type DockTab } from '../store/dockLayout';
@@ -17,6 +18,7 @@ import { multiWindowSync, type MainDockGroup } from '../sync/multiWindowSync';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { CompanionNotesHeader } from './CompanionScratchpad';
 import { FloatingPenBox } from './FloatingPenBox';
+import { WindowControls, WindowDragRegion } from './WindowControls';
 import { StudyWorkspaceView } from './StudyWorkspaceView';
 import './popoutWindow.css';
 
@@ -103,6 +105,7 @@ function PopoutContent({ params }: { params: PopoutParams }) {
     try {
       if (!returnedRef.current) {
         await useInkStore.getState().flushPersistence();
+        await runtimeAdapter.webPane?.closeAll().catch(() => undefined);
         const current = lifecycle.current;
         if (current.tab) {
           if (mode === 'merge') {
@@ -191,9 +194,11 @@ function PopoutContent({ params }: { params: PopoutParams }) {
     setEditedTab(next);
     window.history.replaceState(window.history.state, '', buildPopoutUrl({ ...params, tab: next, sourceGroupId }));
   };
-  return <main className="ink-app ink-popout">
+  return <main className="ink-app ink-popout folven-window-drag-host">
+    <WindowDragRegion />
+    <WindowControls className="ink-popout-window-controls" />
     {doc && tab && config ? <>
-      <StudyWorkspaceView doc={doc} documents={documents} popout={{ winId, tab, renderHeader: (page, toolbar) => {
+      <StudyWorkspaceView doc={doc} documents={documents} popout={{ winId, tab, onClose: () => void completeReturn('close'), renderHeader: (page, toolbar) => {
         const reader = documents.find(({ id }) => id === tab.docId);
         const ordered = reader?.kind === 'pdf' ? listPdfPages(reader.pageCount, reader.virtualPages, reader.hiddenPages) : [];
         const index = tab.followMode === 'pinned' ? ordered.findIndex(({ id }) => id === tab.pinnedPage) : -1;

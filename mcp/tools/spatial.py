@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, PositiveFloat
 
 from ..ink_store import as_bbox, cached_clusters
-from .common import Box, BoxObject, Canvas, Id, ai_layer, box_value, session
+from .common import Box, Canvas, Id, ai_layer, box_value, session
 
 
 class Size(BaseModel):
@@ -20,7 +20,7 @@ def _resolve_cluster(canvas, ref):
     ref = box_value(ref)
     key = ref.get("clusterId") if isinstance(ref, dict) else ref
     if isinstance(key, str) and key.startswith(("ocr:", "ink:")):
-        for cluster in cached_clusters(canvas.store, canvas.owner):
+        for cluster in cached_clusters(canvas.store, canvas.owner, doc_id=canvas.doc_id, target_id=canvas.target):
             if cluster.cluster_id == key and cluster.target_id == canvas.target:
                 return as_bbox(cluster.bbox)
     return ref

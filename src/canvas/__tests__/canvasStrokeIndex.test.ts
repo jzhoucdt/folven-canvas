@@ -31,6 +31,7 @@ it('updates the render index only for hit IDs and keeps split strokes in place f
       removed: [original], inserted: fragments };
     expect(canvas.applyErasePreview([change])).toEqual({ removed: [original], inserted: fragments });
     expect(canvas.index.get(original.id)).toBeUndefined();
+    expect(canvas.getCommitted(original.id)).toBe(original);
     const rank = (stroke: Stroke) => canvas.order.get(stroke.id)!;
     expect(rank(fragments[0])).toBeLessThan(rank(fragments[1]));
     expect(rank(fragments[1])).toBeLessThan(rank(committed[i + 2]));
@@ -42,6 +43,26 @@ it('updates the render index only for hit IDs and keeps split strokes in place f
   expect([...canvas.visibleStrokes()].map(({ id }) => id).slice(0, 6)).toEqual([
     'original-0', 'left-0', 'right-0', 'left-1', 'right-1', 'left-2',
   ]);
+});
+
+it('finds handwriting by raw centerline and by preceding position in the same layer', () => {
+  const first = makeStroke('first');
+  const snapped = { ...makeStroke('snapped'),
+    snappedShape: { kind: 'line' as const, points: [{ x: 100, y: 100 }, { x: 120, y: 100 }] },
+    bbox: { minX: 99, minY: 99, maxX: 121, maxY: 101 },
+  };
+  const highlighter = { ...makeStroke('highlighter'), brush: { ...first.brush, kind: 'highlighter' as const } };
+  const otherLayer = { ...makeStroke('other-layer'), layerId: 'other' };
+  const otherTarget = { ...makeStroke('other-target'), targetId: 'board:other' as const };
+  const canvas = new CanvasStrokeIndex();
+  const before = [first, snapped, highlighter, otherLayer, otherTarget];
+  canvas.setSource(before);
+  const appended = makeStroke('appended');
+  vi.mocked(getIncrementalStrokeChanges).mockReturnValueOnce({ changed: true, recorded: true, removed: [], inserted: [appended] });
+  canvas.setSource([...before, appended]);
+
+  expect([...canvas.precedingHandwritten(appended, before.length)]).toEqual([snapped, first]);
+  expect(canvas.queryHandwritten(first.bbox)).toContain(snapped);
 });
 
 it('keeps a remote replacement of an erased original and rolls back another preview on cancel', () => {

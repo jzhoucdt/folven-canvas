@@ -13,6 +13,29 @@ export interface RuntimeInfo {
   };
 }
 
+export interface StylusHardwareStatus {
+  tabletHardwareDetected: boolean;
+  wintabInstalled: boolean;
+  platform: string;
+}
+
+const webStylusHardwareStatus: StylusHardwareStatus = {
+  tabletHardwareDetected: false,
+  wintabInstalled: false,
+  platform: 'web',
+};
+
+export async function detectStylusHardware(): Promise<StylusHardwareStatus> {
+  const nativeWindow = typeof window === 'undefined' ? undefined
+    : (window as Window & { __TAURI_INTERNALS__?: unknown });
+  if (!nativeWindow?.__TAURI_INTERNALS__) return webStylusHardwareStatus;
+  try {
+    return await invoke<StylusHardwareStatus>('detect_stylus_hardware');
+  } catch {
+    return webStylusHardwareStatus;
+  }
+}
+
 export interface WebPaneBounds {
   x: number;
   y: number;
@@ -34,14 +57,37 @@ export interface WebPaneNavigation {
   canGoForward?: boolean;
 }
 
+const webPaneCleanupListeners = new Set<(profileScope?: string) => Promise<void>>();
+let webPaneCleanup: Promise<void> | undefined;
+
+export function registerWebPaneCleanup(listener: (profileScope?: string) => Promise<void>): void {
+  webPaneCleanupListeners.add(listener);
+}
+
+function cleanUpWebPanes(command: 'web_pane_close_all' | 'web_pane_clear_profile', profileScope?: string): Promise<void> {
+  const pending = [webPaneCleanup, ...[...webPaneCleanupListeners].map((listener) => listener(profileScope))];
+  const cleanup = Promise.allSettled(pending).then(() => command === 'web_pane_close_all'
+    ? invoke<void>(command)
+    : invoke<void>(command, { profileScope }));
+  webPaneCleanup = cleanup;
+  return cleanup.finally(() => {
+    if (webPaneCleanup === cleanup) webPaneCleanup = undefined;
+  });
+}
+
 const nativeWebPane = {
-  open: (paneId: string, url: string, bounds: WebPaneBounds, onNavigation: (state: WebPaneNavigation) => void) =>
-    invoke<void>('web_pane_open', { paneId, url, bounds, onNavigation: new Channel(onNavigation) }),
+  open: (paneId: string, url: string, bounds: WebPaneBounds, onNavigation: (state: WebPaneNavigation) => void,
+    profileScope?: string) => {
+    const open = () => invoke<void>('web_pane_open', { paneId, url, bounds, onNavigation: new Channel(onNavigation), profileScope });
+    return webPaneCleanup ? webPaneCleanup.then(open, open) : open();
+  },
   navigate: (paneId: string, url: string) => invoke<void>('web_pane_navigate', { paneId, url }),
   control: (paneId: string, action: WebPaneAction) => invoke<void>('web_pane_navigate', { paneId, action }),
   openExternal: (paneId: string) => invoke<void>('web_pane_open_external', { paneId }),
   setBounds: (paneId: string, bounds: WebPaneBounds) => invoke<void>('web_pane_set_bounds', { paneId, bounds }),
   close: (paneId: string) => invoke<void>('web_pane_close', { paneId }),
+  closeAll: () => cleanUpWebPanes('web_pane_close_all'),
+  clearProfile: (profileScope?: string) => cleanUpWebPanes('web_pane_clear_profile', profileScope),
   getAnchor: (paneId: string) => invoke<WebPaneAnchor>('web_pane_get_anchor', { paneId }),
   seekAnchor: (paneId: string, anchor: WebPaneAnchor) => invoke<void>('web_pane_seek_anchor', { paneId, anchor }),
   captureRegion: (paneId: string, region?: WebPaneBounds) =>

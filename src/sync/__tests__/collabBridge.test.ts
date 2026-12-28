@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { finishAccountLogin, getAccountGuardState, restoreAccountSessionGuard } from '../../db/accountSessionGuard';
+import { enterWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import { useCollabStore } from '../../store/collabStore';
 import { newDocument, updateDocument, updateReadingState } from '../../store/library';
 import { getIncrementalStrokeChanges, useInkStore } from '../../store/useInkStore';
@@ -93,6 +94,7 @@ afterEach(async () => {
   dispose = undefined;
   vi.restoreAllMocks();
   vi.useRealTimers();
+  resetWritingFreezeForTest();
   await vi.waitFor(() => expect(inkDb).toBe(personalDb));
   await personalDb.delete();
   useInkStore.setState(useInkStore.getInitialState(), true);
@@ -698,12 +700,13 @@ it('caps a bloated owner queue before scanning pending rows and records an overf
   });
 });
 
-it('persists and sends consecutive owner strokes in order before either debounce can expire', async () => {
+it('persists and sends consecutive owner strokes in order while writing is frozen', async () => {
   await personalDb.open();
   await personalDb.documents.put(shared);
   useInkStore.setState({ hydrated: true, documents: [shared], activeTabId: workspaceId, hydratedWorkspaceIds: [workspaceId] });
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const socket = connectOwner();
+  enterWritingFreeze();
   const started = Date.now();
   const sent = () => socket.sent.flatMap(({ op }) => op ? [op] : []);
   for (const id of ['first', 'second', 'third']) {
@@ -720,12 +723,12 @@ it('persists and sends consecutive owner strokes in order before either debounce
   expect(await personalDb.syncOps.count()).toBe(3);
 });
 
-it('retains the 80ms persistence debounce outside a connected room', async () => {
+it('uses a 600ms persistence debounce outside a connected room', async () => {
   await personalDb.open();
   useInkStore.setState({ hydrated: true, documents: [shared], activeTabId: workspaceId });
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   useInkStore.getState().addStroke(stroke('offline', 12, 100));
-  await vi.advanceTimersByTimeAsync(79);
+  await vi.advanceTimersByTimeAsync(599);
   expect(await personalDb.syncOps.count()).toBe(0);
   await vi.advanceTimersByTimeAsync(1);
   await vi.waitFor(async () => expect(await personalDb.syncOps.count()).toBe(1));
@@ -776,7 +779,8 @@ it('keeps owner document operations pending during sync catch-up and sends them 
   const config = { serverUrl, authToken: 'owner-token' };
   const scope = await workspaceSync.ownerRoomVersionScope(config);
   await personalDb.kv.put({ key: `workspace-sync:${scope}`, value: {
-    cursor: 100, metadataBootstrapped: true, dirtySnapshots: {}, snapshotDates: {},
+    cursor: 100, metadataBootstrapped: true, metadataReconcileVersion: workspaceSync.METADATA_RECONCILE_VERSION,
+    dirtySnapshots: {}, snapshotDates: {},
   } });
   const offlineNote = note('offline-note', 'Queued before sync');
   await personalDb.syncOps.put(createSyncOperation('notes', workspaceId, offlineNote.id, offlineNote));
@@ -796,11 +800,9 @@ it('keeps owner document operations pending during sync catch-up and sends them 
     expect(pathname).toBe('/api/sync/ops');
     if (init?.method === 'POST') {
       pushed = true;
-      return Response.json({ cursors: [101] });
-    }
-    if (pushed) {
       startDelta();
       await deltaRelease;
+      return Response.json({ cursors: [101] });
     }
     return Response.json({ operations: [], cursor: pushed ? 101 : 100, hasMore: false, sessionState: null });
   }));

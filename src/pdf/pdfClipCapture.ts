@@ -1,6 +1,7 @@
-import type { PDFPageProxy } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { BBox } from '../types/ink';
-import { renderPdfPage, retainPdfPage } from './pdfPageLifetime';
+import { retainPdfPage } from './pdfPageLifetime';
+import { drawWithFallback } from './pdfRasterBackend';
 import { pdfRasterPool, PdfRasterPriority } from './pdfRasterPool';
 
 export function computeClipCaptureScale(width: number, height: number, dpr: number): number {
@@ -13,8 +14,8 @@ export function releaseCanvas(canvas: HTMLCanvasElement) {
   canvas.height = 0;
 }
 
-export async function capturePdfRegionToDataUrl(page: PDFPageProxy, rect: BBox, dpr: number,
-  signal: AbortSignal, getRaster?: () => { canvas: HTMLCanvasElement; scale: number } | null): Promise<string> {
+export async function capturePdfRegionToDataUrl(pdf: PDFDocumentProxy, page: PDFPageProxy, rect: BBox, dpr: number,
+  signal: AbortSignal, getRaster?: () => HTMLCanvasElement | null): Promise<string> {
   const width = Math.max(1, rect.maxX - rect.minX);
   const height = Math.max(1, rect.maxY - rect.minY);
   const scale = computeClipCaptureScale(width, height, dpr);
@@ -33,16 +34,18 @@ export async function capturePdfRegionToDataUrl(page: PDFPageProxy, rect: BBox, 
         output.height = pixelHeight;
         try {
           const raster = getRaster?.();
-          if (raster && raster.scale >= scale * 0.98) {
-            const rasterScale = raster.scale;
-            output.getContext('2d')?.drawImage(raster.canvas,
-              rect.minX * rasterScale, rect.minY * rasterScale, width * rasterScale, height * rasterScale,
+          const pageSize = raster && page.getViewport({ scale: 1 });
+          const scaleX = raster && pageSize ? raster.width / pageSize.width : 0;
+          const scaleY = raster && pageSize ? raster.height / pageSize.height : 0;
+          if (raster && Math.min(scaleX, scaleY) >= scale * 0.98) {
+            output.getContext('2d')?.drawImage(raster,
+              rect.minX * scaleX, rect.minY * scaleY, width * scaleX, height * scaleY,
               0, 0, width * scale, height * scale);
           } else {
-            await renderPdfPage(page, {
+            await drawWithFallback(page, {
               canvas: output,
               viewport: page.getViewport({ scale, offsetX: -rect.minX * scale, offsetY: -rect.minY * scale }),
-            }, renderSignal);
+            }, renderSignal, pdf);
           }
           renderSignal.throwIfAborted();
           return output.toDataURL('image/png');

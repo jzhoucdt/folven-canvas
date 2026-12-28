@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newDocument } from '../../store/library';
 import { selectActiveLayers, useInkStore } from '../../store/useInkStore';
-import type { CanvasImage } from '../../types/ink';
+import type { CanvasImage, Stroke } from '../../types/ink';
 import { LayerPanel } from '../LayerPanel';
 import { Popover } from '../Popover';
 
@@ -92,5 +92,28 @@ describe('layer panel', () => {
   it.each(['pdf', 'docx'] as const)('shows the base layer for a %s resource', async (resourceKind) => {
     await act(() => root.render(<LayerPanel ownerDocId={board.id} resourceKind={resourceKind} targetId={targetId} />));
     expect(rows()).toContain('base');
+  });
+
+  it('updates occupied layers and restores the previous author name after undoing an append', async () => {
+    const stroke: Stroke = {
+      id: 'existing', targetId, layerId: 'tool:gel', authorUserId: 'test-user', authorName: 'Earlier name',
+      brush: useInkStore.getState().activeBrushPreset, points: [], bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
+      cluster_id: null, dirty: true, createdAt: 0, updatedAt: 0,
+    };
+    await act(() => useInkStore.setState({ strokesByTarget: { [targetId]: [stroke] } }));
+    expect(button('隐藏 Earlier name')).toBeDefined();
+    expect(rows()).not.toContain('tool:pencil');
+
+    await act(() => {
+      expect(useInkStore.getState().addStroke({
+        ...stroke, id: 'appended', authorName: 'Later name', brush: { ...stroke.brush, kind: 'pencil' },
+      })).toBe(true);
+    });
+    expect(button('隐藏 Later name')).toBeDefined();
+    expect(rows()).toContain('tool:pencil');
+
+    await act(() => useInkStore.getState().undo(targetId));
+    expect(button('隐藏 Earlier name')).toBeDefined();
+    expect(rows()).not.toContain('tool:pencil');
   });
 });

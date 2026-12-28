@@ -155,10 +155,13 @@ def _filtered_operations_sql(store, collections, *, snapshots_only=False, extra_
         return f"WITH filtered_ops AS{materialized} ({personal} UNION ALL {shared})"
     if store.actor and store.actor.token_hash:
         personal = f"SELECT cursor, op_id, payload FROM operations WHERE owner = ? AND ops_namespace = 'personal' AND {guard}{filters}"
-        shared = f"""SELECT cursor, op_id, payload FROM operations WHERE ops_namespace = 'shared' AND namespace_id IN (
-            SELECT n.res_id FROM acl_nodes n JOIN acl_entries e ON e.node_id = n.id
-            WHERE n.res_kind = 'workspace' AND e.role = 'owner' AND e.principal_kind = 'user'
-            AND e.principal_id = ? AND (e.expires_at IS NULL OR e.expires_at > ?)) AND {guard}{filters}"""
+        workspaces = tuple(sorted(store.allowed_workspaces))
+        if workspaces:
+            markers = ", ".join("?" for _ in workspaces)
+            shared = (f"SELECT cursor, op_id, payload FROM operations WHERE ops_namespace = 'shared' "
+                      f"AND namespace_id IN ({markers}) AND {guard}{filters}")
+        else:
+            shared = f"SELECT cursor, op_id, payload FROM operations WHERE FALSE AND {guard}{filters}"
         return f"WITH filtered_ops AS{materialized} ({personal} UNION ALL {shared})"
     return f"""WITH filtered_ops AS{materialized} (
         SELECT cursor, op_id, payload FROM operations WHERE owner = ? AND {guard}{filters}
@@ -168,8 +171,10 @@ def _filtered_operations_sql(store, collections, *, snapshots_only=False, extra_
 def _filtered_operations_params(store, owner, extra=()):
     """Bind pushed-down filters once for each indexed tenant branch."""
     params = store.operation_params(owner)
-    if store.actor and (store.actor.workspace_id or store.actor.token_hash):
+    if store.actor and store.actor.workspace_id:
         return (*params[:1], *extra, *params[1:], *extra)
+    if store.actor and store.actor.token_hash:
+        return (owner, *extra, *sorted(store.allowed_workspaces), *extra)
     return (*params, *extra)
 
 
@@ -251,6 +256,7 @@ class StoreConnection:
         self.stable_snapshot = stable_snapshot
         self.table_presence = {}
         self.allowed_documents = None
+        self.allowed_workspaces = set()
         self.pending_publications = []
         self.sync_service = None
         self.actor = None
@@ -335,6 +341,7 @@ def _restrict_documents(store, db, actor, acl):
     if root_id:
         acl.assert_can_read(actor, "workspace", root_id, run=store.execute)
         owner = db.workspace_owner(store.execute, root_id, owner)
+        store.allowed_workspaces.add(root_id)
     allowed = set()
     rows = list(store.execute("SELECT id, payload FROM metadata WHERE owner = ? AND kind = 'documents'", (owner,)))
     if not root_id:
@@ -353,6 +360,7 @@ def _restrict_documents(store, db, actor, acl):
                 (workspace_owner,),
             ))
             allowed.add(workspace_id)
+            store.allowed_workspaces.add(workspace_id)
             for node in db.acl_descendants(workspace_id, run=store.execute):
                 if node["res_kind"] in ("document", "canvas") and acl.resolve_effective_role(
                         actor.user_id, node["res_kind"], node["res_id"], run=store.execute):
@@ -547,8 +555,13 @@ def _query_entities(store, owner, collections, doc_id=None, *, doc_ids=None, tar
     if doc_ids is not None:
         pushed.append(f"({store.json_field('payload', 'documentId')}) IN ({', '.join('?' for _ in doc_ids)})")
         pushed_values.extend(doc_ids)
-    cte = _filtered_operations_sql(store, collections, extra_where=" AND ".join(pushed), materialize=False)
     action_field = store.json_field("payload", "action")
+    if target_id is not None:
+        pushed_target = ("(payload::jsonb #>> '{value,targetId}')"
+                         if store.postgres else "json_extract(payload, '$.value.targetId')")
+        pushed.append(f"(({action_field}) = 'delete' OR ({pushed_target}) = ?)")
+        pushed_values.append(target_id)
+    cte = _filtered_operations_sql(store, collections, extra_where=" AND ".join(pushed), materialize=False)
     query = f"""{cte}
         SELECT latest.payload FROM (
             SELECT payload, ROW_NUMBER() OVER (
@@ -752,16 +765,26 @@ def live_entities(store, owner, collections, doc_id=None, *, doc_ids: Iterable[s
     return result
 
 
-def cached_clusters(store, owner):
+def cached_clusters(store, owner, *, doc_id=None, doc_ids=None, target_id=None):
     if store.actor is None:
         if not store.has_table("operations"):
             return []
         state = _read_watermark(store, owner)
         if state is not None:
-            return _load_owner_entry(store, owner, state).clusters
+            clusters = _load_owner_entry(store, owner, state).clusters
+            if doc_id is not None:
+                clusters = [c for c in clusters if c.doc_id == doc_id]
+            elif doc_ids is not None:
+                allowed = set(doc_ids)
+                clusters = [c for c in clusters if c.doc_id in allowed]
+            if target_id is not None:
+                clusters = [c for c in clusters if c.target_id == target_id]
+            return clusters
     # Clusters encode geometry and counts. Build them from the actor-filtered
     # entity view so the owner-wide acceleration cache cannot cross privacy scopes.
-    rows = live_entities(store, owner, ("strokes",))["strokes"]
+    # Push down doc/target scope so rendering a single page does not load every
+    # stroke across all workspaces into memory.
+    rows = live_entities(store, owner, ("strokes",), doc_id, doc_ids=doc_ids, target_id=target_id)["strokes"]
     for _, _, stroke in rows:
         _prepare_stroke(stroke)
     return clusters_for(rows)
@@ -964,25 +987,38 @@ def _make_workspace(root_id: str, documents: dict[str, dict], owners: dict[str, 
 
 
 def list_workspaces(store: StoreConnection, owner: str) -> list[Workspace]:
-    if store.actor and store.has_table("acl_nodes"):
+    if store.actor:
         caller = store.actor.user_id
-        acl = store.sync_service.acl
-        accessible = []
-        nodes = store.execute("SELECT res_id FROM acl_nodes WHERE res_kind = 'workspace'").fetchall()
-        for node in nodes:
-            workspace_id = node["res_id"]
-            if not acl.resolve_effective_role(caller, "workspace", workspace_id, run=store.execute):
-                continue
-            row = store.execute("""SELECT e.principal_id FROM acl_entries e JOIN acl_nodes n ON n.id = e.node_id
-                WHERE n.res_kind = 'workspace' AND n.res_id = ? AND e.principal_kind = 'user' AND e.role = 'owner'
-                ORDER BY e.granted_at LIMIT 1""", (workspace_id,)).fetchone()
-            workspace_owner = row["principal_id"] if row else owner
-            documents = _document_records(store, workspace_owner)
-            root = documents.get(workspace_id)
-            if root and not root.get("trashedAt"):
-                accessible.append(_make_workspace(workspace_id, documents, _workspace_ids(documents)))
-        accessible.sort(key=lambda item: (item.root.get("updatedAt") or 0, item.id), reverse=True)
-        return accessible
+        accessible = {}
+
+        # Legacy personal workspaces predate ACL nodes. The database owner is
+        # the caller for account-wide sessions and the canonical owner for a
+        # workspace-scoped token, so only expose this branch to the account
+        # owner whose records were loaded.
+        if owner == caller:
+            documents = _document_records(store, caller)
+            owners = _workspace_ids(documents)
+            roots = [doc for doc in documents.values()
+                     if doc["id"] not in owners and doc.get("trashedAt") is None]
+            for root in roots:
+                accessible[root["id"]] = _make_workspace(root["id"], documents, owners)
+
+        if store.has_table("acl_nodes"):
+            acl = store.sync_service.acl
+            nodes = store.execute("SELECT res_id FROM acl_nodes WHERE res_kind = 'workspace'").fetchall()
+            for node in nodes:
+                workspace_id = node["res_id"]
+                if not acl.resolve_effective_role(caller, "workspace", workspace_id, run=store.execute):
+                    continue
+                workspace_owner = store.sync_service.db.workspace_owner(store.execute, workspace_id, owner)
+                documents = _document_records(store, workspace_owner)
+                root = documents.get(workspace_id)
+                if root and root.get("trashedAt") is None:
+                    accessible[workspace_id] = _make_workspace(workspace_id, documents, _workspace_ids(documents))
+
+        result = list(accessible.values())
+        result.sort(key=lambda item: (item.root.get("updatedAt") or 0, item.id), reverse=True)
+        return result
     documents = _document_records(store, owner)
     owners = _workspace_ids(documents)
     roots = [doc for doc in documents.values() if doc["id"] not in owners and doc.get("trashedAt") is None]
@@ -998,6 +1034,17 @@ def resolve_workspace(store: StoreConnection, owner: str, *, workspace_id: str |
     if not store.visible(requested) or (doc_id and not store.visible(doc_id)):
         raise PermissionDeniedError("Document outside MCP scope")
     documents = _document_records(store, owner)
+    if store.actor and requested not in documents:
+        # Shared workspace metadata and pre-share personal operations belong
+        # to the workspace owner. Resolve that owner only after the request
+        # has passed the actor visibility restriction and ACL check.
+        kind, _, target_workspace = resolve_target(
+            store.sync_service.db, store.execute, {"collection": "documents", "entityId": requested})
+        if target_workspace and store.sync_service.acl.resolve_effective_role(
+                store.actor.user_id, kind, requested, run=store.execute):
+            workspace_owner = store.sync_service.db.workspace_owner(store.execute, target_workspace, owner)
+            if workspace_owner != owner:
+                documents = _document_records(store, workspace_owner)
     owners = _workspace_ids(documents)
     root_id = owners.get(requested, requested)
     root = documents.get(root_id)
@@ -1058,7 +1105,8 @@ def spatial_link_deletions(store: StoreConnection, owner: str, start: int, end: 
     source = "filtered_ops"
     rows = store.execute(f"""{cte} SELECT payload FROM {source} WHERE
         ({collection}) = 'spatialLinks' AND ({action}) = 'delete'
-        AND ({timestamp}) BETWEEN ? AND ? ORDER BY cursor""", (*store.operation_params(owner), start, end))
+        AND ({timestamp}) BETWEEN ? AND ? ORDER BY cursor""",
+                         (*_filtered_operations_params(store, owner), start, end))
     operations = (json.loads(row["payload"]) for row in rows)
     return [(op["documentId"], op["timestamp"], op["entityId"]) for op in operations
             if store.visible(op["documentId"])]

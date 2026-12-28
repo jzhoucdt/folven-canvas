@@ -1,11 +1,13 @@
 import { ArrowDown, ArrowUp, Eye, EyeOff, GripVertical, LockKeyhole, LockKeyholeOpen, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
-import { useId, useRef, useState, type ComponentProps } from 'react';
-import { autoLayerIdForTool, isWritableLayer, resolveImageLayerId, resolveManualLayer, resolveNoteLayerId, resolveStrokeLayerId } from '../store/layers';
-import { AI_AUTHOR_KEY, authorFilterHelper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
+import { useId, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { autoLayerIdForTool, isWritableLayer, resolveImageLayerId, resolveManualLayer, resolveNoteLayerId } from '../store/layers';
+import { AI_AUTHOR_KEY, selectDocumentLayers, useInkStore } from '../store/useInkStore';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId, LayerId, LayerMeta, LayerMode } from '../types/ink';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { addLayerPanelAuthor, createLayerPanelCounter, type LayerPanelCounts, updateLayerPanelStats } from './layerPanelStats';
 
 const icon = 'h-3.5 w-3.5';
 const rowButton = 'grid h-6 w-6 shrink-0 place-items-center rounded-full text-[var(--ink-text-secondary)] enabled:hover:bg-[var(--lg-well-hover)] enabled:hover:text-[var(--ink-text-primary)] disabled:opacity-30';
@@ -63,6 +65,18 @@ function authorColor(authorId: string): string {
   return `hsl(${Math.abs(hash) % 360} 72% 42%)`;
 }
 
+function useDocumentLists<Item>(byTarget: Record<CanvasTargetId, Item[]>, ownerDocId: string, contentTarget: CanvasTargetId) {
+  const lists = useMemo(() => {
+    const matches: Item[][] = [];
+    for (const key of Object.keys(byTarget) as CanvasTargetId[]) {
+      if (key === contentTarget || documentIdForTarget(key) === ownerDocId) matches.push(byTarget[key]);
+    }
+    return matches;
+  }, [byTarget, ownerDocId, contentTarget]);
+  const stableLists = useShallow((next: Item[][]) => next);
+  return stableLists(lists);
+}
+
 function LayerNameInput({ layer, ownerDocId, close }: { layer: LayerMeta; ownerDocId: string; close(): void }) {
   const cancelled = useRef(false);
   return <input aria-label={`重命名 ${layer.name}`} defaultValue={layer.name} autoFocus
@@ -95,8 +109,8 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
   const mode = useInkStore((state) => doc ? doc.layerMode ?? 'auto' : state.layerMode);
   const selected = useInkStore((state) => doc ? doc.activeLayerId : state.activeLayerId);
   const toolLayer = useInkStore((state) => autoLayerIdForTool(state.clipMode && doc?.kind === 'pdf' ? 'clip' : state.activeTool));
-  const contentTarget = targetId ?? `board:${ownerDocId}`;
-  const strokesByTarget = useInkStore((state) => state.strokesByTarget);
+  const contentTarget: CanvasTargetId = targetId ?? `board:${ownerDocId}`;
+  const strokes = useDocumentLists(useInkStore((state) => state.strokesByTarget), ownerDocId, contentTarget);
   const hiddenAuthorIds = useInkStore((state) => state.hiddenAuthorIds);
   const highlightedAuthorId = useInkStore((state) => state.highlightedAuthorId);
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
@@ -104,11 +118,11 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
   const workspaceOwnerUserId = useInkStore((state) => state.workspaceOwnerUserId);
   const accountId = useInkStore((state) => state.workspaceSettings.accountId);
   const currentUserId = accountId || (!isSharedWorkspace ? 'local' : null);
-  const notesByTarget = useInkStore((state) => state.notesByTarget);
-  const imagesByTarget = useInkStore((state) => state.imagesByTarget);
-  const clipsByTarget = useInkStore((state) => state.clipsByTarget);
-  const docRefsByTarget = useInkStore((state) => state.docRefsByTarget);
-  const pageFramesByTarget = useInkStore((state) => state.pageFramesByTarget);
+  const notes = useDocumentLists(useInkStore((state) => state.notesByTarget), ownerDocId, contentTarget);
+  const images = useDocumentLists(useInkStore((state) => state.imagesByTarget), ownerDocId, contentTarget);
+  const clips = useDocumentLists(useInkStore((state) => state.clipsByTarget), ownerDocId, contentTarget);
+  const docRefs = useDocumentLists(useInkStore((state) => state.docRefsByTarget), ownerDocId, contentTarget);
+  const pageFrames = useDocumentLists(useInkStore((state) => state.pageFramesByTarget), ownerDocId, contentTarget);
   const [showEmpty, setShowEmpty] = useState(false);
   const [renaming, setRenaming] = useState<LayerId>();
   const [opacityOpen, setOpacityOpen] = useState<LayerId>();
@@ -118,48 +132,38 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
   const listId = useId();
 
   const currentLayer = mode === 'auto' ? toolLayer : resolveManualLayer(layers, selected)?.id;
-  const occupied = new Set<LayerId>();
-  const authors = new Map<string, { name: string; count: number }>();
-  const registerAuthor = (authorUserId: string, authorName?: string, strokes = 0) => {
-    const previous = authors.get(authorUserId);
-    authors.set(authorUserId, { name: authorName || previous?.name || authorUserId, count: (previous?.count ?? 0) + strokes });
-  };
-  const authorCanBeShown = (layerId: LayerId) => {
-    const layer = layers.find(({ id }) => id === layerId);
-    if (!layer) return true;
-    return layer.visible && (layer.visibility !== 'private' || layer.ownerUserId === currentUserId);
-  };
-  const visibleWithoutAi = authorFilterHelper([AI_AUTHOR_KEY], layers);
-  let hasAiInk = false;
-  const matchesDoc = (key: string) => key === contentTarget || documentIdForTarget(key as CanvasTargetId) === ownerDocId;
-  for (const [key, list] of Object.entries(strokesByTarget)) {
-    if (!matchesDoc(key)) continue;
-    for (const stroke of list) {
-      const layerId = resolveStrokeLayerId(stroke, layers);
-      occupied.add(layerId);
-      if (stroke.authorUserId && authorCanBeShown(layerId)) registerAuthor(stroke.authorUserId, stroke.authorName, 1);
-      if (!hasAiInk && !visibleWithoutAi(stroke)) hasAiInk = true;
+  const strokeStats = useRef<ReturnType<typeof updateLayerPanelStats> | undefined>(undefined);
+  const objectCounts = useMemo(() => {
+    const counts: LayerPanelCounts = { occupied: new Set(), authors: new Map() };
+    const register = createLayerPanelCounter(layers, currentUserId);
+    for (const list of notes) {
+      for (const note of list) register(counts, resolveNoteLayerId(note, layers), note);
     }
-  }
-  if (hasAiInk) authors.set(AI_AUTHOR_KEY, { name: 'AI', count: Object.entries(strokesByTarget)
-    .filter(([key]) => matchesDoc(key)).flatMap(([, list]) => list).filter((stroke) => !visibleWithoutAi(stroke)).length });
-  for (const [key, list] of Object.entries(notesByTarget)) {
-    if (matchesDoc(key)) list.forEach((note) => {
-      const layerId = resolveNoteLayerId(note, layers);
-      occupied.add(layerId);
-      if (note.authorUserId && authorCanBeShown(layerId)) registerAuthor(note.authorUserId, note.authorName);
-    });
-  }
-  for (const collection of [imagesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget]) {
-    for (const [key, list] of Object.entries<{ layerId?: LayerId; authorUserId?: string; authorName?: string }[]>(collection)) {
-      if (!matchesDoc(key)) continue;
-      list.forEach((image) => {
-        const layerId = resolveImageLayerId(image, layers);
-        occupied.add(layerId);
-        if (image.authorUserId && authorCanBeShown(layerId)) registerAuthor(image.authorUserId, image.authorName);
-      });
+    for (const collection of [images, clips, docRefs, pageFrames]) {
+      for (const list of collection) {
+        for (const item of list) register(counts, resolveImageLayerId(item, layers), item);
+      }
     }
-  }
+    return counts;
+  }, [notes, images, clips, docRefs, pageFrames, layers, currentUserId]);
+  const { occupied, authors } = useMemo(() => {
+    const strokeCounts = updateLayerPanelStats(strokeStats.current, strokes, layers, currentUserId);
+    strokeStats.current = strokeCounts;
+    const occupied = new Set<LayerId>();
+    const authors: LayerPanelCounts['authors'] = new Map();
+    const merge = (counts: LayerPanelCounts) => {
+      for (const layer of counts.occupied) occupied.add(layer);
+      for (const [id, author] of counts.authors) addLayerPanelAuthor(authors, id, author.name, author.count);
+    };
+    let aiCount = 0;
+    for (const list of strokeCounts.lists) {
+      merge(list);
+      aiCount += list.aiCount;
+    }
+    if (aiCount) authors.set(AI_AUTHOR_KEY, { name: 'AI', count: aiCount });
+    merge(objectCounts);
+    return { occupied, authors };
+  }, [strokes, layers, currentUserId, objectCounts]);
 
   const renderOrder = layers.filter(({ id }) => id !== 'base' || resourceKind === 'pdf' || resourceKind === 'docx').reverse();
   const foldable = new Set(renderOrder.filter((layer) => layer.autoKey && layer.id !== 'base' && layer.id !== currentLayer
@@ -195,7 +199,7 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
       className="ink-layer-authors mb-2 flex max-h-24 shrink-0 flex-wrap items-center gap-1 overflow-y-auto rounded-[13px] bg-[var(--lg-well-bg)] p-1 text-[11px]">
       <span className="px-1 text-[var(--ink-text-secondary)]">作者筛选</span>
       {[...authors].map(([key, author]) => {
-        const label = author.name;
+        const label = author.name || key;
         const shown = !hiddenAuthorIds.includes(key);
         const Icon = shown ? Eye : EyeOff;
         const highlighted = highlightedAuthorId === key;

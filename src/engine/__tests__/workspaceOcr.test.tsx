@@ -161,18 +161,21 @@ describe('workspace OCR math notes', () => {
     expect(evaluateMathNote(notes[0].content)?.plotPoints).toHaveLength(201);
   });
 
-  it('skips automatic OCR for oversized clusters', async () => {
-    const strokes = Array.from({ length: 121 }, (_, index) => stroke(`stroke-${index}`, [[0, 0], [15, 24]]));
+  it('recognizes intact clusters above 120 strokes', async () => {
+    const strokes = Array.from({ length: 150 }, (_, index) => stroke(`stroke-${index}`, [[0, 0], [15, 24]]));
     const initial = useInkStore.getInitialState();
     useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
       workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false },
     }, true);
-    const recognize = vi.fn(async ({ clusterId }: { clusterId: string }) => ({ clusterId, text: 'ignored', provider: 'web-backend' as const }));
+    const recognize = vi.fn(async ({ clusterId }: localOcr.OcrCluster) => ({
+      clusterId, text: 'recognized', provider: 'web-backend' as const,
+    }));
     vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
     await act(() => root.render(<Workspace />));
     await act(() => vi.advanceTimersByTimeAsync(950));
-    expect(recognize).not.toHaveBeenCalled();
-    expect(useInkStore.getState().strokesByTarget[targetId]?.every(({ transcription }) => !transcription)).toBe(true);
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(recognize.mock.calls[0][0].strokes).toHaveLength(150);
+    expect(useInkStore.getState().strokesByTarget[targetId]?.every(({ transcription }) => transcription?.text === 'recognized')).toBe(true);
   });
 
   it('short-circuits disabled OCR without traversing the stroke collection', async () => {

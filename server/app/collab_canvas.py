@@ -281,23 +281,26 @@ def canvas_privacy(db, run, owner, workspace_id=None, *, documents=None):
     if not privacy.has_private:
         if workspace_id:
             document_ids, args = db._ids({workspace_id, *(document["id"] for document in documents)})
-            hint = run(f"SELECT 1 FROM workspace_private_canvas WHERE owner = ? AND document_id IN ({document_ids}) LIMIT 1",
-                       (owner, args)).fetchone()
+            hint = run(f"""SELECT 1 FROM private_canvas_operations
+                          WHERE (owner = ? AND document_id IN ({document_ids}))
+                             OR (ops_namespace = 'shared' AND namespace_id = ?)
+                          LIMIT 1""", (owner, args, workspace_id)).fetchone()
         else:
-            hint = run("SELECT 1 FROM workspace_private_canvas WHERE owner = ? LIMIT 1", (owner,)).fetchone()
+            hint = run("SELECT 1 FROM private_canvas_operations WHERE owner = ? LIMIT 1", (owner,)).fetchone()
         if not hint:
             return privacy
-    where, params = "owner = ?", (owner,)
     if workspace_id:
-        scope, scope_params = db._workspace_operation_filter(owner, workspace_id)
-        where, params = f"({where} AND {scope}) OR (ops_namespace = 'shared' AND namespace_id = ?)", (
-            *params, *scope_params, workspace_id,
-        )
-    rows = run(
-        f"SELECT payload FROM operations WHERE ({where}) AND "
-        "(payload LIKE ? OR (payload LIKE ? AND payload LIKE ?)) ORDER BY cursor",
-        (*params, '%"privateOwnerUserId"%', '%"visibility"%', '%"private"%'),
-    )
+        document_ids = {workspace_id, *(document["id"] for document in documents)}
+        identifiers, id_args = db._ids(document_ids)
+        rows = run(f"""SELECT o.payload FROM private_canvas_operations p
+                       JOIN operations o ON o.cursor = p.cursor
+                       WHERE (p.owner = ? AND p.document_id IN ({identifiers}))
+                          OR (p.ops_namespace = 'shared' AND p.namespace_id = ?)
+                       ORDER BY p.cursor""", (owner, id_args, workspace_id))
+    else:
+        rows = run("""SELECT o.payload FROM private_canvas_operations p
+                     JOIN operations o ON o.cursor = p.cursor
+                     WHERE p.owner = ? ORDER BY p.cursor""", (owner,))
     return CanvasPrivacy(documents, (json.loads(row["payload"]) for row in rows))
 
 
@@ -350,7 +353,7 @@ def merge_document_layers(value, previous, actor, owner, protect):
     if "layers" not in value:
         return {**value, "layers": list(prior.values())} if prior else value
     layers = document_layers(value)
-    if not isinstance(value["layers"], list) or len(layers) != len(value["layers"]) or len({l["id"] for l in layers}) != len(layers):
+    if not isinstance(value["layers"], list) or len(layers) != len(value["layers"]) or len({layer["id"] for layer in layers}) != len(layers):
         raise CanvasRuleError("INVALID_LAYER", "Expected uniquely identified canvas layers")
     result = []
     for layer in layers:

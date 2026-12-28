@@ -1,12 +1,23 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebPaneNavigation } from '../../runtime/adapter';
-import { mountNativePane } from '../nativePane';
+import { clearVisibleWebPanesForTests, hitTestVisibleWebPane, mountNativePane, registerVisibleWebPaneForTests } from '../nativePane';
 
 describe('native pane layout scheduling', () => {
   afterEach(() => {
+    clearVisibleWebPanesForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('hit tests registered visible panes and returns pane-local coordinates', () => {
+    const host = document.createElement('div');
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(new DOMRect(40, 50, 200, 100));
+    const unregister = registerVisibleWebPaneForTests('pane-1', host);
+    expect(hitTestVisibleWebPane(80, 75)).toEqual({ label: 'pane-1', localX: 40, localY: 25 });
+    expect(hitTestVisibleWebPane(250, 75)).toBeNull();
+    unregister();
+    expect(hitTestVisibleWebPane(80, 75)).toBeNull();
   });
 
   it('opens after a hidden host becomes measurable and follows resize signals without a frame loop', async () => {
@@ -36,6 +47,7 @@ describe('native pane layout scheduling', () => {
     const close = vi.fn(async () => undefined);
     const pane = mountNativePane({
       open, navigate: vi.fn(), control: vi.fn(), openExternal: vi.fn(), setBounds, close,
+      closeAll: vi.fn(async () => undefined), clearProfile: vi.fn(async () => undefined),
       getAnchor: vi.fn(), seekAnchor: vi.fn(), captureRegion: vi.fn(),
     }, host, 'https://example.test', vi.fn(), vi.fn());
 

@@ -51,10 +51,36 @@ interface OcrRequest {
   evaluate?: boolean;
 }
 
-export function ocrStrokeWidth(brushSize: number, height: number): number {
-  const minStrokeWidth = Math.max(2.5, height * 0.032);
-  const maxStrokeWidth = Math.max(4, height * 0.062);
-  return Math.max(minStrokeWidth, Math.min(brushSize, maxStrokeWidth));
+export function ocrStrokeWidth(brushSize: number, scale = 1): number {
+  return Math.min(5.5, Math.max(1.85, brushSize * scale));
+}
+
+export function ocrInkColor(color?: string): string {
+  const value = color?.trim();
+  if (!value) return '#000000';
+  let channels: [number, number, number] | undefined;
+  const hex = value.match(/^#([\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/i)?.[1];
+  if (hex) {
+    const expanded = hex.length <= 4 ? [...hex].map((digit) => digit.repeat(2)).join('') : hex;
+    channels = [0, 2, 4].map((offset) => Number.parseInt(expanded.slice(offset, offset + 2), 16)) as [number, number, number];
+  } else {
+    const rgb = value.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i);
+    if (rgb) channels = [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  }
+  if (!channels) return value;
+  const linear = channels.map((channel) => {
+    const normalized = channel / 255;
+    return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = linear.reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+  if (luminance <= 0.78) return value;
+  const factor = 0.42 / luminance;
+  const darkened = linear.map((channel) => {
+    const normalized = channel * factor;
+    const srgb = normalized <= 0.0031308 ? normalized * 12.92 : 1.055 * normalized ** (1 / 2.4) - 0.055;
+    return Math.round(srgb * 255);
+  });
+  return `rgb(${darkened.join(' ')})`;
 }
 
 export function renderCluster(strokes: readonly Stroke[]): string | undefined {
@@ -69,19 +95,22 @@ export function renderCluster(strokes: readonly Stroke[]): string | undefined {
 
   const width = Math.max(1, bounds.maxX - bounds.minX);
   const height = Math.max(1, bounds.maxY - bounds.minY);
+  const heights = ink.map(({ bbox }) => bbox.maxY - bbox.minY).filter((value) => value >= 6);
+  const fallbackHeights = ink.map(({ bbox }) => Math.max(bbox.maxY - bbox.minY, bbox.maxX - bbox.minX))
+    .filter((value) => value > 0);
+  const sortedHeights = heights.length ? heights.sort((a, b) => a - b) : fallbackHeights.sort((a, b) => a - b);
+  const middle = Math.floor(sortedHeights.length / 2);
+  const hMed = sortedHeights.length
+    ? (sortedHeights.length % 2 ? sortedHeights[middle] : (sortedHeights[middle - 1] + sortedHeights[middle]) / 2)
+    : 18;
   const maxSize = 2048;
-  const longestSide = Math.max(width, height);
-  const paddingRatio = 0.22;
-  const scale = Math.min(
-    Math.max(3, 96 / height),
-    (maxSize - 48) / longestSide,
-    (maxSize - 2) / (longestSide + 2 * paddingRatio * height),
-  );
+  const padding = 22;
+  const baseScale = Math.min(3.5, Math.max(2.2, 120 / Math.max(hMed, Math.min(height, 2.5 * hMed))));
+  const scale = Math.min(baseScale, (maxSize - 2 * padding) / Math.max(width, height));
   if (!Number.isFinite(scale) || scale <= 0) return;
-  const padding = Math.max(24, Math.round(height * scale * paddingRatio));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(width * scale) + padding * 2;
-  canvas.height = Math.ceil(height * scale) + padding * 2;
+  canvas.width = Math.min(maxSize, Math.ceil(width * scale) + padding * 2);
+  canvas.height = Math.min(maxSize, Math.ceil(height * scale) + padding * 2);
   try {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -90,14 +119,15 @@ export function renderCluster(strokes: readonly Stroke[]): string | undefined {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(scale, 0, 0, scale, padding, padding);
     ctx.translate(-bounds.minX, -bounds.minY);
-    ctx.fillStyle = '#000000';
-    ctx.strokeStyle = '#000000';
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
     for (const stroke of ink) {
-      // A uniform centerline keeps low pressure and tapered tips legible after downscaling.
-      const brushSize = ocrStrokeWidth(stroke.brush.size, height);
+      const color = ocrInkColor(stroke.brush.color);
+      ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+      const pixelWidth = ocrStrokeWidth(stroke.brush.size, scale);
+      const brushSize = pixelWidth / scale;
       ctx.lineWidth = brushSize;
       for (const [first, ...rest] of strokePaths(stroke)) {
         if (!first) continue;

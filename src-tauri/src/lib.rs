@@ -5,6 +5,11 @@ use std::{
     path::{Component, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(desktop)]
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tauri::{ipc::Response, AppHandle, Manager};
 #[cfg(desktop)]
 use tauri::{
@@ -15,10 +20,14 @@ use tauri::{
 
 mod deep_link;
 mod local_streamer;
+mod native_drag;
 mod ocr_sidecar;
+mod stylus_detect;
 mod updater;
 #[cfg(desktop)]
 mod web_pane;
+#[cfg(any(target_os = "windows", test))]
+mod win_menu_guard;
 
 /// A tile rectangle in raster pixels for a zero-based PDF page.
 pub struct PdfTileRequest {
@@ -74,7 +83,91 @@ struct RuntimeInfo {
 
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    #[cfg(windows)]
+    native_drag::cancel_active_drag();
     app.exit(0);
+}
+
+#[cfg(desktop)]
+const CLOSE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(desktop)]
+const FORCE_CLOSE_WINDOW: Duration = Duration::from_secs(5);
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct ExitRequest {
+    nonce: u64,
+    acknowledged: bool,
+    last_requested_at: Option<Instant>,
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct ExitGuardState(Mutex<ExitRequest>);
+
+#[cfg(desktop)]
+impl ExitGuardState {
+    fn request(&self, has_main_window: bool, now: Instant) -> Option<u64> {
+        if !has_main_window {
+            return None;
+        }
+
+        let mut request = self.0.lock().unwrap();
+        if request.last_requested_at.is_some_and(|last_request| {
+            !request.acknowledged || now.duration_since(last_request) <= FORCE_CLOSE_WINDOW
+        }) {
+            return None;
+        }
+
+        request.nonce = request.nonce.wrapping_add(1);
+        request.acknowledged = false;
+        request.last_requested_at = Some(now);
+        Some(request.nonce)
+    }
+
+    fn acknowledge(&self) {
+        self.0.lock().unwrap().acknowledged = true;
+    }
+
+    fn should_exit_after_timeout(&self, nonce: u64) -> bool {
+        let request = self.0.lock().unwrap();
+        request.last_requested_at.is_some() && request.nonce == nonce && !request.acknowledged
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn acknowledge_app_close_request(state: tauri::State<'_, ExitGuardState>) {
+    state.acknowledge();
+}
+
+#[cfg(desktop)]
+fn request_graceful_exit(app: &AppHandle) {
+    let window = app.get_window("main");
+    let nonce = app
+        .state::<ExitGuardState>()
+        .request(window.is_some(), Instant::now());
+    let (Some(window), Some(nonce)) = (window, nonce) else {
+        exit_app(app.clone());
+        return;
+    };
+
+    let target = tauri::EventTarget::window(window.label());
+    if window.emit_to(target, "app-close-requested", ()).is_err() {
+        exit_app(app.clone());
+        return;
+    }
+
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CLOSE_ACK_TIMEOUT).await;
+        if app
+            .state::<ExitGuardState>()
+            .should_exit_after_timeout(nonce)
+        {
+            exit_app(app);
+        }
+    });
 }
 
 fn validate_external_url(raw: &str) -> Result<url::Url, String> {
@@ -95,12 +188,12 @@ fn validate_external_url(raw: &str) -> Result<url::Url, String> {
         return Err("URL 不得包含控制字符或空白字符".to_owned());
     }
     let parsed = url::Url::parse(trimmed).map_err(|_| "URL 格式无效".to_owned())?;
-    let local_http = parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"));
+    let local_http =
+        parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"));
     if parsed.scheme() != "https" && !local_http {
         return Err("外部 URL 必须使用 HTTPS".to_owned());
     }
-    if parsed.host_str().map_or(true, str::is_empty) {
+    if parsed.host_str().is_none_or(str::is_empty) {
         return Err("URL 必须包含主机名".to_owned());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -148,7 +241,7 @@ fn open_system_url(parsed: &url::Url) -> Result<(), String> {
         if result.0 as isize <= 32 {
             return Err("无法打开系统浏览器".to_owned());
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -157,7 +250,7 @@ fn open_system_url(parsed: &url::Url) -> Result<(), String> {
             .arg(parsed.as_str())
             .spawn()
             .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -166,7 +259,7 @@ fn open_system_url(parsed: &url::Url) -> Result<(), String> {
             .arg(parsed.as_str())
             .spawn()
             .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -230,14 +323,14 @@ fn reveal_main_window(app: &AppHandle) {
 
 #[cfg(desktop)]
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "打开 InkOS", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "打开 素幅 · Folven Canvas", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "立即同步", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "完全退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &sync, &separator, &quit])?;
 
     let mut tray = TrayIconBuilder::with_id("inkos-tray")
-        .tooltip("InkOS · 后台同步与 P2P 加速")
+        .tooltip("素幅 · Folven Canvas · 后台同步与 P2P 加速")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -247,9 +340,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "quit" => {
                 reveal_main_window(app);
-                if let Some(window) = app.get_window("main") {
-                    let _ = window.emit("app-close-requested", ());
-                }
+                request_graceful_exit(app);
             }
             _ => {}
         })
@@ -395,7 +486,9 @@ pub fn run() {
     }));
 
     #[cfg(desktop)]
-    let builder = builder.manage(web_pane::WebPaneRegistry::default());
+    let builder = builder
+        .manage(web_pane::WebPaneRegistry::default())
+        .manage(ExitGuardState::default());
     let builder = builder
         .plugin(tauri_plugin_process::init())
         .manage(ocr_sidecar::LocalOcr::default())
@@ -405,7 +498,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             deep_link::take_pending_deep_link,
             exit_app,
+            #[cfg(desktop)]
+            acknowledge_app_close_request,
             get_runtime_info,
+            stylus_detect::detect_stylus_hardware,
             set_minimize_to_tray,
             get_minimize_to_tray,
             open_external_url,
@@ -413,6 +509,12 @@ pub fn run() {
             read_local_file_chunk,
             local_streamer::register_direct_stream,
             local_streamer::unregister_direct_stream,
+            native_drag::start_native_selection_drag,
+            native_drag::stage_native_selection_drag,
+            native_drag::begin_pointer_drag_preview,
+            native_drag::move_pointer_drag_preview,
+            native_drag::end_pointer_drag_preview,
+            native_drag::copy_drag_png_to_clipboard,
             #[cfg(desktop)]
             web_pane::web_pane_open,
             #[cfg(desktop)]
@@ -424,11 +526,19 @@ pub fn run() {
             #[cfg(desktop)]
             web_pane::web_pane_close,
             #[cfg(desktop)]
+            web_pane::web_pane_close_all,
+            #[cfg(desktop)]
+            web_pane::web_pane_clear_profile,
+            #[cfg(desktop)]
             web_pane::web_pane_get_anchor,
             #[cfg(desktop)]
             web_pane::web_pane_seek_anchor,
             #[cfg(desktop)]
             web_pane::web_pane_capture_region,
+            #[cfg(desktop)]
+            web_pane::drop_png_into_web_pane,
+            #[cfg(desktop)]
+            web_pane::drop_png_into_any_web_pane_at_cursor,
             ocr_sidecar::run_local_ocr_cluster,
             updater::get_updater_config,
             updater::check_for_update,
@@ -444,6 +554,10 @@ pub fn run() {
         .manage(updater::StagedUpdateState::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            if let Some(main_window) = app.get_window("main") {
+                win_menu_guard::install(&main_window);
+            }
             setup_tray(app)?;
             Ok(())
         })
@@ -458,12 +572,14 @@ pub fn run() {
                 if window.label() != "main" {
                     return;
                 }
+                #[cfg(windows)]
+                native_drag::cancel_active_drag();
                 api.prevent_close();
                 let settings = window.state::<TraySettings>();
                 if should_hide_to_tray_on_close(window.label(), settings.is_enabled()) {
                     let _ = window.hide();
                 } else {
-                    let _ = window.emit("app-close-requested", ());
+                    request_graceful_exit(window.app_handle());
                 }
             }
         });
@@ -517,5 +633,46 @@ mod tests {
     #[test]
     fn popout_closes_even_when_tray_is_enabled() {
         assert!(!should_hide_to_tray_on_close("popout-abc", true));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn exit_guard_forces_exit_without_the_main_window() {
+        let guard = ExitGuardState::default();
+        assert_eq!(guard.request(false, Instant::now()), None);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn exit_guard_forces_exit_on_unacknowledged_timeout() {
+        let guard = ExitGuardState::default();
+        let now = Instant::now();
+        let nonce = guard.request(true, now).unwrap();
+        assert!(guard.should_exit_after_timeout(nonce));
+        assert_eq!(guard.request(true, now + Duration::from_secs(6)), None);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn exit_guard_keeps_the_acknowledged_close_prompt_open() {
+        let guard = ExitGuardState::default();
+        let now = Instant::now();
+        let nonce = guard.request(true, now).unwrap();
+        guard.acknowledge();
+        assert!(!guard.should_exit_after_timeout(nonce));
+
+        let next_nonce = guard.request(true, now + Duration::from_secs(6)).unwrap();
+        assert!(!guard.should_exit_after_timeout(nonce));
+        assert!(guard.should_exit_after_timeout(next_nonce));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn exit_guard_forces_exit_on_a_second_click_within_five_seconds() {
+        let guard = ExitGuardState::default();
+        let now = Instant::now();
+        guard.request(true, now).unwrap();
+        guard.acknowledge();
+        assert_eq!(guard.request(true, now + Duration::from_secs(4)), None);
     }
 }
