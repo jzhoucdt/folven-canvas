@@ -45,7 +45,7 @@ static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(windows)]
 struct PointerPreviewSession {
     _preview: PreviewWindowGuard,
-    _window: tauri::WebviewWindow,
+    _window: tauri::Window,
 }
 
 struct StagedFile {
@@ -141,13 +141,13 @@ fn client_origin_to_physical_offset_for_viewport(
 }
 
 #[cfg(windows)]
-struct DpiAwarenessGuard {
+pub(crate) struct DpiAwarenessGuard {
     previous: DPI_AWARENESS_CONTEXT,
 }
 
 #[cfg(windows)]
 impl DpiAwarenessGuard {
-    fn per_monitor_v2() -> Self {
+    pub(crate) fn per_monitor_v2() -> Self {
         Self {
             previous: unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -338,7 +338,7 @@ pub fn stage_native_selection_drag(png_base64: String) -> Result<StagedNativeDra
 
 #[tauri::command]
 pub fn begin_pointer_drag_preview(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     request: BeginPointerDragPreviewRequest,
 ) -> Result<(), String> {
     if !request.client_x.is_finite() || !request.client_y.is_finite() {
@@ -450,7 +450,7 @@ pub fn begin_pointer_drag_preview(
 
 #[tauri::command]
 pub fn move_pointer_drag_preview(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     client_x: f64,
     client_y: f64,
     viewport_width: Option<f64>,
@@ -496,7 +496,7 @@ pub fn move_pointer_drag_preview(
 }
 
 #[tauri::command]
-pub fn end_pointer_drag_preview(window: tauri::WebviewWindow) -> Result<(), String> {
+pub fn end_pointer_drag_preview(window: tauri::Window) -> Result<(), String> {
     #[cfg(windows)]
     {
         end_pointer_drag_preview_internal();
@@ -578,10 +578,10 @@ pub async fn copy_drag_png_to_clipboard(staged_id: String) -> Result<(), String>
 
 struct DragGuard {
     #[cfg(windows)]
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
 }
 impl DragGuard {
-    fn acquire(#[cfg(windows)] window: tauri::WebviewWindow) -> Option<Self> {
+    fn acquire(#[cfg(windows)] window: tauri::Window) -> Option<Self> {
         DRAG_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -605,7 +605,7 @@ impl Drop for DragGuard {
 
 #[tauri::command]
 pub async fn start_native_selection_drag(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     request: StartNativeDragRequest,
 ) -> Result<NativeDragResult, String> {
     let Some(_guard) = DragGuard::acquire(
