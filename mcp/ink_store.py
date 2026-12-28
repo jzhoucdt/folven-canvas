@@ -2,12 +2,14 @@
 
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable
+from bisect import bisect_left
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+from math import hypot
 import os
 from pathlib import Path
 import re
@@ -396,9 +398,9 @@ def database(*, write=False, actor=None, acl_service=None, share_room_hub=None):
     owner = actor.user_id if actor else os.environ.get("INKOS_MCP_OWNER", "local").strip()
     if not owner:
         raise ValueError("INKOS_MCP_OWNER must be a sync account ID")
-    if actor and write and not actor.scopes.intersection({"write", "admin", "write_any_layer"}):
+    if actor and write and not actor.scopes.intersection({"write", "admin", "write_any_layer", "layout_human_layers"}):
         raise PermissionDeniedError("Missing MCP scope")
-    if actor and not write and not actor.scopes.intersection({"read", "admin"}):
+    if actor and not write and not actor.scopes.intersection({"read", "admin", "layout_human_layers"}):
         raise PermissionDeniedError("Missing MCP scope")
     postgres = url.startswith(("postgresql://", "postgres://"))
     db_identity = None
@@ -1337,7 +1339,8 @@ def list_workspace_snapshots(store: StoreConnection, owner: str, workspace: Work
 
 
 def create_workspace_snapshot(store: StoreConnection, owner: str, workspace: Workspace, *,
-                              tool: str, summary: str = "", manual_label: str | None = None) -> dict:
+                              tool: str, summary: str = "", manual_label: str | None = None,
+                              layout_batch_id: str | None = None, persist: bool = True) -> dict:
     collections = ("strokes", "notes", "clips", "images", "docRefs", "pageFrames")
     rows = workspace_entities(store, owner, workspace, (*collections, "spatialLinks"), full_strokes=True)
     # The client restores only these root settings and the complete child document records.
@@ -1368,7 +1371,15 @@ def create_workspace_snapshot(store: StoreConnection, owner: str, workspace: Wor
                 "kind": "manual" if manual_label is not None else "safety",
                 "label": manual_label if manual_label is not None else label,
                 "createdAt": timestamp, "summary": stats, "payload": payload}
-    append_operations(store, owner, [make_operation(workspace.id, "workspaceSnapshots", snapshot["id"], timestamp, snapshot)])
+    operation = make_operation(workspace.id, "workspaceSnapshots", snapshot["id"], timestamp, snapshot)
+    if not persist:
+        return snapshot
+    if layout_batch_id:
+        operation["batchId"] = f"b_layout_snapshot_{layout_batch_id.removeprefix('b_layout_')}"
+        store.sync_service.apply_batch([operation], store.actor, publish=False,
+                                       pending_publications=store.pending_publications, layout_operation=True)
+    else:
+        append_operations(store, owner, [operation])
     return snapshot
 
 
@@ -1432,12 +1443,65 @@ class Cluster:
         return max(candidates, key=lambda value: (value["source"] == "cloud-vlm", value["updatedAt"]), default=None)
 
 
+def normalize_ink_color(value):
+    """Normalize CSS hex/rgb ink colors to the six visual clustering groups."""
+    if not isinstance(value, str):
+        return "dark"
+    color = value.strip().lower()
+    match = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})", color)
+    if match:
+        raw = match.group(1)
+        rgb = [int(ch * 2, 16) for ch in raw] if len(raw) == 3 else [int(raw[i:i + 2], 16) for i in (0, 2, 4)]
+    else:
+        match = re.fullmatch(r"rgba?\(\s*([^/)]+)(?:/[^)]+)?\)", color)
+        if not match:
+            return "dark"
+        channels = re.split(r"[,\s]+", match.group(1).strip())[:3]
+        if len(channels) != 3:
+            return "dark"
+        try:
+            rgb = [max(0, min(255, float(ch.rstrip("%")) * (2.55 if ch.endswith("%") else 1)))
+                   for ch in channels]
+        except ValueError:
+            return "dark"
+    red, green, blue = rgb
+    high, low = max(rgb), min(rgb)
+    chroma = high - low
+    if high <= 64 or chroma / high < 0.20:
+        return "dark"
+    sector = ((green - blue) / chroma if high == red else
+              2 + (blue - red) / chroma if high == green else 4 + (red - green) / chroma)
+    hue = (sector * 60 + 360) % 360
+    return ("red" if hue < 20 or hue >= 340 else "orange" if hue < 65 else
+            "green" if hue < 170 else "blue" if hue < 255 else "purple")
+
+
+def estimate_scale(boxes):
+    heights = sorted(box[3] - box[1] for box in boxes if box[3] - box[1] >= 6)
+    sample = heights or sorted(max(box[3] - box[1], box[2] - box[0]) for box in boxes
+                               if max(box[3] - box[1], box[2] - box[0]) > 0)
+    middle = len(sample) // 2
+    height = sample[middle] if len(sample) % 2 else (sample[middle - 1] + sample[middle]) / 2 if sample else 6.0
+    return height, 2.15 * height, 0.50 * height
+
+
+def is_structural(box, height):
+    width, stroke_height = box[2] - box[0], box[3] - box[1]
+    return stroke_height > 3.5 * height or width > 7 * height or hypot(width, stroke_height) > 8 * height
+
+
 def _components(rows):
-    """Group connected unassigned strokes while retaining persisted OCR cluster identities."""
+    """Adaptive, color-aware ink grouping with scale-sensitive anisotropic padding."""
     rows = sorted(rows, key=lambda row: row[1]["id"])
     boxes = [tuple(stroke["bbox"][key] for key in BOX_KEYS) for _, stroke in rows]
-    parent = list(range(len(rows)))
+    count = len(rows)
+    if not count:
+        return
+    height, pad_x, pad_y = estimate_scale(boxes)
+    colors = [normalize_ink_color((stroke.get("brush") or {}).get("color")) for _, stroke in rows]
     labels = [stroke.get("cluster_id") or None for _, stroke in rows]
+    parent = list(range(count))
+    sizes = [1] * count
 
     def root(index):
         while parent[index] != index:
@@ -1445,32 +1509,504 @@ def _components(rows):
             index = parent[index]
         return index
 
-    def join(left, right):
-        left, right = sorted((root(left), root(right)))
-        if left != right and (not labels[left] or not labels[right] or labels[left] == labels[right]):
-            parent[right] = left
-            labels[left] = labels[left] or labels[right]
+    def join(left, right, *, color_rule=True):
+        left, right = root(left), root(right)
+        if left == right or (labels[left] and labels[right] and labels[left] != labels[right]):
+            return
+        if color_rule and colors[left] != colors[right]:
+            return
+        if sizes[left] < sizes[right]:
+            left, right = right, left
+        parent[right] = left
+        sizes[left] += sizes[right]
+        labels[left] = labels[left] or labels[right]
 
-    labelled = {}
+    by_label = {}
     for index, label in enumerate(labels):
         if label:
-            join(index, labelled.setdefault(label, index))
+            prior = by_label.setdefault(label, index)
+            join(prior, index, color_rule=False)
 
-    active = []
-    for index in sorted(range(len(rows)), key=lambda index: boxes[index][0]):
-        x0, y0, _, y1 = boxes[index]
-        active = [other for other in active if boxes[other][2] + 32 >= x0]
-        for other in active:
-            if boxes[other][1] <= y1 + 32 and boxes[other][3] >= y0 - 32:
+    structural = set()
+    for index, box in enumerate(boxes):
+        if is_structural(box, height):
+            structural.add(index)
+
+    # A bounded uniform grid supplies local candidates without comparing every
+    # pair in a dense canvas. Very large marks live in a separate overflow list.
+    cell = max(height, 1.0)
+    grid = defaultdict(list)
+    large = []
+
+    def cell_range(box):
+        return (int(box[0] // cell), int(box[2] // cell),
+                int(box[1] // cell), int(box[3] // cell))
+
+    def add_grid(index):
+        x1, x2, y1, y2 = cell_range(boxes[index])
+        cells = (x2 - x1 + 1) * (y2 - y1 + 1)
+        if cells > 64:
+            large.append(index)
+            return
+        for gx in range(x1, x2 + 1):
+            for gy in range(y1, y2 + 1):
+                grid[gx, gy].append(index)
+
+    for index in range(count):
+        add_grid(index)
+
+    # Centers in one half-padding cell are guaranteed to satisfy both
+    # anisotropic proximity limits. Collapse those dense buckets once so a
+    # pile of coincident samples never enumerates every pair.
+    center_cell = {}
+    dense_buckets = defaultdict(list)
+    cell_width, cell_height = max(pad_x / 2, 0.5), max(pad_y / 2, 0.5)
+    for index, box in enumerate(boxes):
+        if index in structural:
+            continue
+        center_x = (box[0] + box[2]) / 2
+        center_y = (box[1] + box[3]) / 2
+        key = (colors[index], int(center_x // cell_width), int(center_y // cell_height))
+        center_cell[index] = key
+        dense_buckets[key].append(index)
+    for indices in dense_buckets.values():
+        by_persisted_label = defaultdict(list)
+        for index in indices:
+            by_persisted_label[labels[root(index)]].append(index)
+        unlabelled = by_persisted_label.pop(None, [])
+        for members in by_persisted_label.values():
+            anchor = members[0]
+            for member in members[1:]:
+                join(anchor, member)
+        if unlabelled:
+            anchor = unlabelled[0]
+            for member in unlabelled[1:]:
+                join(anchor, member)
+            if by_persisted_label:
+                persisted_anchor = min(min(members) for members in by_persisted_label.values())
+                join(persisted_anchor, anchor)
+
+    coarse_center_keys = {cell_key: {center_cell[index] for index in members if index in center_cell}
+                          for cell_key, members in grid.items()}
+
+    def nearby(box, pad_x, pad_y, *, exclude_center_cell=None):
+        area = (box[0] - pad_x, box[1] - pad_y, box[2] + pad_x, box[3] + pad_y)
+        x1, x2, y1, y2 = cell_range(area)
+        result = set(large) if exclude_center_cell is None else {
+            index for index in large if center_cell.get(index) != exclude_center_cell
+        }
+        for gx in range(x1, x2 + 1):
+            for gy in range(y1, y2 + 1):
+                if exclude_center_cell is None:
+                    result.update(grid.get((gx, gy), ()))
+                else:
+                    for key in coarse_center_keys.get((gx, gy), ()):
+                        if key != exclude_center_cell:
+                            result.update(dense_buckets[key])
+        return result
+
+    bucket_representatives = set()
+    for key, indices in dense_buckets.items():
+        same_geometry = len({boxes[index] for index in indices}) == 1
+        if same_geometry:
+            representatives = {}
+            for index in indices:
+                representatives.setdefault(root(index), index)
+            bucket_representatives.update(representatives.values())
+        else:
+            bucket_representatives.update(indices)
+
+    for index in range(count):
+        if index not in structural and index not in bucket_representatives:
+            continue
+        box = boxes[index]
+        reach_x = 8 * height if index in structural else pad_x
+        reach_y = 1.1 * height if index in structural else pad_y
+        for other in nearby(box, reach_x, reach_y, exclude_center_cell=center_cell.get(index)):
+            if other <= index:
+                continue
+            if root(other) == root(index):
+                continue
+            candidate = boxes[other]
+            dx = max(0, candidate[0] - box[2], box[0] - candidate[2])
+            dy = max(0, candidate[1] - box[3], box[1] - candidate[3])
+            if other not in structural and index not in structural:
+                if dx <= pad_x and dy <= pad_y:
+                    join(other, index)
+            elif colors[other] == colors[index] and dx <= reach_x and dy <= reach_y:
                 join(other, index)
-        active.append(index)
 
-    members = defaultdict(list)
-    for index in range(len(rows)):
-        members[root(index)].append(index)
-    for anchor, indices in members.items():
-        cluster_id = labels[anchor] or f'ocr:{rows[anchor][1]["id"]}'
-        yield cluster_id, union_boxes([boxes[index] for index in indices]), [rows[index] for index in indices]
+    def component_state():
+        members = defaultdict(list)
+        for member in range(count):
+            members[root(member)].append(member)
+        state = {}
+        for group_root, indices in members.items():
+            bounds = union_boxes([boxes[member] for member in indices])
+            state[group_root] = (indices, bounds, colors[group_root])
+        return state
+
+    # Attach small foreign-color accents to larger compact hosts from a stable
+    # candidate snapshot, matching the v2.1 color cohesion pass.
+    state = component_state()
+    attachments = []
+    for guest, (guest_members, guest_box, guest_color) in state.items():
+        for candidate in nearby(guest_box, pad_x, 0.15 * height):
+            host = root(candidate)
+            if host == guest or host not in state:
+                continue
+            host_members, host_box, host_color = state[host]
+            if guest_color == host_color or len(guest_members) >= len(host_members):
+                continue
+            ox = min(guest_box[2], host_box[2]) - max(guest_box[0], host_box[0])
+            oy = min(guest_box[3], host_box[3]) - max(guest_box[1], host_box[1])
+            if ((len(guest_members) > 4 or guest_box[3] - guest_box[1] > 1.5 * height)
+                    and oy < 0.25 * min(guest_box[3] - guest_box[1], host_box[3] - host_box[1])):
+                continue
+            distance = max(0, -ox) / pad_x + max(0, -oy) / height
+            overlap = max(0, ox) * max(0, oy)
+            attachments.append((-overlap, distance, -oy,
+                                abs((guest_box[1] + guest_box[3] - host_box[1] - host_box[3]) / 2), host, guest))
+    used_guests, used_hosts = set(), set()
+    for _, _, _, _, host, guest in sorted(attachments):
+        host, guest = root(host), root(guest)
+        if host == guest or guest in used_guests or host in used_hosts or colors[host] == colors[guest]:
+            continue
+        if host in state and guest in state:
+            join(host, guest, color_rule=False)
+            used_guests.add(guest)
+            used_hosts.add(host)
+
+    # Pair same-color tall boundaries when compact ink lies between them.
+    tall_edges = [index for index in sorted(structural, key=lambda item: boxes[item][0])
+                  if boxes[index][3] - boxes[index][1] > 3.5 * height
+                  and boxes[index][3] - boxes[index][1] <= 15 * height
+                  and boxes[index][3] - boxes[index][1] >= boxes[index][2] - boxes[index][0]]
+    paired = set()
+    panels = []
+    compact_indices = [index for index in range(count) if index not in structural]
+
+    def boundary_direction(index):
+        stroke = rows[index][1]
+        points = stroke.get("points")
+        box = boxes[index]
+        box_height = box[3] - box[1]
+        if not isinstance(points, list) or len(points) < 2 or abs(points[0]["y"] - points[-1]["y"]) < 0.70 * box_height:
+            return None
+        middle_x = [point["x"] for point in points if abs(point["y"] - (box[1] + box[3]) / 2) <= 0.25 * box_height]
+        if not middle_x:
+            return 0
+        ordered = sorted(middle_x)
+        center = ordered[len(ordered) // 2] if len(ordered) % 2 else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+        opening = (points[0]["x"] + points[-1]["x"]) / 2 - center
+        return 0 if abs(opening) < 0.35 * height else 1 if opening > 0 else -1
+
+    directions = {index: boundary_direction(index) for index in tall_edges}
+    directions = {index: direction for index, direction in directions.items() if direction is not None}
+    for left in tall_edges:
+        if directions.get(left) == -1:
+            continue
+        a = boxes[left]
+        candidates = sorted(index for index in nearby(a, 8 * max(a[3] - a[1], 3.5 * height),
+                                                        max(a[3] - a[1], 3.5 * height))
+                            if index in structural and index != left and boxes[index][0] >= a[0])
+        for right in candidates:
+            b = boxes[right]
+            edge_height = max(a[3] - a[1], b[3] - b[1])
+            gap = b[0] - a[2]
+            if gap > 8 * edge_height:
+                break
+            overlap_y = min(a[3], b[3]) - max(a[1], b[1])
+            if (left in paired or right in paired or colors[left] != colors[right]
+                    or directions.get(right) == 1 or right not in directions
+                    or gap < 0.5 * height or overlap_y < 0.65 * edge_height):
+                continue
+            inner = [index for index in nearby((a[2], max(a[1], b[1]), b[0], min(a[3], b[3])), 0, 0)
+                     if index in compact_indices
+                     if a[2] <= (boxes[index][0] + boxes[index][2]) / 2 <= b[0]
+                     and min(a[3], b[3], boxes[index][3]) - max(a[1], b[1], boxes[index][1])
+                     >= 0.5 * max(boxes[index][3] - boxes[index][1], 1)]
+            if not inner:
+                continue
+            inner_boxes = sorted((boxes[index] for index in inner), key=lambda item: item[0])
+            edge = a[2]
+            max_gap = max(6 * height, 2.2 * edge_height)
+            if any(item[0] - edge > max_gap for item in inner_boxes):
+                continue
+            edge = max(edge, *(item[2] for item in inner_boxes))
+            if b[0] - edge > max_gap:
+                continue
+            join(left, right)
+            for index in inner:
+                if colors[index] == colors[left]:
+                    join(left, index)
+            paired.update((left, right))
+            panel_band = union_boxes((a, b))
+            panels.append((left, panel_band, max(1.45 * (panel_band[3] - panel_band[1]),
+                                                  panel_band[3] - panel_band[1] + 3 * height)))
+
+    state = component_state()
+    structural_attachments = []
+    for index in sorted(structural):
+        box = boxes[index]
+        width, stroke_height = box[2] - box[0], box[3] - box[1]
+        near_roots = {root(member) for member in nearby(box, pad_x, 1.1 * height)}
+        near_roots.discard(root(index))
+        same_color = [candidate for candidate in near_roots
+                      if candidate in state and state[candidate][2] == colors[index]]
+        enclosed = []
+        limit = 0
+        if stroke_height > 3.5 * height and stroke_height <= 15 * height and stroke_height >= width:
+            for candidate in same_color:
+                other_box = state[candidate][1]
+                overlap_x = min(box[2], other_box[2]) - max(box[0], other_box[0])
+                overlap_y = min(box[3], other_box[3]) - max(box[1], other_box[1])
+                if (overlap_x >= -pad_x and overlap_y >= 0.5 * max(other_box[3] - other_box[1], 1)
+                        and other_box[3] - other_box[1] <= stroke_height + 1.5 * height):
+                    enclosed.append(candidate)
+            limit = max(1.45 * stroke_height, stroke_height + 3 * height)
+        elif width > 7 * height and width <= 15 * height and width > stroke_height:
+            contained = [candidate for candidate in same_color
+                         if min(box[3], state[candidate][1][3]) - max(box[1], state[candidate][1][1]) >= -1.1 * height
+                         and box[0] - height <= state[candidate][1][0]
+                         and state[candidate][1][2] <= box[2] + height]
+            above = [candidate for candidate in contained
+                     if (state[candidate][1][1] + state[candidate][1][3]) / 2 < box[1]]
+            below = [candidate for candidate in contained
+                     if (state[candidate][1][1] + state[candidate][1][3]) / 2 > box[3]]
+            if above and below:
+                enclosed = above + below
+                limit = 8 * height
+        if enclosed:
+            extent = union_boxes([box, *(state[candidate][1] for candidate in enclosed)])
+            if extent[3] - extent[1] <= limit:
+                for candidate in enclosed:
+                    join(index, candidate)
+                continue
+        options = []
+        for candidate in near_roots:
+            if candidate not in state:
+                continue
+            other_box = state[candidate][1]
+            overlap_x = min(box[2], other_box[2]) - max(box[0], other_box[0])
+            overlap_y = min(box[3], other_box[3]) - max(box[1], other_box[1])
+            dx, dy = max(0, -overlap_x), max(0, -overlap_y)
+            if dx > pad_x or dy > pad_y or (width > 7 * height and width > stroke_height and overlap_x <= 0):
+                continue
+            overlap = max(0, overlap_x if width > stroke_height else overlap_y)
+            distance = dx / pad_x + 2.5 * dy / height
+            foreign = state[candidate][2] != colors[index]
+            options.append((int(foreign), distance, -overlap,
+                            abs((box[1] + box[3] - other_box[1] - other_box[3]) / 2), candidate))
+        if options:
+            _, _, _, _, candidate = min(options)
+            structural_attachments.append((candidate, index))
+    for host, guest in structural_attachments:
+        join(host, guest, color_rule=colors[host] == colors[guest])
+
+    if panels:
+        state = component_state()
+        foreign_panel_attachments = []
+        reach = max(pad_x, 2.8 * height)
+        panel_roots = {root(panel_root) for panel_root, _, _ in panels}
+        for panel_root, band, limit in panels:
+            panel_root = root(panel_root)
+            if panel_root not in state:
+                continue
+            extent = state[panel_root][1]
+            for member in nearby(extent, reach, 0):
+                neighbor_root = root(member)
+                if neighbor_root == panel_root or neighbor_root not in state:
+                    continue
+                neighbor = state[neighbor_root][1]
+                overlap = min(band[3], neighbor[3]) - max(band[1], neighbor[1])
+                neighbor_height = neighbor[3] - neighbor[1]
+                band_height = band[3] - band[1]
+                neighbor_center = (neighbor[1] + neighbor[3]) / 2
+                band_center = (band[1] + band[3]) / 2
+                if ((band[0] <= (neighbor[0] + neighbor[2]) / 2 <= band[2])
+                        or abs(band_center - neighbor_center) > 0.45 * band_height
+                        or overlap < 0.50 * max(neighbor_height, 1)
+                        or neighbor_height > band_height + 1.5 * height
+                        or max(extent[3], neighbor[3]) - min(extent[1], neighbor[1]) > limit):
+                    continue
+                if state[panel_root][2] == state[neighbor_root][2]:
+                    join(panel_root, neighbor_root)
+                elif neighbor_root not in panel_roots:
+                    x_overlap = min(extent[2], neighbor[2]) - max(extent[0], neighbor[0])
+                    foreign_panel_attachments.append((-overlap, -x_overlap, panel_root, neighbor_root))
+        foreign_guests, foreign_hosts = set(), set()
+        for _, _, panel_root, neighbor_root in sorted(foreign_panel_attachments):
+            panel_root, neighbor_root = root(panel_root), root(neighbor_root)
+            if panel_root == neighbor_root or neighbor_root in foreign_guests or panel_root in foreign_hosts:
+                continue
+            join(panel_root, neighbor_root, color_rule=False)
+            foreign_guests.add(neighbor_root)
+            foreign_hosts.add(panel_root)
+
+    # Absorb small isolated symbols into nearby groups using geometric and
+    # creation-time proximity, while reserving cross-color transfers for guests
+    # that remain isolated after same-color transfers.
+    state = component_state()
+    small = {group for group, (members, box, _) in state.items()
+             if (len(members) <= 3 and max(box[2] - box[0], box[3] - box[1]) <= 3.5 * height)
+             or (len(members) <= 2 and max(box[2] - box[0], box[3] - box[1]) <= 4 * height)}
+    times = {}
+    for group, (members, _, color) in state.items():
+        times[group] = sorted(stroke["createdAt"] for member in members
+                              if colors[member] == color
+                              and isinstance((stroke := rows[member][1]).get("createdAt"), (int, float)))
+
+    transfers = []
+    for guest in small:
+        guest_box = state[guest][1]
+        candidates = []
+        for member in nearby(guest_box, 4.2 * height, 1.8 * height):
+            host = root(member)
+            if host == guest or host not in state:
+                continue
+            host_box = state[host][1]
+            overlap_x = min(guest_box[2], host_box[2]) - max(guest_box[0], host_box[0])
+            overlap_y = min(guest_box[3], host_box[3]) - max(guest_box[1], host_box[1])
+            dx, dy = max(0, -overlap_x), max(0, -overlap_y)
+            time_gap = float("inf")
+            for guest_time in times[guest]:
+                offset = bisect_left(times[host], guest_time)
+                if offset < len(times[host]):
+                    time_gap = min(time_gap, abs(guest_time - times[host][offset]))
+                if offset:
+                    time_gap = min(time_gap, abs(guest_time - times[host][offset - 1]))
+            horizontal = (overlap_y > 0 or dy <= 0.70 * height) and dx <= (4.2 if time_gap <= 20_000 else 3.2) * height
+            vertical = (overlap_x > 0 or dx <= 0.80 * height) and dy <= (1.8 if time_gap <= 15_000 else 1.3) * height
+            if horizontal or vertical:
+                distance = (dx / pad_x + 2.5 * dy / height) * (0.75 if time_gap <= 15_000 else 1)
+                candidates.append((int(state[guest][2] != state[host][2]), int(host in small), distance,
+                                   time_gap, host, guest))
+        if candidates:
+            transfers.append(min(candidates))
+    foreign_transfers = []
+    for foreign, _, _, _, host, guest in sorted(transfers):
+        if foreign:
+            foreign_transfers.append((host, guest))
+        else:
+            join(host, guest)
+    for host, guest in foreign_transfers:
+        if root(guest) == guest and sizes[guest] == len(state[guest][0]):
+            join(host, guest, color_rule=False)
+
+    # Join same-color neighboring components when narrow facing ink indicates
+    # a shared expression, using grid candidates rather than a canvas-wide scan.
+    state = component_state()
+    for left, (left_members, left_box, left_color) in list(state.items()):
+        reach_box = (left_box[0], left_box[1] - 0.7 * height,
+                     left_box[2] + 2.8 * height, left_box[3] + 0.7 * height)
+        candidates = {root(member) for member in nearby(reach_box, 0, 0)}
+        for right in candidates:
+            if (right == left or right not in state or state[right][2] != left_color
+                    or state[right][1][0] < left_box[2]):
+                continue
+            right_members, right_box, _ = state[right]
+            if (min(left_box[3], right_box[3]) - max(left_box[1], right_box[1]) <= 0
+                    and abs((left_box[1] + left_box[3] - right_box[1] - right_box[3]) / 2) > 0.7 * height):
+                continue
+            if max(left_box[3] - left_box[1], right_box[3] - right_box[1]) > max(
+                    3 * height, 1.75 * min(left_box[3] - left_box[1], right_box[3] - right_box[1])):
+                continue
+            midline = (left_box[1] + left_box[3] + right_box[1] + right_box[3]) / 4
+
+            def facing(members, bounds):
+                edge = (bounds[2] - 1.8 * height, midline - 0.8 * height,
+                        bounds[2], midline + 0.8 * height)
+                visible = []
+                for member in members:
+                    if member in structural or colors[member] != left_color:
+                        continue
+                    item = boxes[member]
+                    overlaps = (min(item[2], edge[2]) >= max(item[0], edge[0])
+                                and min(item[3], edge[3]) >= max(item[1], edge[1]))
+                    if overlaps:
+                        visible.append(item)
+                    width, item_height = item[2] - item[0], item[3] - item[1]
+                    if overlaps and ((0.35 * height <= width <= 2.8 * height and item_height <= 0.55 * height
+                                      and width >= 1.5 * item_height)
+                                     or max(width, item_height) <= 0.3 * height):
+                        return True
+                if not visible or len(visible) > 4:
+                    return False
+                symbol = union_boxes(visible)
+                symbol_width, symbol_height = symbol[2] - symbol[0], symbol[3] - symbol[1]
+                symbol_center = (symbol[1] + symbol[3]) / 2
+                if (abs(symbol_center - midline) <= 0.45 * height and symbol_width <= 2.8 * height
+                        and symbol_height <= 1.2 * height and symbol_width <= 2.8 * height
+                        and symbol_width >= 1.4 * symbol_height):
+                    return True
+                return False
+
+            if facing(left_members, left_box) or facing(right_members, right_box):
+                join(left, right)
+
+    grouped = defaultdict(list)
+    for index in range(count):
+        grouped[root(index)].append(index)
+    for anchor, indices in grouped.items():
+        cluster_id = labels[anchor] or f'ocr:{rows[min(indices)][1]["id"]}'
+
+        def split_whitespace(members):
+            bounds = union_boxes([boxes[member] for member in members])
+            extent = bounds[3] - bounds[1]
+            if not ((extent > 14 * height and len(members) > 120)
+                    or (extent > 16 * height and len(members) > 90)):
+                return [members]
+            deltas = defaultdict(lambda: [0, 0])
+            deltas[int(bounds[1] // 1)][0] += 0
+            deltas[int(-(-bounds[3] // 1)) + 1][0] += 0
+            for member in members:
+                item = boxes[member]
+                item_height = item[3] - item[1]
+                if member not in structural:
+                    deltas[int((item[1] + 0.05 * item_height) // 1)][0] += 1
+                    deltas[int((item[3] - 0.05 * item_height) // 1) + 1][0] -= 1
+                elif item_height > 3.5 * height and item_height >= item[2] - item[0]:
+                    deltas[int((item[1] + 0.30 * height) // 1) + 1][1] += 1
+                    deltas[int(-(-(item[3] - 0.30 * height) // 1))][1] -= 1
+            positions = sorted(deltas)
+            spans = []
+            ink = bars = 0
+            for position, following in zip(positions, positions[1:]):
+                ink += deltas[position][0]
+                bars += deltas[position][1]
+                spans.append((position, following, ink, bars))
+            peak = max((span[2] for span in spans), default=0)
+            if not peak:
+                return [members]
+            valleys = []
+            for start, end, density, bar_count in spans:
+                if density > 0.05 * peak or bar_count != 0:
+                    continue
+                total = density * (end - start)
+                if valleys and valleys[-1][1] == start:
+                    prior_start, _, prior_total = valleys[-1]
+                    valleys[-1] = (prior_start, end, prior_total + total)
+                else:
+                    valleys.append((start, end, total))
+            candidates = [((start + end - 1) / 2, end - start, total / (end - start))
+                          for start, end, total in valleys if end - start >= 0.25 * height]
+            for cut, _, _ in sorted(candidates, key=lambda item: (item[2], -item[1], item[0])):
+                upper = [member for member in members if (boxes[member][1] + boxes[member][3]) / 2 < cut]
+                upper_members = set(upper)
+                lower = [member for member in members if member not in upper_members]
+                if len(upper) < 4 or len(lower) < 4:
+                    continue
+                upper_box = union_boxes([boxes[member] for member in upper])
+                lower_box = union_boxes([boxes[member] for member in lower])
+                if min(upper_box[3] - upper_box[1], lower_box[3] - lower_box[1]) < 1.5 * height:
+                    continue
+                return split_whitespace(upper) + split_whitespace(lower)
+            return [members]
+
+        for split in split_whitespace(indices):
+            split_id = cluster_id if len(split) == len(indices) else f'ocr:{rows[min(split)][1]["id"]}'
+            yield split_id, union_boxes([boxes[index] for index in split]), [rows[index] for index in split]
 
 
 def clusters_for(stroke_rows):
