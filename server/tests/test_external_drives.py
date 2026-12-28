@@ -8,7 +8,9 @@ import pytest
 
 from server.app.db import Database
 from server.app.integrations import baidu_netdisk
-from server.app.integrations.common import classify_supported_kind, guess_content_type
+from server.app.integrations.common import (
+    classify_supported_kind, guess_content_type, resolve_safe_stream_headers,
+)
 from server.app.integrations.crypto import (
     IntegrationCryptoError, decrypt_secret, sign_token, verify_token,
 )
@@ -353,3 +355,222 @@ def test_baidu_open_ended_range_is_bounded_to_file_size(api):
     assert response.status_code == 206
     upstream = [request for request in api.requests if request.url.host == "stream.example.test"][-1]
     assert upstream.headers["Range"] == "bytes=3-19"
+
+
+@pytest.mark.parametrize(("upstream_type", "filename"), [
+    ("text/html; charset=utf-8", "marker.html"),
+    ("application/octet-stream", "guessed.html"),
+    ("image/svg+xml", "marker.svg"),
+    ("application/octet-stream", "guessed.svg"),
+    ("application/xhtml+xml", "page.xhtml"),
+    ("text/xml", "feed.xml"),
+    ("application/xml", "data.xml"),
+    ("text/html; charset=utf-8", "spoofed.mp4"),
+    ("image/png", "spoofed.svg"),
+    ("application/octet-stream", "unknown.bin"),
+])
+def test_resolve_safe_stream_headers_blocks_active_and_disallowed_inline_types(upstream_type, filename):
+    media_type, headers = resolve_safe_stream_headers(upstream_type, filename, download=False)
+    assert media_type == "application/octet-stream"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Content-Security-Policy"] == "sandbox"
+    assert headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''")
+    assert filename in headers["Content-Disposition"]
+
+
+@pytest.mark.parametrize(("upstream_type", "filename", "expected_type"), [
+    ("application/octet-stream", "movie.mp4", "video/mp4"),
+    ("application/pdf", "slides.pdf", "application/pdf"),
+    ("image/png", "photo.png", "image/png"),
+    ("image/jpeg", "photo.jpg", "image/jpeg"),
+    ("image/webp", "photo.webp", "image/webp"),
+    ("image/gif", "anim.gif", "image/gif"),
+    ("image/bmp", "bitmap.bmp", "image/bmp"),
+    ("image/avif", "modern.avif", "image/avif"),
+    ("audio/mpeg", "track.mp3", "audio/mpeg"),
+])
+def test_resolve_safe_stream_headers_allows_passive_media_inline(upstream_type, filename, expected_type):
+    media_type, headers = resolve_safe_stream_headers(upstream_type, filename, download=False)
+    assert media_type == expected_type
+    assert headers == {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+    }
+
+    dl_media_type, dl_headers = resolve_safe_stream_headers(upstream_type, filename, download=True)
+    assert dl_media_type == expected_type
+    assert dl_headers["X-Content-Type-Options"] == "nosniff"
+    assert dl_headers["Content-Security-Policy"] == "sandbox"
+    assert dl_headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''")
+
+
+def test_webdav_stream_restricts_active_types_and_allows_passive_media(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKOS_OCR_PREWARM", "false")
+    monkeypatch.setenv("INKOS_INTEGRATION_SECRET", "fixture-integration-secret")
+    records = {"owner": _access("owner"), "user": _access("user")}
+    file_fixtures = {
+        "/root/marker.html": (200, b"<html>marker</html>", {"Content-Type": "text/html; charset=utf-8"}),
+        "/root/guessed.html": (200, b"<html>guessed</html>", {"Content-Type": "application/octet-stream"}),
+        "/root/marker.svg": (200, b"<svg>marker</svg>", {"Content-Type": "image/svg+xml"}),
+        "/root/spoofed.mp4": (200, b"<html>spoofed</html>", {"Content-Type": "text/html; charset=utf-8"}),
+        "/root/clip.mp4": (206, b"0123", {
+            "Content-Type": "application/octet-stream",
+            "Content-Range": "bytes 0-3/8",
+            "Accept-Ranges": "bytes",
+            "Content-Length": "4",
+        }),
+        "/root/doc.pdf": (200, b"%PDF-1.7", {"Content-Type": "application/pdf", "Content-Length": "8"}),
+        "/root/pic.png": (200, b"\x89PNG\r\n\x1a\n", {"Content-Type": "image/png", "Content-Length": "8"}),
+    }
+
+    def webdav(request):
+        if request.method == "PROPFIND":
+            return httpx.Response(207, content=b"<d:multistatus xmlns:d='DAV:'/>")
+        status_code, body, resp_headers = file_fixtures[request.url.path]
+        return httpx.Response(status_code, content=body, headers=resp_headers)
+
+    db = Database(f"sqlite:///{(tmp_path / 'webdav_safe.sqlite3').as_posix()}")
+    app = create_app(
+        db, blob_dir=tmp_path / "blobs", require_auth=True,
+        resolve_bearer={"owner-token": "owner", "user-token": "user"}.get,
+        access_transport=lambda user_id: records[user_id],
+        webdav_transport=httpx.MockTransport(webdav),
+    )
+    with TestClient(app, base_url="https://ink.example.test") as client:
+        created = client.post("/api/integrations/webdav/connections", headers=USER, json={
+            "label": "NAS", "base_url": "http://nas.test/root", "username": "reader", "password": "pw",
+        })
+        assert created.status_code == 201
+        conn_id = created.json()["id"]
+
+        for path in ("/marker.html", "/guessed.html", "/marker.svg", "/spoofed.mp4"):
+            resp = client.get(f"/api/integrations/webdav/{conn_id}/stream", params={"path": path}, headers=USER)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].split(";", 1)[0].strip().lower() == "application/octet-stream"
+            assert "attachment" in resp.headers.get("content-disposition", "").lower()
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+            assert resp.headers.get("content-security-policy") == "sandbox"
+            assert resp.headers.get("cache-control") == "private, no-store"
+
+        mp4 = client.get(
+            f"/api/integrations/webdav/{conn_id}/stream",
+            params={"path": "/clip.mp4"},
+            headers={**USER, "Range": "bytes=0-3"},
+        )
+        assert mp4.status_code == 206
+        assert mp4.headers["content-type"].split(";", 1)[0].strip().lower() == "video/mp4"
+        assert "content-disposition" not in mp4.headers
+        assert mp4.headers.get("x-content-type-options") == "nosniff"
+        assert mp4.headers.get("content-security-policy") == "sandbox"
+        assert mp4.headers.get("content-range") == "bytes 0-3/8"
+        assert mp4.headers.get("accept-ranges") == "bytes"
+        assert mp4.headers.get("content-length") == "4"
+
+        for path, expected_ctype in (("/doc.pdf", "application/pdf"), ("/pic.png", "image/png")):
+            resp = client.get(f"/api/integrations/webdav/{conn_id}/stream", params={"path": path}, headers=USER)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].split(";", 1)[0].strip().lower() == expected_ctype
+            assert "content-disposition" not in resp.headers
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+            assert resp.headers.get("content-security-policy") == "sandbox"
+
+
+def test_baidu_stream_restricts_active_types_and_allows_passive_media(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKOS_OCR_PREWARM", "false")
+    monkeypatch.setenv("INKOS_INTEGRATION_SECRET", "fixture-integration-secret")
+    monkeypatch.setenv("BAIDU_NETDISK_APP_KEY", "fixture-app-key")
+    monkeypatch.setenv("BAIDU_NETDISK_APP_ID", "fixture-app-id")
+    monkeypatch.setenv("BAIDU_NETDISK_SECRET_KEY", "fixture-app-secret")
+    monkeypatch.setenv("BAIDU_NETDISK_SIGN_KEY", "fixture-sign-key")
+    monkeypatch.setenv("BAIDU_NETDISK_REDIRECT_URI", "https://ink.example.test/callback")
+    monkeypatch.setenv("BAIDU_NETDISK_OWNER_ONLY", "true")
+    records = {"owner": _access("owner"), "user": _access("user")}
+    baidu_files = {
+        "[101]": ("marker.svg", "/marker.svg", 200, b"<svg>marker</svg>", {"Content-Type": "image/svg+xml"}),
+        "[102]": ("guessed.html", "/guessed.html", 200, b"<html>guessed</html>", {"Content-Type": "application/octet-stream"}),
+        "[103]": ("marker.html", "/marker.html", 200, b"<html>marker</html>", {"Content-Type": "text/html; charset=utf-8"}),
+        "[104]": ("spoofed.pdf", "/spoofed.pdf", 200, b"<html>spoofed</html>", {"Content-Type": "text/html; charset=utf-8"}),
+        "[105]": ("clip.mp4", "/clip.mp4", 206, b"0123", {
+            "Content-Type": "application/octet-stream",
+            "Content-Range": "bytes 0-3/8",
+            "Accept-Ranges": "bytes",
+            "Content-Length": "4",
+        }),
+        "[106]": ("doc.pdf", "/doc.pdf", 200, b"%PDF-1.7", {"Content-Type": "application/pdf", "Content-Length": "8"}),
+        "[107]": ("pic.png", "/pic.png", 200, b"\x89PNG\r\n\x1a\n", {"Content-Type": "image/png", "Content-Length": "8"}),
+    }
+    stream_by_path = {path: (status_code, body, resp_headers) for _name, path, status_code, body, resp_headers in baidu_files.values()}
+
+    def baidu(request):
+        if request.url.host == "openapi.baidu.com" and request.url.path.endswith("/token"):
+            return httpx.Response(200, json={
+                "access_token": "fixture-access-token", "refresh_token": "fixture-refresh-token",
+                "scope": "basic,netdisk", "expires_in": 3600,
+            })
+        if request.url.path.endswith("/nas"):
+            return httpx.Response(200, json={"netdisk_name": "Fixture account", "vip_type": 2})
+        if request.url.path.endswith("/multimedia"):
+            fsids = request.url.params.get("fsids")
+            filename, path, _status_code, body, _headers = baidu_files[fsids]
+            return httpx.Response(200, json={"list": [{
+                "dlink": f"https://stream.example.test{path}",
+                "server_filename": filename,
+                "size": len(body),
+            }]})
+        if request.url.host == "stream.example.test":
+            status_code, body, resp_headers = stream_by_path[request.url.path]
+            return httpx.Response(status_code, content=body, headers=resp_headers)
+        raise AssertionError(f"Unexpected Baidu request {request.method} {request.url}")
+
+    db = Database(f"sqlite:///{(tmp_path / 'baidu_safe.sqlite3').as_posix()}")
+    app = create_app(
+        db, blob_dir=tmp_path / "blobs", require_auth=True,
+        resolve_bearer={"owner-token": "owner", "user-token": "user"}.get,
+        access_transport=lambda user_id: records[user_id],
+        baidu_transport=httpx.MockTransport(baidu),
+    )
+    with TestClient(app, base_url="https://ink.example.test") as client:
+        auth_url = client.get("/api/integrations/baidu/auth-url", headers=OWNER).json()["auth_url"]
+        state = parse_qs(urlsplit(auth_url).query)["state"][0]
+        assert client.get("/api/integrations/baidu/callback", params={"code": "fixture-code", "state": state}).status_code == 200
+
+        for fs_id in (101, 102, 103, 104):
+            resp = client.get(f"/api/integrations/baidu/stream/{fs_id}", headers=OWNER)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].split(";", 1)[0].strip().lower() == "application/octet-stream"
+            assert "attachment" in resp.headers.get("content-disposition", "").lower()
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+            assert resp.headers.get("content-security-policy") == "sandbox"
+            assert resp.headers.get("cache-control") == "private, max-age=300"
+
+        mp4 = client.get("/api/integrations/baidu/stream/105", headers={**OWNER, "Range": "bytes=0-3"})
+        assert mp4.status_code == 206
+        assert mp4.headers["content-type"].split(";", 1)[0].strip().lower() == "video/mp4"
+        assert "content-disposition" not in mp4.headers
+        assert mp4.headers.get("x-content-type-options") == "nosniff"
+        assert mp4.headers.get("content-security-policy") == "sandbox"
+        assert mp4.headers.get("content-range") == "bytes 0-3/8"
+        assert mp4.headers.get("accept-ranges") == "bytes"
+        assert mp4.headers.get("content-length") == "4"
+
+        for fs_id, expected_ctype in ((106, "application/pdf"), (107, "image/png")):
+            resp = client.get(f"/api/integrations/baidu/stream/{fs_id}", headers=OWNER)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].split(";", 1)[0].strip().lower() == expected_ctype
+            assert "content-disposition" not in resp.headers
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+            assert resp.headers.get("content-security-policy") == "sandbox"
+
+        download_mp4 = client.get("/api/integrations/baidu/download/105", headers=OWNER)
+        assert download_mp4.status_code == 206
+        assert download_mp4.headers["content-type"].split(";", 1)[0].strip().lower() == "video/mp4"
+        assert "attachment" in download_mp4.headers.get("content-disposition", "").lower()
+        assert download_mp4.headers.get("x-content-type-options") == "nosniff"
+        assert download_mp4.headers.get("content-security-policy") == "sandbox"
+
+        download_html = client.get("/api/integrations/baidu/download/103", headers=OWNER)
+        assert download_html.status_code == 200
+        assert download_html.headers["content-type"].split(";", 1)[0].strip().lower() == "application/octet-stream"
+        assert "attachment" in download_html.headers.get("content-disposition", "").lower()
+        assert download_html.headers.get("x-content-type-options") == "nosniff"
+        assert download_html.headers.get("content-security-policy") == "sandbox"
