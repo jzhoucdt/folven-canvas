@@ -9,6 +9,7 @@ import * as library from '../../store/library';
 import * as anchors from '../../store/resourceAnchors';
 import type { SpatialAnchor, WorkspaceResource } from '../../types/ink';
 import { Popover } from '../../components/Popover';
+import { evictNativeWebPane } from '../nativePane';
 import { WebPaneWorkspace } from '../WebPaneWorkspace';
 
 const invoke = vi.fn();
@@ -43,6 +44,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => cleanup());
+  await runtimeAdapter.webPane?.closeAll();
   clearMocks();
   Object.assign(runtimeAdapter, { webPane: undefined });
   vi.restoreAllMocks();
@@ -79,7 +81,7 @@ describe('web learning pane', () => {
     expect(library.updateWorkspaceConfig).not.toHaveBeenCalled();
   });
 
-  it('opens, resizes, navigates, saves, jumps inside an existing child and closes it', async () => {
+  it('opens, resizes, navigates, saves, jumps inside an existing child and parks it on unmount', async () => {
     const bounds = desktop();
     const { container, unmount } = render(<WebPaneWorkspace {...props} />);
     const paneId = invoke.mock.calls[0][1].paneId;
@@ -103,7 +105,10 @@ describe('web learning pane', () => {
     expect(invoke).toHaveBeenCalledWith('web_pane_seek_anchor', { paneId, anchor: position });
     expect(invoke.mock.calls.filter(([name]) => name === 'web_pane_open')).toHaveLength(1);
     unmount();
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('web_pane_close', { paneId }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('web_pane_set_bounds', {
+      paneId, bounds: { x: 0, y: 0, width: 0, height: 0 },
+    }));
+    expect(invoke).not.toHaveBeenCalledWith('web_pane_close', { paneId });
   });
 
   it('freezes a native child while a top-bar popover is open and restores it after close', async () => {
@@ -231,16 +236,18 @@ describe('web learning pane', () => {
     expect(library.updateWorkspaceConfig).not.toHaveBeenCalled();
   });
 
-  it('closes a late native open even when its tab was removed during creation', async () => {
+  it('closes a late native open when its tab is explicitly evicted during creation', async () => {
     desktop();
     let completeOpen!: () => void;
     invoke.mockImplementationOnce(() => new Promise<void>((resolve) => { completeOpen = resolve; }));
     const { unmount } = render(<WebPaneWorkspace {...props} />);
     const { paneId } = invoke.mock.calls[0][1];
     unmount();
+    const evict = evictNativeWebPane(resource.id);
     expect(invoke).toHaveBeenCalledOnce();
     completeOpen();
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('web_pane_close', { paneId }));
+    await evict;
+    expect(invoke).toHaveBeenCalledWith('web_pane_close', { paneId });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 

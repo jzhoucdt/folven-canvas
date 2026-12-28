@@ -12,7 +12,8 @@ import { inkDb } from '../db/inkDb';
 import { clearPdfTextFtsCache } from '../db/pdfTextIndex';
 import type { MathResultFormat } from '../engine/mathNotes';
 import { applyPressureCurve } from '../engine/pressure';
-import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
+import { detectStylusHardware, runtimeAdapter, type RuntimeInfo, type StylusHardwareStatus } from '../runtime/adapter';
+import { hasPenInputBeenSeen, stylusStatusLabel } from '../canvas/stylusHint';
 import { APP_VERSION } from '../runtime/appUpdater';
 import { clearHandwritingFont, restoreHandwritingFont, setHandwritingFont } from '../runtime/handwritingFont';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
@@ -339,6 +340,15 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
   const settings = useInkStore((state) => state.workspaceSettings);
   const setSettings = useInkStore((state) => state.setWorkspaceSettings);
   const wheelZoomSensitivity = settings.wheelZoomSensitivity ?? 'normal';
+  const [stylusHardware, setStylusHardware] = useState<StylusHardwareStatus>({ tabletHardwareDetected: false, wintabInstalled: false, platform: 'web' });
+  const [penSeen, setPenSeen] = useState(hasPenInputBeenSeen);
+  useEffect(() => {
+    let active = true;
+    void detectStylusHardware().then((status) => { if (active) setStylusHardware(status); });
+    const syncPenInput = () => setPenSeen(hasPenInputBeenSeen());
+    window.addEventListener('pointerdown', syncPenInput, true);
+    return () => { active = false; window.removeEventListener('pointerdown', syncPenInput, true); };
+  }, []);
   return <div className="settings-groups">
     <Section title="滚轮与剪贴板">
       <Row label="滚轮缩放步进" desc="单格滚轮缩放幅度（默认适中约 8%/格）">
@@ -366,6 +376,10 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       </AdvancedDisclosure>
     </Section>
     <Section title="笔迹与防误触">
+      <Row label="手写笔状态">
+        <span className="settings-stylus-status" role="status">{stylusStatusLabel(stylusHardware.platform, penSeen,
+          stylusHardware.tabletHardwareDetected, stylusHardware.wintabInstalled)}</span>
+      </Row>
       <Slider label="笔迹防抖平滑" min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label="书写防误触" desc="书写时自动忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />

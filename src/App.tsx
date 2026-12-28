@@ -158,17 +158,15 @@ function BoardCoverSubscription({ board }: { board: InkDocument }) {
   }, []);
   useEffect(() => {
     dirty.current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let idle: number | undefined;
     let cancelCapture: (() => void) | undefined;
-    const schedule = () => {
-      timer = setTimeout(() => {
-        dirty.current = false;
-        cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
-      }, 5000);
+    const captureWhenWritable = () => {
+      cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
     };
-    if ('requestIdleCallback' in window) idle = window.requestIdleCallback(schedule);
-    else schedule();
+    const timer = setTimeout(() => {
+      if ('requestIdleCallback' in window) idle = window.requestIdleCallback(captureWhenWritable, { timeout: 1000 });
+      else captureWhenWritable();
+    }, 5000);
     return () => {
       clearTimeout(timer);
       cancelCapture?.();

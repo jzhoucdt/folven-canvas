@@ -402,7 +402,7 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
-    uploads = GuardedUploads(db, access_guard, upload_store, blob_dir)
+    uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}
     collect = partial(
@@ -532,6 +532,7 @@ def create_app(
     if temporary_blobs:
         finalize(app, rmtree, blob_dir, ignore_errors=True)
     app.state.blob_dir = blob_dir
+    app.state.blob_transfer = blobs
     app.state.compute_queue = compute_queue
     app.state.media_storage = storage
     app.state.snapshot_dir = db.snapshot_store.root
@@ -553,6 +554,7 @@ def create_app(
             SHARE_TOKEN_HEADER, SHARE_SESSION_HEADER, "X-Client-Request-Id", "Content-Encoding",
             "X-Requested-With",
         ],
+        max_age=7200,
         expose_headers=[
             "X-InkOS-Converter", "X-InkOS-Error-Code", "Content-Disposition", "Accept-Ranges", "Content-Range", "ETag", "Retry-After",
         ],
@@ -1076,7 +1078,7 @@ def create_app(
     @app.post("/api/blobs/check")
     def check_blobs(body: BlobCheck, account: Annotated[str, Depends(owner)]):
         hashes = list(dict.fromkeys(body.hashes))
-        existing = db.existing_blobs(account, hashes)
+        existing = blobs.existing_blobs(account, hashes)
         return {"present": [key for key in hashes if key in existing], "missing": [key for key in hashes if key not in existing]}
 
     def plan_blob_upload(account, sha256, body, access):
@@ -1140,8 +1142,6 @@ def create_app(
 
     @app.head("/api/blobs/{sha256}")
     def head_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        if not db.existing_blobs(account, [sha256]):
-            raise HTTPException(404, "Blob not found")
         return blobs.response(sha256, request, account, head_only=True)
 
     @app.get("/api/blobs/{sha256}")

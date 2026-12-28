@@ -4,12 +4,12 @@ import {
   analyzeHandwrittenMathOffline, analyzeLineHandwritingStyle, buildAnswerStrokes, collectLeftExpressionStrokes, detectTrailingEquals,
   evaluateHandwrittenMath, evaluateMathWithBackend,
   HANDWRITTEN_MATH_CONFIDENCE_THRESHOLD, hasHandwrittenMathOperation, recognizeHandwrittenMathOffline,
-  resolveHandwrittenMathPipeline, segmentExpressionStrokes, type BuildAnswerStrokesOptions,
+  isPotentialEqualsStroke, resolveHandwrittenMathPipeline, segmentExpressionStrokes, type BuildAnswerStrokesOptions,
 } from '../handwrittenMath';
 import * as localOcr from '../localOcr';
 import { evaluateMathNote } from '../mathNotes';
 import type { PersonalGlyphSample } from '../personalGlyphBank';
-import { computePointsBBox } from '../spatialIndex';
+import { computePointsBBox, StrokeSpatialIndex } from '../spatialIndex';
 
 type Path = readonly (readonly [number, number])[];
 
@@ -89,6 +89,38 @@ function fountainExpression(scale: number, density: number): Stroke[] {
 }
 
 describe('trailing handwritten equals', () => {
+  it('fast-rejects vertical ink and only reads local points on a 5,075-stroke canvas', () => {
+    const bodyAndBars = expression('1+1');
+    let distantPointReads = 0;
+    const distant = Array.from({ length: 5075 - bodyAndBars.length }, (_, i) => {
+      const x = -2_000 - i * 20;
+      const y = i % 2 ? 0 : 1_000;
+      const item = stroke(`distant-${i}`, Array.from({ length: 100 }, (_, j) => [x + (j % 2), y + j * .2] as const));
+      const points = item.points;
+      return Object.defineProperty(item, 'points', { get: () => {
+        distantPointReads++;
+        return points;
+      } });
+    });
+    expect(isPotentialEqualsStroke(distant[0])).toBe(false);
+    expect(distantPointReads).toBe(0);
+    const ink = [...distant, ...bodyAndBars];
+    const index = new StrokeSpatialIndex(ink);
+    const positions = new Map(ink.map((item, i) => [item.id, i]));
+    const query = { search: vi.fn((bounds) => index.queryViewport(bounds)), order: (item: Stroke) => positions.get(item.id)!, maxHeight: 28 };
+    const findExpression = () => {
+      const equals = detectTrailingEquals(ink, 'equals-bottom', query);
+      return equals && collectLeftExpressionStrokes(ink, equals, query);
+    };
+    expect(findExpression()).toEqual(bodyAndBars.slice(0, -2));
+    expect(query.search).toHaveBeenCalled();
+    expect(distantPointReads).toBe(0);
+    const time = performance.now();
+    for (let i = 0; i < 100; i++) findExpression();
+    expect((performance.now() - time) / 100).toBeLessThan(1);
+    expect(distantPointReads).toBe(0);
+  });
+
   it('recognizes slightly tilted, unequal lines drawn in opposite directions', () => {
     const input = expression('1+1');
     expect(detectTrailingEquals(input, 'equals-top')).toBeNull();

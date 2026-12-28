@@ -33,8 +33,11 @@ function flushLocal() {
 
 export const desktopExit = {
   async listen(handler: () => void) {
-    const { listen } = await import('@tauri-apps/api/event');
-    return listen('app-close-requested', handler);
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    return getCurrentWindow().listen('app-close-requested', () => {
+      void invoke<void>('acknowledge_app_close_request').catch(() => undefined);
+      return handler();
+    });
   },
   exit: () => invoke<void>('exit_app'),
   async readState() {

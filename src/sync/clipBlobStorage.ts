@@ -274,6 +274,26 @@ export function useEntityImageUrl(entity: ImageEntity): string {
   return useEntityImageState(entity).url;
 }
 
+/**
+ * Resolves an image URL for canvas/clipboard rendering from inline data URLs or blob storage.
+ * Callers must invoke `release()` once decoding/drawing finishes so leased object URLs can evict.
+ */
+export async function resolveEntityImageUrl(entity: ImageEntity): Promise<{ url: string; release: () => void } | null> {
+  const imageDataUrl = typeof entity.imageDataUrl === 'string' ? entity.imageDataUrl : '';
+  const directUrl = getDirectImageUrl(imageDataUrl);
+  if (directUrl) return { url: directUrl, release: () => undefined };
+  const hash = getEntityImageSha256(entity);
+  if (!hash || !sha256Pattern.test(hash)) return null;
+  const cached = leaseCachedUrl(hash);
+  if (cached) return cached;
+  try {
+    const blob = await queueImageBlobLoad(hash, entity);
+    return acquireObjectUrl(hash, blob);
+  } catch {
+    return null;
+  }
+}
+
 export function clearEntityImageUrlCache(): void {
   for (const entry of objectUrls.values()) URL.revokeObjectURL(entry.url);
   objectUrls.clear();
