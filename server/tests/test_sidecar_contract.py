@@ -197,7 +197,19 @@ def test_tauri_conf_bundles_full_sidecar_package_and_standalone_self_test_passes
     )
     assert import_check.returncode == 0
 
+    cli_help = subprocess.run(
+        [sys.executable, "-u", str(isolated_sidecar / "ocr_worker.py"), "--help"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert "--self-test" in cli_help.stdout
+
     pytest.importorskip("PIL")
+    pytest.importorskip("numpy")
     self_test = subprocess.run(
         [sys.executable, "-u", str(isolated_sidecar / "ocr_worker.py"), "--self-test"],
         cwd=str(tmp_path),

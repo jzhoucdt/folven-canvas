@@ -72,11 +72,11 @@ def _recognize_formula(image: Image.Image, preferred_engine: str) -> str:
 
 
 def _recognize_text(image: Image.Image) -> str:
-    import numpy as np
-
     prepared = preprocessing.preprocess_for_text(image)
     if prepared.getextrema()[0] == (255, 255):
         return ""
+    import numpy as np
+
     bgr = np.asarray(prepared)[:, :, ::-1].copy()
     items, _elapsed = runtime._run_engine("rapidocr", lambda recognizer: recognizer(bgr))
     lines = []
