@@ -4,11 +4,8 @@ import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/i
 import { decimatePointsForZoom } from '../engine/lod';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
+import { strokeGeometryCache } from './strokeGeometryCache';
 
-const pathsV1 = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
-const pathsV2Preview = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
-const preparedV1 = new WeakMap<Stroke, PreparedStrokeGeometry>();
-const preparedV2Preview = new WeakMap<Stroke, PreparedStrokeGeometry>();
 const darkSurfaceColors = new Map<string, string>();
 
 function arrow(path: StrokePath, start: Point, end: Point, size: number): void {
@@ -84,6 +81,17 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
   if (!points.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
+    if (geometry.outlineSubpathsFlat || (geometry.outlineMode === 'polyline' && geometry.outlineFlat)) {
+      const rings = geometry.outlineSubpathsFlat ?? (geometry.outlineFlat ? [geometry.outlineFlat] : []);
+      for (let r = 0; r < rings.length; r++) {
+        const ring = rings[r];
+        if (ring.length < 2) continue;
+        path.moveTo(ring[0], ring[1]);
+        for (let idx = 2; idx < ring.length; idx += 2) path.lineTo(ring[idx], ring[idx + 1]);
+        path.closePath();
+      }
+      return;
+    }
     if (geometry.outlineSubpaths || geometry.outlineMode === 'polyline') {
       for (const ring of geometry.outlineSubpaths ?? (geometry.outline ? [geometry.outline] : [])) {
         if (!ring.length) continue;
@@ -91,6 +99,19 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
         for (let index = 1; index < ring.length; index++) path.lineTo(ring[index][0], ring[index][1]);
         path.closePath();
       }
+      return;
+    }
+    const flatPolygon = geometry.outlineFlat;
+    if (flatPolygon && flatPolygon.length >= 2) {
+      const lastOffset = flatPolygon.length - 2;
+      path.moveTo((flatPolygon[0] + flatPolygon[lastOffset]) / 2, (flatPolygon[1] + flatPolygon[lastOffset + 1]) / 2);
+      for (let offset = 0; offset < flatPolygon.length; offset += 2) {
+        const x = flatPolygon[offset];
+        const y = flatPolygon[offset + 1];
+        const nextOffset = offset + 2 < flatPolygon.length ? offset + 2 : 0;
+        path.quadraticCurveTo(x, y, (x + flatPolygon[nextOffset]) / 2, (y + flatPolygon[nextOffset + 1]) / 2);
+      }
+      path.closePath();
       return;
     }
     const polygon = geometry.outline;
@@ -224,24 +245,29 @@ export function drawStroke(
   const style = strokeStyle(stroke);
   ctx.globalAlpha = opaqueComposite ? 1 : style.opacity * layerOpacity * (dimmed ? .34 : 1);
   if (!opaqueComposite && brush.kind === 'highlighter' && !shape) ctx.globalCompositeOperation = isDarkSurface ? 'screen' : 'multiply';
-  const cacheKey = geometry ?? stroke;
-  const pathCache = previewLegacyWithV2 ? pathsV2Preview : pathsV1;
-  const preparedCache = previewLegacyWithV2 ? preparedV2Preview : preparedV1;
-  let path = cache ? pathCache.get(cacheKey) : undefined;
+  let path = cache
+    ? (geometry ? strokeGeometryCache.getCustomGeometryPath(geometry) : strokeGeometryCache.getPath(stroke, 1, previewLegacyWithV2))
+    : undefined;
   const pencilGrain = !opaqueComposite && brush.kind === 'pencil' && !snappedShape && !shape;
-  let prepared = geometry ?? (cache ? preparedCache.get(stroke) : undefined);
+  let prepared = geometry ?? (cache ? strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2) : undefined);
   if (!prepared && (!path || pencilGrain)) {
-    prepared = prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 });
-    if (cache) preparedCache.set(stroke, prepared);
+    const rawPrepared = prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 });
+    prepared = cache ? strokeGeometryCache.setGeometry(stroke, 1, rawPrepared, previewLegacyWithV2) : rawPrepared;
   }
   if (!path) {
     path = new Path2D();
     traceStroke(path, stroke, prepared);
     if (cache) {
-      pathCache.set(cacheKey, path);
-      if (compactGeometryAfterPathCache && geometry) {
-        geometry.outlineSubpaths = undefined;
-        geometry.outline = undefined;
+      if (geometry) {
+        strokeGeometryCache.setCustomGeometryPath(stroke, geometry, path);
+        if (compactGeometryAfterPathCache) {
+          geometry.outlineSubpaths = undefined;
+          geometry.outlineSubpathsFlat = undefined;
+          geometry.outline = undefined;
+          geometry.outlineFlat = undefined;
+        }
+      } else {
+        strokeGeometryCache.setPath(stroke, path, 1, previewLegacyWithV2, prepared, compactGeometryAfterPathCache);
       }
     }
   }

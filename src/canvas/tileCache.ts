@@ -12,6 +12,8 @@ import { strokeBounds, strokeDisplayBounds } from './geometry';
 import { StrokeSegmentCache } from './strokeSegmentCache';
 import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { strokeGeometryCache } from './strokeGeometryCache';
 
 const baseTileSize = 512;
 const pixelBudget = 32_000_000;
@@ -230,7 +232,10 @@ export function setTileCacheVisibility(cache: InkTileCache, offscreen: boolean):
 export function enforceGlobalPixelBudget(): void {
   let total = 0;
   for (const cache of mountedCaches.keys()) total += cache.stats().bytes / 4;
-  if (total <= globalPixelBudget) return;
+  if (total <= globalPixelBudget) {
+    canvasMemoryGovernor.enforceBudget();
+    return;
+  }
   const ordered = [...mountedCaches.entries()].sort(([, a], [, b]) =>
     Number(b.offscreen) - Number(a.offscreen) ||
     a.lastUsedAt - b.lastUsedAt ||
@@ -243,7 +248,63 @@ export function enforceGlobalPixelBudget(): void {
     cache.evictToPixelBudget(Math.max(0, Math.floor(before - (total - globalPixelBudget))));
     total -= before - cache.stats().bytes / 4;
   }
+  canvasMemoryGovernor.enforceBudget();
 }
+
+canvasMemoryGovernor.register({
+  id: 'ink-tile-caches-offscreen',
+  tier: 1,
+  getBytes: () => {
+    let bytes = 0;
+    for (const [cache, entry] of mountedCaches) {
+      if (entry.offscreen) bytes += cache.stats().bytes;
+    }
+    return bytes;
+  },
+  evict: (targetReductionBytes, _pressure, deadlineMs) => {
+    const offscreen = [...mountedCaches.entries()]
+      .filter(([, entry]) => entry.offscreen)
+      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt || a.lastUsedSeq - b.lastUsedSeq);
+    let freed = 0;
+    for (const [cache] of offscreen) {
+      if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+      const before = cache.stats().bytes;
+      if (before <= 0) continue;
+      const remaining = Math.max(0, targetReductionBytes - freed);
+      cache.evictToPixelBudget(Math.max(0, Math.floor((before - remaining) / 4)), false, deadlineMs);
+      freed += Math.max(0, before - cache.stats().bytes);
+    }
+    return freed;
+  },
+});
+
+canvasMemoryGovernor.register({
+  id: 'ink-tile-caches-active',
+  tier: 2,
+  getBytes: () => {
+    let bytes = 0;
+    for (const [cache, entry] of mountedCaches) {
+      if (!entry.offscreen) bytes += cache.stats().bytes;
+    }
+    return bytes;
+  },
+  evict: (targetReductionBytes, _pressure, deadlineMs) => {
+    const active = [...mountedCaches.entries()]
+      .filter(([, entry]) => !entry.offscreen)
+      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt || a.lastUsedSeq - b.lastUsedSeq);
+    let freed = 0;
+    for (const [cache] of active) {
+      if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+      const before = cache.stats().bytes;
+      if (before <= 0) continue;
+      const remaining = Math.max(0, targetReductionBytes - freed);
+      // Pin active viewport tiles so on-screen ink is never evicted during pressure.
+      cache.evictToPixelBudget(Math.max(0, Math.floor((before - remaining) / 4)), true, deadlineMs);
+      freed += Math.max(0, before - cache.stats().bytes);
+    }
+    return freed;
+  },
+});
 
 export function registerTileCache(cache: InkTileCache, invalidate: () => void, offscreen = false): () => void {
   mountedCaches.set(cache, {
@@ -477,14 +538,70 @@ function outlineSubpathDamage(a: number[][][], b: number[][][]): BBox | undefine
   return bounds;
 }
 
+function equalFlatRing(a: Float32Array, b: Float32Array): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function flatSubpathDamage(a: Float32Array[], b: Float32Array[]): BBox | undefined {
+  const shared = Math.min(a.length, b.length);
+  let prefix = 0, suffix = 0;
+  while (prefix < shared && equalFlatRing(a[prefix], b[prefix])) prefix++;
+  if (prefix === a.length && prefix === b.length) return;
+  while (suffix < shared - prefix && equalFlatRing(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) suffix++;
+  const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const rings of [a, b]) {
+    for (let index = prefix; index < rings.length - suffix; index++) {
+      const ring = rings[index];
+      for (let i = 0; i < ring.length; i += 2) {
+        const x = ring[i], y = ring[i + 1];
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+  }
+  return bounds;
+}
+
 export function overlayDamage(before: InkFootprint, after: InkFootprint): BBox | undefined {
   const { brush } = after.stroke;
   if (brush.kind === 'pencil' || before.snappedShape || after.snappedShape || after.stroke.shape) {
     return combineBounds(before.bounds, after.bounds);
   }
+  const oldFlatRings = before.geometry.outlineSubpathsFlat, flatRings = after.geometry.outlineSubpathsFlat;
+  if (oldFlatRings && flatRings) return flatSubpathDamage(oldFlatRings, flatRings);
+  if (oldFlatRings || flatRings) return combineBounds(before.bounds, after.bounds);
   const oldRings = before.geometry.outlineSubpaths, rings = after.geometry.outlineSubpaths;
   if (oldRings && rings) return outlineSubpathDamage(oldRings, rings);
   if (oldRings || rings) return combineBounds(before.bounds, after.bounds);
+  const aFlat = before.geometry.outlineFlat, bFlat = after.geometry.outlineFlat;
+  if (aFlat?.length && bFlat?.length) {
+    const aCount = aFlat.length >>> 1, bCount = bFlat.length >>> 1;
+    const shared = Math.min(aCount, bCount);
+    let prefix = 0, suffix = 0;
+    while (prefix < shared && aFlat[prefix * 2] === bFlat[prefix * 2] && aFlat[prefix * 2 + 1] === bFlat[prefix * 2 + 1]) prefix++;
+    if (prefix === aCount && prefix === bCount) return;
+    while (suffix < shared - prefix &&
+      aFlat[(aCount - 1 - suffix) * 2] === bFlat[(bCount - 1 - suffix) * 2] &&
+      aFlat[(aCount - 1 - suffix) * 2 + 1] === bFlat[(bCount - 1 - suffix) * 2 + 1]) suffix++;
+    const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+    for (const flat of [aFlat, bFlat]) {
+      const len = flat.length >>> 1;
+      for (let i = prefix - 1; i <= len - suffix; i++) {
+        const idx = ((i + len) % len) * 2;
+        const x = flat[idx], y = flat[idx + 1];
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+    return bounds;
+  }
   const a = before.geometry.outline, b = after.geometry.outline;
   if (a?.length && b?.length) {
     const shared = Math.min(a.length, b.length);
@@ -654,7 +771,6 @@ export class InkTileCache {
   private readonly segments = new StrokeSegmentCache();
   private content?: Content;
   private orderedStrokes: readonly Stroke[] = [];
-  private readonly geometryByZoom = new Map<number, WeakMap<Stroke, PreparedStrokeGeometry>>();
   private queryPadding = 0;
   private pending = false;
   private rasterJobs = 0;
@@ -674,18 +790,12 @@ export class InkTileCache {
 
   private getGeometry(stroke: Stroke, zoom: number): PreparedStrokeGeometry | undefined {
     const bucket = this.geometryBucket(stroke, zoom);
-    return this.geometryByZoom.get(bucket)?.get(stroke);
+    return strokeGeometryCache.getGeometry(stroke, bucket, this.content?.previewLegacyWithV2 ?? false);
   }
 
-  private setGeometry(stroke: Stroke, zoom: number, geometry: PreparedStrokeGeometry): void {
+  private setGeometry(stroke: Stroke, zoom: number, geometry: PreparedStrokeGeometry): PreparedStrokeGeometry {
     const bucket = this.geometryBucket(stroke, zoom);
-    let cache = this.geometryByZoom.get(bucket);
-    if (!cache) {
-      cache = new WeakMap();
-      this.geometryByZoom.set(bucket, cache);
-    }
-    this.geometryByZoom.set(bucket, cache);
-    cache.set(stroke, geometry);
+    return strokeGeometryCache.setGeometry(stroke, bucket, geometry, this.content?.previewLegacyWithV2 ?? false);
   }
 
   renderStats() {
@@ -713,7 +823,13 @@ export class InkTileCache {
     }
     for (const tile of this.tiles.values()) releaseTile(tile);
     this.tiles.clear();
-    this.geometryByZoom.clear();
+    if (this.orderedStrokes.length > 0) {
+      strokeGeometryCache.deleteStrokes(this.orderedStrokes);
+    }
+    const otherActive = [...mountedCaches.keys()].some((cache) => cache !== this && cache.stats().entries > 0);
+    if (!otherActive) {
+      strokeGeometryCache.clear();
+    }
     this.queryPadding = 0;
     this.segments.clear();
     this.invalidateSurface();
@@ -733,7 +849,7 @@ export class InkTileCache {
       for (const tile of this.tiles.values()) releaseTile(tile);
       this.tiles.clear();
       if (before && before.previewLegacyWithV2 !== content.previewLegacyWithV2) {
-        this.geometryByZoom.clear();
+        strokeGeometryCache.clear();
       }
       this.contentRevision++;
       this.contentDirty = undefined;
@@ -1038,8 +1154,7 @@ export class InkTileCache {
     if (zoom === 1 && !this.content?.previewLegacyWithV2) return undefined;
     const geometryZoom = strokeGeometryZoomBucket(stroke, zoom, this.content?.previewLegacyWithV2);
     const prepared = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2: this.content?.previewLegacyWithV2 });
-    this.setGeometry(stroke, zoom, prepared);
-    return prepared;
+    return this.setGeometry(stroke, zoom, prepared);
   }
 
   private markPendingTilesDirty(frame: PaintedFrame): void {
@@ -1424,11 +1539,18 @@ export class InkTileCache {
     return true;
   }
 
-  evictToPixelBudget(limit: number): void {
+  evictToPixelBudget(limit: number, respectPins = false, deadlineMs = Number.POSITIVE_INFINITY): void {
     let pixels = 0;
     for (const tile of this.tiles.values()) pixels += tilePixelCount(tile);
+    if (pixels <= limit) return;
+    let pinned: Set<string> | undefined;
+    if (respectPins && this.frame?.visible.length) {
+      pinned = new Set<string>();
+      for (const item of this.frame.visible) pinned.add(item.tile.key);
+    }
     for (const [key, tile] of this.tiles) {
-      if (pixels <= limit) break;
+      if (pixels <= limit || performance.now() >= deadlineMs) break;
+      if (pinned?.has(key)) continue;
       pixels -= tilePixelCount(tile);
       releaseTile(tile);
       this.tiles.delete(key);

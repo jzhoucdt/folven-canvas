@@ -49,6 +49,8 @@ import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { canvasBackingDpr } from './canvasBackingDpr';
+import { strokeGeometryCache } from './strokeGeometryCache';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
 import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
@@ -104,28 +106,23 @@ type SelectionProxy = NonNullable<ReturnType<typeof rasterizeSelectionProxy>> & 
   authorOpacity: (stroke: Stroke) => number;
   fade: { ids: ReadonlySet<string>; startedAt: number } | undefined;
 };
-const preparedGeometryCache = new WeakMap<Stroke, Map<string, ReturnType<typeof prepareStrokeGeometry>>>();
-
 export function cachedPreparedGeometry(stroke: Stroke, zoom: number, previewLegacyWithV2: boolean) {
   const sharedBucket = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
   const bucket = sharedBucket === 1 ? 1 : geometryZoomBucket(sharedBucket);
-  const key = `${bucket}:${previewLegacyWithV2}`;
-  let byVariant = preparedGeometryCache.get(stroke);
-  if (!byVariant) { byVariant = new Map(); preparedGeometryCache.set(stroke, byVariant); }
-  let geometry = byVariant.get(key);
+  let geometry = strokeGeometryCache.getGeometry(stroke, bucket, previewLegacyWithV2);
   if (!geometry) {
-    geometry = prepareStrokeGeometry(stroke, bucket, { previewLegacyWithV2 });
-    if (byVariant.size >= 2) byVariant.delete(byVariant.keys().next().value!);
-    byVariant.set(key, geometry);
-  } else {
-    byVariant.delete(key);
-    byVariant.set(key, geometry);
+    geometry = strokeGeometryCache.setGeometry(
+      stroke,
+      bucket,
+      prepareStrokeGeometry(stroke, bucket, { previewLegacyWithV2 }),
+      previewLegacyWithV2,
+    );
   }
   return geometry;
 }
 
 export function cachedPreparedGeometryVariantCount(stroke: Stroke): number {
-  return preparedGeometryCache.get(stroke)?.size ?? 0;
+  return strokeGeometryCache.variantCountForStroke(stroke);
 }
 
 interface Props {
@@ -946,11 +943,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const finiteViewport = finite ? finiteWindow ?? finiteSize : undefined;
   const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
   const [deviceDpr, setDeviceDpr] = useState(() => window.devicePixelRatio || 1);
+  const [memoryPressure, setMemoryPressure] = useState(() => canvasMemoryGovernor.getPressure());
+  useEffect(() => canvasMemoryGovernor.subscribePressure(setMemoryPressure), []);
   const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
   const viewport = useMemo(() => ({
     width: viewportWidth, height: viewportHeight,
-    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount),
-  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount]);
+    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure),
+  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure]);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const roundBackingSize = finiteViewport ? Math.ceil : Math.round;

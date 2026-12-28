@@ -8,6 +8,7 @@ import { accountCacheBlocked, filterAccountDocuments, filterAccountFolders, inva
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { readWorkspaceContent, workspaceContainsTarget, workspaceContentScope, type WorkspaceContentScope } from '../db/workspaceContent';
 import { enqueueLegacyStrokeIdsForCleanup } from '../db/legacyStrokeCleanup';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { loadPersonalGlyphBank } from '../engine/personalGlyphBank';
 import { hasLegacyTranscriptionStrokeIds, sanitizeInkTranscription, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import {
@@ -17,6 +18,7 @@ import {
 import { clampMarginPx } from '../pdf/margin';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import { pageFrameBitmapKey, previewBitmapCache } from '../pdf/previewBitmapCache';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { revertBatch } from '../sync/aclClient';
@@ -2562,6 +2564,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       previewBitmapCache.invalidate(pageFrameBitmapKey(docId));
     }
     invalidateAnchorPreviewCache();
+    canvasMemoryGovernor.enforceBudget();
   }
 
   async function enforceWorkspaceLimit(cache: WorkspaceCache, current?: string, protectedIds?: readonly string[]): Promise<void> {
@@ -2645,7 +2648,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         if (deletes.length > 0) writes.push(table.bulkDelete(deletes));
       }
       writeEntities(db.strokes, new Map([...entities.strokesByTarget].map(([targetId, stroke]) =>
-        [targetId, stroke ? stripLegacyTranscriptionStrokeIds(stroke) : null])));
+        [targetId, stroke ? toPlainStroke(stripLegacyTranscriptionStrokeIds(stroke)) : null])));
       writeEntities(db.notes, entities.notesByTarget);
       writeEntities(db.clips, persistedEntities.clipsByTarget);
       writeEntities(db.docRefs, entities.docRefsByTarget);
