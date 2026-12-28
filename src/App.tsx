@@ -490,7 +490,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
 
   const runSync = useCallback((manual = true): Promise<string | undefined> => {
     if (!mounted.current) return Promise.resolve(syncUnavailableMessage);
-    if (!manual && syncAttempts.current >= 8) return Promise.resolve(undefined);
+    if (!manual && syncHalted.current) return Promise.resolve(undefined);
     const config = useInkStore.getState().workspaceSettings;
     if (!config.syncEnabled || !config.serverUrl.trim() || (cloud && !config.authToken)) {
       if (config.syncEnabled && !config.serverUrl.trim()) {
@@ -876,6 +876,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       changed: () => syncChanged.current,
       inFlight: () => syncRequest.current !== null,
       shouldRetry: () => !syncHalted.current,
+      onOnline: () => { if (!syncHalted.current) syncAttempts.current = 0; },
       hasConflicts: async () => hasForeignAccountCache() ? (await readAccountQueue()).some(({ lastConflict }) => lastConflict)
         : (await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count()) > 0,
     });

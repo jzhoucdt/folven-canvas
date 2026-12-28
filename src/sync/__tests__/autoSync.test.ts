@@ -100,4 +100,60 @@ describe('auto sync scheduler', () => {
     expect(vi.getTimerCount()).toBe(0);
     scheduler.close();
   });
+
+  it('pauses edit-triggered pushes while offline and flushes after returning online', async () => {
+    let online = false;
+    const originalNavigator = globalThis.navigator;
+    vi.stubGlobal('navigator', { get onLine() { return online; } });
+    try {
+      let attempts = 5;
+      const onOnline = vi.fn(() => { attempts = 0; });
+      const run = vi.fn().mockResolvedValue(undefined);
+      const scheduler = installAutoSync({
+        run, attempts: () => attempts, changed: () => false, hasConflicts: async () => false, onOnline,
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      for (let i = 1; i <= 10; i++) {
+        scheduler.queueChanged(true, i);
+        await vi.advanceTimersByTimeAsync(2500);
+      }
+      expect(run).not.toHaveBeenCalled();
+      expect(attempts).toBe(5);
+      online = true;
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onOnline).toHaveBeenCalledOnce();
+      expect(attempts).toBe(0);
+      expect(run).toHaveBeenCalledOnce();
+      scheduler.close();
+    } finally {
+      vi.stubGlobal('navigator', originalNavigator);
+    }
+  });
+
+  it('pauses 2s edit pushes during retry backoff and continues slow probes past 8 failures', async () => {
+    let attempts = 0;
+    const run = vi.fn(async () => {
+      attempts++;
+      return 'network timeout';
+    });
+    const scheduler = installAutoSync({
+      run, attempts: () => attempts, changed: () => false, hasConflicts: async () => false,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(run).toHaveBeenCalledTimes(1);
+    // While in retry backoff (attempts > 0), rapid edits must not trigger 2s pushes.
+    for (let i = 1; i <= 5; i++) {
+      scheduler.queueChanged(true, i);
+      await vi.advanceTimersByTimeAsync(2500);
+    }
+    expect(run).toHaveBeenCalledTimes(1);
+    // Advance through retries past 8 attempts and verify slow periodic probes continue.
+    attempts = 9;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(run).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(run).toHaveBeenCalledTimes(3);
+    scheduler.close();
+  });
 });

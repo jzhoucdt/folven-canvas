@@ -2113,3 +2113,80 @@ def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypa
         assert len(frame_calls) == 1
 
     asyncio.run(exercise())
+
+
+def test_read_socket_closes_idle_peer_after_timeout(monkeypatch):
+    monkeypatch.setattr(share_rooms, "_SOCKET_IDLE_TIMEOUT_SECONDS", 0.05)
+
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("p-idle", "Idle", "#527d9a", "owner", user_id="owner")
+        room = share_rooms._Room({"id": "share-idle", "expires_at": None}, None, cursor=0, peers={"p-idle": peer})
+
+        class SilentSocket:
+            async def receive(self):
+                await asyncio.sleep(10)
+
+        await asyncio.wait_for(service._read_socket(SilentSocket(), room, peer, Operation), timeout=1.0)
+        assert peer.closing is True
+        frame, code = peer.queue.get_nowait()
+        assert frame is None
+        assert code == 4000
+
+    asyncio.run(exercise())
+
+
+def test_hub_join_evicts_stale_peer_only_for_verified_identity():
+    hub = share_rooms.ShareRoomHub()
+    share = {
+        "id": "share-evict", "workspace_id": WORKSPACE, "permission": "edit",
+        "allow_math_ocr": False, "expires_at": None, "revoked": 0,
+    }
+    scope = SimpleNamespace(cursor=0, blob_hashes=set())
+
+    def fake_ws(client_id: str, nickname: str):
+        return SimpleNamespace(query_params={"clientId": client_id, "nickname": nickname})
+
+    # 1. Authenticated owner reconnects with matching clientId -> replaces stale peer and closes old socket.
+    room, stale_owner = hub.join(
+        fake_ws("owner-1", "Owner"), share, scope, "owner", None, latest_cursor=0, account="owner",
+    )
+    _, new_owner = hub.join(
+        fake_ws("owner-1", "Owner"), share, scope, "owner", None, latest_cursor=0, account="owner",
+    )
+    assert new_owner.client_id == "owner-1"
+    assert stale_owner.closing is True
+    assert room.peers["owner-1"] is new_owner
+    assert list(room.peers.keys()) == ["owner-1"]
+    # Superseded peer's leave() cleanup must NOT evict the new peer.
+    hub.leave(room, stale_owner)
+    assert room.peers.get("owner-1") is new_owner
+
+    # 2. Password-unlocked guest with matching session_digest replaces stale peer.
+    digest = share_rooms._token_hash("valid-session-token")
+    _, stale_guest = hub.join(
+        fake_ws("guest-1", "Guest"), share, scope, "guest", None, latest_cursor=0, session_digest=digest,
+    )
+    _, new_guest = hub.join(
+        fake_ws("guest-1", "Guest"), share, scope, "guest", None, latest_cursor=0, session_digest=digest,
+    )
+    assert new_guest.client_id == "guest-1"
+    assert stale_guest.closing is True
+    assert room.peers["guest-1"] is new_guest
+
+    # 3. Another guest guessing clientId (wrong session or anonymous) must NOT evict the existing peer.
+    _, spoofed_guest = hub.join(
+        fake_ws("guest-1", "Attacker"), share, scope, "guest", None, latest_cursor=0,
+        session_digest=share_rooms._token_hash("different-session"),
+    )
+    assert spoofed_guest.client_id != "guest-1"
+    assert new_guest.closing is False
+    assert room.peers["guest-1"] is new_guest
+
+    _, anon_guest = hub.join(
+        fake_ws("owner-1", "Anon"), share, scope, "guest", None, latest_cursor=0, session_digest=None,
+    )
+    assert anon_guest.client_id != "owner-1"
+    assert new_owner.closing is False
+    assert room.peers["owner-1"] is new_owner
+

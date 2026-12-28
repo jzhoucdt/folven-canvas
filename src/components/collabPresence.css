@@ -17,6 +17,47 @@
   padding-inline: 2px 4px;
 }
 
+.collab-connection-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--ink-hairline);
+  border-radius: 999px;
+  background: var(--lg-well-bg);
+  color: var(--ink-text-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.collab-connection-badge[data-status='connecting'] {
+  color: var(--sync-warn, #916020);
+  border-color: color-mix(in srgb, var(--sync-warn, #916020) 28%, var(--ink-hairline));
+  background: color-mix(in srgb, var(--sync-warn, #916020) 10%, var(--ink-surface));
+}
+
+.collab-connection-badge[data-status='disconnected'] {
+  color: var(--sync-error, #b42318);
+  border-color: color-mix(in srgb, var(--sync-error, #b42318) 28%, var(--ink-hairline));
+  background: color-mix(in srgb, var(--sync-error, #b42318) 10%, var(--ink-surface));
+}
+
+.collab-connection-spin {
+  animation: collab-connection-rotate 1.4s linear infinite;
+}
+
+@keyframes collab-connection-rotate {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collab-connection-spin {
+    animation: none;
+  }
+}
+
 .collab-initial,
 .collaborator-avatar,
 .collab-presence-overflow {

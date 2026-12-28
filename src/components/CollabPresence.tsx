@@ -1,4 +1,4 @@
-import { Eye, Presentation, X } from 'lucide-react';
+import { Eye, Presentation, RefreshCw, WifiOff, X } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { captureCurrentViewport, getCollabRoomClient, useCollabStore } from '../store/collabStore';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
@@ -35,6 +35,8 @@ export function CollaboratorAvatar({ participant, size = 28, ring }: {
 }
 
 export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
+  const mode = useCollabStore((state) => state.mode);
+  const connectionStatus = useCollabStore((state) => state.connectionStatus);
   const roomWorkspaceId = useCollabStore((state) => state.workspaceId);
   const roomParticipants = useCollabStore((state) => state.participants);
   const selfClientId = useCollabStore((state) => state.selfClientId);
@@ -46,7 +48,22 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
   const setFollowingId = useCollabStore((state) => state.setFollowingClientId);
   const participants = roomParticipants.filter((participant) =>
     participant && typeof participant === 'object' && typeof participant.clientId === 'string');
-  if ((workspaceId && roomWorkspaceId !== workspaceId) || !participants.length) return null;
+  if (workspaceId && roomWorkspaceId !== workspaceId) return null;
+  const showConnectionBadge = mode !== 'idle' && (connectionStatus === 'connecting' || connectionStatus === 'disconnected');
+  if (!participants.length && !showConnectionBadge) return null;
+  if (!participants.length && showConnectionBadge) {
+    const isConnecting = connectionStatus === 'connecting';
+    const statusText = isConnecting ? '协作重连中' : '协作已断开';
+    return <div className={workspaceId ? 'collab-presence collab-presence-owner' : 'collab-presence'}>
+      <span className="collab-connection-badge" data-status={connectionStatus} data-testid="collab-connection-badge"
+        role="status" aria-live="polite" title={statusText}>
+        {isConnecting
+          ? <RefreshCw size={12} strokeWidth={1.75} className="collab-connection-spin" aria-hidden="true" />
+          : <WifiOff size={12} strokeWidth={1.75} aria-hidden="true" />}
+        <span>{statusText}</span>
+      </span>
+    </div>;
+  }
 
   const visibleCount = participants.length > 4 ? 3 : 4;
   const overflow = participants.slice(visibleCount);

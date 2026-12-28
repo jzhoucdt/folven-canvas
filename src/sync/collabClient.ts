@@ -362,7 +362,8 @@ export type RoomOptions = OwnerAuth & { nickname: string; clientId?: string; col
   { mode: 'owner'; shareId: string } | { mode: 'guest'; token: string; sessionToken?: string; cursor?: number }
 );
 
-const heartbeatMs = 25_000;
+export const COLLAB_HEARTBEAT_MS = 10_000;
+export const COLLAB_PONG_TIMEOUT_MS = 6_000;
 const frameLimit = 65_536;
 export const MAX_ROOM_PENDING_ACKS = 32;
 export const MAX_ROOM_BUFFERED_BYTES = 256 * 1024;
@@ -384,10 +385,12 @@ export class CollabRoomClient {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private sendRetryTimer?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
+  private pongTimer?: ReturnType<typeof setTimeout>;
   private waitingForPong = false;
   private reconnectAttempts = 0;
   private stopped = true;
   private joined = false;
+  private networkListenersBound = false;
   private compactStrokes = false;
   private readonly listeners = new Map<keyof CollabEvents, Set<(event: never) => void>>();
   private readonly sentOps = new Set<string>();
@@ -429,6 +432,11 @@ export class CollabRoomClient {
     if (!this.stopped) return;
     this.stopped = false;
     this.reconnectAttempts = 0;
+    this.bindNetworkListeners();
+    if (this.isOffline()) {
+      this.status('connecting');
+      return;
+    }
     this.open();
   }
 
@@ -442,13 +450,52 @@ export class CollabRoomClient {
     this.status('closed', reason);
   }
 
+  private isOffline(): boolean {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  }
+
+  private readonly handleOnline = (): void => {
+    if (this.stopped) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.reconnectAttempts = 0;
+    if (this.socket?.readyState === WebSocket.OPEN) return;
+    const stale = this.socket;
+    this.socket = undefined;
+    this.resetSocketState();
+    try { stale?.close(1000); } catch { /* ignore */ }
+    this.open();
+  };
+
+  private readonly handleOffline = (): void => {
+    if (this.stopped) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  };
+
+  private bindNetworkListeners(): void {
+    if (this.networkListenersBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    this.networkListenersBound = true;
+    window.addEventListener('online', this.handleOnline);
+    window.addEventListener('offline', this.handleOffline);
+  }
+
+  private unbindNetworkListeners(): void {
+    if (!this.networkListenersBound || typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return;
+    this.networkListenersBound = false;
+    window.removeEventListener('online', this.handleOnline);
+    window.removeEventListener('offline', this.handleOffline);
+  }
+
   private stop(): void {
     this.stopped = true;
+    this.unbindNetworkListeners();
     clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
     const socket = this.socket;
     this.socket = undefined;
     this.resetSocketState();
-    socket?.close(1000);
+    try { socket?.close(1000); } catch { /* ignore */ }
   }
 
   private resetSocketState() {
@@ -456,6 +503,9 @@ export class CollabRoomClient {
     this.following = false;
     this.latestViewport = undefined;
     clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    clearTimeout(this.pongTimer);
+    this.pongTimer = undefined;
     clearTimeout(this.sendRetryTimer);
     this.sendRetryTimer = undefined;
     this.waitingForPong = false;
@@ -498,9 +548,19 @@ export class CollabRoomClient {
     socket.onopen = () => {
       if (this.socket !== socket) return;
       this.heartbeat = setInterval(() => {
-        if (this.waitingForPong) socket.close(4000);
-        else this.waitingForPong = this.send({ type: 'ping' });
-      }, heartbeatMs);
+        if (this.socket !== socket) return;
+        if (this.waitingForPong) {
+          this.handlePongTimeout(socket);
+          return;
+        }
+        if (this.send({ type: 'ping' })) {
+          this.waitingForPong = true;
+          clearTimeout(this.pongTimer);
+          this.pongTimer = setTimeout(() => this.handlePongTimeout(socket), COLLAB_PONG_TIMEOUT_MS);
+        } else if (socket.readyState !== WebSocket.OPEN) {
+          this.handlePongTimeout(socket);
+        }
+      }, COLLAB_HEARTBEAT_MS);
     };
     socket.onmessage = ({ data }) => { if (this.socket === socket) this.receive(data); };
     socket.onclose = ({ code, reason }) => {
@@ -509,15 +569,37 @@ export class CollabRoomClient {
       this.resetSocketState();
       if (terminalCodes[code]) {
         this.stopped = true;
+        this.unbindNetworkListeners();
         const closeDetail = typeof reason === 'string' ? reason.trim() : '';
         this.status('closed', code === 4410 && (closeDetail === 'rotated' || closeDetail === 'revoked') ? closeDetail
           : closeDetail ? `${terminalCodes[code]}: ${closeDetail}` : terminalCodes[code]);
       } else if (!this.stopped) {
         this.status('connecting');
-        const delay = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempts++, 6));
-        this.reconnectTimer = setTimeout(() => this.open(), code === 4429 ? Math.max(delay, 5000) : delay);
+        this.scheduleReconnect(code);
       }
     };
+  }
+
+  private handlePongTimeout(socket: WebSocket): void {
+    if (this.socket !== socket || this.stopped) return;
+    this.socket = undefined;
+    this.resetSocketState();
+    this.status('connecting');
+    this.scheduleReconnect();
+    try { socket.close(4000); } catch { /* ignore */ }
+  }
+
+  private scheduleReconnect(code?: number): void {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    if (this.stopped || this.isOffline()) return;
+    const base = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempts++, 6));
+    const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
+    const delay = code === 4429 ? Math.max(jittered, 5000) : Math.max(250, jittered);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (!this.stopped && !this.isOffline()) this.open();
+    }, delay);
   }
 
   private receive(data: unknown): void {
@@ -525,7 +607,12 @@ export class CollabRoomClient {
     let event: CollabEvents[keyof CollabEvents] | { type: 'pong' };
     try { event = JSON.parse(data); } catch { return; }
     if (!event || typeof event !== 'object') return;
-    if (event.type === 'pong') { this.waitingForPong = false; return; }
+    if (event.type === 'pong') {
+      this.waitingForPong = false;
+      clearTimeout(this.pongTimer);
+      this.pongTimer = undefined;
+      return;
+    }
     if (!clientEvents.has(event.type)) return;
     if (event.type === 'welcome') {
       this.identity = { clientId: event.clientId, nickname: event.nickname, color: event.color };

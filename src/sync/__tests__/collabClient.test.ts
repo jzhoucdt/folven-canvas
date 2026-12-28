@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { publishRoomViewport } from '../../canvas/collabViewport';
 import { bindCollabRoom, getGuestShareAuthHeaders, useCollabStore } from '../../store/collabStore';
 import {
+  COLLAB_HEARTBEAT_MS, COLLAB_PONG_TIMEOUT_MS,
   CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
   revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, unlockShare, updateWorkspaceShare, type CollabEvents,
 } from '../collabClient';
@@ -345,24 +346,69 @@ describe('room socket', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('sends heartbeats, backs off after a failed connection, and stops retrying on terminal close', () => {
+  it('sends heartbeats, detects half-open pong timeout within 20s, backs off with jitter, and stops retrying on terminal close', () => {
     vi.useFakeTimers();
-    const { socket } = joinedRoom();
-    vi.advanceTimersByTime(25_000);
-    expect(socket.frames.at(-1)).toEqual({ type: 'ping' });
-    socket.receive({ type: 'pong' });
-    vi.advanceTimersByTime(25_000);
-    expect(socket.frames).toHaveLength(2);
-    vi.advanceTimersByTime(25_500);
-    expect(RoomSocket.instances).toHaveLength(2);
-    expect(RoomSocket.instances[1].url.searchParams.get('clientId')).toBe('self');
-    RoomSocket.instances[1].close(1006);
-    vi.advanceTimersByTime(999);
-    expect(RoomSocket.instances).toHaveLength(2);
-    vi.advanceTimersByTime(1);
-    RoomSocket.instances[2].close(4401);
-    vi.advanceTimersByTime(120_000);
-    expect(RoomSocket.instances).toHaveLength(3);
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const { client, socket } = joinedRoom();
+      const statuses: CollabEvents['status'][] = [];
+      client.on('status', (event) => statuses.push(event));
+      expect(COLLAB_HEARTBEAT_MS + COLLAB_PONG_TIMEOUT_MS).toBeLessThan(20_000);
+      vi.advanceTimersByTime(COLLAB_HEARTBEAT_MS);
+      expect(socket.frames.at(-1)).toEqual({ type: 'ping' });
+      socket.receive({ type: 'pong' });
+      vi.advanceTimersByTime(COLLAB_HEARTBEAT_MS);
+      expect(socket.frames).toHaveLength(2);
+      // Simulate a half-open socket whose close() does NOT synchronously trigger onclose.
+      const closeSpy = vi.fn();
+      socket.close = closeSpy;
+      vi.advanceTimersByTime(COLLAB_PONG_TIMEOUT_MS);
+      expect(closeSpy).toHaveBeenCalledWith(4000);
+      expect(statuses.at(-1)).toEqual({ type: 'status', status: 'connecting', reason: undefined });
+      // Late onclose on the detached socket must be ignored.
+      socket.onclose?.({ code: 1006 });
+      // First reconnect delay: base 500 * (0.5 + 0.5 * 0.5) = 375ms.
+      vi.advanceTimersByTime(374);
+      expect(RoomSocket.instances).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(RoomSocket.instances).toHaveLength(2);
+      expect(RoomSocket.instances[1].url.searchParams.get('clientId')).toBe('self');
+      // Second reconnect delay: base 1000 * 0.75 = 750ms.
+      RoomSocket.instances[1].close(1006);
+      vi.advanceTimersByTime(749);
+      expect(RoomSocket.instances).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(RoomSocket.instances).toHaveLength(3);
+      RoomSocket.instances[2].close(4401);
+      vi.advanceTimersByTime(120_000);
+      expect(RoomSocket.instances).toHaveLength(3);
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('pauses reconnect timers while offline and reconnects immediately when online', () => {
+    vi.useFakeTimers();
+    const originalWindow = globalThis.window;
+    const originalNavigator = globalThis.navigator;
+    let online = true;
+    const windowTarget = new EventTarget();
+    vi.stubGlobal('window', windowTarget);
+    vi.stubGlobal('navigator', { get onLine() { return online; } });
+    try {
+      const { socket } = joinedRoom();
+      online = false;
+      windowTarget.dispatchEvent(new Event('offline'));
+      socket.close(1006);
+      vi.advanceTimersByTime(60_000);
+      expect(RoomSocket.instances).toHaveLength(1);
+      online = true;
+      windowTarget.dispatchEvent(new Event('online'));
+      expect(RoomSocket.instances).toHaveLength(2);
+    } finally {
+      vi.stubGlobal('window', originalWindow);
+      vi.stubGlobal('navigator', originalNavigator);
+    }
   });
 
   it.each([4402, 4403, 4404, 4410, 4426])('treats close %s as terminal', (code) => {

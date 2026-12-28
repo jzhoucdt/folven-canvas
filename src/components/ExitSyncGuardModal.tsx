@@ -7,9 +7,21 @@ import './exitSyncGuardModal.css';
 
 export function ExitSyncGuardModal(props: ExitSyncGuardDependencies) {
   const [prompt, setPrompt] = useState<ExitPrompt | null>(null);
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const guard = useRef<ReturnType<typeof createExitSyncGuard> | null>(null);
   const deps = useRef(props);
   useLayoutEffect(() => { deps.current = props; });
+
+  useEffect(() => {
+    const handleOnline = () => setOnline(true);
+    const handleOffline = () => setOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Workspace renders can replace callbacks while a desktop close is in progress.
   useEffect(() => {
@@ -31,7 +43,9 @@ export function ExitSyncGuardModal(props: ExitSyncGuardDependencies) {
   if (!prompt) return null;
   const { dirty, phase, progress, secondsLeft, error } = prompt;
   const waiting = phase === 'waiting';
+  const offline = !online;
   const details = [
+    offline && '当前处于离线状态',
     dirty.pendingSyncOps > 0 && `${dirty.pendingSyncOps} 条更改待同步`,
     dirty.hasActiveUploads && '文件上传中',
     dirty.dirtyLocalPersistence && '本地更改待保存',
@@ -54,11 +68,11 @@ export function ExitSyncGuardModal(props: ExitSyncGuardDependencies) {
         </div>
       )}
       <div className="ink-exit-actions">
-        <LiquidPillButton size="lg" variant="prominent" disabled={phase !== 'choose'} onClick={() => void guard.current?.wait()}>
-          等待同步完成并自动退出（推荐）
+        <LiquidPillButton size="lg" variant={offline ? undefined : 'prominent'} disabled={phase !== 'choose'} onClick={() => void guard.current?.wait()}>
+          {offline ? '等待同步完成并自动退出' : '等待同步完成并自动退出（推荐）'}
         </LiquidPillButton>
-        <LiquidPillButton size="lg" disabled={phase === 'saving'} onClick={() => void guard.current?.exitNow()}>
-          立即退出（下次打开继续同步）
+        <LiquidPillButton size="lg" variant={offline ? 'prominent' : undefined} disabled={phase === 'saving'} onClick={() => void guard.current?.exitNow()}>
+          {offline ? '保存到本地并立即退出（推荐）' : '立即退出（下次打开继续同步）'}
         </LiquidPillButton>
         <LiquidPillButton variant="ghost" onClick={cancel}>取消</LiquidPillButton>
       </div>

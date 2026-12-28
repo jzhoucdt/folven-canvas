@@ -1,3 +1,5 @@
+import { formatNetworkError, isTransientNetworkError } from './networkGuard';
+
 export interface ExitDirtyState {
   pendingSyncOps: number;
   hasActiveUploads: boolean;
@@ -40,12 +42,15 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
   let poll: ReturnType<typeof setInterval> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let cancelPushRetry: (() => void) | undefined;
   let attempt = 0;
 
   // Invalidate late completions when the user cancels or switches to immediate exit.
   function stopWaiting() {
     clearInterval(poll);
     clearTimeout(timeout);
+    cancelPushRetry?.();
+    cancelPushRetry = undefined;
     return ++attempt;
   }
 
@@ -160,16 +165,47 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
       await refresh();
       if (id !== attempt) return;
       poll = setInterval(refresh, 500);
-      if (prompt.dirty.pendingSyncOps > 0) {
+      let pushRetryDelayMs = 1500;
+      while (id === attempt && prompt && prompt.dirty.pendingSyncOps > 0) {
         pushing = true;
+        let pushError: unknown;
         try {
           await deps.push();
-        } catch {
-          if (id === attempt) await exitNow();
-          return;
+        } catch (error) {
+          pushError = error;
+        } finally {
+          pushing = false;
         }
-        pushing = false;
-        await refresh();
+        if (id !== attempt) return;
+        if (pushError === undefined) {
+          await refresh();
+          break;
+        }
+        const transient = isTransientNetworkError(pushError);
+        const remainingMs = deadline - Date.now();
+        if (transient && remainingMs > pushRetryDelayMs) {
+          if (prompt) {
+            prompt = { ...prompt, error: `${formatNetworkError(pushError)}，正在重试…` };
+            render(prompt);
+          }
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              cancelPushRetry = undefined;
+              resolve();
+            }, pushRetryDelayMs);
+            cancelPushRetry = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          if (id !== attempt) return;
+          pushRetryDelayMs = Math.min(pushRetryDelayMs * 2, 8000);
+          await refresh();
+          continue;
+        }
+        const detail = pushError instanceof Error && pushError.message ? pushError.message : '请重试或立即退出。';
+        reportFailure(transient ? `${formatNetworkError(pushError)}，请重试或立即退出。` : `同步失败：${detail}`);
+        return;
       }
     } catch {
       if (id === attempt) reportFailure('本地保存失败，请重试。');

@@ -113,4 +113,31 @@ describe('设备同步面板 SyncPanel', () => {
     expect(pkg.pendingOpTotal).toBe(1);
     expect(exported!.fileName).toMatch(/^inkos-sync-diagnostic-.*\.json$/);
   });
+
+  it('shows pending status instead of 已同步 when pendingCount > 0 and shows 离线 when offline', async () => {
+    const local = await registerLocalDevice(undefined, 'Windows');
+    updateDeviceRecord(local.deviceId, { status: 'idle', lastSuccessAt: 1700000000000, pendingCount: 3 });
+    await render(<SyncPanel />);
+
+    const localRow = mount.querySelector('[data-device-local="true"]')!;
+    expect(localRow.querySelector('[role="status"]')?.textContent).toBe('待同步');
+    expect(localRow.querySelector('[role="status"]')?.getAttribute('data-status')).toBe('pending');
+
+    await act(() => {
+      updateDeviceRecord(local.deviceId, { pendingCount: 0 });
+    });
+    expect(localRow.querySelector('[role="status"]')?.textContent).toBe('已同步');
+
+    const originalOnLine = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    try {
+      await act(() => { window.dispatchEvent(new Event('offline')); });
+      expect(localRow.getAttribute('data-device-status')).toBe('offline');
+      expect(localRow.querySelector('[role="status"]')?.textContent).toBe('离线');
+    } finally {
+      if (originalOnLine) Object.defineProperty(Navigator.prototype, 'onLine', originalOnLine);
+      else Reflect.deleteProperty(navigator, 'onLine');
+      await act(() => { window.dispatchEvent(new Event('online')); });
+    }
+  });
 });

@@ -46,6 +46,7 @@ _LOGGER = logging.getLogger(__name__)
 _PALETTE = ("#527d9a", "#b47171", "#64866e", "#9279a3", "#ac8153", "#538d8b", "#9d755e", "#7880ae")
 _BLOB_FIELDS = frozenset({"sha256", "sourceSha256", "blobSha256", "imageSha256", "imageBlobHash"})
 _SESSION_TTL = 24 * 60 * 60
+_SOCKET_IDLE_TIMEOUT_SECONDS = 60.0
 _MAX_FRAME_BYTES = 65_536
 _MAX_PARTICIPANTS = 32
 _MAX_PENDING_MESSAGES = 512
@@ -680,6 +681,7 @@ class _Participant:
     author_name: str | None = None
     via_token: bool = True
     avatar_url: str | None = None
+    session_digest: str | None = None
 
     def identity(self) -> dict:
         identity = {"clientId": self.client_id, "nickname": self.nickname, "color": self.color}
@@ -846,17 +848,38 @@ class ShareRoomHub:
     def join(
         self, websocket: WebSocket, share: dict, scope: WorkspaceScope, role: str, session_expires_at: int | None,
         *, latest_cursor: int, catch_up_truncated: bool = False, account=None, author_name=None,
-        avatar_url: str | None = None, via_token=True,
+        avatar_url: str | None = None, via_token=True, session_digest: str | None = None,
     ) -> tuple[_Room, _Participant]:
         room = self.rooms.get(share["id"])
         if room is None:
             room = self.rooms[share["id"]] = _Room(share, scope, scope.cursor)
-        if len(room.peers) >= _MAX_PARTICIPANTS:
+        requested_id = websocket.query_params.get("clientId", "")
+        existing = room.peers.get(requested_id) if _CLIENT_ID_RE.fullmatch(requested_id) else None
+        can_replace = False
+        if existing is not None and existing.role == role:
+            if account is not None and existing.user_id == account:
+                can_replace = True
+            elif (
+                account is None
+                and existing.user_id is None
+                and session_digest is not None
+                and existing.session_digest is not None
+                and hmac.compare_digest(existing.session_digest, session_digest)
+            ):
+                can_replace = True
+        if not can_replace and len(room.peers) >= _MAX_PARTICIPANTS:
             raise HTTPException(429, "Room is full")
         room.share, room.scope = share, scope
-        client_id = websocket.query_params.get("clientId", "")
-        if not _CLIENT_ID_RE.fullmatch(client_id) or client_id in room.peers:
+        if can_replace and existing is not None:
+            client_id = requested_id
+            existing.available_blobs.clear()
+            existing.viewport = None
+            existing.close(4000)
+            room.peers.pop(client_id, None)
+        elif not _CLIENT_ID_RE.fullmatch(requested_id) or requested_id in room.peers:
             client_id = "c_" + secrets.token_urlsafe(12)
+        else:
+            client_id = requested_id
         nickname = websocket.query_params.get("nickname", "").strip()[:80] or role.capitalize()
         color = websocket.query_params.get("color", "")
         if not _COLOR_RE.fullmatch(color):
@@ -864,6 +887,7 @@ class ShareRoomHub:
             color = next((color for color in _PALETTE if color not in used), _PALETTE[len(room.peers) % len(_PALETTE)])
         peer = room.peers[client_id] = _Participant(client_id, nickname, color, role, session_expires_at)
         peer.user_id, peer.author_name, peer.avatar_url, peer.via_token = account, author_name, avatar_url, via_token
+        peer.session_digest = session_digest
         peer.compact_strokes = websocket.query_params.get("strokeCodec") == "d1"
         online = [other for other in room.peers.values() if not other.closing]
         message = {
@@ -901,6 +925,8 @@ class ShareRoomHub:
     def leave(self, room: _Room, peer: _Participant) -> None:
         peer.available_blobs.clear()
         peer.viewport = None
+        if room.peers.get(peer.client_id) is not peer:
+            return
         room.peers.pop(peer.client_id, None)
         if self.rooms.get(room.share["id"]) is room:
             if room.peers:
@@ -1450,7 +1476,7 @@ class ShareService:
                     return
                 await asyncio.wait_for(websocket.send_text(frame.text), timeout=10)
             if code is not None:
-                await websocket.close(code)
+                await asyncio.wait_for(websocket.close(code), timeout=5)
                 return
 
     def _persist(self, room: _Room, peer: _Participant, op: dict) -> int:
@@ -1705,7 +1731,11 @@ class ShareService:
 
     async def _read_socket(self, websocket: WebSocket, room: _Room, peer: _Participant, operation_model) -> None:
         while not peer.closing:
-            packet = await websocket.receive()
+            try:
+                packet = await asyncio.wait_for(websocket.receive(), timeout=_SOCKET_IDLE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                peer.close(4000)
+                return
             if peer.closing or packet["type"] == "websocket.disconnect":
                 return
             if not _active(room.share):
@@ -1764,6 +1794,7 @@ class ShareService:
             async with self._room_changes(share_id):
                 role = "owner"
                 session_expires_at = None
+                session_digest = None
                 # Recheck credentials under the canonical lock after a possible rotation.
                 share = await run_in_threadpool(self.db.get_share_by_id, share_id)
                 if not _active(share):
@@ -1777,6 +1808,8 @@ class ShareService:
                     session = websocket.query_params.get("session") or websocket.headers.get(SHARE_SESSION_HEADER)
                     if not self.unlocked(share, session, account):
                         raise HTTPException(401, "Share password required")
+                    if session:
+                        session_digest = _token_hash(session)
                     if role != "owner" and share["password_hash"] is not None:
                         session_expires_at = int(session.partition(".")[0])
                 elif share["owner"] != account:
@@ -1816,7 +1849,7 @@ class ShareService:
                 room, peer = self.hub.join(
                     websocket, share, scope, role, session_expires_at, latest_cursor=latest_cursor,
                     catch_up_truncated=truncated, account=account, author_name=author_name, avatar_url=avatar_url,
-                    via_token=token is not None,
+                    via_token=token is not None, session_digest=session_digest,
                 )
                 self._room_privacy(room, scope.privacy)
                 writer = asyncio.create_task(self._write_socket(websocket, room, peer))

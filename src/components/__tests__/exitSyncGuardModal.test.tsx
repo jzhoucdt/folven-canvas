@@ -184,4 +184,44 @@ describe('desktop exit guard', () => {
     expect(guard.unlisten).toHaveBeenCalledOnce();
     expect(guard.invoke).not.toHaveBeenCalled();
   });
+
+  it('retries transient push failures within the 45-second window instead of exiting immediately', async () => {
+    const guard = await mountGuard({ pendingSyncOps: 2 });
+    guard.push
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockImplementationOnce(async () => { guard.dirty.pendingSyncOps = 0; });
+    await click(waitLabel);
+    expect(guard.push).toHaveBeenCalledTimes(1);
+    expect(guard.invoke).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('正在重试');
+    await advance(1500);
+    expect(guard.push).toHaveBeenCalledTimes(2);
+    guard.expectExit();
+  });
+
+  it('returns to choose phase with an error alert on non-transient push failure', async () => {
+    const guard = await mountGuard({ pendingSyncOps: 2 });
+    guard.push.mockRejectedValueOnce(new Error('HTTP 403 Forbidden'));
+    await click(waitLabel);
+    expect(guard.invoke).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('HTTP 403 Forbidden');
+    expect(screen.getByRole('button', { name: waitLabel })).not.toHaveProperty('disabled', true);
+  });
+
+  it('recommends saving locally and exiting now when offline', async () => {
+    const originalOnLine = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    try {
+      await mountGuard({ pendingSyncOps: 3 });
+      expect(screen.getByRole('status').textContent).toContain('当前处于离线状态');
+      expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual([
+        '等待同步完成并自动退出',
+        '保存到本地并立即退出（推荐）',
+        '取消',
+      ]);
+    } finally {
+      if (originalOnLine) Object.defineProperty(Navigator.prototype, 'onLine', originalOnLine);
+      else Reflect.deleteProperty(navigator, 'onLine');
+    }
+  });
 });

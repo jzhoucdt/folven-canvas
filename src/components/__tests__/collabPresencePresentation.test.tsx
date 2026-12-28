@@ -171,4 +171,37 @@ describe('Presentation Mode, Follower Popover & Reconnect Preservation', () => {
 
     detachRoom();
   });
+
+  it('keeps a visible reconnecting or disconnected badge for room owners when participants are cleared', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'owner',
+      share: {
+        id: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        hasPassword: false, createdAt: 0, updatedAt: 0, revoked: false, activeCount: 1, participants: [],
+      },
+    });
+    const { rerender } = render(<CollabPresence workspaceId="ws-1" />);
+
+    client.emit('status', { type: 'status', status: 'connecting' });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    const reconnecting = screen.getByTestId('collab-connection-badge');
+    expect(reconnecting.getAttribute('data-status')).toBe('connecting');
+    expect(reconnecting.textContent).toContain('协作重连中');
+
+    client.emit('status', { type: 'status', status: 'disconnected' });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    const disconnected = screen.getByTestId('collab-connection-badge');
+    expect(disconnected.getAttribute('data-status')).toBe('disconnected');
+    expect(disconnected.textContent).toContain('协作已断开');
+
+    client.emit('welcome', {
+      type: 'welcome', clientId: 'host', role: 'owner', nickname: 'Host', color: '#527d9a',
+      shareId: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+      participants: [{ clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' }],
+    });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    expect(screen.queryByTestId('collab-connection-badge')).toBeNull();
+    detachRoom();
+  });
 });

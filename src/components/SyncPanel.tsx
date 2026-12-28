@@ -1,4 +1,4 @@
-import { AlertCircle, Check, Download, GitMerge, LogOut, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, Clock, Download, GitMerge, LogOut, RefreshCw, WifiOff } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { inkDb } from '../db/inkDb';
 import { useInkStore } from '../store/useInkStore';
@@ -49,17 +49,24 @@ function formatTime(timestamp: number | null): string {
   return new Date(timestamp).toLocaleString();
 }
 
-function DeviceRow({ record }: { record: DeviceSyncRecord }) {
-  const StatusIcon = statusIcons[record.status];
-  const statusLabel = record.status === 'idle' && record.lastSuccessAt !== null ? '已同步' : statusLabels[record.status];
-  return <li className="sync-panel-row" data-device-status={record.status} data-device-local={record.isLocal}>
+function DeviceRow({ record, browserOffline }: { record: DeviceSyncRecord; browserOffline: boolean }) {
+  const effectiveStatus: DeviceSyncStatus = record.isLocal && browserOffline && record.status !== 'conflict' ? 'offline' : record.status;
+  const isPending = effectiveStatus === 'idle' && record.pendingCount > 0;
+  const StatusIcon = isPending ? Clock : statusIcons[effectiveStatus];
+  const statusLabel = isPending
+    ? '待同步'
+    : effectiveStatus === 'idle' && record.lastSuccessAt !== null && record.pendingCount === 0
+      ? '已同步'
+      : statusLabels[effectiveStatus];
+  const badgeStatus = isPending ? 'pending' : effectiveStatus;
+  return <li className="sync-panel-row" data-device-status={effectiveStatus} data-device-local={record.isLocal}>
     <div className="sync-panel-row-heading">
       <span className="sync-panel-device">
         <span className="sync-panel-platform">{record.platform}</span>
         <span className="sync-panel-id font-mono-tabular" title={record.deviceId}>{shortId(record.deviceId)}</span>
         {record.isLocal && <span className="sync-panel-local-badge">本机</span>}
       </span>
-      <span className="sync-panel-status" data-status={record.status} role="status">
+      <span className="sync-panel-status" data-status={badgeStatus} role="status">
         <StatusIcon size={12} strokeWidth={1.5} aria-hidden="true" />
         <span>{statusLabel}</span>
       </span>
@@ -88,6 +95,7 @@ function defaultDownload(pkg: DiagnosticPackage, fileName: string): void {
 
 export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
   const [records, setRecords] = useState<DeviceSyncRecord[]>([]);
+  const [browserOffline, setBrowserOffline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine === false);
   const signedIn = useInkStore((state) => Boolean(state.workspaceSettings.authToken));
 
   useEffect(() => {
@@ -97,7 +105,16 @@ export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
     void registerLocalDevice(inkDb.kv)
       .then(() => { if (mounted) setRecords(listDeviceRecords()); })
       .catch(() => { /* 持久化不可用时静默退化为仅内存记录 */ });
-    return () => { mounted = false; unsubscribe(); };
+    const handleOnline = () => setBrowserOffline(false);
+    const handleOffline = () => setBrowserOffline(true);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      mounted = false;
+      unsubscribe();
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
 
   const exportDiagnostics = () => {
@@ -113,7 +130,7 @@ export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
       <span className="sync-panel-count font-mono-tabular">{records.length} 台设备</span>
     </div>
     <ul className="sync-panel-list">
-      {records.map((record) => <DeviceRow key={record.deviceId} record={record} />)}
+      {records.map((record) => <DeviceRow key={record.deviceId} record={record} browserOffline={browserOffline} />)}
     </ul>
     <div className="sync-panel-actions">
       <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" disabled={!onResync} onClick={onResync}>

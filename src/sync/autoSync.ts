@@ -7,9 +7,14 @@ interface AutoSyncOptions {
   hasConflicts(): Promise<boolean>;
   inFlight?(): boolean;
   shouldRetry?(): boolean;
+  onOnline?(): void;
 }
 
 const retryDelays = [20_000, 60_000, 180_000, 600_000];
+
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
 
 export function installAutoSync(options: AutoSyncOptions) {
   let closed = false;
@@ -22,11 +27,11 @@ export function installAutoSync(options: AutoSyncOptions) {
 
   function scheduleNext(delay: number) {
     clearTimeout(retryTimer);
-    if (!halted && active()) retryTimer = setTimeout(sync, delay);
+    if (!halted && active() && !isOffline()) retryTimer = setTimeout(sync, delay);
   }
 
   async function sync() {
-    if (running || halted || !active()) return;
+    if (running || halted || !active() || isOffline()) return;
     clearTimeout(retryTimer);
     cancelDeferred?.();
     cancelDeferred = undefined;
@@ -41,7 +46,7 @@ export function installAutoSync(options: AutoSyncOptions) {
     try {
       const result = await options.run();
       failed = Boolean(result);
-      if (!active() || options.attempts() >= 8) return;
+      if (!active()) return;
       blocked = await options.hasConflicts();
       if (!active()) return;
     } catch {
@@ -50,24 +55,41 @@ export function installAutoSync(options: AutoSyncOptions) {
       running = false;
       if (options.shouldRetry?.() === false) halted = true;
       const attempts = options.attempts();
-      if (!halted && active() && !blocked && attempts < 8) {
-        const delay = attempts || failed ? retryDelays[Math.min(Math.max(0, attempts - 1), retryDelays.length - 1)]
+      if (!halted && active() && !blocked && !isOffline()) {
+        const inBackoff = attempts > 0 || failed;
+        const delay = inBackoff ? retryDelays[Math.min(Math.max(0, attempts - 1), retryDelays.length - 1)]
           : options.changed() ? 20_000 : 60_000;
+        if (inBackoff) editDue = undefined;
         scheduleNext(editDue === undefined ? delay : Math.max(0, editDue - Date.now()));
       }
     }
   }
 
+  function handleOnline() {
+    if (closed) return;
+    options.onOnline?.();
+    if (!halted && active()) void sync();
+  }
+
+  function handleOffline() {
+    clearTimeout(retryTimer);
+    cancelDeferred?.();
+    cancelDeferred = undefined;
+    editDue = undefined;
+  }
+
   function visibilityChanged() {
-    if (active()) void sync();
+    if (active() && !isOffline()) void sync();
     else {
       clearTimeout(retryTimer);
       cancelDeferred?.();
+      cancelDeferred = undefined;
       editDue = undefined;
     }
   }
 
-  window.addEventListener('online', sync);
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
   document.addEventListener('visibilitychange', visibilityChanged);
   scheduleNext(150);
   return {
@@ -81,7 +103,7 @@ export function installAutoSync(options: AutoSyncOptions) {
     resetHalt() { halted = false; },
     queueChanged(added: boolean, pending: number) {
       if (!pending) editDue = undefined;
-      if (!added || halted || !active()) return;
+      if (!added || halted || !active() || isOffline() || options.attempts() > 0) return;
       editDue = Date.now() + 2000;
       if (!running) scheduleNext(2000);
     },
@@ -89,7 +111,8 @@ export function installAutoSync(options: AutoSyncOptions) {
       closed = true;
       clearTimeout(retryTimer);
       cancelDeferred?.();
-      window.removeEventListener('online', sync);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', visibilityChanged);
     },
   };

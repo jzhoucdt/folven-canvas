@@ -2051,6 +2051,8 @@ async function recordLocalSyncOutcome(scope: string, outcome: { ok: boolean; err
       return;
     }
     const { code, label } = classifySyncFailure(outcome.error);
+    const networkKind = classifyNetworkError(outcome.error);
+    const isOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || networkKind === 'offline';
     let reason = label;
     if (code === 'queue_overflow') {
       const state = await readState(scope);
@@ -2060,7 +2062,7 @@ async function recordLocalSyncOutcome(scope: string, outcome: { ok: boolean; err
     }
     updateDeviceRecord(record.deviceId, {
       pendingCount: await inkDb.syncOps.count(),
-      status: code === 'conflict_409' ? 'conflict' : 'error',
+      status: code === 'conflict_409' ? 'conflict' : isOffline ? 'offline' : 'error',
       failureReason: reason,
       retries: record.retries + 1,
     });
