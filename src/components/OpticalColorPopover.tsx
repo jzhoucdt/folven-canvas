@@ -9,9 +9,11 @@ import {
 } from './colorWheelPalette';
 import { PANEL_GAP, topSafeEdge, useDarkPenSurface } from './penBoxShared';
 import { useRadialWheelInput } from './usePenBoxController';
+import { usePresence } from './usePresence';
 import './opticalColorPopover.css';
 
 export interface OpticalColorPopoverProps {
+  open?: boolean;
   color: string;
   recentColors: readonly string[];
   isEditingSelection?: boolean;
@@ -50,10 +52,16 @@ function track(channel: Channel, { h, s, l }: Hsl) {
 const percent = (angle: number) => `${(angle - PRISM_ANGLE_MIN) / span * 100}%`;
 const spectrum = `linear-gradient(to right in srgb, ${PRISM_STOPS.map(({ angle, hex }) => `${hex} ${percent(angle)}`).join(', ')})`;
 
-function usePlacement(anchor: OpticalColorPopoverProps['anchorRect'], side: OpticalColorPopoverProps['preferredSide']) {
+function usePlacement(
+  anchor: OpticalColorPopoverProps['anchorRect'],
+  side: OpticalColorPopoverProps['preferredSide'],
+  active: boolean,
+) {
   const panel = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    const element = panel.current!;
+    if (!active) return;
+    const element = panel.current;
+    if (!element) return;
     const place = () => {
       const safe = topSafeEdge();
       element.style.maxHeight = `${window.innerHeight - safe - PANEL_GAP}px`;
@@ -84,16 +92,17 @@ function usePlacement(anchor: OpticalColorPopoverProps['anchorRect'], side: Opti
       observer?.disconnect();
       window.removeEventListener('resize', place);
     };
-  }, [anchor, side]);
+  }, [anchor, side, active]);
   useRadialWheelInput(panel, (input) => {
     if (panel.current) panel.current.scrollTop += normalizeWheelDelta(input.deltaY, input.deltaMode);
   });
   return panel;
 }
 
-export function OpticalColorPopover({ color, recentColors, isEditingSelection, anchorRect, preferredSide,
+export function OpticalColorPopover({ open = true, color, recentColors, isEditingSelection, anchorRect, preferredSide,
   onSelectColor, onPreviewColor, onClose }: OpticalColorPopoverProps) {
-  const panel = usePlacement(anchorRect, preferredSide);
+  const panel = usePlacement(anchorRect, preferredSide, open);
+  const { mounted, phase } = usePresence(open, panel);
   const darkTone = useDarkPenSurface();
   const [picking, setPicking] = useState(false);
   const current = normalizeHex(color) ?? '#000000';
@@ -118,7 +127,7 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
   }
 
   useEffect(() => {
-    if (picking) return;
+    if (!open || picking) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
@@ -135,7 +144,7 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
       if (drag.current) callbacks.current.onPreviewColor?.(null);
       drag.current = null;
     };
-  }, [picking]);
+  }, [open, picking]);
 
   function commit(next: typeof ink) {
     cancelDrag();
@@ -207,9 +216,13 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
       onClick={() => commit(quick ? inkState(hex) : inkState(hex, ink.base, ink.angle))} />;
   }
 
+  if (!mounted) return null;
+  const exiting = phase === 'exiting';
+
   return <>
     <LiquidSurface ref={panel} tier="surface" bucket="lg-refract-card" darkTone={darkTone} className="optical-color-popover"
-      data-ink-pen-ui="color-popover" data-wheel-zone="color-wheel" role="dialog" aria-label="调色板" inert={picking}>
+      data-ink-pen-ui="color-popover" data-wheel-zone="color-wheel" data-presence={phase}
+      role="dialog" aria-label="调色板" aria-hidden={exiting ? true : undefined} inert={picking || exiting}>
       <div className="ocp-header">
         <span className="ocp-sample" style={{ background: ink.selected }} />
         <div className="ocp-readout">

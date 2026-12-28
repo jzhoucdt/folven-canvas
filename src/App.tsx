@@ -1356,7 +1356,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         onExportPages={exportPages} onCanvasZoom={setCanvasZoom}
         pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
       {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
-      {stylusHudOpen && <StylusHud />}
+      <StylusHud open={stylusHudOpen} />
       {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
         {status || `无法保存工作区 · ${error}`}
       </LiquidSurface>}

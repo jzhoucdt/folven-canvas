@@ -3,13 +3,16 @@ import { isPenContact } from '../canvas/stylusButtons';
 import { resolveSimulatePressure } from '../engine/pressure';
 import type { StrokePoint } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { usePresence } from './usePresence';
 import './stylusHud.css';
 
 const pointerEvents = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const;
 const sampleWindowMs = 500;
 const buttonFlags = ['TIP', 'BARREL1', 'MIDDLE/B2', 'BACK', 'FORWARD/B2', 'ERASER/B2'];
 
-export function StylusHud() {
+export function StylusHud({ open = true }: { open?: boolean }) {
+  const hudRef = useRef<HTMLElement>(null);
+  const { mounted, phase } = usePresence(open, hudRef);
   const pointerTypeText = useRef<HTMLElement>(null);
   const pressureText = useRef<HTMLSpanElement>(null);
   const pressureBar = useRef<HTMLSpanElement>(null);
@@ -21,6 +24,7 @@ export function StylusHud() {
   const eventText = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    if (!open || !mounted) return;
     const pointerTypeNode = pointerTypeText.current;
     const pressureNode = pressureText.current;
     const barNode = pressureBar.current;
@@ -101,16 +105,20 @@ export function StylusHud() {
       for (const type of pointerEvents) window.removeEventListener(type, capture, true);
       window.clearInterval(timer);
     };
-  }, []);
+  }, [open, mounted]);
 
+  if (!mounted) return null;
+
+  const exiting = phase === 'exiting';
   const row = 'contents';
-  return <LiquidSurface as="aside" tier="surface" bucket="lg-refract-card" id="ink-stylus-hud" aria-label="触控笔诊断 HUD"
+  return <LiquidSurface ref={hudRef} as="aside" tier="surface" bucket="lg-refract-card" id="ink-stylus-hud" aria-label="触控笔诊断 HUD"
+    data-presence={phase} aria-hidden={exiting ? true : undefined}
     className="ink-stylus-hud pointer-events-none absolute top-3 right-3 z-[39] w-[min(268px,calc(100%-24px))] rounded-[12px] border border-[var(--ink-border)] px-3.5 py-3 text-[11px] text-[var(--ink-text-primary)]"
     style={{ boxShadow: 'var(--ink-shadow-md)' }}>
     <div className="mb-2 flex items-center justify-between">
       <h2 className="m-0 text-[12px] font-semibold tracking-tight">触控笔诊断</h2>
       <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--accent)]">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />实时</span>
+        <span className="h-1.5 w-1.5 animate-pulse motion-reduce:animate-none rounded-full bg-[var(--accent)]" />实时</span>
     </div>
     <dl className="font-mono-tabular m-0 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1">
       <div className={row}><dt className="text-[var(--ink-text-muted)]">pointerType</dt><dd className="m-0" ref={pointerTypeText}>—</dd></div>

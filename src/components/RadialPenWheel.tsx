@@ -27,6 +27,7 @@ import {
   attributeRange, clampAttribute, formatSize, useOutsideDismiss, usePenBoxController, useRadialWheelInput,
   type PenBoxController, type ScrubAttribute, type ShapeColorChannel,
 } from './usePenBoxController';
+import { usePresence } from './usePresence';
 import {
   ORBITAL_GEOMETRY as orbit, ORBITAL_ORIENTATIONS, PEN_WHEEL_DRAG_THRESHOLD,
   applyViewportGuard, clampOrbCenter, computeOrbitalExtent, computeOrbitalRects, loadStoredWheelAnchor,
@@ -807,7 +808,9 @@ function parameterArc(start: number, end: number, label: string) {
   return { label, shape: { radius: orbit.outerArc, width: 46, start: start - .5, end: end + .5 } };
 }
 
-function OrbitalDetailArc({ item, index, orientation, darkSurface, clipAvailable, shapeColorChannel, onToggleShapeColorChannel, onChoose }: DetailArcProps) {
+function OrbitalDetailArc({ open = true, item, index, orientation, darkSurface, clipAvailable, shapeColorChannel, onToggleShapeColorChannel, onChoose }: DetailArcProps & { open?: boolean }) {
+  const subarcRef = useRef<HTMLDivElement>(null);
+  const { mounted, phase } = usePresence(open, subarcRef);
   const [view, setView] = useState<DetailView>(detailViewForItem[item.type]);
   useEffect(() => setView(detailViewForItem[item.type]), [index, item.type]);
   const currentKind = item.type === 'brush' ? item.preset.kind : item.type === 'tool' ? item.tool : 'shape';
@@ -821,6 +824,8 @@ function OrbitalDetailArc({ item, index, orientation, darkSurface, clipAvailable
     if (view === 'brushes' && currentKind === 'engineering') return parameterArc(18, 34, '工程笔样式');
     if (view === 'tools' && currentKind === 'eraser') return parameterArc(22, 30, '橡皮擦模式');
   }, [view, currentKind, hasChannel, channelAngle, hasMask]);
+  if (!mounted) return null;
+  const exiting = phase === 'exiting';
   const selectBrush = (kind: PenKind) => {
     const preset = (brush?.kind === kind ? brush : useInkStore.getState().brushSlots.find((preset) => preset.kind === kind))
       ?? defaultBrushes.find((brush) => brush.kind === kind)
@@ -836,7 +841,8 @@ function OrbitalDetailArc({ item, index, orientation, darkSurface, clipAvailable
     if (next.maskReveal && next.fillMode === 'stroke') next.fillMode = 'fill';
     onChoose({ kind: 'shape', shapeConfig: next });
   };
-  return <div className="orb-subarc" data-ink-pen-ui="wheel-detail" data-slot-index={String(index)} data-orbital-subarc="true"
+  return <div ref={subarcRef} className="orb-subarc" data-presence={phase} aria-hidden={exiting ? true : undefined} inert={exiting ? true : undefined}
+    data-ink-pen-ui="wheel-detail" data-slot-index={String(index)} data-orbital-subarc="true"
     data-mirrored={ORBITAL_ORIENTATIONS[orientation].sideLight === -1} data-glass-tone={darkSurface ? 'dark' : undefined} role="dialog" aria-label={`笔轮槽位 ${index + 1} 设置`}>
     <RibbonBackdrop orientation={orientation} base={ribbons.detail} inner={ribbons.categories} outer={parameters?.shape} />
     <GlassRibbon shape={ribbons.detail} orientation={orientation} />
@@ -1007,9 +1013,12 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
   const effective = docked || isEditingSelection
     ? applyViewportGuard(docked?.x ?? defaultCenter.cx, docked?.y ?? defaultCenter.cy,
       orientation, mode, safeBounds, scale, 8, selectionGeometry) : defaultCenter;
+  const stageX = effective.cx - viewportLeft - spec.originX * scale;
+  const stageY = effective.cy - viewportTop - spec.originY * scale;
   const stagePosition = docked ? {
-    left: effective.cx - viewportLeft - spec.originX * scale,
-    top: effective.cy - viewportTop - spec.originY * scale,
+    left: 0,
+    top: 0,
+    transform: `translate3d(${stageX}px, ${stageY}px, 0)`,
   } : { bottom: bottom + (defaultCenter.cy - effective.cy),
     ...(mirrored ? { left: left + (effective.cx - defaultCenter.cx) } : { right: right + (defaultCenter.cx - effective.cx) }) };
   const controlsOnRight = docked ? effective.cx < (safeBounds.left + safeBounds.right) / 2 : mirrored;
@@ -1052,7 +1061,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       frame = moving.size ? requestAnimationFrame(tick) : 0;
     };
     const trackTransition = (event: TransitionEvent) => {
-      if (event.target !== element || (event.propertyName !== 'left' && event.propertyName !== 'top')) return;
+      if (event.target !== element || event.propertyName !== 'transform') return;
       if (event.type === 'transitionrun') moving.add(event.propertyName);
       else moving.delete(event.propertyName);
       if (!frame) frame = requestAnimationFrame(tick);
@@ -1290,7 +1299,9 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
 
   const panelKey = `${left}|${right}|${bottom}|${controlsOnRight}|${stageWidth}|${stageHeight}|${popover}`;
   const panelPlace = (width: number, height: number) => {
-    const rect = (popover === 'utility' ? controls : stage).current!.getBoundingClientRect();
+    const target = (popover === 'utility' ? controls : stage).current;
+    if (!target) return { left: 12, top: 12 };
+    const rect = target.getBoundingClientRect();
     if (popover !== 'utility') return placeBeside(rect, width, height);
     const minLeft = Math.max(12, safeBounds.left + 12);
     const maxLeft = Math.max(minLeft, Math.min(window.innerWidth, safeBounds.right) - width - 12);
@@ -1300,6 +1311,9 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     };
   };
   const editingItem = popover === 'detail' && editingSlotIndex !== null ? items[editingSlotIndex] ?? null : null;
+  const detailOpen = popover === 'detail' && Boolean(editingItem);
+  const lastDetailRef = useRef<{ item: WheelItem; index: number } | null>(null);
+  if (detailOpen && editingItem) lastDetailRef.current = { item: editingItem, index: editingSlotIndex };
   return <div ref={root} className={`rpw-root${isWriting() ? ' is-writing' : ''}`}
     data-ink-pen-ui="wheel" data-wheel-zone="pen-wheel" data-glass-tone={darkSurface ? 'dark' : undefined}
     data-editing-selection={isEditingSelection || undefined} data-mirrored={mirrored}
@@ -1346,7 +1360,9 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
           {!enabled && <span className="orb-at orb-primary-drag-handle" data-orbital-primary-drag="true" aria-hidden="true"
             style={position(orbit.primary, 0, orientation)} onPointerDown={startOrbDrag}
             onClick={(event) => { event.stopPropagation(); swallowOrbClick.current = false; }} />}
-          {popover === 'detail' && editingItem && <OrbitalDetailArc item={editingItem} index={editingSlotIndex}
+          {lastDetailRef.current && <OrbitalDetailArc open={detailOpen}
+            item={detailOpen && editingItem ? editingItem : lastDetailRef.current.item}
+            index={detailOpen ? editingSlotIndex : lastDetailRef.current.index}
             orientation={orientation} darkSurface={darkSurface} clipAvailable={clipAvailable} shapeColorChannel={controller.shapeColorChannel}
             onToggleShapeColorChannel={() => controller.setShapeColorChannel((channel) => channel === 'stroke' ? 'fill' : 'stroke')}
             onChoose={(slot) => { const state = useInkStore.getState(); state.setWheelSlot(editingSlotIndex, slot); state.activateWheelSlot(editingSlotIndex); }} />}
@@ -1368,7 +1384,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
         onClick={() => { close(); setCompact(true); }}><OrbitalToolGlyph kind="collapse" size={16} /></button>
     </div>}
     <CanvasEyedropper active={picking} onPick={(hex) => { controller.applyColor(hex); setPicking(false); }} onCancel={() => setPicking(false)} />
-    {popover === 'utility' && <FloatingPanel place={panelPlace} placeKey={panelKey} className="w-[256px] max-h-[calc(100dvh-90px)] max-w-[calc(100vw-24px)] p-2"
+    <FloatingPanel open={popover === 'utility'} place={panelPlace} placeKey={panelKey} className="w-[256px] max-h-[calc(100dvh-90px)] max-w-[calc(100vw-24px)] p-2"
       data-ink-pen-ui="wheel-utility" role="menu" aria-label="更多工具与笔盒设置">
       <ToolSetsSection />
       <div className="my-1 h-px bg-[var(--ink-border)]" />
@@ -1378,7 +1394,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       <UtilityRow icon={PanelBottom} label="切换胶囊笔条" onClick={() => { closeAllPopovers(); useInkStore.getState().setPenBoxStyle('capsule'); }} />
       <UtilityRow icon={RotateCcw} label="复位笔轮位置" onClick={() => { storeAnchor(null); closeAllPopovers(); }} />
       <UtilityRow icon={RotateCcw} label="重置笔轮槽位" onClick={() => { useInkStore.getState().resetWheelSlots(); closeAllPopovers(); }} />
-    </FloatingPanel>}
+    </FloatingPanel>
   </div>;
 });
 
