@@ -135,6 +135,29 @@ def test_python_sidecar_and_server_models_match_schema():
         _validate_schema(server_dumped, {"$ref": "#/$defs/OcrResponse"}, schema)
 
 
+def _run_checked(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: int = 15,
+) -> subprocess.CompletedProcess[str]:
+    completed = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    assert completed.returncode == 0, (
+        f"Command {cmd!r} failed with exit code {completed.returncode}\n"
+        f"stdout:\n{completed.stdout}\n"
+        f"stderr:\n{completed.stderr}"
+    )
+    return completed
+
+
 def test_importing_ocr_worker_spawns_no_child_processes():
     probe = (
         "import subprocess\n"
@@ -150,14 +173,7 @@ def test_importing_ocr_worker_spawns_no_child_processes():
         "assert ocr_worker._math_worker is None\n"
         "print('OK')\n"
     )
-    completed = subprocess.run(
-        [sys.executable, "-c", probe],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=15,
-    )
+    completed = _run_checked([sys.executable, "-c", probe], cwd=REPO_ROOT, timeout=15)
     assert completed.stdout.strip() == "OK"
 
 
@@ -177,7 +193,7 @@ def test_tauri_conf_bundles_full_sidecar_package_and_standalone_self_test_passes
     env.pop("PYTHONPATH", None)
 
     # Verify package import works from isolated resource dir even without repo root.
-    import_check = subprocess.run(
+    _run_checked(
         [
             sys.executable,
             "-c",
@@ -188,35 +204,25 @@ def test_tauri_conf_bundles_full_sidecar_package_and_standalone_self_test_passes
                 "assert hasattr(ocr_worker, 'recognize') and hasattr(ocr_worker, 'evaluate_latex_detailed')"
             ),
         ],
-        cwd=str(tmp_path),
+        cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=True,
         timeout=15,
     )
-    assert import_check.returncode == 0
 
-    cli_help = subprocess.run(
+    cli_help = _run_checked(
         [sys.executable, "-u", str(isolated_sidecar / "ocr_worker.py"), "--help"],
-        cwd=str(tmp_path),
+        cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=True,
         timeout=15,
     )
     assert "--self-test" in cli_help.stdout
 
     pytest.importorskip("PIL")
     pytest.importorskip("numpy")
-    self_test = subprocess.run(
+    self_test = _run_checked(
         [sys.executable, "-u", str(isolated_sidecar / "ocr_worker.py"), "--self-test"],
-        cwd=str(tmp_path),
+        cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=True,
         timeout=20,
     )
     assert "InkOS OCR worker self-test passed" in self_test.stdout
@@ -241,13 +247,10 @@ def test_isolated_resource_dir_math_worker_subprocess(tmp_path):
         "assert res == {'exact': '3', 'numeric': '3', 'evalStatus': 'ok', 'evalError': None}, res; "
         "print('MATH_OK')"
     )
-    completed = subprocess.run(
+    completed = _run_checked(
         [sys.executable, "-c", probe],
-        cwd=str(tmp_path),
+        cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=True,
         timeout=20,
     )
     assert completed.stdout.strip() == "MATH_OK"
