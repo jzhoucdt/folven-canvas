@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { useInkStore } from '../store/useInkStore';
 import { isEditing } from './canvasInteraction';
+import { isPresentationLocked } from './collabViewport';
 
 interface ScrollPanStart {
   clientX: number;
@@ -79,6 +80,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
   }, [pane, tool]);
 
   function down(event: PointerEvent<HTMLDivElement>) {
+    if (isPresentationLocked()) return;
     if (previewing && event.target instanceof Element &&
       event.target.closest('button, a, input, textarea, select, [contenteditable], [role="textbox"], [role="separator"]')) return;
     if (drag.current || !((event.pointerType === 'mouse' && event.button === 1) ||
@@ -100,6 +102,10 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
   function move(event: PointerEvent<HTMLDivElement>) {
     const current = drag.current;
     if (!current || event.pointerId !== current.pointerId) return;
+    if (isPresentationLocked()) {
+      finish(event.currentTarget);
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const { left, top } = scrollPanPosition(current, event.clientX, event.clientY);

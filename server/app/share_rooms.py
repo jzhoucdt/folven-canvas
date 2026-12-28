@@ -51,6 +51,7 @@ _MAX_PARTICIPANTS = 32
 _MAX_PENDING_MESSAGES = 512
 _MAX_CATCHUP_OPS = _MAX_PENDING_MESSAGES // 2
 _MAX_ADVERTISED_BLOBS = 256
+_SOCKET_READ_TIMEOUT_SECONDS = 70.0
 _P2P_SIGNALS = ("p2p_have", "p2p_want", "p2p_offer", "p2p_answer", "p2p_ice")
 _WINDOW_SECONDS = 60
 _WINDOW_LIMIT = 20
@@ -1550,6 +1551,15 @@ class ShareService:
             room.request_viewport(peer, parsed.targetClientId)
             return
         if isinstance(parsed, FollowState):
+            if (
+                parsed.followingClientId is not None
+                and parsed.followingClientId != peer.client_id
+                and room.presentation_mode
+                and room.presenter_client_id == peer.client_id
+            ):
+                room.presentation_mode = False
+                room.presenter_client_id = None
+                room.broadcast({"type": "presentation_state", "active": False, "presenterClientId": None})
             room.set_following(peer, parsed.followingClientId)
             return
         if isinstance(parsed, PresentationState):
@@ -1705,7 +1715,11 @@ class ShareService:
 
     async def _read_socket(self, websocket: WebSocket, room: _Room, peer: _Participant, operation_model) -> None:
         while not peer.closing:
-            packet = await websocket.receive()
+            try:
+                packet = await asyncio.wait_for(websocket.receive(), timeout=_SOCKET_READ_TIMEOUT_SECONDS)
+            except TimeoutError:
+                peer.close(4000)
+                return
             if peer.closing or packet["type"] == "websocket.disconnect":
                 return
             if not _active(room.share):

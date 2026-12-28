@@ -1245,10 +1245,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (finite || !workspaceId) return;
     return registerLiveViewportCapturer(() => {
       const room = useCollabStore.getState();
-      if (room.workspaceId !== workspaceId || viewport.width <= 0 || viewport.height <= 0) return null;
+      if (!collabFocused || room.workspaceId !== workspaceId || viewport.width <= 0 || viewport.height <= 0) return null;
       return { activeTargetId: targetId, viewport: { ...canvasViewport(liveCamera.current, viewport), paneId } };
     });
-  }, [finite, paneId, targetId, viewport, workspaceId]);
+  }, [collabFocused, finite, paneId, targetId, viewport, workspaceId]);
 
   const focus = searchFocus?.bbox ? searchFocus : undefined;
   const appliedFocus = useRef<number | undefined>(undefined);

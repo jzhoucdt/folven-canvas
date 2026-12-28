@@ -194,15 +194,24 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     } : {}),
   })),
   setFollowingClientId: (clientId) => {
-    const { followingClientId, selfClientId, followPaused, followers, spotlight } = get();
+    const { followingClientId, selfClientId, followPaused, presentationMode, presenterClientId } = get();
     if ((clientId && clientId === selfClientId) || (followingClientId === clientId && !followPaused)) return;
+    if (clientId && presentationMode && presenterClientId && presenterClientId === selfClientId) {
+      get().stopPresentation();
+    }
+    const { followers, spotlight, presentationMode: activePresentation, presenterClientId: activePresenter } = get();
     desiredFollowingClientId = clientId;
     staleFollowClearBudget = 1;
     currentClient?.sendFollowState(clientId);
-    set({ followingClientId: clientId, followPaused: false,
+    set({
+      followingClientId: clientId,
+      followPaused: false,
       followedViewport: clientId ? lastViewports.get(clientId) ?? null : null,
       followers: followers.filter((id) => id !== clientId),
-      spotlight: spotlight?.clientId === clientId ? null : spotlight });
+      spotlight: spotlight?.clientId === clientId ? null : spotlight,
+      ...(clientId && activePresentation && activePresenter && activePresenter !== selfClientId
+        ? { presentationDetached: clientId !== activePresenter } : {}),
+    });
     if (clientId) currentClient?.requestViewport(clientId);
   },
   pauseFollow: () => {
@@ -272,7 +281,10 @@ function captureLiveViewport(): void {
   if (!currentClient) return;
   for (const capturer of liveViewportCapturers) {
     const viewport = capturer();
-    if (viewport) currentClient.sendViewport(viewport);
+    if (viewport) {
+      currentClient.sendViewport(viewport);
+      return;
+    }
   }
 }
 
@@ -341,12 +353,12 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     if (!following && current.followingClientId && !current.followPaused) client.sendFollowState(null);
     const followStatesByClient = { ...current.followStatesByClient };
     for (const clientId of Object.keys(followStatesByClient)) if (!connected.has(clientId)) delete followStatesByClient[clientId];
+    const presenterMissing = Boolean(current.presenterClientId ? !connected.has(current.presenterClientId) : current.presentationMode);
     state.setState({ participants, followStatesByClient,
       followers: current.followers.filter((id) => connected.has(id)),
       spotlight: current.spotlight && keep(current.spotlight) ? current.spotlight : null,
-      ...(following ? {} : { followingClientId: null, followPaused: false, followedViewport: null,
-        ...(current.presentationMode && current.presenterClientId && current.presenterClientId === current.followingClientId
-          ? { presentationMode: false, presenterClientId: null, presentationDetached: false } : {}) }) });
+      ...(following ? {} : { followingClientId: null, followPaused: false, followedViewport: null }),
+      ...(presenterMissing ? { presentationMode: false, presenterClientId: null, presentationDetached: false } : {}) });
     const activeShare = current.activeShareByWorkspace[share.workspaceId];
     if (room.mode === 'owner' && activeShare?.id === share.id) {
       current.setActiveShare(share.workspaceId, { ...activeShare, participants, activeCount: participants.length,
@@ -392,12 +404,17 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }),
     client.on('welcome', (event) => {
       lastViewports.clear();
+      const previous = state.getState();
       const followStatesByClient = { ...(event.followStates ?? {}) };
-      desiredFollowingClientId = state.getState().followingClientId;
+      desiredFollowingClientId = previous.followingClientId;
+      const nextPresentationMode = Boolean(event.presentationMode);
+      const nextPresenterClientId = event.presenterClientId ?? null;
+      const resetDetached = !nextPresentationMode || nextPresenterClientId !== previous.presenterClientId;
       state.setState({ selfClientId: event.clientId, selfNickname: event.nickname, selfColor: event.color,
         followers: Object.keys(followStatesByClient).filter((id) => followStatesByClient[id] === event.clientId),
         followStatesByClient,
-        presentationMode: Boolean(event.presentationMode), presenterClientId: event.presenterClientId ?? null,
+        presentationMode: nextPresentationMode, presenterClientId: nextPresenterClientId,
+        ...(resetDetached ? { presentationDetached: false } : {}),
         permission: event.permission, allowMathOcr: event.allowMathOcr, expiresAt: event.expiresAt });
       for (const viewport of Object.values(event.viewports ?? {})) receiveViewport(viewport);
       setRoomPresence(event.participants);
@@ -419,7 +436,13 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       if (status === 'closed' || status === 'disconnected') setRoomPresence([]);
       else if (status === 'connecting') {
         cursors.retain(() => false); strokes.retain(() => false); lasers.retain(() => false); scheduleFrame();
-        state.setState({ participants: [], followers: [], spotlight: null });
+        desiredFollowingClientId = null;
+        staleFollowClearBudget = 0;
+        state.setState({
+          participants: [], followers: [], spotlight: null,
+          presentationMode: false, presenterClientId: null, presentationDetached: false,
+          followingClientId: null, followPaused: false, followedViewport: null,
+        });
       }
     }),
     client.on('room-config', ({ permission, allowMathOcr, expiresAt }) => {

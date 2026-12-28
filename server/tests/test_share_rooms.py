@@ -989,6 +989,61 @@ def test_presenter_disconnect_ends_presentation(room_client):
             assert listener.receive_json() == {"type": "presentation_state", "active": False, "presenterClientId": None}
 
 
+def test_presenter_follow_peer_ends_presentation(room_client):
+    client, _ = room_client
+    token = create_share(client)["token"]
+    url = f"/api/share/{token}/ws"
+    with client.websocket_connect(f"{url}?clientId=host&nickname=Host") as host:
+        welcome(host)
+        with client.websocket_connect(f"{url}?clientId=guest&nickname=Guest") as guest:
+            welcome(guest)
+            assert host.receive_json()["type"] == "presence"
+            host.send_json({"type": "presentation_state", "active": True})
+            assert host.receive_json()["type"] == guest.receive_json()["type"] == "presentation_state"
+
+            host.send_json({"type": "follow_state", "followingClientId": "guest"})
+            assert host.receive_json() == guest.receive_json() == {
+                "type": "presentation_state", "active": False, "presenterClientId": None,
+            }
+            assert host.receive_json() == guest.receive_json() == {
+                "type": "follow_state", "clientId": "host", "followingClientId": "guest",
+            }
+            with client.websocket_connect(f"{url}?clientId=late") as late:
+                entered = welcome(late)
+                assert entered["presentationMode"] is False
+                assert entered["presenterClientId"] is None
+
+
+def test_silent_presenter_idle_timeout_ends_presentation(room_client, monkeypatch):
+    import time
+
+    client, _ = room_client
+    monkeypatch.setattr(share_rooms, "_SOCKET_READ_TIMEOUT_SECONDS", 0.15)
+    token = create_share(client)["token"]
+    url = f"/api/share/{token}/ws"
+    with client.websocket_connect(f"{url}?clientId=presenter&nickname=Host") as presenter:
+        welcome(presenter)
+        with client.websocket_connect(f"{url}?clientId=listener&nickname=Guest") as listener:
+            welcome(listener)
+            assert presenter.receive_json()["type"] == "presence"
+            presenter.send_json({"type": "presentation_state", "active": True})
+            assert presenter.receive_json()["type"] == listener.receive_json()["type"] == "presentation_state"
+
+            # Keep listener alive with a ping while presenter stays silent past the idle timeout.
+            time.sleep(0.08)
+            listener.send_json({"type": "ping"})
+            assert listener.receive_json() == {"type": "pong"}
+
+            # Presenter's timed-out socket closes with 4000 and broadcasts presentation end to listener.
+            assert_closed(presenter, 4000)
+            assert listener.receive_json() == {
+                "type": "presentation_state", "active": False, "presenterClientId": None,
+            }
+            presence = listener.receive_json()
+            assert presence["type"] == "presence"
+            assert [peer["clientId"] for peer in presence["participants"]] == ["listener"]
+
+
 def assert_closed(socket, code):
     with pytest.raises(WebSocketDisconnect) as closed:
         socket.receive_json()

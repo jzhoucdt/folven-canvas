@@ -167,7 +167,7 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
   if (!active || (!followed && !spotlight && !followerCount && !isSelfPresenting && !isGuestInPresentation)) return null;
 
   const presenterTitle = presenter?.role === 'owner' ? '房主' : (presenter?.nickname ?? '演示者');
-  const showNormalFollow = Boolean(followed && !isGuestInPresentation);
+  const showNormalFollow = Boolean(followed && (!isGuestInPresentation || followed.clientId !== presenterClientId));
   const label = followed && `${paused ? '已暂停跟随' : '正在跟随'} ${followed.nickname}`;
 
   return <div className="collab-follow-status" aria-live="polite">

@@ -9,8 +9,15 @@ export type PageFrame = { top: number; height: number; width?: number };
 
 export function isPresentationLocked(): boolean {
   const room = useCollabStore.getState();
-  return Boolean(room.presentationMode && !room.presentationDetached &&
-    room.followingClientId && room.followingClientId === room.presenterClientId);
+  return Boolean(
+    room.connectionStatus === 'connected' &&
+    room.presentationMode &&
+    !room.presentationDetached &&
+    room.followingClientId &&
+    room.presenterClientId &&
+    room.followingClientId === room.presenterClientId &&
+    room.participants.some((peer) => peer?.clientId === room.presenterClientId),
+  );
 }
 
 export function pauseFollowingViewport(): void {
@@ -121,18 +128,32 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
   const wake = useRef<(() => void) | null>(null);
   const needsSnap = useRef(false);
   const hadTarget = useRef(false);
+  const lastTargetZoom = useRef<number | null>(null);
+  const lastReadZoom = useRef<number | null>(null);
   useLayoutEffect(() => { latest.current = { target, read, apply, blocked }; });
 
   // Snap once when following begins, switches target, or becomes measured after 0x0.
   useLayoutEffect(() => {
     if (snapOnStart && clientId) needsSnap.current = true;
     hadTarget.current = Boolean(target);
+    lastTargetZoom.current = target?.zoom ?? null;
+    lastReadZoom.current = target ? read().zoom : null;
   }, [clientId, snapOnStart, targetKey]);
 
   useLayoutEffect(() => {
     const hasTarget = Boolean(target);
-    if (snapOnStart && clientId && hasTarget && !hadTarget.current) needsSnap.current = true;
+    const nextTargetZoom = target?.zoom ?? null;
+    const nextReadZoom = hasTarget ? read().zoom : null;
+    if (snapOnStart && clientId && hasTarget && (
+      !hadTarget.current ||
+      (lastTargetZoom.current !== null && nextTargetZoom !== null && Math.abs(nextTargetZoom - lastTargetZoom.current) > .002) ||
+      (lastReadZoom.current !== null && nextReadZoom !== null && Math.abs(nextReadZoom - lastReadZoom.current) > .002)
+    )) {
+      needsSnap.current = true;
+    }
     hadTarget.current = hasTarget;
+    lastTargetZoom.current = nextTargetZoom;
+    lastReadZoom.current = nextReadZoom;
   }, [clientId, snapOnStart, target]);
 
   // A session owns one clock. Packets only move its destination, including during a stroke.
