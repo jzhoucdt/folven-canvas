@@ -12,7 +12,7 @@ export interface CanvasCommands {
   center(): Point;
   camera(): Camera;
   fit(): void;
-  zoomBy?(factor: number): void;
+  zoomBy?(factor: number, anchor?: Point): void;
   readOnly?: boolean;
   copy(): boolean;
   cut?(): boolean;
@@ -108,7 +108,7 @@ function useInteraction(onOpenPdf: (file: File) => void) {
   const getCanvasCenter = useCallback((target: CanvasTargetId) => commands.current.get(target)?.center(), []);
   const getCanvasCamera = useCallback((target: CanvasTargetId) => commands.current.get(target)?.camera(), []);
   const fitCanvas = useCallback((target: CanvasTargetId) => commands.current.get(target)?.fit(), []);
-  const zoomCanvas = useCallback((target: CanvasTargetId, factor: number) => commands.current.get(target)?.zoomBy?.(factor), []);
+  const zoomCanvas = useCallback((target: CanvasTargetId, factor: number, anchor?: Point) => commands.current.get(target)?.zoomBy?.(factor, anchor), []);
   const getSelection = useCallback((target: CanvasTargetId) => commands.current.get(target)?.selection(), []);
   const notify = useCallback((message: string) => {
     setStatus(message);

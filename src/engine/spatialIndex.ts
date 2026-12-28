@@ -123,6 +123,10 @@ export class StrokeSpatialIndex {
     return this.items.get(id)?.stroke;
   }
 
+  getBounds(id: string): BBox | undefined {
+    return this.items.get(id);
+  }
+
   clear(): void {
     this.tree.clear();
     this.items.clear();

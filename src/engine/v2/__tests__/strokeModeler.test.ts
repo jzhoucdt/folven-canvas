@@ -162,6 +162,26 @@ describe('StrokeModelerV2', () => {
 		expect(radius / 6).toBeGreaterThan(0.88);
 	});
 
+	it.each([200, 266])('follows a tight %i Hz arc when coalesced timestamps are compressed', (hz) => {
+		const radius = 12;
+		const turns = Math.round(hz * .15);
+		const stepAngle = 140 * Math.PI / 180 / turns;
+		const modeler = new StrokeModelerV2({ ...brush, smoothing: .75 }, V2_BRUSH_PROFILES.fountain);
+		const points = Array.from({ length: turns + 1 }, (_, index) => {
+			const angle = index * stepAngle;
+			return point(radius * Math.cos(angle), radius * Math.sin(angle), index);
+		});
+		for (let index = 0; index < points.length; index += 6) modeler.feedBatch(points.slice(index, index + 6));
+		const preview = modeler.getPreviewSamples();
+		const furthestInward = Math.min(...preview.map(({ x, y }) => Math.hypot(x, y)));
+		expect(furthestInward).toBeGreaterThan(.84 * radius);
+		const rawStep = 2 * radius * Math.sin(stepAngle / 2);
+		for (let index = 1; index < preview.length; index++) {
+			const before = preview[index - 1], after = preview[index];
+			expect(Math.hypot(after.x - before.x, after.y - before.y)).toBeLessThan(rawStep);
+		}
+	});
+
 	it('retains bounded sliding-window state on long strokes', () => {
 		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
 		for (let index = 0; index < 1500; index++) modeler.feed(point(index * 0.3, 0, index * 4));

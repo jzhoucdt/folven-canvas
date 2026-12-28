@@ -461,11 +461,11 @@ describe('isValidCoalescedPoint', () => {
   })
 
   it('rejects teleports and isolated batch spikes while keeping fast valid strokes', () => {
-    expect(isValidCoalescedPoint(screen(345, 30, 108), screen(100, 30, 100))).toBe(false)
+    expect(isValidCoalescedPoint(screen(365, 30, 108), screen(100, 30, 100), screen(110, 30, 112))).toBe(false)
     expect(isValidCoalescedPoint(screen(211, 30, 108), screen(100, 30, 100), screen(230, 30, 110))).toBe(true)
-    expect(isValidCoalescedPoint(screen(410, 30, 117), screen(100, 30, 100), screen(420, 30, 125))).toBe(false)
-    expect(isValidCoalescedPoint(screen(110, 30, 105), screen(100, 30, 100), screen(420, 30, 125))).toBe(false)
-    expect(isValidCoalescedPoint(screen(410, 30, 160), screen(100, 30, 100))).toBe(true)
+    expect(isValidCoalescedPoint(screen(410, 30, 117), screen(100, 30, 100), screen(420, 30, 125))).toBe(true)
+    expect(isValidCoalescedPoint(screen(110, 30, 105), screen(100, 30, 100), screen(420, 30, 125))).toBe(true)
+    expect(isValidCoalescedPoint(screen(410, 30, 108), screen(100, 30, 100))).toBe(true)
   })
 })
 

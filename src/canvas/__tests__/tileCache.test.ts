@@ -1,7 +1,9 @@
+import RBush from 'rbush';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StrokeSpatialIndex } from '../../engine/spatialIndex';
 import type { Stroke } from '../../types/ink';
 import { prepareStrokeGeometry } from '../../workers/inkGeometry';
+import * as rasterClient from '../../workers/inkRasterClient';
 import { strokeBounds } from '../geometry';
 import { drawStroke } from '../strokeRenderer';
 import { InkTileCache, overlayDamage, registerTileCache, setTileCacheVisibility } from '../tileCache';
@@ -9,7 +11,7 @@ import { InkTileCache, overlayDamage, registerTileCache, setTileCacheVisibility 
 vi.mock('../strokeRenderer', () => ({ drawStroke: vi.fn() }));
 
 class TestOffscreenCanvas {
-  readonly context = { setTransform: vi.fn(), resetTransform: vi.fn(), clearRect: vi.fn() };
+  readonly context = { setTransform: vi.fn(), resetTransform: vi.fn(), clearRect: vi.fn(), drawImage: vi.fn() };
 
   constructor(readonly width: number, readonly height: number) {}
 
@@ -332,6 +334,65 @@ describe('static ink tiles', () => {
     expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual([shown.id]);
   });
 
+  it('inserts only visible tail appends into the viewport RBush and rebuilds after a replacement or pan', () => {
+    const cache = new InkTileCache();
+    const ctx = makeContext() as unknown as CanvasRenderingContext2D;
+    const camera = { x: 0, y: 0, zoom: 1 };
+    const base = makeStroke();
+    const strokes = Array.from({ length: 5075 }, (_, i) => ({ ...base, id: `ink-${i}` }));
+    const index = new StrokeSpatialIndex(strokes);
+    const query = vi.spyOn(index, 'queryViewport');
+    const order = new Map(strokes.map(({ id }, i) => [id, i]));
+    const layers = new Set(['main']);
+    const hidden = new Set<string>();
+    const content = { strokes, index, order, layers, hidden, darkPaper: false };
+    const paint = () => cache.paint(ctx, camera, 1, -1, vi.fn());
+    cache.setContent(content);
+    paint();
+    expect(query).toHaveBeenCalledOnce();
+    expect(cache.renderStats()).toMatchObject({ indexScanned: 5075, indexHit: 5075 });
+
+    const placedAt = (id: string, y: number) => {
+      const points = base.points.map((point) => ({ ...point, x: point.x - 350, y }));
+      return { ...base, id, points, bbox: strokeBounds({ ...base, points }) };
+    };
+    const visible = placedAt('visible', 300);
+    const outside = placedAt('outside', 900);
+    const appended = [visible, outside];
+    appended.forEach((stroke, i) => { index.insert(stroke); order.set(stroke.id, strokes.length + i); });
+    const next = [...strokes, ...appended];
+    const load = vi.spyOn(RBush.prototype, 'load');
+    const insert = vi.spyOn(RBush.prototype, 'insert');
+    try {
+      vi.mocked(drawStroke).mockClear();
+      cache.setContent({ ...content, strokes: next }, { inserted: appended, removed: [] });
+      paint();
+      expect(query).toHaveBeenCalledOnce();
+      expect(load).not.toHaveBeenCalled();
+      expect(insert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stroke: visible }));
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 5076, indexHit: 5076 });
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['visible']);
+
+      const replacement = placedAt(visible.id, 950);
+      index.insert(replacement);
+      cache.setContent({ ...content, strokes: [...strokes, replacement, outside] }, { inserted: [replacement], removed: [visible] });
+      paint();
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(load).toHaveBeenCalledOnce();
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 5075, indexHit: 5075 });
+
+      camera.y = -600;
+      paint();
+      expect(query).toHaveBeenCalledTimes(3);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 2, indexHit: 2 });
+    } finally {
+      load.mockRestore();
+      insert.mockRestore();
+      cache.clear();
+    }
+  });
+
   it('uses synchronous main-thread tile rasterization when the worker is unavailable', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     vi.stubGlobal('Worker', undefined);
@@ -380,6 +441,47 @@ describe('static ink tiles', () => {
     expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['appended']);
     expect(ctx.drawImage.mock.calls.some(([drawn]) => drawn === bitmap)).toBe(true);
     expect(bitmap.width).toBeGreaterThan(0);
+  });
+
+  it('retains the worker tile pixels and draws only the appended stroke', async () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const workerBitmap = { width: 576, height: 576, close: vi.fn() } as unknown as ImageBitmap;
+    const canRasterize = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const queueRaster = vi.spyOn(rasterClient, 'rasterizeInkTileIncrementally').mockResolvedValue(workerBitmap);
+    try {
+      const cache = new InkTileCache();
+      const ctx = makeContext();
+      ctx.canvas.width = 400;
+      const paint = () => cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      const original = makeStroke();
+      const points = original.points.map((point) => ({ ...point, x: point.x - 400 }));
+      const first = { ...original, points, bbox: strokeBounds({ ...original, points }) };
+      const appended = { ...first, id: 'appended' };
+      const index = new StrokeSpatialIndex([first]);
+      const order = new Map([[first.id, 0]]);
+      const content = { strokes: [first], index, order, layers: new Set(['main']), hidden: new Set<string>(), darkPaper: false };
+      cache.setContent(content);
+      paint();
+      await Promise.resolve();
+      expect(queueRaster).toHaveBeenCalledOnce();
+
+      vi.mocked(drawStroke).mockClear();
+      ctx.drawImage.mockClear();
+      index.insert(appended);
+      order.set(appended.id, 1);
+      cache.setContent({ ...content, strokes: [first, appended] }, { removed: [], inserted: [appended] });
+      paint();
+
+      expect(queueRaster).toHaveBeenCalledOnce();
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual([appended.id]);
+      const appendedBitmap = ctx.drawImage.mock.calls[0][0];
+      expect(appendedBitmap.context.drawImage).toHaveBeenCalledWith(workerBitmap, 0, 0);
+      expect(workerBitmap.close).toHaveBeenCalledOnce();
+      cache.clear();
+    } finally {
+      canRasterize.mockRestore();
+      queueRaster.mockRestore();
+    }
   });
 
   it('retains overlapping device pixels on an integer pan when placement still matches', () => {
