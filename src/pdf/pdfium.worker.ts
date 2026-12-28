@@ -17,6 +17,8 @@ export type PdfiumRequest = {
   rotation: number;
 };
 
+export type PdfiumWorkerMessage = PdfiumRequest | { cancel: number } | { close: true };
+
 type Pdfium = WrappedPdfiumModule & { pdfium: { HEAPU8: Uint8Array<ArrayBuffer> } };
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const FPDF_ANNOT = 0x01;
@@ -26,6 +28,10 @@ const MATRIX_BYTES = 6 * Float32Array.BYTES_PER_ELEMENT;
 const RECT_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
 let pdfium: Pdfium | undefined;
 let active: { sourceId: number; handle: number; pointer: number } | undefined;
+let workQueue = Promise.resolve();
+const pendingIds = new Set<number>();
+const cancelledIds = new Set<number>();
+let closing = false;
 
 async function initialize(): Promise<Pdfium> {
   const response = await fetch(wasmUrl);
@@ -123,24 +129,45 @@ function render(api: Pdfium, document: number, request: PdfiumRequest): ArrayBuf
   }
 }
 
-scope.onmessage = async ({ data }: MessageEvent<PdfiumRequest | { close: true }>) => {
-  if ('close' in data) {
-    try {
-      if (pdfium) {
-        closeDocument(pdfium);
-        pdfium.FPDF_DestroyLibrary();
-      }
-    } finally {
-      scope.close();
-    }
+scope.onmessage = ({ data }: MessageEvent<PdfiumWorkerMessage>) => {
+  if ('cancel' in data) {
+    if (pendingIds.has(data.cancel)) cancelledIds.add(data.cancel);
     return;
   }
-  try {
-    pdfium ??= await initialize();
-    const document = await openDocument(pdfium, data);
-    const pixels = render(pdfium, document, data);
-    scope.postMessage({ id: data.id, pixels }, [pixels]);
-  } catch (error) {
-    scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error) });
+  if ('close' in data) {
+    closing = true;
+    workQueue = workQueue.then(() => {
+      try {
+        if (pdfium) {
+          closeDocument(pdfium);
+          pdfium.FPDF_DestroyLibrary();
+          pdfium = undefined;
+        }
+      } finally {
+        scope.close();
+      }
+    });
+    return;
   }
+  pendingIds.add(data.id);
+  workQueue = workQueue.then(async () => {
+    try {
+      if (closing) return;
+      const needsOpen = Boolean(data.blob) && active?.sourceId !== data.sourceId;
+      if (cancelledIds.has(data.id) && !needsOpen) return;
+      pdfium ??= await initialize();
+      if (closing) return;
+      const document = await openDocument(pdfium, data);
+      if (closing || cancelledIds.has(data.id)) return;
+      const pixels = render(pdfium, document, data);
+      scope.postMessage({ id: data.id, pixels }, [pixels]);
+    } catch (error) {
+      if (!closing && !cancelledIds.has(data.id)) {
+        scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      pendingIds.delete(data.id);
+      cancelledIds.delete(data.id);
+    }
+  });
 };
