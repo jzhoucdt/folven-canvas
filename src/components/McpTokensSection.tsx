@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createSyncClient, normalizeSyncUrl } from '../sync/syncClient';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 type McpTokenSummary = {
   tokenHash: string;
@@ -39,10 +40,9 @@ export function McpTokensSection({ serverUrl, authToken, accountId }: {
   useEffect(() => { void refresh(); }, [client]);
 
   async function copy(value: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyTextToClipboard(value)) {
       setStatus(`${label}已复制`);
-    } catch {
+    } else {
       setError('复制失败，请检查浏览器剪贴板权限');
     }
   }

@@ -22,6 +22,7 @@ import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { CollaboratorInitial, collaboratorRole } from './CollabPresence';
 import { Dialog } from './Dialog';
 import './shareWorkspaceModal.css';
@@ -227,11 +228,10 @@ function WorkspacePolicyModal(props: ShareWorkspaceModalProps & {
 
   async function copyLink(link: string) {
     if (!link) return;
-    try {
-      await navigator.clipboard.writeText(link);
+    if (await copyTextToClipboard(link)) {
       setCopyState('copied');
       window.setTimeout(() => setCopyState(null), 1800);
-    } catch {
+    } else {
       linkRef?.focus();
       linkRef?.select();
       setCopyState('select');
@@ -586,10 +586,9 @@ function useCopyLink(link: string) {
   const copyState = copyNotice?.link === link ? copyNotice.state : undefined;
 
   async function copyLink() {
-    try {
-      await navigator.clipboard.writeText(link);
+    if (await copyTextToClipboard(link)) {
       if (linkInput.current?.value === link) setCopyNotice({ link, state: 'copied' });
-    } catch {
+    } else {
       const input = linkInput.current;
       if (!input || input.value !== link) return;
       input.focus();
