@@ -200,7 +200,7 @@ describe('metadata-first workspace sync', () => {
 
     await expect(syncWorkspace(config, onShelfPulled)).resolves.toEqual({ cursor: 31, changed: true });
     expect(onShelfPulled).toHaveBeenCalledOnce();
-    expect(requestLog).toEqual(['GET /api/sync/bootstrap-metadata', 'shelf', 'POST /api/sync/ops', 'GET /api/sync/ops?since=30&limit=1000']);
+    expect(requestLog).toEqual(['GET /api/sync/bootstrap-metadata', 'shelf', 'POST /api/sync/ops']);
     expect(await inkDb.syncOps.count()).toBe(0);
   });
 
@@ -236,11 +236,11 @@ describe('metadata-first workspace sync', () => {
     ]);
     useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ...config, syncMode: 'cloud' } });
     useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncMode: 'self-hosted' } });
-    mockApi((url) => {
-      if (url.pathname === '/api/sync/cursor-window') return Response.json({ oldestRetainedCursor: 1, headCursor: 176021 });
+    mockApi((url, request) => {
       if (url.pathname === '/api/sync/bootstrap-metadata') {
         return Response.json({ cursor: 176021, folders, documents, toolPresets: [], sessionState: null, versions });
       }
+      if (url.pathname === '/api/sync/ops' && request?.method === 'POST') return Response.json({ cursors: [176022] });
       if (url.pathname === '/api/sync/ops') return Response.json({ cursor: 176021, operations: [], hasMore: false });
       if (url.pathname === '/api/sync/session') return Response.json({ sessionState: null });
       throw new Error(`Unexpected request ${url.pathname}`);
@@ -294,25 +294,25 @@ describe('metadata-first workspace sync', () => {
     });
     useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ...config, syncMode: 'cloud' } });
     const requests: string[] = [];
-    mockApi((url) => {
+    mockApi((url, request) => {
       requests.push(url.pathname);
-      if (url.pathname === '/api/sync/cursor-window') return Response.json({ oldestRetainedCursor: 1, headCursor: 176021 });
       if (url.pathname === '/api/sync/bootstrap-metadata') {
         return Response.json({ cursor: 176021, folders, documents, toolPresets: [], sessionState: null, versions });
       }
+      if (url.pathname === '/api/sync/ops' && request?.method === 'POST') return Response.json({ cursors: [176022] });
       if (url.pathname === '/api/sync/ops') return Response.json({ cursor: 176021, operations: [], hasMore: false });
       if (url.pathname === '/api/sync/session') return Response.json({ sessionState: null });
       throw new Error(`Unexpected request ${url.pathname}`);
     });
 
-    await expect(syncWorkspace(config, refreshLibrary)).resolves.toMatchObject({ cursor: 176021, changed: true });
+    await expect(syncWorkspace(config, refreshLibrary)).resolves.toMatchObject({ cursor: 176022, changed: true });
     expect(requests).toContain('/api/sync/bootstrap-metadata');
     const visible = useInkStore.getState().documents.filter((doc) => doc.trashedAt === null && !doc.parentWorkspaceId);
     expect(visible).toHaveLength(161); // 162 minus d660-005 with pending local delete
     expect(useInkStore.getState().folders.map(({ name }) => name).sort()).toEqual(folders.map(({ name }) => name).sort());
     expect(await inkDb.documents.get('d660-005')).toBeUndefined();
     expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: {
-      cursor: 176021, metadataBootstrapped: true, metadataReconcileVersion: 1, remoteHydratedWorkspaces: { b49501a7: 1 },
+      cursor: 176022, metadataBootstrapped: true, metadataReconcileVersion: 1, remoteHydratedWorkspaces: { b49501a7: 1 },
     } });
     // Second sync must NOT re-call bootstrap-metadata
     requests.length = 0;
@@ -372,7 +372,7 @@ describe('metadata-first workspace sync', () => {
     await expect(syncWorkspace(config)).resolves.toEqual({ cursor: 18, changed: true });
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(false);
     expect(fetchMock.mock.calls.map(([input]) => new URL(input).pathname))
-      .toEqual(['/api/sync/cursor-window', '/api/sync/bootstrap-metadata', '/api/sync/ops', '/api/snapshots']);
+      .toEqual(['/api/sync/bootstrap-metadata', '/api/sync/ops']);
     expect(await inkDb.strokes.bulkGet([existing.id, incoming.id])).toEqual([existing, incoming]);
   });
 
@@ -384,13 +384,11 @@ describe('metadata-first workspace sync', () => {
     const pending = createSyncOperation('documents', workspace.id, workspace.id, offline, offline.updatedAt);
     await inkDb.documents.put(offline);
     await inkDb.syncOps.put(pending);
-    await inkDb.kv.put({ key: stateKey, value: { cursor, metadataBootstrapped: true,
+    await inkDb.kv.put({ key: stateKey, value: { cursor, metadataBootstrapped: true, metadataReconcileVersion: 1,
       dirtySnapshots: {}, snapshotDates: {}, remoteHydratedWorkspaces: { study: cursor }, localWorkspaces: { 'local-only': 7 } } });
     const latest = stroke('latest-stroke', 'board:study', 4500);
     const fetchMock = mockApi((url, request) => {
       switch (url.pathname) {
-        case '/api/sync/cursor-window':
-          return Response.json({ headCursor: 5000, oldestRetainedCursor: 1 });
         case '/api/sync/bootstrap-metadata':
           return Response.json({ ...defaultMetadata, cursor: 5000, documents: [remote, other] });
         case '/api/sync/workspace/study':
@@ -402,8 +400,10 @@ describe('metadata-first workspace sync', () => {
             })]);
             return Response.json({ cursors: [5001] });
           }
-          expect(url.searchParams.get('since')).toBe('5000');
-          return Response.json({ operations: [], cursor: 5001, hasMore: false });
+          const since = Number(url.searchParams.get('since'));
+          if (since > 5000) return Response.json({ detail: { code: 'cursor_ahead', oldestRetainedCursor: 1, headCursor: 5000 } }, { status: 409 });
+          if (since > 0 && cursor === 100) return Response.json({ detail: { code: 'cursor_expired', oldestRetainedCursor: 5000, headCursor: 5000 } }, { status: 409 });
+          return Response.json({ operations: [], cursor: Math.max(since, 5000), hasMore: false });
         default: throw new Error(`Unexpected request ${url.pathname}`);
       }
     });
@@ -417,7 +417,7 @@ describe('metadata-first workspace sync', () => {
       } });
     })).resolves.toEqual({ cursor: 5001, changed: true });
     expect(fetchMock.mock.calls.slice(0, 2).map(([input]) => new URL(input).pathname))
-      .toEqual(['/api/sync/cursor-window', '/api/sync/bootstrap-metadata']);
+      .toEqual(['/api/sync/ops', '/api/sync/bootstrap-metadata']);
     expect(await workspaceDownloadState(config, workspace.id)).toBe('cached');
     expect(await workspaceDownloadState(config, other.id)).toBe('required');
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
@@ -746,7 +746,11 @@ describe('metadata-first workspace sync', () => {
       const fetchMock = mockApi(async (url, request) => {
         await new Promise((resolve) => setTimeout(resolve, delay));
         request?.signal?.throwIfAborted();
-        return Response.json(url.pathname === '/api/sync/workspace/study' ? emptyWorkspace : {});
+        if (url.pathname === '/api/sync/workspace/study') return Response.json(emptyWorkspace);
+        if (url.pathname === '/api/sync/ops' && request?.method === 'POST') return Response.json({ cursors: [] });
+        if (url.pathname === '/api/sync/ops') return Response.json({ operations: [], cursor: 0, hasMore: false });
+        if (url.pathname === '/api/sync/cursor-window') return Response.json({ oldestRetainedCursor: 0, headCursor: 0 });
+        return Response.json({});
       });
       const client = createSyncClient(config);
       const transfers = Promise.allSettled([
@@ -757,7 +761,8 @@ describe('metadata-first workspace sync', () => {
       ]);
 
       await vi.advanceTimersByTimeAsync(delay);
-      expect(await transfers).toEqual([{}, {}, {}, emptyWorkspace].map((value) => ({ status: 'fulfilled', value })));
+      expect(await transfers).toEqual([{ cursors: [] }, { operations: [], cursor: 0, hasMore: false }, {}, emptyWorkspace]
+        .map((value) => ({ status: 'fulfilled', value })));
       for (const [, request] of fetchMock.mock.calls) {
         expect(request?.signal).toBeInstanceOf(AbortSignal);
         expect(request?.signal).not.toBe(signal);
@@ -819,6 +824,7 @@ describe('metadata-first workspace sync', () => {
         pushed.push(...ops);
         return Response.json({ cursors: ops.map((_, index) => 11 + index) });
       }
+      if (url.pathname === '/api/sync/cursor-window') return Response.json({ oldestRetainedCursor: 1, headCursor: 15 });
       return Response.json({ cursor: 15, operations: [], hasMore: false });
     });
     await syncWorkspace(config);
@@ -845,7 +851,10 @@ describe('metadata-first workspace sync', () => {
     let releaseRequest!: () => void;
     const response = new Promise<void>((resolve) => { releaseRequest = resolve; });
     const requested = vi.fn();
-    mockApi(async () => { requested(); await response; return Response.json({ cursor: 30, operations: [], hasMore: false }); });
+    mockApi(async (url) => {
+      if (url.pathname === '/api/sync/cursor-window') return Response.json({ oldestRetainedCursor: 1, headCursor: 30 });
+      requested(); await response; return Response.json({ cursor: 30, operations: [], hasMore: false });
+    });
     let acquire!: () => void;
     const lockRequest = vi.fn((_name: string, callback: () => Promise<unknown>) => {
       if (!waiting) return callback();

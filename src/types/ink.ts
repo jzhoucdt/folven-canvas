@@ -46,6 +46,7 @@ export interface StrokePoint {
 
 export const solidPenKinds = ['gel', 'fountain', 'ballpoint'] as const;
 export type BrushKind = typeof solidPenKinds[number] | 'pencil' | 'highlighter' | 'engineering' | 'neon' | 'eraser';
+export type InkEngineVersion = 1 | 2;
 export function isSolidPen(kind: BrushKind): kind is typeof solidPenKinds[number] {
   return solidPenKinds.some((pen) => pen === kind);
 }
@@ -89,6 +90,7 @@ export interface BrushPreset {
   opacity: number;
   smoothing: number;
   pressureGamma?: number;
+  engineVersion?: InkEngineVersion;
   engineeringSubMode?: EngineeringSubMode;
   eraserMode?: EraserMode;
 }
@@ -151,6 +153,7 @@ export interface Stroke extends InkAuthorship {
   batchId?: string;
   /** The preset at draw time, so later preset edits preserve existing ink. */
   brush: BrushPreset;
+  engineVersion?: InkEngineVersion;
   pointerType?: 'pen' | 'mouse' | 'touch';
   pressureGamma?: number;
   points: StrokePoint[];
@@ -207,6 +210,7 @@ export interface StylusSettings {
   tailEraser: StylusButtonAction;
   holdToSnapEnabled: boolean;
   holdToSnapDelayMs: number;
+  previewLegacyWithV2?: boolean;
 }
 
 /** A positioned Markdown note attached to a board, PDF page, or scratchpad. */
@@ -393,6 +397,7 @@ export interface InkDocument {
   workspace?: StudyWorkspaceConfig;
   toolWheel?: WorkspaceToolWheel;
   title: string;
+  description?: string;
   kind: WorkspaceMode;
   folderId: string | null;
   tags: string[];
@@ -651,6 +656,8 @@ export interface TimeMachinePreviewState {
 export interface WorkspaceToolWheel {
   wheelSlots: WheelSlotConfig[];
   brushSlots: BrushPreset[];
+  quickInkSlots?: { writing: string[]; highlighter: string[] };
+  activeQuickInkIndices?: { writing: number; highlighter: number };
   activeTool: InkTool;
   activeBrushId: string;
   activeWheelSlotIndex?: number;
@@ -750,5 +757,9 @@ export interface InkPreferences {
   wheelPosition: WheelPosition | null;
   /** Most recent colors first, normalized `#RRGGBB`, at most six. */
   recentColors: string[];
+  /** Optional backward-compatible fixed 3-slot quick ink palettes for writing brushes vs highlighter. */
+  quickInkSlots?: { writing: string[]; highlighter: string[] };
+  /** Active quick ink slot index (0..2) per brush group. */
+  activeQuickInkIndices?: { writing: number; highlighter: number };
   workspaceSettings: WorkspaceSettings;
 }

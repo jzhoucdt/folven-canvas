@@ -20,7 +20,7 @@ from .stroke_codec import compact_stroke_value
 from .collab_canvas import canvas_authorship, canvas_privacy
 from .db import SHARE_ANNOTATIONS
 from .share_rooms import (
-    SHARE_SESSION_HEADER, ShareService, WorkspaceScope, _bootstrap_share, build_workspace_bootstrap,
+    SHARE_SESSION_HEADER, ShareService, WorkspaceScope, _bootstrap_share, _resources, build_workspace_bootstrap,
     validate_share_operation,
 )
 
@@ -192,7 +192,7 @@ class _SkeletonPublication:
 
 
 def _active_target(workspace: dict, documents: dict[str, dict], target_ids: set[str]) -> str | None:
-    """Choose the most recently focused canvas when metadata exposes one."""
+    """Choose the initial annotation target from the owner's workspace state."""
     reading_state = workspace.get("readingState")
     if isinstance(reading_state, dict):
         for field in ("activeTargetId", "targetId", "focusTarget"):
@@ -204,33 +204,69 @@ def _active_target(workspace: dict, documents: dict[str, dict], target_ids: set[
         if isinstance(target_id, str) and target_id in target_ids:
             return target_id
 
-    def active_dock_tab(node):
-        if not isinstance(node, dict):
-            return None
-        if node.get("type") == "group":
-            active_id = node.get("activeTabId")
-            return next(
-                (tab for tab in node.get("tabs", ()) if isinstance(tab, dict) and tab.get("id") == active_id), None,
-            )
-        for child in node.get("children", ()):
-            tab = active_dock_tab(child)
-            if tab is not None:
-                return tab
+    workspace_cfg = workspace.get("workspace")
+    if not isinstance(workspace_cfg, dict):
+        workspace_cfg = {}
+    resources = _resources(workspace)
+
+    def canvas_target(resource_id):
+        if isinstance(resource_id, str):
+            for resource in resources:
+                target_id = resource.get("targetId")
+                if resource.get("id") == resource_id and isinstance(target_id, str) and target_id:
+                    return target_id
         return None
 
-    tab = active_dock_tab(workspace.get("dockRoot"))
-    if tab is not None:
+    def page_target(document, doc_id, kind, page=None):
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            state = document.get("readingState")
+            page = state.get("page") if isinstance(state, dict) else None
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            page = 1
+        return f"{kind}-page:{doc_id}:{page}"
+
+    for doc_id in (workspace_cfg.get("focusedDocId"), workspace.get("focusedDocId")):
+        if not isinstance(doc_id, str):
+            continue
+        document = documents.get(doc_id, {})
+        kind = document.get("kind")
+        if kind in ("pdf", "docx"):
+            return page_target(document, doc_id, kind)
+        if target := canvas_target(doc_id):
+            return target
+        if kind == "board":
+            return f"board:{doc_id}"
+
+    def active_dock_tabs(node):
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "group":
+            active_id = node.get("activeTabId")
+            tabs = node.get("tabs")
+            if isinstance(active_id, str) and isinstance(tabs, list):
+                for tab in tabs:
+                    if isinstance(tab, dict) and tab.get("id") == active_id:
+                        yield node.get("id"), tab
+                        break
+        else:
+            children = node.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    yield from active_dock_tabs(child)
+
+    dock_root = workspace_cfg.get("dockRoot") or workspace.get("dockRoot")
+    active_group_id = workspace_cfg.get("activeGroupId") or workspace.get("activeGroupId")
+    tabs = sorted(active_dock_tabs(dock_root), key=lambda entry: not active_group_id or entry[0] != active_group_id)
+    for _, tab in tabs:
         doc_id = tab.get("docId") or tab.get("resourceId")
         document = documents.get(doc_id) if isinstance(doc_id, str) else None
-        if document is not None and tab.get("kind") in {"pdf", "docx"}:
+        kind = tab.get("kind")
+        if document is not None and kind in ("pdf", "docx"):
             page = tab.get("pinnedPageNumber") or tab.get("pinnedPage")
-            if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-                page = document.get("readingState", {}).get("page", 1)
-            if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-                page = 1
-            return f"{tab['kind']}-page:{doc_id}:{page}"
-        if tab.get("kind") == "canvas":
-            return f"board:{workspace['id']}"
+            return page_target(document, doc_id, kind, page)
+        if kind == "canvas":
+            resource_id = tab.get("resourceId") or tab.get("canvasId") or tab.get("id")
+            return canvas_target(resource_id) or f"board:{workspace['id']}"
 
     active_doc = None
     if isinstance(reading_state, dict):
@@ -240,8 +276,7 @@ def _active_target(workspace: dict, documents: dict[str, dict], target_ids: set[
     selected = next((doc for doc in pdf_docs if doc.get("id") == active_doc), None)
     selected = selected or (pdf_docs[0] if pdf_docs else None)
     if selected:
-        page = selected.get("readingState", {}).get("page", 1)
-        return f"pdf-page:{selected['id']}:{page if isinstance(page, int) and page > 0 else 1}"
+        return page_target(selected, selected["id"], "pdf")
     board_target = f"board:{workspace['id']}"
     if board_target in target_ids or not target_ids:
         return board_target

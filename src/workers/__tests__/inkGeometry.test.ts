@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../../canvas/strokeRenderer';
 import { shapeFromDrag } from '../../engine/shapeStroke';
 import type { BrushKind, Stroke } from '../../types/ink';
-import { performGeometryRequest, prepareStrokeGeometry } from '../inkGeometry';
+import { geometryZoomBucket, performGeometryRequest, prepareStrokeGeometry, strokeGeometryZoomBucket } from '../inkGeometry';
 import { InkRasterCache, packRasterStrokes } from '../inkRaster';
 import { strokeBounds } from '../../canvas/geometry';
 import { smoothPoints } from '../../engine/pressure';
@@ -21,6 +21,7 @@ function stroke(kind: BrushKind, smoothing: number): Stroke {
 class RecordedPath {
   commands: number[][] = [];
   moveTo(...coordinates: number[]) { this.commands.push(coordinates); }
+  lineTo(...coordinates: number[]) { this.commands.push(coordinates); }
   quadraticCurveTo(...coordinates: number[]) { this.commands.push(coordinates); }
   closePath() { this.commands.push([]); }
 }
@@ -28,8 +29,57 @@ class RecordedPath {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('live and worker contour parity', () => {
-  it.each(['gel', 'ballpoint', 'fountain'] as const)('traces exactly the same legacy %s path on both canvases', (kind) => {
-    const ink = stroke(kind, .65);
+  it('maps nearby zoom wheel ticks to stable geometry buckets', () => {
+    expect([.31, .29, .26].map(geometryZoomBucket)).toEqual([.5, .5, .5]);
+    expect([.21, .18].map(geometryZoomBucket)).toEqual([.25, .25]);
+  });
+  it('uses a single geometry bucket for V2 zooms at and above .5 and a compact low-zoom ribbon below .5', () => {
+    const ink = stroke('fountain', .3);
+    expect([.5, .75, 1, 2, 4].map((zoom) => strokeGeometryZoomBucket(ink, zoom))).toEqual([1, 1, 1, 1, 1]);
+    const full = prepareStrokeGeometry(ink, .5);
+    expect(full.outlineMode).toBe('polyline');
+    expect(full.outlineSubpaths?.[0].length).toBeGreaterThan(4);
+    expect(prepareStrokeGeometry(ink, .75)).toEqual(full);
+
+    const overview = prepareStrokeGeometry(ink, .2);
+    expect(overview.outlineMode).toBe('polyline');
+    expect(overview.outlineSubpaths?.[0].length).toBeLessThan(25);
+    expect(overview.outlineSubpaths?.[0].flat().every(Number.isFinite)).toBe(true);
+  });
+  it('renders unversioned legacy fountain strokes with v2 by default and keeps explicit v1 on legacy outlines', () => {
+    const legacyV2 = stroke('fountain', .28);
+    const explicitV1: Stroke = { ...stroke('fountain', .28), id: 'fountain-v1', engineVersion: 1 };
+    const original = structuredClone(legacyV2);
+    const paths: RecordedPath[] = [];
+    const context = { save: vi.fn(), restore: vi.fn(), setTransform: vi.fn(), fill(path: RecordedPath) { paths.push(path); } };
+    vi.stubGlobal('Path2D', RecordedPath);
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return context; }
+      transferToImageBitmap() { return {}; }
+    });
+    const zoom = 1;
+    const tile = { width: 600, height: 210, scale: zoom, zoom, translateX: 0, translateY: 0, darkPaper: false, bounds: legacyV2.bbox };
+    const cache = new InkRasterCache();
+    const delta = structuredClone(packRasterStrokes([legacyV2, explicitV1]));
+    expect(delta.points.length).toBe((legacyV2.points.length + explicitV1.points.length) * 6);
+    expect(delta.extended).toBeUndefined();
+    expect(cache.render({ kind: 'render', id: 1, strokeIds: [legacyV2.id], tile, delta }).kind).toBe('bitmap');
+
+    const reference = prepareStrokeGeometry(legacyV2, zoom);
+    expect(reference.outlineMode).toBe('polyline');
+    expect(performGeometryRequest({ kind: 'prepare', strokes: [structuredClone(legacyV2)], zoom }))
+      .toEqual({ kind: 'prepare', geometry: [reference] });
+    const expectedV2Path = (reference.outlineSubpaths ?? (reference.outline ? [reference.outline] : []))
+      .flatMap((ring) => [...ring, []]);
+    expect(paths[0].commands).toEqual(expectedV2Path);
+
+    expect(cache.render({ kind: 'render', id: 2, strokeIds: [explicitV1.id], tile }).kind).toBe('bitmap');
+    expect(paths[1].commands).not.toEqual(expectedV2Path);
+    expect(legacyV2).toEqual(original);
+  });
+
+  it.each(['gel', 'ballpoint', 'fountain'] as const)('traces exactly the same explicit v1 %s path on both canvases', (kind) => {
+    const ink: Stroke = { ...stroke(kind, .65), engineVersion: 1 };
     const reference = prepareStrokeGeometry(ink, 1);
     for (const [index, point] of ink.points.entries()) {
       point.timestamp = 0;
@@ -61,7 +111,7 @@ describe('live and worker contour parity', () => {
   });
 
   it.each([.15, .4, .75, .9])('matches full recomputation when a fold arrives across the append boundary at %s', (smoothing) => {
-    const ink = stroke('fountain', smoothing);
+    const ink: Stroke = { ...stroke('fountain', smoothing), engineVersion: 1 };
     const tail = ink.points.splice(65);
     const corner = ink.points.at(-1)!;
     const options = { isFinal: false };

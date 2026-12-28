@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, type CSSProperties } from 'react';
-import { useCollabStore, type RemoteLiveStroke } from '../store/collabStore';
-import { useInkStore } from '../store/useInkStore';
+import { useCollabStore, type RemoteLiveStroke, type StrokeIdLookup } from '../store/collabStore';
+import { hasStrokeId, useInkStore } from '../store/useInkStore';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId } from '../types/ink';
+import { CollaboratorAvatar } from '../components/CollabPresence';
 import { screen, type Camera, type Point } from './geometry';
 import './collabOverlay.css';
 
@@ -37,7 +38,7 @@ const LiveStroke = memo(function LiveStroke({ stroke }: { stroke: RemoteLiveStro
 });
 
 const StrokeLayer = memo(function StrokeLayer({ targetId, committedStrokeIds }: {
-  targetId: CanvasTargetId; committedStrokeIds: ReadonlySet<string>;
+  targetId: CanvasTargetId; committedStrokeIds: StrokeIdLookup;
 }) {
   const visibleStrokes = useCollabStore((state) => state.remoteLiveStrokesByTarget[targetId]);
   return visibleStrokes && Object.entries(visibleStrokes).map(([key, stroke]) => (
@@ -63,13 +64,17 @@ const LaserLayer = memo(function LaserLayer({ targetId }: { targetId: CanvasTarg
 
 const CursorLayer = memo(function CursorLayer({ targetId, camera }: LayerProps) {
   const visibleCursors = useCollabStore((state) => state.remoteCursorsByTarget[targetId]);
+  const participants = useCollabStore((state) => state.participants);
   return visibleCursors && Object.values(visibleCursors).map((cursor) => {
       const point = screen(cursor, camera);
       return <div key={cursor.clientId} className="collab-cursor" data-active={cursor.active || undefined}
+        data-world-x={cursor.x} data-world-y={cursor.y}
         style={{ transform: `translate(${point.x}px, ${point.y}px)`, '--collab-color': cursor.color } as CSSProperties}>
         <svg viewBox="0 0 16 18" width="16" height="18">
           <path d="M1 1 L14 8 L8 10 L6 16 Z" fill="var(--collab-color)" stroke="var(--ink-surface)" strokeWidth="1" />
         </svg>
+        {(() => { const participant = participants.find((peer) => peer.clientId === cursor.clientId); return participant
+          ? <CollaboratorAvatar participant={participant} size={16} /> : null; })()}
         <span className="collab-cursor-name lg-control" data-glass-tone="dark">{cursor.nickname}</span>
       </div>;
   });
@@ -79,7 +84,7 @@ export const CollabOverlay = memo(function CollabOverlay({ targetId, camera }: L
   const visible = useCollabStore((state) => Boolean(state.remoteCursorsByTarget[targetId] ||
     state.remoteLiveStrokesByTarget[targetId] || state.remoteLasersByTarget[targetId]));
   const strokes = useInkStore((state) => state.strokesByTarget[targetId] ?? EMPTY_STROKES);
-  const committedStrokeIds = useMemo(() => new Set(strokes.map(({ id }) => id)), [strokes]);
+  const committedStrokeIds = useMemo((): StrokeIdLookup => ({ has: (id) => hasStrokeId(strokes, id) }), [strokes]);
   useEffect(() => {
     useCollabStore.getState().setCommittedStrokes(targetId, documentIdForTarget(targetId), committedStrokeIds);
   }, [targetId, committedStrokeIds]);

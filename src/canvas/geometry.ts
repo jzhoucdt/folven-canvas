@@ -1,5 +1,6 @@
 import { snapLine } from '../engine/magneticSnap';
 import { activeRulerSnap, maximumStrokeRadius, rulerSmoothingThreshold } from '../engine/pressure';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { computeShapeBBox } from '../engine/shapeSnap';
 import { isClosedShape, shapeCornerRadius, shapeFrame, shapeStrokePaths, shapeStrokePoints } from '../engine/shapeStroke';
@@ -37,6 +38,19 @@ export function multiplyMatrix(a: Matrix, b: Matrix): Matrix {
   };
 }
 
+export function invertMatrix(m: Matrix): Matrix | null {
+  const det = m.a * m.d - m.b * m.c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  return {
+    a: m.d / det,
+    b: -m.b / det,
+    c: -m.c / det,
+    d: m.a / det,
+    e: (m.c * m.f - m.d * m.e) / det,
+    f: (m.b * m.e - m.a * m.f) / det,
+  };
+}
+
 export function snapRotationRadians(radians: number, shiftKey: boolean): { radians: number; degrees: number; snapped: boolean } {
   const degrees = radians * 180 / Math.PI;
   const step = shiftKey ? 15 : 90;
@@ -63,9 +77,25 @@ export function objectCorners(object: Positioned | CanvasPageFrame): Point[] {
 }
 
 export function getSelectionBounds({ strokes, notes, clips, images, docRefs = [], pageFrames }: InkSelection): BBox | null {
-  const points = [...strokes.flatMap(({ bbox }) => boxCorners(bbox)),
-    ...[...notes, ...clips, ...images, ...docRefs, ...pageFrames].flatMap(objectCorners)];
-  return points.length ? computePointsBBox(points) : null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const { bbox } of strokes) {
+    minX = Math.min(minX, bbox.minX, bbox.maxX);
+    minY = Math.min(minY, bbox.minY, bbox.maxY);
+    maxX = Math.max(maxX, bbox.minX, bbox.maxX);
+    maxY = Math.max(maxY, bbox.minY, bbox.maxY);
+  }
+  for (const objects of [notes, clips, images, docRefs, pageFrames]) {
+    for (const object of objects) {
+      for (const { x, y } of objectCorners(object)) {
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+  }
+  return strokes.length || notes.length || clips.length || images.length || docRefs.length || pageFrames.length
+    ? { minX, minY, maxX, maxY } : null;
 }
 
 function transformShape(shape: SnappedShape, m: Matrix): SnappedShape {
@@ -133,15 +163,38 @@ export function shapeStrokeBounds(shape: ShapeStrokeData): BBox {
   return computePointsBBox(shapeStrokePaths(shape).flat(), padding);
 }
 
-export function strokeBounds(stroke: Pick<Stroke, 'points' | 'brush' | 'pointerType' | 'snappedShape' | 'rulerSnap' | 'shape'>): BBox {
+export function strokeBounds(stroke: Pick<Stroke, 'points' | 'brush' | 'pointerType' | 'snappedShape' | 'rulerSnap' | 'shape' | 'engineVersion'>,
+  previewLegacyWithV2 = false): BBox {
   const { brush, points, pointerType, snappedShape, shape } = stroke;
   if (shape) return shapeStrokeBounds(shape);
   const legacyPadding = brush.size * (brush.kind === 'pencil' ? 1.4 : brush.kind === 'fountain' ? .75 : .5);
-  const padding = brush.kind === 'engineering' ? brush.size * 4 :
+  const padding = shouldUseInkEngineV2(stroke, previewLegacyWithV2) ? maximumStrokeRadius(brush) :
+    brush.kind === 'engineering' ? brush.size * 4 :
     brush.kind === 'neon' || (pointerType && !snappedShape) ? maximumStrokeRadius(brush) : legacyPadding;
   if (snappedShape) return computeShapeBBox(snappedShape, padding);
   const ruler = activeRulerSnap(stroke);
   return computePointsBBox(ruler ? [ruler.start, ruler.end] : points, padding);
+}
+
+/** History can have older, narrower persisted boxes. Expand them only in the render index. */
+const legacyDisplayBoundsCache = new WeakMap<Stroke, BBox>();
+const v2DisplayBoundsCache = new WeakMap<Stroke, BBox>();
+
+export function strokeDisplayBounds(stroke: Stroke, previewLegacyWithV2: boolean): BBox {
+  const cache = previewLegacyWithV2 ? v2DisplayBoundsCache : legacyDisplayBoundsCache;
+  const cached = cache.get(stroke);
+  if (cached) return cached;
+  if (!shouldUseInkEngineV2(stroke, previewLegacyWithV2) || !stroke.points.length) {
+    cache.set(stroke, stroke.bbox);
+    return stroke.bbox;
+  }
+  const bounds = strokeBounds(stroke, previewLegacyWithV2);
+  const displayBounds = {
+    minX: Math.min(bounds.minX, stroke.bbox.minX), minY: Math.min(bounds.minY, stroke.bbox.minY),
+    maxX: Math.max(bounds.maxX, stroke.bbox.maxX), maxY: Math.max(bounds.maxY, stroke.bbox.maxY),
+  };
+  cache.set(stroke, displayBounds);
+  return displayBounds;
 }
 
 export function applyStrokeBrushPatch(stroke: Stroke, patch: Partial<BrushPreset>, magneticSnapEnabled: boolean): Stroke {
