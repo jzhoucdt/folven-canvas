@@ -11,6 +11,7 @@ import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { CanvasImage, PdfClipCard } from '../../types/ink';
 import { REQUEST_TIMEOUT_MS } from '../requestTimeout';
+import { installAutoSync } from '../autoSync';
 import { getDeviceRecord, getLocalDeviceId } from '../deviceSyncState';
 import { uploadBlobSmart } from '../smartBlobUpload';
 import { AUTO_CLOUD_MEDIA_MAX_BYTES, MAX_CLOUD_BLOB_BYTES } from '../transferConstants';
@@ -1054,6 +1055,275 @@ describe('cloud sync', () => {
     await syncWorkspace(config);
     expect(cloud.pushed.map(({ opId }) => opId)).toEqual([unblocked.opId]);
     expect((await inkDb.syncOps.get(operation.opId))?.lastConflict).toEqual(saved?.lastConflict);
+  });
+
+  it('isolates HTTP 409 lastConflict to the matching operation group in a multi-op batch and pushes unblocked edits', async () => {
+    const opA = createSyncOperation('strokes', 'study', 'stroke-a', { ...sampleStroke, id: 'stroke-a' }, 100);
+    const opB = createSyncOperation('strokes', 'study', 'stroke-b', { ...sampleStroke, id: 'stroke-b' }, 102);
+    const opC = createSyncOperation('strokes', 'study', 'stroke-c', { ...sampleStroke, id: 'stroke-c' }, 103);
+    await inkDb.syncOps.bulkPut([opA, opB, opC]);
+
+    const pushed: SyncOperation[] = [];
+    const remoteOps: RemoteOperation[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+        return new Response(null, { status: 404 });
+      }
+      if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+        if (body.operations.some((op) => op.opId === opB.opId)) {
+          return Response.json(
+            { conflict: { conflictType: 'opid_payload_mismatch', opId: opB.opId, collection: 'strokes' } },
+            { status: 409 },
+          );
+        }
+        pushed.push(...body.operations);
+        const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+        return Response.json({ cursors: nextCursors });
+      }
+      if (url.pathname === '/api/sync/ops') {
+        const since = Number(url.searchParams.get('since'));
+        const delta = remoteOps.filter((op) => op.cursor > since);
+        return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+      }
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }));
+
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+
+    expect((await inkDb.syncOps.get(opA.opId))?.lastConflict).toBeUndefined();
+    expect((await inkDb.syncOps.get(opC.opId))?.lastConflict).toBeUndefined();
+    expect((await inkDb.syncOps.get(opB.opId))?.lastConflict).toMatchObject({ code: 'opid_payload_mismatch', opId: opB.opId });
+
+    await syncWorkspace(config);
+    expect(pushed.map(({ opId }) => opId)).toEqual([opA.opId, opC.opId]);
+    expect(await inkDb.syncOps.get(opA.opId)).toBeUndefined();
+    expect(await inkDb.syncOps.get(opC.opId)).toBeUndefined();
+    expect((await inkDb.syncOps.get(opB.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+  });
+
+  it('falls back to marking the full batch on HTTP 409 when conflict opId is absent or unmatched', async () => {
+    const stubConflict = (body: unknown) => {
+      vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input);
+        if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+          return new Response(null, { status: 404 });
+        }
+        if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+          return Response.json(body, { status: 409 });
+        }
+        if (url.pathname === '/api/sync/ops') {
+          return Response.json({ operations: [], cursor: 0, hasMore: false });
+        }
+        throw new Error(`Unexpected request ${url.pathname}`);
+      }));
+    };
+
+    const op1 = createSyncOperation('strokes', 'study', 'stroke-1', { ...sampleStroke, id: 'stroke-1' }, 200);
+    const op2 = createSyncOperation('strokes', 'study', 'stroke-2', { ...sampleStroke, id: 'stroke-2' }, 201);
+    await inkDb.syncOps.bulkPut([op1, op2]);
+    stubConflict({ detail: 'generic conflict without opId' });
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+    expect((await inkDb.syncOps.get(op1.opId))?.lastConflict?.code).toBe('conflict');
+    expect((await inkDb.syncOps.get(op2.opId))?.lastConflict?.code).toBe('conflict');
+
+    await inkDb.syncOps.clear();
+    const op3 = createSyncOperation('strokes', 'study', 'stroke-3', { ...sampleStroke, id: 'stroke-3' }, 202);
+    const op4 = createSyncOperation('strokes', 'study', 'stroke-4', { ...sampleStroke, id: 'stroke-4' }, 203);
+    await inkDb.syncOps.bulkPut([op3, op4]);
+    stubConflict({ conflict: { conflictType: 'opid_payload_mismatch', opId: 'unmatched-op-id', collection: 'strokes' } });
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+    expect((await inkDb.syncOps.get(op3.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+    expect((await inkDb.syncOps.get(op4.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+  });
+
+  it('continues auto-sync on mixed queues until only conflicted operations remain', async () => {
+    const originalDocument = globalThis.document;
+    const originalWindow = globalThis.window;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const documentTarget = new EventTarget();
+      Object.defineProperty(documentTarget, 'visibilityState', { get: () => 'visible' });
+      globalThis.document = documentTarget as Document;
+      globalThis.window = new EventTarget() as Window & typeof globalThis;
+
+      const opBlocked = createSyncOperation('strokes', 'study', 'stroke-blocked', { ...sampleStroke, id: 'stroke-blocked' }, 300);
+      const opUnblocked = createSyncOperation('strokes', 'study', 'stroke-ok', { ...sampleStroke, id: 'stroke-ok' }, 301);
+      await inkDb.syncOps.bulkPut([opBlocked, opUnblocked]);
+
+      const pushed: SyncOperation[] = [];
+      const remoteOps: RemoteOperation[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input);
+        if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+          return new Response(null, { status: 404 });
+        }
+        if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+          if (body.operations.some((op) => op.opId === opBlocked.opId)) {
+            return Response.json(
+              { conflict: { conflictType: 'opid_payload_mismatch', opId: opBlocked.opId, collection: 'strokes' } },
+              { status: 409 },
+            );
+          }
+          pushed.push(...body.operations);
+          const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+          return Response.json({ cursors: nextCursors });
+        }
+        if (url.pathname === '/api/sync/ops') {
+          const since = Number(url.searchParams.get('since'));
+          const delta = remoteOps.filter((op) => op.cursor > since);
+          return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+        }
+        throw new Error(`Unexpected request ${url.pathname}`);
+      }));
+
+      let attempts = 0;
+      let runDone!: () => void;
+      let nextRun = new Promise<void>((resolve) => { runDone = resolve; });
+      const run = vi.fn(async () => {
+        try {
+          await syncWorkspace(config);
+          attempts = 0;
+          return undefined;
+        } catch (error) {
+          attempts++;
+          return error instanceof Error ? error.message : String(error);
+        } finally {
+          const done = runDone;
+          nextRun = new Promise<void>((resolve) => { runDone = resolve; });
+          done();
+        }
+      });
+      const scheduler = installAutoSync({
+        run,
+        attempts: () => attempts,
+        changed: () => false,
+        hasConflicts: async () => {
+          const [total, conflicted] = await Promise.all([
+            inkDb.syncOps.count(),
+            inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count(),
+          ]);
+          return total > 0 && conflicted === total;
+        },
+      });
+      try {
+        // First run hits 409 on opBlocked, leaving opUnblocked unblocked so auto-sync schedules a retry.
+        const firstRun = nextRun;
+        await vi.advanceTimersByTimeAsync(150);
+        await firstRun;
+        await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(pushed).toEqual([]);
+
+        // Retry pushes opUnblocked, leaving only opBlocked so auto-sync pauses.
+        const secondRun = nextRun;
+        await vi.advanceTimersByTimeAsync(20_000);
+        await secondRun;
+        await vi.waitFor(async () => expect(await inkDb.syncOps.count()).toBe(1));
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(pushed.map(({ opId }) => opId)).toEqual([opUnblocked.opId]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        scheduler.close();
+      }
+    } finally {
+      vi.useRealTimers();
+      globalThis.document = originalDocument;
+      globalThis.window = originalWindow;
+    }
+  });
+
+  it('recovers from opid_payload_mismatch by re-keying opId on manual retry while preserving entity fields', async () => {
+    const ownerAccountId = JSON.stringify([config.serverUrl, config.accountId]);
+    const opMismatch: SyncOperation = {
+      ...createSyncOperation('strokes', 'study', 'stroke-mismatch', { ...sampleStroke, id: 'stroke-mismatch' }, 400),
+      ownerAccountId,
+    };
+    const opOther: SyncOperation = {
+      ...createSyncOperation('strokes', 'study', 'stroke-other', { ...sampleStroke, id: 'stroke-other' }, 401),
+      ownerAccountId,
+    };
+    await inkDb.syncOps.bulkPut([
+      { ...opMismatch, lastConflict: { code: 'opid_payload_mismatch', opId: opMismatch.opId, collection: 'strokes', at: 500 } },
+      { ...opOther, lastConflict: { code: 'conflict', opId: opOther.opId, collection: 'strokes', at: 500 } },
+    ]);
+
+    const pushed: SyncOperation[] = [];
+    const remoteOps: RemoteOperation[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+        return new Response(null, { status: 404 });
+      }
+      if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+        if (body.operations.some((op) => op.opId === opMismatch.opId)) {
+          return Response.json(
+            { conflict: { conflictType: 'opid_payload_mismatch', opId: opMismatch.opId, collection: 'strokes' } },
+            { status: 409 },
+          );
+        }
+        pushed.push(...body.operations);
+        const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+        return Response.json({ cursors: nextCursors });
+      }
+      if (url.pathname === '/api/sync/ops') {
+        const since = Number(url.searchParams.get('since'));
+        const delta = remoteOps.filter((op) => op.cursor > since);
+        return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+      }
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }));
+
+    const conflictOps = await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
+    await inkDb.transaction('rw', inkDb.syncOps, async () => {
+      for (const operation of conflictOps) {
+        const { lastConflict, ...rest } = operation;
+        if (lastConflict?.code === 'opid_payload_mismatch') {
+          const replacement = createSyncOperation(
+            operation.collection,
+            operation.documentId,
+            operation.entityId,
+            undefined,
+            Date.now(),
+          );
+          await inkDb.syncOps.delete(operation.opId);
+          await inkDb.syncOps.put({
+            ...rest,
+            opId: replacement.opId,
+            timestamp: replacement.timestamp,
+          });
+        } else {
+          await inkDb.syncOps.put(rest);
+        }
+      }
+    });
+
+    expect(await inkDb.syncOps.get(opMismatch.opId)).toBeUndefined();
+    const queued = await inkDb.syncOps.toArray();
+    expect(queued).toHaveLength(2);
+    const rekeyed = queued.find((op) => op.entityId === 'stroke-mismatch');
+    const kept = queued.find((op) => op.entityId === 'stroke-other');
+    expect(rekeyed).toMatchObject({
+      action: opMismatch.action,
+      value: opMismatch.value,
+      documentId: opMismatch.documentId,
+      collection: opMismatch.collection,
+      entityId: opMismatch.entityId,
+      ownerAccountId: opMismatch.ownerAccountId,
+    });
+    expect(rekeyed?.opId).not.toBe(opMismatch.opId);
+    expect(rekeyed?.timestamp).toBeGreaterThan(opMismatch.timestamp);
+    expect(rekeyed?.lastConflict).toBeUndefined();
+    expect(kept?.opId).toBe(opOther.opId);
+    expect(kept?.lastConflict).toBeUndefined();
+
+    await syncWorkspace(config);
+    expect(pushed.map(({ entityId }) => entityId).sort()).toEqual(['stroke-mismatch', 'stroke-other']);
+    expect(await inkDb.syncOps.count()).toBe(0);
   });
 
   it('reports sync phase and page progress through the callback', async () => {

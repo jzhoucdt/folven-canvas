@@ -61,7 +61,7 @@ import { multiWindowSync } from './sync/multiWindowSync';
 import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
-import { createSyncClient, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { createSyncClient, createSyncOperation, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
 import { createSyncDisplay, SyncDisplayContext } from './sync/syncDisplay';
@@ -555,14 +555,29 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
         if (!isCurrent()) return syncUnavailableMessage;
         conflictBlocked = conflictOps.length > 0;
-        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 条操作存在 409 冲突，已阻断推送`);
-        // 手动重试沿用 v0.2.3 语义：用户主动触发时清除冲突标记后重推；自动退避路径保持阻断。
+        // 手动重试：opid_payload_mismatch 冲突原子替换为新 opId 与时间戳，其余 409 就地清除冲突标记；自动同步跳过冲突项继续推送未阻塞更改。
         if (manual && conflictBlocked) {
           await inkDb.transaction('rw', inkDb.syncOps, async () => {
             for (const operation of conflictOps) {
               if (!isCurrent()) return;
-              delete operation.lastConflict;
-              await inkDb.syncOps.put(operation);
+              const { lastConflict, ...rest } = operation;
+              if (lastConflict?.code === 'opid_payload_mismatch') {
+                const replacement = createSyncOperation(
+                  operation.collection,
+                  operation.documentId,
+                  operation.entityId,
+                  undefined,
+                  Date.now(),
+                );
+                await inkDb.syncOps.delete(operation.opId);
+                await inkDb.syncOps.put({
+                  ...rest,
+                  opId: replacement.opId,
+                  timestamp: replacement.timestamp,
+                });
+              } else {
+                await inkDb.syncOps.put(rest);
+              }
             }
           });
           if (!isCurrent()) return syncUnavailableMessage;
@@ -876,8 +891,17 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       changed: () => syncChanged.current,
       inFlight: () => syncRequest.current !== null,
       shouldRetry: () => !syncHalted.current,
-      hasConflicts: async () => hasForeignAccountCache() ? (await readAccountQueue()).some(({ lastConflict }) => lastConflict)
-        : (await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count()) > 0,
+      hasConflicts: async () => {
+        if (hasForeignAccountCache()) {
+          const queued = await readAccountQueue();
+          return queued.length > 0 && queued.every(({ lastConflict }) => Boolean(lastConflict));
+        }
+        const [total, conflicted] = await Promise.all([
+          inkDb.syncOps.count(),
+          inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count(),
+        ]);
+        return total > 0 && conflicted === total;
+      },
     });
     autoScheduler.current = scheduler;
     void inkDb.kv.get(pendingExitKey).then((marker) => {

@@ -403,14 +403,25 @@ describe('Wave 4B transfer UI', () => {
     expect(useTransferStore.getState()).toMatchObject({ lastSyncedAt, justSyncedUntil: null });
   });
 
-  it('does not schedule automatic backoff for a blocked operation and clears its conflict on manual retry', async () => {
-    const op = createSyncOperation('strokes', 'book', 'stroke', { id: 'stroke', targetId: 'pdf-page:book:2' });
+  it('does not schedule automatic backoff when all queued operations are conflicted and re-keys opid_payload_mismatch on manual retry', async () => {
+    const op = createSyncOperation('strokes', 'book', 'stroke', { id: 'stroke', targetId: 'pdf-page:book:2' }, 100);
+    const otherOp = createSyncOperation('strokes', 'book', 'stroke-other', { id: 'stroke-other', targetId: 'pdf-page:book:2' }, 101);
     const lastConflict = { code: 'opid_payload_mismatch', opId: op.opId, at: Date.now() };
-    await inkDb.syncOps.put({ ...op, lastConflict });
+    const otherConflict = { code: 'conflict', opId: otherOp.opId, at: Date.now() };
+    await inkDb.syncOps.bulkPut([{ ...op, lastConflict }, { ...otherOp, lastConflict: otherConflict }]);
     const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockImplementation(async () => {
-      // A successful retry acknowledges this operation before the UI can show its receipt.
-      expect(await inkDb.syncOps.get(op.opId)).toEqual(op);
-      await inkDb.syncOps.delete(op.opId);
+      const queued = await inkDb.syncOps.toArray();
+      const unblocked = queued.filter((item) => !item.lastConflict);
+      if (!unblocked.length) return { cursor: 0, changed: false };
+      // Manual retry re-keys opid_payload_mismatch with a new opId and clears non-mismatch conflicts in place.
+      expect(await inkDb.syncOps.get(op.opId)).toBeUndefined();
+      const rekeyed = unblocked.find((item) => item.entityId === op.entityId);
+      const inPlace = unblocked.find((item) => item.entityId === otherOp.entityId);
+      expect(rekeyed?.opId).not.toBe(op.opId);
+      expect(rekeyed?.timestamp).toBeGreaterThan(op.timestamp);
+      expect(rekeyed).toMatchObject({ action: op.action, value: op.value, documentId: op.documentId, collection: op.collection, entityId: op.entityId });
+      expect(inPlace).toEqual(otherOp);
+      await inkDb.syncOps.bulkDelete(unblocked.map(({ opId }) => opId));
       return { cursor: 1, changed: true };
     });
     await act(() => root.render(<App />));
@@ -422,9 +433,9 @@ describe('Wave 4B transfer UI', () => {
     await act(async () => {
       await vi.waitFor(() => expect(conflicts).toHaveBeenCalledTimes(3));
       const retryCheck = conflicts.mock.results[2].value;
-      expect(await retryCheck.count()).toBe(1);
+      expect(await retryCheck.count()).toBe(2);
     });
-    expect(syncWorkspace).not.toHaveBeenCalled();
+    expect(syncWorkspace).toHaveBeenCalledOnce();
     expect(timeout.mock.calls.some(([, delay]) => delay === 20_000)).toBe(false);
 
     await act(() => pill().click());
@@ -433,7 +444,7 @@ describe('Wave 4B transfer UI', () => {
       button('重试', queue()!).click();
       await vi.waitFor(() => expect(useTransferStore.getState().lastSyncedAt).not.toBeNull());
     });
-    expect(syncWorkspace).toHaveBeenCalledOnce();
+    expect(syncWorkspace).toHaveBeenCalledTimes(2);
     expect(await inkDb.syncOps.count()).toBe(0);
   });
 

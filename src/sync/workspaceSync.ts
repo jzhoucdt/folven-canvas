@@ -999,8 +999,12 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
       if (error instanceof SyncHttpError && error.status === 409) {
         const conflict = error.conflict ?? { code: 'conflict', opId: batch[0]?.newest.opId,
           collection: batch[0]?.newest.collection };
+        const conflictOpId = error.conflict?.opId?.trim();
+        const matchedGroup = conflictOpId
+          ? batch.find(({ newest, ids }) => newest.opId === conflictOpId || ids.includes(conflictOpId))
+          : undefined;
         await inkDb.transaction('rw', inkDb.syncOps, async () => {
-          const opIds = batch.flatMap(({ ids }) => ids);
+          const opIds = matchedGroup ? matchedGroup.ids : batch.flatMap(({ ids }) => ids);
           if (!opIds.length) return;
           const queuedRows = await inkDb.syncOps.bulkGet(opIds);
           const now = Date.now();
