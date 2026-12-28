@@ -3,7 +3,7 @@
   top: 64px;
   bottom: 12px;
   left: 14px;
-  z-index: 35;
+  z-index: var(--ink-z-sidebar);
   display: flex;
   flex-direction: column;
   min-height: 0;

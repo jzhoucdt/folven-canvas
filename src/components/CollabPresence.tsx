@@ -29,7 +29,7 @@ export function CollaboratorAvatar({ participant, size = 28, ring }: {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [participant.avatarUrl]);
   const valid = typeof participant.avatarUrl === 'string' && /^https?:\/\//i.test(participant.avatarUrl);
-  return <span className="collaborator-avatar" data-ring={ring} style={{ ...collabStyle(participant.color), width: size, height: size }}>
+  return <span className="collaborator-avatar" data-ring={ring} style={{ ...collabStyle(participant.color), '--avatar-size': `${size}px` } as CSSProperties}>
     {valid && !failed ? <img src={participant.avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setFailed(true)} /> : <CollaboratorInitial participant={participant} />}
   </span>;
 }

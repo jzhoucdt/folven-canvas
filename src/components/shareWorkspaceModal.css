@@ -199,7 +199,7 @@
 .share-workspace-form-actions .lg-btn-prominent:disabled {
   --lg-prominent-bg: var(--lg-well-bg);
   --lg-prominent-fg: var(--ink-text-muted);
-  opacity: 1 !important;
+  opacity: 1;
 }
 
 .share-workspace-confirm p {
@@ -330,7 +330,7 @@
 .share-policy-member-copy strong { color: var(--ink-text-primary); font-size: var(--ink-fs-xs); font-weight: 550; }
 .share-policy-member-copy small { color: var(--ink-text-muted); font-size: var(--ink-fs-2xs); }
 .share-policy-empty { padding: 14px; text-align: center; }
-.share-removal-dialog { z-index: 180; width: min(calc(480px * var(--ink-ui-scale)), calc(100vw - 24px)); }
+.share-removal-dialog { z-index: var(--ink-z-dialog-confirm); width: min(calc(480px * var(--ink-ui-scale)), calc(100vw - 24px)); }
 .share-removal-content { gap: 12px; }
 .share-policy-removal-person { display: flex; align-items: center; gap: 10px; color: var(--ink-text-primary); }
 .share-removal-option { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--ink-border); border-radius: 12px; background: var(--lg-well-bg); cursor: pointer; }

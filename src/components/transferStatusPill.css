@@ -173,7 +173,7 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
   --lg-control-blur: 8px;
   display: flex;
   position: absolute;
-  z-index: 45;
+  z-index: var(--ink-z-popover);
   top: calc(100% + calc(10px * var(--ink-ui-scale)));
   right: 0;
   flex-direction: column;

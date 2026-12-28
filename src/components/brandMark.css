@@ -2,6 +2,8 @@
   position: relative;
   display: inline-flex;
   flex: none;
+  width: var(--brand-mark-size, 24px);
+  height: var(--brand-mark-size, 24px);
   align-items: center;
   justify-content: center;
   line-height: 0;

@@ -70,7 +70,7 @@ header:has(> .folven-window-drag-region) > :not(.folven-window-drag-region, .fol
   position: fixed;
   top: 14px;
   right: 0;
-  z-index: 61;
+  z-index: var(--ink-z-window-controls);
 }
 
 .folven-window-controls {

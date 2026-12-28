@@ -132,8 +132,8 @@
 
 .shared-card .shared-primary:disabled {
   --lg-prominent-bg: var(--lg-well-bg);
-  color: var(--ink-text-muted) !important;
-  opacity: 1 !important;
+  color: var(--ink-text-muted);
+  opacity: 1;
 }
 
 .shared-join-form .ink-glass-input:focus,
@@ -167,12 +167,12 @@
   min-height: 100%;
   --folven-native-controls-space: 110px;
 }
-.shared-standalone-shell > .folven-window-drag-region { z-index: 60; }
-.shared-window-controls { position: fixed; top: 14px; right: 0; z-index: 61; }
+.shared-standalone-shell > .folven-window-drag-region { z-index: var(--ink-z-modal); }
+.shared-window-controls { position: fixed; top: 14px; right: 0; z-index: var(--ink-z-window-controls); }
 
 .shared-toolbar {
   position: relative;
-  z-index: 20;
+  z-index: var(--ink-z-stage-overlay);
   display: flex;
   flex: none;
   flex-wrap: wrap;

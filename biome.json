@@ -15,13 +15,13 @@
 			"a11y": "off",
 			"style": {
 				"noNonNullAssertion": "off",
-				"noDescendingSpecificity": "off",
+				"noDescendingSpecificity": "warn",
 				"useTemplate": "off",
 				"useExponentiationOperator": "off",
 				"useImportType": "warn"
 			},
 			"complexity": {
-				"noImportantStyles": "off",
+				"noImportantStyles": "error",
 				"noUselessEscapeInRegex": "off",
 				"noUselessStringRaw": "off",
 				"noUselessFragments": "off",

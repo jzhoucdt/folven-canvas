@@ -7,6 +7,8 @@ import { DockGroup } from '../DockGroup';
 import { DockViewport } from '../DockViewport';
 import workspaceStyles from '../studyWorkspace.css?raw';
 import explorerStyles from '../workspaceExplorer.css?raw';
+import coreTokensCss from '@folven/tokens/core.css?raw';
+import appTokensCss from '../../styles/tokens.css?raw';
 import { WORKSPACE_RESOURCE_MIME } from '../WorkspaceExplorer';
 
 const video: WorkspaceResource = { id: 'playing', kind: 'video', label: '01.mp4', createdAt: 1 };
@@ -40,9 +42,38 @@ describe('video pane docking preview', () => {
     expect(preview).toContain('place-items: center;');
     expect(preview).toContain('pointer-events: none;');
 
-    const previewZ = Number(preview.match(/z-index:\s*(\d+)/)?.[1]);
-    const headerZ = Number(declarations('.study-pane-header').match(/z-index:\s*(\d+)/)?.[1]);
-    const sidebarZ = Number(explorerStyles.match(/\.workspace-explorer\s*\{[\s\S]*?z-index:\s*(\d+)/)?.[1]);
+    function resolveZIndex(cssBlock: string): number {
+      const match = cssBlock.match(/z-index:\s*([^;]+)/);
+      expect(match, cssBlock).not.toBeNull();
+      const raw = match![1].trim();
+      if (/^\d+$/.test(raw)) return Number(raw);
+      const tokenName = raw.match(/^var\((--[\w-]+)\)$/)?.[1];
+      expect(tokenName, raw).toBeTruthy();
+      const defs = new Map<string, string>();
+      for (const sheet of [coreTokensCss, appTokensCss]) {
+        const cleaned = sheet.replace(/\/\*[\s\S]*?\*\//g, '');
+        for (const [, name, val] of cleaned.matchAll(/(--(?:fv|ink)-z-[\w-]+):\s*([^;]+);/g)) {
+          defs.set(name, val.trim());
+        }
+      }
+      const evalExpr = (expr: string): number => {
+        if (/^-?\d+$/.test(expr)) return Number(expr);
+        const direct = expr.match(/^var\((--[\w-]+)\)$/);
+        if (direct) return evalExpr(defs.get(direct[1])!);
+        const calc = expr.match(/^calc\(var\((--[\w-]+)\)\s*([+-])\s*(\d+)\)$/);
+        if (calc) {
+          const base = evalExpr(defs.get(calc[1])!);
+          return calc[2] === '+' ? base + Number(calc[3]) : base - Number(calc[3]);
+        }
+        throw new Error(`Unsupported z-index expression: ${expr}`);
+      };
+      return evalExpr(defs.get(tokenName!)!);
+    }
+
+    const previewZ = resolveZIndex(preview);
+    const headerZ = resolveZIndex(declarations('.study-pane-header'));
+    const sidebarRule = explorerStyles.match(/\.workspace-explorer\s*\{[\s\S]*?\}/)?.[0] ?? '';
+    const sidebarZ = resolveZIndex(sidebarRule);
     expect(previewZ).toBeLessThan(headerZ);
     expect(previewZ).toBeLessThan(sidebarZ);
   });

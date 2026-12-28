@@ -19,7 +19,7 @@
   --orb-origin: calc(100% - 48px) calc(100% - 48px);
   position: absolute;
   inset: 0;
-  z-index: 40;
+  z-index: var(--ink-z-dropdown);
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
@@ -297,8 +297,8 @@
   pointer-events: none;
 }
 .rpw-root .rpw-badge .ink-selection-badge-dot { display: none; }
-.rpw-root.is-proximity-faded { opacity: 1 !important; }
-.rpw-root.is-writing, .rpw-root.is-writing * { pointer-events: none !important; }
+.rpw-root.is-proximity-faded { opacity: 1; }
+.rpw-root.is-writing, .rpw-root.is-writing * { pointer-events: none; }
 
 .rpw-slot-config, .rpw-tool-params { font-size: var(--ink-fs-sm); }
 .rpw-slot-pill, .rpw-tool-done {

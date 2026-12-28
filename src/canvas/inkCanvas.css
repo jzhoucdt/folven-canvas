@@ -385,7 +385,7 @@
   position: fixed;
   top: 0;
   left: 0;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   width: min(240px, 34vw);
   max-height: 220px;
   aspect-ratio: var(--ink-lift-ratio, 1);
@@ -651,7 +651,7 @@ html[data-optical-tier="satin"] .ink-selection-brush-kind-menu { --brush-menu-op
 .ink-crop-region { fill: #ffffff15; stroke: white; stroke-width: 2px; stroke-dasharray: 5 3; }
 .ink-workspace-status {
   position: fixed;
-  z-index: 40;
+  z-index: var(--ink-z-dropdown);
   right: 16px;
   bottom: 68px;
   max-width: calc(100% - 32px);

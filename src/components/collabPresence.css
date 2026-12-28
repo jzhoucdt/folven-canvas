@@ -36,6 +36,8 @@
 .collaborator-avatar {
   overflow: hidden;
   position: relative;
+  width: var(--avatar-size, 28px);
+  height: var(--avatar-size, 28px);
   border: 1.5px solid var(--ink-surface);
   border-radius: 50%;
   background: color-mix(in srgb, var(--collab-color, var(--accent)) 15%, var(--ink-surface));
@@ -157,7 +159,7 @@ button.collab-presence-row[aria-pressed='true'] {
 
 .collab-follow-status {
   position: fixed;
-  z-index: 61;
+  z-index: var(--ink-z-window-controls);
   top: 60px;
   left: 50%;
   transform: translateX(-50%);

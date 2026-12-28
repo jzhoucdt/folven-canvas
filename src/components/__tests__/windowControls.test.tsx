@@ -109,7 +109,7 @@ describe('Native window controls', () => {
   it('excludes native controls from generic drag-host stacking rules', () => {
     expect(stylesheet).toMatch(/\.folven-window-drag-host:has\(> \.folven-window-drag-region\) > :not\(\.folven-window-drag-region, \.folven-window-controls\)/);
     expect(stylesheet).toMatch(/header:has\(> \.folven-window-drag-region\) > :not\(\.folven-window-drag-region, \.folven-window-controls\)/);
-    expect(stylesheet).toMatch(/:where\([^)]*\.ink-launch-window-controls[^)]*\)[\s\S]*z-index:\s*61/);
+    expect(stylesheet).toMatch(/:where\([^)]*\.ink-launch-window-controls[^)]*\)[\s\S]*z-index:\s*var\(--ink-z-window-controls\)/);
   });
 
   it('declares native CSS dragging only on the dedicated Windows region', () => {

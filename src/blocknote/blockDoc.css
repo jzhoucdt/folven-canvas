@@ -184,7 +184,7 @@
 
 .block-commands {
   position: fixed;
-  z-index: 2000;
+  z-index: var(--ink-z-slash-menu);
   display: flex;
   flex-direction: column;
   width: min(248px, calc(100vw - 16px));

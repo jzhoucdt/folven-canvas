@@ -124,7 +124,7 @@ html.dark .study-pane .pdf-workspace {
 .pdf-clip-mode-banner.pdf-link-mode-toggle {
   top: 12px;
   left: 50%;
-  z-index: 24;
+  z-index: var(--ink-z-stage-banner);
   transform: translateX(-50%);
   display: flex;
   align-items: center;
@@ -318,7 +318,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 
 .pdf-virtual-toast {
   position: absolute;
-  z-index: 20;
+  z-index: var(--ink-z-stage-overlay);
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
@@ -419,7 +419,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 
 .pdf-margin-resize-preview.lg-control {
   position: absolute;
-  z-index: 25;
+  z-index: var(--ink-z-stage-preview);
   top: calc(50% - 33px);
   right: 0;
   padding: 4px 8px;
@@ -531,7 +531,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 .pdf-spinner { animation: pdf-spin 0.9s linear infinite; }
 @keyframes pdf-spin { to { transform: rotate(360deg); } }
 
-.pdf-clip-overlay { z-index: 20; cursor: var(--fv-cursor-crosshair); }
+.pdf-clip-overlay { z-index: var(--ink-z-stage-overlay); cursor: var(--fv-cursor-crosshair); }
 .pdf-clip-selection.lg-control {
   position: absolute;
   pointer-events: none;
@@ -558,7 +558,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 
 .pdf-page-pulse {
   position: absolute;
-  z-index: 22;
+  z-index: var(--ink-z-stage-pulse);
   inset: 0;
   pointer-events: none;
   animation: pdf-pulse 0.75s ease-out 2;
@@ -570,7 +570,7 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 
 .pdf-clip-error {
   position: absolute;
-  z-index: 24;
+  z-index: var(--ink-z-stage-banner);
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
@@ -701,11 +701,11 @@ html.dark .pdf-reader-zoom {
 .scratchpad-canvas[data-focused] { box-shadow: inset 0 0 0 1px var(--accent-ring); transition: box-shadow 300ms ease; }
 
 /* Bidirectional PDF ↔ scratchpad anchors */
-.pdf-anchor-layer { position: absolute; inset: 0; z-index: 21; pointer-events: none; }
+.pdf-anchor-layer { position: absolute; inset: 0; z-index: var(--ink-z-stage-anchor); pointer-events: none; }
 .pdf-anchor-badge { pointer-events: auto; z-index: 1; }
 .pdf-anchor-badge:hover, .pdf-anchor-badge:focus-visible { z-index: 2; }
 .pdf-clip-overlay ~ .pdf-anchor-layer .pdf-anchor-badge { pointer-events: none; opacity: .5; }
-.pdf-rect-pulse { z-index: 23; }
+.pdf-rect-pulse { z-index: var(--ink-z-stage-highlight); }
 /* Scratchpad search / anchor focus uses the prototype's jump highlight pulse (canvas owns the element). */
 .scratchpad-canvas .ink-search-focus {
   border-radius: 8px;

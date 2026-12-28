@@ -3,7 +3,7 @@
 .tm-drawer-overlay {
   position: absolute;
   inset: 0;
-  z-index: 70;
+  z-index: var(--ink-z-timemachine);
   pointer-events: none;
 }
 
@@ -552,7 +552,7 @@
 .ink-canvas-preview-readonly {
   position: absolute;
   inset: 0;
-  z-index: 15;
+  z-index: var(--ink-z-stage-base);
   pointer-events: none;
 }
 

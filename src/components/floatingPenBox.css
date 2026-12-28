@@ -1,7 +1,7 @@
 /* Capsule pen dock — visuals are Tailwind (prototype CapsulePenDock); this file only handles dock positioning. */
 .ink-pen-box {
   position: absolute;
-  z-index: 40;
+  z-index: var(--ink-z-dropdown);
   width: max-content;
   transition: opacity 200ms ease;
 }
@@ -97,7 +97,7 @@
 .ink-pen-panel { scrollbar-width: thin; }
 .ink-pen-panel.lg-surface {
   position: fixed;
-  z-index: 55;
+  z-index: var(--ink-z-floating-panel);
 }
 
 @media (prefers-reduced-motion: reduce) {

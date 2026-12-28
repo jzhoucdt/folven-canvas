@@ -4,7 +4,7 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 20;
+  z-index: var(--ink-z-stage-overlay);
 }
 
 .spatial-badge.lg-control {
@@ -142,7 +142,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
 
 .spatial-badge-menu.lg-modal {
   position: fixed;
-  z-index: 10000;
+  z-index: var(--ink-z-tooltip-top);
   display: grid;
   box-sizing: border-box;
   width: 176px;
@@ -182,7 +182,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
 
 .spatial-link-hover-peek.lg-modal {
   position: fixed;
-  z-index: 9999;
+  z-index: var(--ink-z-fullscreen);
   min-width: 200px;
   max-width: 320px;
   border-radius: 16px;
@@ -279,7 +279,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -313,7 +313,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
   position: absolute;
   bottom: 16px;
   left: 16px;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   display: flex;
   align-items: center;
   gap: 5px;
@@ -334,7 +334,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
   top: 8px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 50;
+  z-index: var(--ink-z-drawer);
   display: flex;
   align-items: center;
   border-radius: 14px;
@@ -399,7 +399,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
   bottom: 18px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 61;
+  z-index: var(--ink-z-window-controls);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -451,7 +451,7 @@ html.dark .spatial-badge[data-spatial-link-badge]:hover {
 .ink-link-pick-overlay {
   position: absolute;
   inset: 0;
-  z-index: 30;
+  z-index: var(--ink-z-pane-chrome);
   cursor: var(--fv-cursor-crosshair);
   touch-action: none;
 }

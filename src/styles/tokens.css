@@ -118,6 +118,46 @@
   --r-pill: 9999px; --r-pane: 18px; --r-panel: 20px; --r-modal: 22px; --r-well: 12px;
   --ease-snappy: cubic-bezier(0.22,1.15,0.36,1); --ease-fluid: cubic-bezier(0.20,1.06,0.32,1); --ease-settling: cubic-bezier(0.22,1,0.36,1);
   --stage-backdrop: var(--fv-canvas-stage); --ink-hairline: rgba(0,0,0,0.075); --ink-hairline-strong: rgba(0,0,0,0.13);
+
+  /* ── Layering scale (derived from @folven/tokens --fv-z-dropdown: 40, --fv-z-modal: 60, --fv-z-toast: 80) ── */
+  --ink-z-stage-base: calc(var(--fv-z-dropdown) - 25);
+  --ink-z-stage-collab: calc(var(--fv-z-dropdown) - 21);
+  --ink-z-stage-overlay: calc(var(--fv-z-dropdown) - 20);
+  --ink-z-stage-anchor: calc(var(--fv-z-dropdown) - 19);
+  --ink-z-stage-pulse: calc(var(--fv-z-dropdown) - 18);
+  --ink-z-stage-highlight: calc(var(--fv-z-dropdown) - 17);
+  --ink-z-stage-banner: calc(var(--fv-z-dropdown) - 16);
+  --ink-z-stage-preview: calc(var(--fv-z-dropdown) - 15);
+  --ink-z-pane-chrome: calc(var(--fv-z-dropdown) - 10);
+  --ink-z-pane-header: calc(var(--fv-z-dropdown) - 9);
+  --ink-z-pane-divider: calc(var(--fv-z-dropdown) - 6);
+  --ink-z-sidebar: calc(var(--fv-z-dropdown) - 5);
+  --ink-z-batch-bar: calc(var(--fv-z-dropdown) - 3);
+  --ink-z-topbar: calc(var(--fv-z-dropdown) - 2);
+  --ink-z-dropdown: var(--fv-z-dropdown);
+  --ink-z-popover: calc(var(--fv-z-dropdown) + 5);
+  --ink-z-drawer: calc(var(--fv-z-dropdown) + 10);
+  --ink-z-stage-controls: calc(var(--fv-z-dropdown) + 14);
+  --ink-z-floating-panel: calc(var(--fv-z-dropdown) + 15);
+  --ink-z-activity: calc(var(--fv-z-dropdown) + 16);
+  --ink-z-modal: var(--fv-z-modal);
+  --ink-z-window-controls: calc(var(--fv-z-modal) + 1);
+  --ink-z-timemachine: calc(var(--fv-z-modal) + 10);
+  --ink-z-toast: var(--fv-z-toast);
+  --ink-z-context-menu: calc(var(--fv-z-toast) + 10);
+  --ink-z-modal-backdrop: calc(var(--fv-z-toast) + 19);
+  --ink-z-modal-elevated: calc(var(--fv-z-toast) + 20);
+  --ink-z-menu-elevated: calc(var(--fv-z-toast) + 30);
+  --ink-z-dialog-confirm: calc(var(--fv-z-toast) + 40);
+  --ink-z-launch: calc(var(--fv-z-toast) + 50);
+  --ink-z-error-modal: calc(var(--fv-z-toast) + 60);
+  --ink-z-error-root: calc(var(--fv-z-toast) + 70);
+  --ink-z-command-palette: calc(var(--fv-z-toast) + 80);
+  --ink-z-transition: calc(var(--fv-z-toast) + 81);
+  --ink-z-slash-menu: calc(var(--fv-z-toast) + 90);
+  --ink-z-portal: calc(var(--fv-z-toast) + 100);
+  --ink-z-fullscreen: calc(var(--fv-z-toast) + 110);
+  --ink-z-tooltip-top: calc(var(--fv-z-toast) + 111);
 }
 
 :root.dark, [data-theme="dark"] {

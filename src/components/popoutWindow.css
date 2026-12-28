@@ -8,11 +8,11 @@
 }
 
 .ink-popout:has(> .folven-window-drag-region) { --folven-native-controls-space: 110px; }
-.ink-popout.folven-window-drag-host:has(> .folven-window-drag-region) > .folven-window-drag-region { z-index: 60; }
-.ink-popout-window-controls { position: fixed; top: 14px; right: 0; z-index: 61; }
+.ink-popout.folven-window-drag-host:has(> .folven-window-drag-region) > .folven-window-drag-region { z-index: var(--ink-z-modal); }
+.ink-popout-window-controls { position: fixed; top: 14px; right: 0; z-index: var(--ink-z-window-controls); }
 
 .ink-popout-header {
-  z-index: 30;
+  z-index: var(--ink-z-pane-chrome);
   display: flex;
   align-items: center;
   justify-content: space-between;

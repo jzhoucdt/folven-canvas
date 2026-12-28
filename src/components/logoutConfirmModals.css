@@ -76,10 +76,10 @@
 }
 
 .ink-logout-actions .lg-pill-button {
-  height: auto !important;
+  height: auto;
   min-height: 36px;
   line-height: 1.35;
-  white-space: normal !important;
+  white-space: normal;
 }
 
 .ink-logout-actions .lg-pill-button.is-lg { min-height: 40px; }
@@ -87,7 +87,7 @@
 
 .ink-session-revoked-gate {
   position: fixed;
-  z-index: 90;
+  z-index: var(--ink-z-context-menu);
   inset: 0;
   display: grid;
   place-items: center;
@@ -120,7 +120,7 @@
   box-sizing: border-box;
   padding: 14px 12px 0;
 }
-.ink-session-revoked-topbar > .folven-window-controls { position: fixed; top: 14px; right: 0; z-index: 61; }
+.ink-session-revoked-topbar > .folven-window-controls { position: fixed; top: 14px; right: 0; z-index: var(--ink-z-window-controls); }
 
 .ink-session-revoked-topbar {
   position: fixed;

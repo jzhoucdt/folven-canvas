@@ -336,7 +336,7 @@ describe('Liquid Glass optical primitives', () => {
   });
 
   it('fades capsules without changing hit testing for them or their descendants', () => {
-    expect(opticsSource).toMatch(/\.is-proximity-faded\s*\{\s*opacity:\s*0\.14\s*!important;\s*\}/);
+    expect(opticsSource).toMatch(/\.is-proximity-faded\s*\{\s*opacity:\s*0\.14;\s*\}/);
     expect(opticsSource).not.toMatch(/\.is-proximity-faded\b[^}]*pointer-events\s*:/i);
   });
 

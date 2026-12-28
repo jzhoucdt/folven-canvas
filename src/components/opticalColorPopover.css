@@ -1,6 +1,6 @@
 .optical-color-popover.lg-surface {
   position: fixed;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   display: grid;
   box-sizing: border-box;
   width: min(310px, calc(100vw - 24px));
@@ -16,8 +16,8 @@
 }
 
 .optical-color-popover[data-glass-tone="dark"] {
-  color: #f2f4fa;
-  --ocp-muted: #bdc5d4;
+  color: var(--fv-fixed-dark-ink-primary);
+  --ocp-muted: var(--fv-fixed-dark-ink-secondary);
 }
 
 .optical-color-popover[inert] { visibility: hidden; }
@@ -58,7 +58,7 @@
   font: 600 14px/1.35 ui-monospace, monospace;
 }
 
-.optical-color-popover[data-glass-tone="dark"] input { color: #f2f4fa; }
+.optical-color-popover[data-glass-tone="dark"] input { color: var(--fv-fixed-dark-ink-primary); }
 .optical-color-popover input[aria-invalid="true"] { color: var(--ink-danger, #cb443f); }
 
 .ocp-tabs {
@@ -147,7 +147,7 @@
 .ink-eyedropper-layer {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--ink-z-command-palette);
   cursor: var(--fv-cursor-crosshair);
   touch-action: none;
   user-select: none;

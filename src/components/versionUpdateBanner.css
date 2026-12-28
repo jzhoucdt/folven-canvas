@@ -7,7 +7,7 @@
 
 .ink-version-update-banner.lg-modal {
   position: fixed;
-  z-index: 61;
+  z-index: var(--ink-z-window-controls);
   inset-inline-end: 16px;
   bottom: 48px;
   width: min(358px, calc(100vw - 32px));

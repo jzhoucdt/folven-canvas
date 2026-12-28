@@ -41,8 +41,8 @@
 }
 
 .ink-exit-actions .lg-pill-button {
-  white-space: normal !important;
-  height: auto !important;
+  white-space: normal;
+  height: auto;
   min-height: 40px;
   line-height: 1.4;
 }

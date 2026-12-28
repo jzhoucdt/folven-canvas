@@ -27,7 +27,7 @@
   --pdf-lt-select-ring: #007AFF;
   position: absolute;
   inset: 0;
-  z-index: 20;
+  z-index: var(--ink-z-stage-overlay);
   display: flex;
   flex-direction: column;
   overflow: hidden;

@@ -14,7 +14,7 @@
   top: 10px;
   left: 12px;
   right: 12px;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   height: auto;
   min-height: 40px;
   padding: 0;
@@ -214,7 +214,7 @@
   position: static;
   width: 100%;
   margin-block: 4px;
-  box-shadow: none !important;
+  box-shadow: none;
 }
 
 .ink-top-bar .ws-capsule :is(.ws-more-actions, .ink-topbar-compact-document-tools, .ws-compact-tabs) .ink-popover-panel .ink-popover-panel > * {
@@ -224,7 +224,7 @@
 .zen-window-shell:has(> .folven-window-drag-region) {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   pointer-events: none;
 }
 .zen-window-shell:has(> .zen-window-controls) {
@@ -246,7 +246,7 @@
   position: fixed;
   top: 10px;
   right: 12px;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   border-radius: 999px;
 }
 
@@ -369,7 +369,7 @@ html.dark .zen-exit-pill.lg-control {
   --mat-l2-saturate: var(--lg-control-sat);
   --mat-l2-brightness: 1;
   position: fixed;
-  z-index: 60;
+  z-index: var(--ink-z-modal);
   right: 16px;
   bottom: 84px;
   max-width: calc(100% - 32px);
@@ -399,7 +399,7 @@ html.dark .zen-exit-pill.lg-control {
 .ink-launch-overlay {
   position: fixed;
   inset: 0;
-  z-index: 900;
+  z-index: var(--ink-z-launch);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -453,7 +453,7 @@ html.dark .zen-exit-pill.lg-control {
 
 .ink-workspace-activity {
   position: fixed;
-  z-index: 56;
+  z-index: var(--ink-z-activity);
   bottom: calc(64px + env(safe-area-inset-bottom));
   left: 50%;
   right: auto;
@@ -600,7 +600,7 @@ html.dark .zen-exit-pill.lg-control {
   top: 14px;
   left: 14px;
   bottom: 14px;
-  z-index: 40;
+  z-index: var(--ink-z-dropdown);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -630,8 +630,8 @@ html.dark .zen-exit-pill.lg-control {
 }
 .lib-sidebar-footer > .lg-pill-button {
   flex: 1 1 auto;
-  gap: 6px !important;
-  padding-inline: 10px !important;
+  gap: 6px;
+  padding-inline: 10px;
 }
 
 .lib-sidebar-nav-host {
@@ -729,16 +729,16 @@ html.dark .zen-exit-pill.lg-control {
   border: 0.5px solid var(--lg-outer-border);
 }
 .lib-tag-chip[aria-current='page'] {
-  background: color-mix(in srgb, var(--accent) 11%, var(--lg-control-bg)) !important;
-  color: var(--accent) !important;
+  background: color-mix(in srgb, var(--accent) 11%, var(--lg-control-bg));
+  color: var(--accent);
   font-weight: 600;
 }
 .lib-sidebar-scrim, .lib-mobile-only { display: none; }
-.lib-mobile-only.lg-pill-button { display: none !important; }
+.lib-mobile-only.lg-pill-button { display: none; }
 
 .lib-floating-topbar {
   position: absolute;
-  z-index: 38;
+  z-index: var(--ink-z-topbar);
   top: 14px;
   right: 28px;
   left: 284px;
@@ -778,8 +778,8 @@ html.dark .zen-exit-pill.lg-control {
 .lib-search-pill input::placeholder { color: var(--ink-text-secondary); }
 .lib-search-command {
   flex: none;
-  gap: 5px !important;
-  padding-inline: 8px !important;
+  gap: 5px;
+  padding-inline: 8px;
 }
 .lib-search-command kbd {
   padding: 2px 5px;
@@ -995,13 +995,13 @@ html[data-optical-tier='satin'] .lib-card.ink-library-workspace-card.lg-surface 
 }
 .lib-card-menu-items > button, .lib-move-targets > button {
   width: 100%;
-  justify-content: flex-start !important;
+  justify-content: flex-start;
 }
 .lib-card-menu-items > button + button, .lib-move-targets > button + button { margin-top: 3px; }
 .lib-move-menu.lg-modal { bottom: calc(100% + 8px); left: 0; }
 .lib-batch-bar.lg-control {
   position: absolute;
-  z-index: 37;
+  z-index: var(--ink-z-batch-bar);
   inset-inline: 284px 28px;
   bottom: 22px;
   display: flex;
@@ -1058,11 +1058,11 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
 @container shelf-search (width < 220px) {
   .lib-search-pill > svg,
   .lib-search-command > span:not(.lg-refract-backdrop) { display: none; }
-  .lib-search-command { padding-inline: 6px !important; }
+  .lib-search-command { padding-inline: 6px; }
 }
 
 @media (1200px <= width < 1360px) {
-  .lib-primary-actions > button.lg-pill-button { padding-inline: 10px !important; }
+  .lib-primary-actions > button.lg-pill-button { padding-inline: 10px; }
   .lib-utility-capsule .dynamic-status-pill { max-width: 116px; }
   .lib-utility-capsule .dynamic-status-pill .transfer-pill-bytes { display: none; }
 }
@@ -1082,10 +1082,10 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   .lib-utility-capsule { grid-row: 1; grid-column: 2; }
   .lib-primary-actions { grid-column: 1 / -1; }
   .lib-primary-actions > button.lg-pill-button {
-    height: 30px !important;
-    padding-inline: 10px !important;
+    height: 30px;
+    padding-inline: 10px;
   }
-  .lib-search-pill .lib-search-command { height: 24px !important; }
+  .lib-search-pill .lib-search-command { height: 24px; }
   .lib-utility-capsule .dynamic-status-pill .transfer-pill-bytes { display: none; }
 }
 
@@ -1095,10 +1095,10 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   .lib-content { padding-inline: 16px; }
   .lib-floating-topbar { left: 12px; right: 12px; }
   .lib-search-pill { padding-inline: 3px 4px; }
-  .lib-mobile-only.lg-pill-button { display: inline-flex !important; }
+  .lib-mobile-only.lg-pill-button { display: inline-flex; }
   .lib-mobile-only { display: inline-flex; }
   .lib-sidebar.lg-surface {
-    z-index: 50;
+    z-index: var(--ink-z-drawer);
     width: min(252px, calc(100% - 28px));
     transform: translateX(calc(-100% - 20px));
     visibility: hidden;
@@ -1108,7 +1108,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   .lib-sidebar-scrim {
     position: absolute;
     inset: 0;
-    z-index: 45;
+    z-index: var(--ink-z-popover);
     display: block;
     background: var(--lg-scrim);
   }
@@ -1126,9 +1126,9 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
   .lib-utility-capsule .dynamic-status-pill { max-width: 104px; padding-inline: 5px; }
   .lib-primary-actions { gap: 4px; }
   .lib-primary-actions > button.lg-pill-button {
-    gap: 4px !important;
-    padding-inline: 7px !important;
-    font-size: 11.5px !important;
+    gap: 4px;
+    padding-inline: 7px;
+    font-size: 11.5px;
   }
   .lib-primary-actions > button > svg { width: 12px; height: 12px; }
 }
@@ -1136,7 +1136,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
 @media (width < 420px) {
   .lib-search-pill { gap: 3px; }
   .lib-primary-actions > button:not(.is-icon-only) > svg { display: none; }
-  .lib-primary-actions > button.lg-pill-button { padding-inline: 5px !important; }
+  .lib-primary-actions > button.lg-pill-button { padding-inline: 5px; }
   .lib-utility-capsule { gap: 4px; }
   .lib-utility-capsule > .ink-popover > button { min-width: 28px; padding-inline: 3px; }
 }
@@ -1227,7 +1227,7 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
 .ink-spotlight-scrim {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--ink-z-command-palette);
   display: grid;
   place-items: center;
   padding: 16px;

@@ -1,16 +1,16 @@
 .ink-dialog.ink-cloud-auth-dialog {
-  --lg-modal-bg: light-dark(#FFFFFF, #161719);
-  --accent: var(--fv-accent-fill, #0a0a0a);
-  --accent-ring: color-mix(in srgb, var(--fv-accent-fill, #0a0a0a) 20%, transparent);
-  border: 1px solid var(--fv-border-hair, #eaeaea);
-  background: var(--fv-bg-canvas, #fff);
+  --lg-modal-bg: var(--ink-surface);
+  --accent: var(--fv-accent-fill);
+  --accent-ring: color-mix(in srgb, var(--fv-accent-fill) 20%, transparent);
+  border: 1px solid var(--fv-border-hair);
+  background: var(--fv-bg-canvas);
   --ink-text-secondary: light-dark(#484b53, #e0e2e9);
   --ink-text-muted: light-dark(#565a61, #c9cdd5);
 }
 
 .ink-cloud-auth-emblem { display: flex; justify-content: center; padding-block: 2px 8px; }
 .ink-cloud-auth-dialog .lg-refract-backdrop { opacity: 0; }
-.ink-cloud-auth-dialog .lg-btn-prominent { color: var(--fv-accent-text-on, #fff); background: var(--fv-accent-fill, #0a0a0a); }
+.ink-cloud-auth-dialog .lg-btn-prominent { color: var(--fv-accent-text-on); background: var(--fv-accent-fill); }
 
 .ink-cloud-auth-fields,
 .ink-cloud-auth-card {
@@ -53,8 +53,8 @@
 
 .ink-cloud-auth-fields :is(.ink-glass-input, button):disabled {
   --lg-prominent-bg: var(--lg-well-bg);
-  color: var(--ink-text-muted) !important;
-  opacity: 1 !important;
+  color: var(--ink-text-muted);
+  opacity: 1;
 }
 
 .ink-cloud-auth-code {
@@ -159,27 +159,29 @@
 }
 
 .ink-cloud-auth-dialog[data-cloud-captcha] {
-  z-index: 100;
+  z-index: var(--ink-z-modal-elevated);
 }
 
 body:has(.ink-cloud-auth-dialog[data-cloud-captcha])::after {
   position: fixed;
-  z-index: 99;
+  z-index: var(--ink-z-modal-backdrop);
   inset: 0;
   background: var(--lg-scrim, rgb(0 0 0 / 35%));
   content: '';
 }
 
 #aliyunCaptcha-mask {
+  /* biome-ignore lint/complexity/noImportantStyles: Third-party Aliyun CAPTCHA SDK injects inline z-index on mask */
   z-index: 2147483645 !important;
 }
 
 #aliyunCaptcha-window-popup {
+  /* biome-ignore lint/complexity/noImportantStyles: Third-party Aliyun CAPTCHA SDK injects inline z-index on popup */
   z-index: 2147483646 !important;
 }
 
 .ink-dialog.ink-cloud-auth-dialog {
-  background: light-dark(#FFFFFF, #161719);
+  background: var(--ink-surface);
   border: 1px solid var(--fv-border-hair);
 }
 .ink-cloud-auth-dialog .ink-dialog-head h2 { display: flex; align-items: center; gap: 10px; }
@@ -187,6 +189,6 @@ body:has(.ink-cloud-auth-dialog[data-cloud-captcha])::after {
 .ink-cloud-auth-dialog .lg-btn-prominent {
   --lg-prominent-bg: var(--fv-accent-fill);
   background: var(--fv-accent-fill);
-  color: var(--fv-accent-text-on) !important;
+  color: var(--fv-accent-text-on);
 }
 .ink-cloud-auth-dialog :focus-visible { outline-color: var(--fv-focus-ring); }

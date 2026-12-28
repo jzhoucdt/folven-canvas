@@ -70,7 +70,7 @@
 .collab-follow-border {
   position: absolute;
   inset: 0;
-  z-index: 23;
+  z-index: var(--ink-z-stage-highlight);
   pointer-events: none;
   border: 2.5px solid color-mix(in srgb, var(--collab-color) 78%, transparent);
   border-radius: 9px;
@@ -87,7 +87,7 @@
 
 .study-dock-tab-menu {
   position: fixed;
-  z-index: 90;
+  z-index: var(--ink-z-context-menu);
   display: grid;
   gap: 2px;
   max-width: min(200px, calc(100vw - 16px));
@@ -166,7 +166,7 @@
 
 .study-pane-header {
   position: absolute;
-  z-index: 31;
+  z-index: var(--ink-z-pane-header);
   inset: var(--pane-chrome-top) 8px auto;
   display: flex;
   align-items: flex-start;
@@ -340,7 +340,7 @@
 
 .study-pane > .companion-notes-header {
   position: absolute;
-  z-index: 30;
+  z-index: var(--ink-z-pane-chrome);
   inset-block-start: calc(var(--pane-chrome-top) + 36px);
   inset-inline-start: var(--companion-sidebar-inset, 8px);
   max-width: max(0px, calc(100% - var(--companion-sidebar-inset, 8px) - 8px));
@@ -418,7 +418,7 @@
 .study-dock-body > .study-pane-drop-preview {
   --dock-preview-gap: 4px;
   position: absolute;
-  z-index: 30;
+  z-index: var(--ink-z-pane-chrome);
   inset: var(--dock-preview-gap);
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
@@ -480,7 +480,7 @@
 
 .study-dock-divider {
   position: absolute;
-  z-index: 34;
+  z-index: var(--ink-z-pane-divider);
   touch-action: none;
   user-select: none;
   display: grid;
@@ -588,7 +588,7 @@
 
 .study-resource-popover {
   position: fixed;
-  z-index: 90;
+  z-index: var(--ink-z-context-menu);
   display: flex;
   flex-direction: column;
   padding: 4px;
@@ -708,7 +708,7 @@
 
 .study-stage-overlays {
   position: absolute;
-  z-index: 54;
+  z-index: var(--ink-z-stage-controls);
   inset: calc(var(--study-pane-chrome-top) + 40px) 12px auto;
   display: flex;
   flex-direction: column;
@@ -833,7 +833,7 @@
 
 .study-handoff-pill {
   position: fixed;
-  z-index: 55;
+  z-index: var(--ink-z-floating-panel);
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);

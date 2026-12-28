@@ -45,7 +45,7 @@ export function BrandMark({
       className={className ? `fv-brand-mark ${className}` : 'fv-brand-mark'}
       data-brand-variant={variant}
       aria-hidden={decorative ? 'true' : undefined}
-      style={{ width: size, height: size, ...style }}
+      style={{ '--brand-mark-size': `${size}px`, ...style } as CSSProperties}
     >
       <img
         src={assets.light}

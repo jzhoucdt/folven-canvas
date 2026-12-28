@@ -1,7 +1,7 @@
 .collab-overlay {
   position: absolute;
   inset: 0;
-  z-index: 19;
+  z-index: var(--ink-z-stage-collab);
   pointer-events: none;
   overflow: hidden;
 }
@@ -32,8 +32,8 @@
 }
 
 .collab-cursor .collaborator-avatar {
-  width: 16px !important;
-  height: 16px !important;
+  width: 16px;
+  height: 16px;
   margin: -2px 0 0 -4px;
   border-width: 1px;
 }

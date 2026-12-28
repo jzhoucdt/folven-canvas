@@ -438,12 +438,12 @@ html[data-optical-tier='satin'] .ink-note > :is(.ink-note-toolbar, .ink-note-liv
   font: inherit;
   pointer-events: auto;
   cursor: pointer;
-  visibility: visible !important;
+  visibility: visible;
 }
 .ink-image-retry:hover { background: var(--lg-well-hover); }
 .ink-image-retry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ink-canvas-image[data-interactive='false'] .ink-image-retry,
-.ink-pdf-clip[data-interactive='false'] .ink-image-retry { pointer-events: auto; }
+.ink-pdf-clip[data-interactive='false'] .ink-image-retry { pointer-events: auto; visibility: visible; }
 @keyframes ink-image-shimmer {
   to { transform: translateX(100%); }
 }

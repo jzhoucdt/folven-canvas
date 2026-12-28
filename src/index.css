@@ -214,7 +214,7 @@ button:disabled { cursor: default; }
 .ink-popover { position: relative; flex: none; }
 .ink-popover-panel {
   position: absolute;
-  z-index: 45;
+  z-index: var(--ink-z-popover);
   top: calc(100% + calc(8px * var(--ink-ui-scale)));
   display: block;
   min-width: calc(178px * var(--ink-ui-scale));
@@ -339,7 +339,7 @@ button:disabled { cursor: default; }
 .ink-dialog-body { min-height: 0; padding: 0 calc(24px * var(--ink-ui-scale)); overflow: auto; overscroll-behavior: contain; }
 .ink-compact-dialog.ink-dialog { width: min(calc(420px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-library-drag-count {
-  position: fixed; top: 0; left: 0; z-index: 100; padding: calc(5px * var(--ink-ui-scale)) calc(11px * var(--ink-ui-scale));
+  position: fixed; top: 0; left: 0; z-index: var(--ink-z-modal-elevated); padding: calc(5px * var(--ink-ui-scale)) calc(11px * var(--ink-ui-scale));
   border: 1px solid var(--accent); border-radius: 999px; background: var(--ink-surface);
   color: var(--accent); font-size: var(--ink-fs-sm); font-weight: 600; pointer-events: none;
 }
@@ -365,7 +365,7 @@ button:disabled { cursor: default; }
   .ink-switch::after { transition: none; }
 }
 
-.lg-btn-prominent { color: var(--lg-prominent-fg, var(--fv-accent-text-on, #fff)) !important; }
+.lg-btn-prominent { color: var(--lg-prominent-fg, var(--fv-accent-text-on)); }
 
 .ink-popover-panel.lg-popover-glass {
   --lg-modal-bg: var(--ink-popover);

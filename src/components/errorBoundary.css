@@ -3,7 +3,7 @@
 .ink-error-root-stage {
   position: fixed;
   inset: 0;
-  z-index: 950;
+  z-index: var(--ink-z-error-root);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -29,7 +29,7 @@
 .ink-error-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 920;
+  z-index: var(--ink-z-error-modal);
   display: flex;
   align-items: center;
   justify-content: center;
