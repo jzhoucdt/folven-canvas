@@ -10,7 +10,7 @@ import { getIncrementalStrokeChanges, useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId, Stroke } from '../types/ink';
 import { hashStrokeIds } from './transcriptionFingerprint';
 
-export const MAX_AUTO_OCR_CLUSTER_STROKES = 120;
+export const MAX_AUTO_OCR_CLUSTER_STROKES = 1000;
 
 const EMPTY_STROKES: readonly Stroke[] = [];
 

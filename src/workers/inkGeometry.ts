@@ -4,8 +4,7 @@ import { appendSmoothedPoints, applyPressureCurve, buildStrokeOutline, isWriting
 import { buildStrokeOutlineV2, shouldUseInkEngineV2, V2_BRUSH_PROFILES } from '../engine/v2';
 import type { V2BuildOptions } from '../engine/v2/types';
 import type { Stroke, StrokePoint } from '../types/ink';
-
-type ClusterStroke = Pick<Stroke, 'bbox' | 'targetId' | 'cluster_id'>;
+import type { ClusterStroke } from '../engine/cluster';
 
 export interface PreparedCenterlinePart {
   points: StrokePoint[];
