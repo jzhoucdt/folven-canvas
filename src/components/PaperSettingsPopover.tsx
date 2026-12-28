@@ -1,7 +1,7 @@
 import { BookOpen, Check, RotateCcw } from 'lucide-react';
 import { hasBoardPaperOverride, hasScratchpadPaperOverride, resolveBoardPaper, resolveScratchpadPaper, useInkStore } from '../store/useInkStore';
 import type { ArtboardPreset, InkDocument, PaperConfig, PaperPattern, PaperTone } from '../types/ink';
-import { artboardPresets, makeArtboard, PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperTone } from '../canvas/paperRenderer';
+import { artboardPresets, isValidHex, makeArtboard, PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperTone } from '../canvas/paperRenderer';
 import { promoteDocumentPaper, updateCanvasSettings, updateDocument, updateDocumentPaper } from '../store/library';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -128,12 +128,6 @@ function PaperPickerFields({ paper, onChange }: { paper: PaperConfig; onChange: 
       </label>
     </div>
   </>;
-}
-
-function isValidHex(raw: string | null | undefined): boolean {
-  if (typeof raw !== 'string') return false;
-  const value = raw.trim().replace(/^#/, '');
-  return /^[0-9a-f]{3}$/i.test(value) || /^[0-9a-f]{6}$/i.test(value);
 }
 
 export function PaperControls({ target, document, resourceId, scope = document ? 'document' : 'global' }: {

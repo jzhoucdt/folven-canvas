@@ -61,7 +61,7 @@ export const PAPER_TONE_PRESETS: Record<PaperTone, PaperTonePreset> = {
   'soft-gray': { label: '(旧) 浅灰', dark: false },
 };
 
-function isValidHex(raw: string | null | undefined): boolean {
+export function isValidHex(raw: unknown): boolean {
   if (typeof raw !== 'string') return false;
   const value = raw.trim().replace(/^#/, '');
   return /^[0-9a-f]{3}$/i.test(value) || /^[0-9a-f]{6}$/i.test(value);

@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { validateSelection } from '../canvas/clipboard';
+import { isValidHex } from '../canvas/paperRenderer';
 import { MAX_PDF_MARGIN_PX } from '../pdf/margin';
 import { normalizeLayers } from '../store/layers';
 import { normalizePageFrame } from '../store/pageFrames';
@@ -59,12 +60,6 @@ export async function makeInkOSPackage(backup: Omit<InkOSBackup, 'layers'> & { l
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-
-function isValidHex(raw: unknown): boolean {
-  if (typeof raw !== 'string') return false;
-  const value = raw.trim().replace(/^#/, '');
-  return /^[0-9a-f]{3}$/i.test(value) || /^[0-9a-f]{6}$/i.test(value);
-}
 
 function isPaper(value: unknown): value is PaperConfig {
   return isRecord(value) && ['blank', 'ruled', 'dot-ruled', 'dot', 'grid', 'engineering', 'isometric', 'cornell'].includes(String(value.pattern))

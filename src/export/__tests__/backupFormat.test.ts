@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { emptySelection } from '../../canvas/geometry';
 import { MAX_PDF_MARGIN_PX } from '../../pdf/margin';
 import { defaultReadingState } from '../../store/libraryState';
-import type { CanvasPageFrame, DocRefCard, InkDocument, InkSelection } from '../../types/ink';
+import type { CanvasPageFrame, DocRefCard, InkDocument, InkSelection, MarkdownNote, PaperConfig, PaperTone, Stroke } from '../../types/ink';
 import { makeInkOSPackage, readInkOSPackage } from '../backupFormat';
 import { computeContentBounds, generateSvg } from '../vectorExport';
 
@@ -97,4 +97,99 @@ it('preserves a page frame reference and exports its geometry when its source is
   expect(placeholder).toContain('rotate(45)');
   const svg = generateSvg(content, bounds!, undefined, 1, undefined, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
   expect(svg).toContain('width="240" height="144" preserveAspectRatio="xMidYMid meet"');
+});
+
+describe('backup paper custom hex validation', () => {
+  async function makeBackupWithPaper(paper: PaperConfig) {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', sourceBytes));
+    const sourceSha256 = Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    const document: InkDocument = {
+      id: 'source', title: 'Source', kind: 'pdf', sourceSha256, readingState: defaultReadingState,
+      folderId: null, tags: [], starred: false, pinned: false, trashedAt: null, coverDataUrl: null,
+      pageCount: 1, syncState: 'unsynced', createdAt: 1, updatedAt: 1, lastOpenedAt: 0,
+      paper,
+    };
+    return makeInkOSPackage({ document, content: emptySelection, layers: [], sourceBytes, paper });
+  }
+
+  it.each([
+    { customBgColor: '#112233', customLineColor: '#abc' },
+    { customBgColor: '112233', customLineColor: '  #ABCDEF  ' },
+    { customBgColor: '000', customLineColor: 'fff' },
+  ])('round-trips valid custom paper hex colors %o', async ({ customBgColor, customLineColor }) => {
+    const paper: PaperConfig = { pattern: 'grid', tone: 'kokuyo', spacing: 28, opacity: 0.8, customBgColor, customLineColor };
+    const restored = await readInkOSPackage(await makeBackupWithPaper(paper));
+    expect(restored.paper).toEqual(paper);
+  });
+
+  it.each([
+    { customBgColor: '#1234' },
+    { customBgColor: '#gggggg' },
+    { customLineColor: 'not-a-hex' },
+    { customBgColor: 123456 as unknown as string },
+  ])('rejects invalid custom paper hex colors %o', async (patch) => {
+    const paper: PaperConfig = { pattern: 'grid', tone: 'kokuyo', spacing: 28, opacity: 0.8, ...patch };
+    const backup = await makeBackupWithPaper(paper);
+    await expect(readInkOSPackage(backup)).rejects.toThrow('无效的 .inkos 1.0 备份');
+  });
+});
+
+describe('generateSvg dark-paper parity', () => {
+  const stroke: Stroke = {
+    id: 'hl-1',
+    targetId: 'board:test',
+    layerId: 'layer-1',
+    brush: { id: 'hl', name: 'Highlighter', kind: 'highlighter', color: '#ffee00', size: 12, opacity: 0.5, smoothing: 0.2 },
+    points: [
+      { x: 10, y: 20, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: 1 },
+      { x: 80, y: 20, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: 2 },
+    ],
+    bbox: { minX: 4, minY: 14, maxX: 86, maxY: 26 },
+    cluster_id: null,
+    dirty: false,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const note: MarkdownNote = {
+    id: 'note-1', targetId: 'board:test', x: 10, y: 40, width: 180, height: 90,
+    content: 'Hello dark paper', collapsed: false, createdAt: 1, updatedAt: 1,
+  };
+  const card: DocRefCard = {
+    id: 'card-1', targetId: 'board:test', docId: 'doc-1', titleSnapshot: 'Ref',
+    x: 200, y: 40, width: 160, height: 100, previewMode: 'fit', previewHeight: 60, preset: 'M',
+    createdAt: 1, updatedAt: 1,
+  };
+  const content: InkSelection = { ...emptySelection, strokes: [stroke], notes: [note], docRefs: [card] };
+  const bounds = { minX: 0, minY: 0, maxX: 400, maxY: 200 };
+  const basePaper: PaperConfig = { pattern: 'ruled', tone: 'kokuyo', spacing: 28, opacity: 0.85 };
+
+  function expectSvgTheme(svg: string, dark: boolean) {
+    expect(svg).toContain(`mix-blend-mode:${dark ? 'screen' : 'multiply'}`);
+    expect(svg).toContain(`fill="${dark ? '#ecedef' : '#16171a'}"`);
+    expect(svg).toContain(`fill="${dark ? '#17181b' : '#fff'}"`);
+    expect(svg).toContain(`fill="${dark ? '#24262d' : '#f0f1f5'}"`);
+  }
+
+  it.each([
+    ['dark preset', { ...basePaper, tone: 'dark' as PaperTone }, true],
+    ['chalkboard preset', { ...basePaper, tone: 'chalkboard' as PaperTone }, true],
+    ['blueprint preset', { ...basePaper, tone: 'blueprint' as PaperTone }, true],
+    ['kokuyo preset', { ...basePaper, tone: 'kokuyo' as PaperTone }, false],
+    ['white preset', { ...basePaper, tone: 'white' as PaperTone }, false],
+    ['auto preset', { ...basePaper, tone: 'auto' as PaperTone }, false],
+    ['#-prefixed 6-digit dark custom hex on light tone', { ...basePaper, tone: 'white' as PaperTone, customBgColor: '#112233' }, true],
+    ['#-prefixed 3-digit dark custom hex with whitespace', { ...basePaper, tone: 'white' as PaperTone, customBgColor: '  #123  ' }, true],
+    ['#-prefixed light custom hex on dark tone', { ...basePaper, tone: 'dark' as PaperTone, customBgColor: '#FAF8F0' }, false],
+    ['hash-less dark customBgColor ignored on light tone', { ...basePaper, tone: 'kokuyo' as PaperTone, customBgColor: '112233' }, false],
+    ['hash-less light customBgColor ignored on dark tone', { ...basePaper, tone: 'dark' as PaperTone, customBgColor: 'ffffff' }, true],
+    ['unknown paper tone falls back to light', { ...basePaper, tone: 'unknown-tone' as PaperTone }, false],
+  ])('matches dark-paper styling for %s', (_label, paper, expectedDark) => {
+    const svg = generateSvg(content, bounds, paper);
+    expectSvgTheme(svg, expectedDark);
+  });
+
+  it('defaults to light-paper styling when paper is omitted', () => {
+    const svg = generateSvg(content, bounds);
+    expectSvgTheme(svg, false);
+  });
 });

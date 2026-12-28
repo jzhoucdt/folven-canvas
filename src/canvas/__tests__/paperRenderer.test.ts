@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { PaperConfig } from '../../types/ink';
-import { createPaperSnapResolver, isDarkPaper, paperColors, paperLineColors, renderArtboard, renderPaper,
+import { createPaperSnapResolver, isDarkPaper, isValidHex, paperColors, paperLineColors, renderArtboard, renderPaper,
   resolveVirtualPagePaper } from '../paperRenderer';
 
 function recordPaperDrawing(dpr: number) {
@@ -254,6 +254,47 @@ describe('createPaperSnapResolver', () => {
 
   it('provides no resolver for blank paper', () => {
     expect(createPaperSnapResolver(paper('blank'), { x: 0, y: 0, zoom: 1 }, 1)).toBeUndefined();
+  });
+});
+
+describe('isValidHex', () => {
+  it.each([
+    '#000',
+    '#fff',
+    '#AbC',
+    '#112233',
+    '#FAF8F0',
+    '000',
+    'a1b2c3',
+    '  #123  ',
+    '  #1a2b3c\t',
+    '  fff ',
+  ])('accepts valid 3-digit and 6-digit hex string %j', (value) => {
+    expect(isValidHex(value)).toBe(true);
+  });
+
+  it.each([
+    '',
+    '   ',
+    '#',
+    '#1',
+    '#12',
+    '#1234',
+    '#12345',
+    '#1234567',
+    '#12345678',
+    '##123456',
+    '#ggg',
+    '#12345z',
+    'rgb(0,0,0)',
+    null,
+    undefined,
+    123456,
+    true,
+    {},
+    ['#112233'],
+  ])('rejects invalid or non-string input %j', (value) => {
+    expect(isValidHex(value)).toBe(false);
   });
 });
 

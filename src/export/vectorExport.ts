@@ -1,7 +1,7 @@
 import { getSelectionBounds } from '../canvas/geometry';
 import { groupLayerContent } from '../canvas/layerContent';
 import { escapeHtml } from '../canvas/markdown';
-import { paperColors, resolvePaperTone } from '../canvas/paperRenderer';
+import { isDarkPaper, paperColors, resolvePaperTone } from '../canvas/paperRenderer';
 import { shapePaint, traceShapeStroke, type StrokePath } from '../canvas/shapePaint';
 import { neonPaintLayers, strokeStyle, tracePencilGrain, traceStroke } from '../canvas/strokeRenderer';
 import { activeRulerSnap, smoothPoints } from '../engine/pressure';
@@ -208,30 +208,12 @@ export function generateSvg(content: InkSelection, bounds: BBox, paper?: PaperCo
   previewLegacyWithV2 = false,
 ): string {
   const { width, height } = area(bounds);
-  // Check if paper is dark using simple luminance check
-  const isDark = paper && (() => {
-    const resolveBg = paper.customBgColor && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(paper.customBgColor.trim())
-      ? paper.customBgColor : (paperColors[resolvePaperTone(paper.tone)] ?? paperColors.kokuyo);
-    const hex = resolveBg.trim().replace(/^#/, '');
-    let r: number, g: number, b: number;
-    if (/^[0-9a-f]{3}$/i.test(hex)) {
-      r = Number.parseInt(hex[0] + hex[0], 16);
-      g = Number.parseInt(hex[1] + hex[1], 16);
-      b = Number.parseInt(hex[2] + hex[2], 16);
-    } else if (/^[0-9a-f]{6}$/i.test(hex)) {
-      r = (Number.parseInt(hex, 16) >> 16) & 255;
-      g = (Number.parseInt(hex, 16) >> 8) & 255;
-      b = Number.parseInt(hex, 16) & 255;
-    } else {
-      return false;
-    }
-    const [rLin, gLin, bLin] = [r, g, b].map((v) => {
-      const c = v / 255;
-      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    });
-    const luminance = 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
-    return luminance < 0.25;
-  })();
+  const isDark = paper
+    ? isDarkPaper({
+        ...paper,
+        customBgColor: paper.customBgColor?.trim().startsWith('#') ? paper.customBgColor : undefined,
+      })
+    : false;
 
   let noteIndex = 0;
   let strokeIndex = 0;
@@ -239,10 +221,10 @@ export function generateSvg(content: InkSelection, bounds: BBox, paper?: PaperCo
     const withOpacity = (svg: string) => svg && opacity < 1 ? `<g opacity="${opacity}">${svg}</g>` : svg;
     return [
       ...[...content.pageFrames].sort((a, b) => a.z - b.z).map((frame) => withOpacity(svgPageFrame(frame, pageFramePreview?.(frame)))),
-      ...content.strokes.map((stroke) => svgStroke(stroke, opacity, isDark ?? false, strokeIndex++, previewLegacyWithV2)),
+      ...content.strokes.map((stroke) => svgStroke(stroke, opacity, isDark, strokeIndex++, previewLegacyWithV2)),
       ...[...content.images, ...content.clips].map((image) => withOpacity(svgImage(image))),
-      ...(content.docRefs ?? []).map((card) => withOpacity(svgDocRef(card, isDark ?? false, documentCover?.(card.docId)))),
-      ...content.notes.map((note) => withOpacity(svgNote(note, noteIndex++, isDark ?? false))),
+      ...(content.docRefs ?? []).map((card) => withOpacity(svgDocRef(card, isDark, documentCover?.(card.docId)))),
+      ...content.notes.map((note) => withOpacity(svgNote(note, noteIndex++, isDark))),
     ].join('');
   }).join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width * scale}" height="${height * scale}" viewBox="${bounds.minX} ${bounds.minY} ${width} ${height}">${paper ? svgPaper(paper, bounds) : ''}${artwork}</svg>`;
