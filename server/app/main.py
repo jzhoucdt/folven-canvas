@@ -554,6 +554,7 @@ def create_app(
             SHARE_TOKEN_HEADER, SHARE_SESSION_HEADER, "X-Client-Request-Id", "Content-Encoding",
             "X-Requested-With",
         ],
+        max_age=7200,
         expose_headers=[
             "X-InkOS-Converter", "X-InkOS-Error-Code", "Content-Disposition", "Accept-Ranges", "Content-Range", "ETag", "Retry-After",
         ],

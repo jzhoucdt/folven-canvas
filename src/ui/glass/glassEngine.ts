@@ -263,6 +263,7 @@ let unlockTimer: ReturnType<typeof setTimeout> | undefined;
 let motionUnlockTimer: ReturnType<typeof setTimeout> | undefined;
 let motionActive = false;
 const MOTION_RELEASE_MS = 210;
+const WRITING_RELEASE_MS = 900;
 function requestInteractionFrame(): void {
   if (interactionFrame !== undefined || !pendingProximity) return;
   interactionFrame = scheduleGlassFrame(() => {
@@ -281,27 +282,33 @@ export function enterMotionLock(): void {
 }
 export function pulseGlassMotion(): void {
   enterMotionLock();
-  if (!telemetry.writing || unlockTimer !== undefined) exitMotionLock();
+  if (!telemetry.writing) exitMotionLock();
+}
+function clearMotionLock(): void {
+  motionActive = false;
+  delete document.documentElement.dataset.glassMotion;
+  motionUnlockTimer = undefined;
+  cancelInteractionFrame();
 }
 export function exitMotionLock(): void {
   clearTimeout(motionUnlockTimer);
-  motionUnlockTimer = setTimeout(() => {
-    motionActive = false;
-    delete document.documentElement.dataset.glassMotion;
-    motionUnlockTimer = undefined;
-    cancelInteractionFrame();
-  }, MOTION_RELEASE_MS);
+  motionUnlockTimer = setTimeout(clearMotionLock, MOTION_RELEASE_MS);
 }
 export function enterWritingLock(clientX?: number, clientY?: number): void {
-  enterWritingFreeze();
   clearTimeout(unlockTimer);
   unlockTimer = undefined;
+  const entering = !telemetry.writing;
+  if (entering) enterWritingFreeze();
   enterMotionLock();
-  if (!telemetry.writing || cachedProximityTargets.some(({ element }) => !element.isConnected)) {
+  if (entering || cachedProximityTargets.some(({ element }) => !element.isConnected)) {
     cacheProximityRects();
-    window.addEventListener('resize', cacheProximityRects);
   }
-  telemetry.writing = true; telemetry.lockState = 'GLASS_INK_LOCK'; document.documentElement.dataset.inkLock = 'writing';
+  if (entering) {
+    window.addEventListener('resize', cacheProximityRects);
+    telemetry.writing = true;
+    telemetry.lockState = 'GLASS_INK_LOCK';
+    document.documentElement.dataset.inkLock = 'writing';
+  }
   if (Number.isFinite(clientX) && Number.isFinite(clientY)) updateProximity(clientX as number, clientY as number);
   emitTelemetry();
 }
@@ -313,9 +320,7 @@ export function recordInkFrame(now: number, clientX?: number, clientY?: number):
 }
 export function exitWritingLock(): void {
   if (!telemetry.writing || unlockTimer !== undefined) return;
-  exitWritingFreeze();
   cancelInteractionFrame();
-  exitMotionLock();
   unlockTimer = setTimeout(() => {
     unlockTimer = undefined;
     telemetry.writing = false;
@@ -325,12 +330,14 @@ export function exitWritingLock(): void {
     lastFrame = 0;
     frameSamples.length = 0;
     delete document.documentElement.dataset.inkLock;
+    clearMotionLock();
     window.removeEventListener('resize', cacheProximityRects);
     clearProximity();
     cachedProximityTargets = [];
+    exitWritingFreeze(0);
     computeBlurCoveragePct();
     emitTelemetry();
-  }, 200);
+  }, WRITING_RELEASE_MS);
 }
 export function installGlassMotionListeners(): () => void {
   const onScroll = (event: Event) => {

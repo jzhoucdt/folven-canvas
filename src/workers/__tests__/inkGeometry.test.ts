@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../../canvas/strokeRenderer';
 import { shapeFromDrag } from '../../engine/shapeStroke';
 import type { BrushKind, Stroke } from '../../types/ink';
-import { performGeometryRequest, prepareStrokeGeometry } from '../inkGeometry';
+import { geometryZoomBucket, performGeometryRequest, prepareStrokeGeometry, strokeGeometryZoomBucket } from '../inkGeometry';
 import { InkRasterCache, packRasterStrokes } from '../inkRaster';
 import { strokeBounds } from '../../canvas/geometry';
 import { smoothPoints } from '../../engine/pressure';
@@ -29,6 +29,23 @@ class RecordedPath {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('live and worker contour parity', () => {
+  it('maps nearby zoom wheel ticks to stable geometry buckets', () => {
+    expect([.31, .29, .26].map(geometryZoomBucket)).toEqual([.5, .5, .5]);
+    expect([.21, .18].map(geometryZoomBucket)).toEqual([.25, .25]);
+  });
+  it('uses a single geometry bucket for V2 zooms at and above .5 and a compact low-zoom ribbon below .5', () => {
+    const ink = stroke('fountain', .3);
+    expect([.5, .75, 1, 2, 4].map((zoom) => strokeGeometryZoomBucket(ink, zoom))).toEqual([1, 1, 1, 1, 1]);
+    const full = prepareStrokeGeometry(ink, .5);
+    expect(full.outlineMode).toBe('polyline');
+    expect(full.outlineSubpaths?.[0].length).toBeGreaterThan(4);
+    expect(prepareStrokeGeometry(ink, .75)).toEqual(full);
+
+    const overview = prepareStrokeGeometry(ink, .2);
+    expect(overview.outlineMode).toBe('polyline');
+    expect(overview.outlineSubpaths?.[0].length).toBeLessThan(25);
+    expect(overview.outlineSubpaths?.[0].flat().every(Number.isFinite)).toBe(true);
+  });
   it('renders unversioned legacy fountain strokes with v2 by default and keeps explicit v1 on legacy outlines', () => {
     const legacyV2 = stroke('fountain', .28);
     const explicitV1: Stroke = { ...stroke('fountain', .28), id: 'fountain-v1', engineVersion: 1 };

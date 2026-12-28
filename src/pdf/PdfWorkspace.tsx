@@ -224,6 +224,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     const show = async ({ pdf, firstPage, transport }: Awaited<ReturnType<typeof loadSource>>) => {
       if (controller.signal.aborted) return;
       const { width, height } = firstPage.getViewport({ scale: 1 });
+      firstPage.cleanup?.();
       const sizeKey = source.sha256 ? `pdf-page-sizes:${source.sha256}` : undefined;
       const cached = sizeKey ? recentPageSizes.get(sizeKey) ??
         (await inkDb.kv.get(sizeKey).catch(() => undefined))?.value as Map<number, PageSize> | undefined : undefined;

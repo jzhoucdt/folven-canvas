@@ -12,8 +12,9 @@ import { inkDb } from '../db/inkDb';
 import { clearPdfTextFtsCache } from '../db/pdfTextIndex';
 import type { MathResultFormat } from '../engine/mathNotes';
 import { applyPressureCurve } from '../engine/pressure';
+import { hasPenInputBeenSeen, stylusStatusLabel, type StylusStatusLabel } from '../canvas/stylusHint';
 import { useI18n, type LanguagePreference, type MessageKey } from '../i18n';
-import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
+import { detectStylusHardware, runtimeAdapter, type RuntimeInfo, type StylusHardwareStatus } from '../runtime/adapter';
 import { APP_VERSION } from '../runtime/appUpdater';
 import { clearHandwritingFont, restoreHandwritingFont, setHandwritingFont } from '../runtime/handwritingFont';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
@@ -378,6 +379,26 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
   const setSettings = useInkStore((state) => state.setWorkspaceSettings);
   const wheelZoomSensitivity = settings.wheelZoomSensitivity ?? 'normal';
   const buttonActions = buttonActionKeys.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
+  const [stylusHardware, setStylusHardware] = useState<StylusHardwareStatus>({ tabletHardwareDetected: false, wintabInstalled: false, platform: 'web' });
+  const [penSeen, setPenSeen] = useState(hasPenInputBeenSeen);
+  useEffect(() => {
+    let active = true;
+    void detectStylusHardware().then((status) => { if (active) setStylusHardware(status); });
+    const syncPenInput = () => setPenSeen(hasPenInputBeenSeen());
+    window.addEventListener('pointerdown', syncPenInput, true);
+    return () => { active = false; window.removeEventListener('pointerdown', syncPenInput, true); };
+  }, []);
+  const stylusStatusKeys: Record<StylusStatusLabel, MessageKey> = {
+    '已接入 Windows Ink': 'settings.input.stylusStatusConnected',
+    '检测到数位板但未收到 Windows Ink 信号': 'settings.input.stylusStatusNoSignal',
+    '未检测到外接数位板': 'settings.input.stylusStatusNotDetected',
+  };
+  const stylusStatusText = t(stylusStatusKeys[stylusStatusLabel(
+    stylusHardware.platform,
+    penSeen,
+    stylusHardware.tabletHardwareDetected,
+    stylusHardware.wintabInstalled,
+  )]);
   return <div className="settings-groups">
     <Section title={t('settings.input.wheelSection')}>
       <Row label={t('settings.input.wheelZoom')} desc={t('settings.input.wheelZoomDesc')}>
@@ -411,6 +432,9 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
     </Section>
     <Section title={t('settings.input.inkSection')}>
+      <Row label={t('settings.input.stylusStatus')}>
+        <span className="settings-stylus-status" role="status">{stylusStatusText}</span>
+      </Row>
       <Slider label={t('settings.input.smoothing')} min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label={t('settings.input.palmRejection')} desc={t('settings.input.palmRejectionDesc')} checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />

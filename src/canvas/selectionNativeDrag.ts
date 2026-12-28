@@ -170,6 +170,11 @@ export async function dropPngIntoWebPane(options: { label: string; stagedId: str
   await invoke('drop_png_into_web_pane', options);
 }
 
+export async function dropPngIntoAnyWebPaneAtCursor(options: { stagedId: string; screenX?: number; screenY?: number }): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('drop_png_into_any_web_pane_at_cursor', options);
+}
+
 export async function copyDragPngToClipboard(stagedId: string): Promise<void> {
   await invoke('copy_drag_png_to_clipboard', { stagedId });
 }

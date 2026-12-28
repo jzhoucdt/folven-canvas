@@ -21,6 +21,7 @@ import { encodeCoverThumbnail } from '../services/coverThumbnailSync';
 import { scheduleSessionStatePush } from '../sync/sessionHandoff';
 import { hashImportContent, sha256Bytes } from '../utils/folderDropImport';
 import { randomUuid } from '../utils/randomUuid';
+import { evictNativeWebPane } from '../web/nativePane';
 import type { CanvasTargetId, ExternalFileOrigin, ExternalFolderMount, Folder, InkDocument, InkSelection, PaperConfig,
   ReadingState, RemoteSessionState, StudyWorkspaceConfig, WorkspaceDockSession, WorkspaceResource,
   WorkspaceResourceGroup } from '../types/ink';
@@ -1470,6 +1471,7 @@ export async function removeWorkspaceResource(workspaceId: string, resourceId: s
   const saved = applyWorkspaceStructureSnapshot(workspaceId, after, childTrash && { docId: childTrash.docId, trashedAt: childTrash.after });
   store.getState().recordWorkspaceStructureEdit(workspaceId, before, after, childTrash);
   await saved;
+  if (resource?.kind === 'web') await evictNativeWebPane(resourceId).catch(() => undefined);
 }
 
 export async function hashSource(bytes: ArrayBuffer): Promise<string> {

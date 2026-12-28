@@ -12,6 +12,7 @@ import {
   detectDefaultTier,
   enterWritingLock,
   exitWritingLock,
+  getGlassTelemetry,
   getOpticalTier,
   getRefractScales,
   installKeyboardFocusGuard,
@@ -62,18 +63,16 @@ describe('Liquid Glass optical primitives', () => {
     expect(opticsSource).toContain('blur(6px) var(--lg-refract-image)');
   });
 
-  it('unlocks glass at 200 ms but holds background work for 500 ms from lift', () => {
+  it('unlocks glass and releases background work 900 ms after lift', () => {
     vi.useFakeTimers();
     enterWritingLock();
     expect(isWritingFrozen()).toBe(true);
     exitWritingLock();
-    vi.advanceTimersByTime(199);
+    vi.advanceTimersByTime(899);
     expect(document.documentElement.dataset.inkLock).toBe('writing');
-    vi.advanceTimersByTime(1);
-    expect(document.documentElement.dataset.inkLock).toBeUndefined();
-    vi.advanceTimersByTime(299);
     expect(isWritingFrozen()).toBe(true);
     vi.advanceTimersByTime(1);
+    expect(document.documentElement.dataset.inkLock).toBeUndefined();
     expect(isWritingFrozen()).toBe(false);
   });
 
@@ -257,22 +256,49 @@ describe('Liquid Glass optical primitives', () => {
     act(() => vi.advanceTimersByTime(16));
     expect(target.classList.contains('is-proximity-faded')).toBe(false);
     act(() => exitWritingLock());
-    act(() => vi.advanceTimersByTime(200));
+    act(() => vi.advanceTimersByTime(900));
     expect(document.documentElement.hasAttribute('data-ink-lock')).toBe(false);
     expect(control.style.opacity).toBe('0.72');
   });
 
-  it('locks glass motion and releases it after the settling window', () => {
+  it('releases standalone glass motion after its settling window', () => {
     vi.useFakeTimers();
-    const request = vi.spyOn(window, 'requestAnimationFrame');
-    enterWritingLock(10, 10);
-    recordInkFrame(16, 11, 12);
-    expect(request).not.toHaveBeenCalled();
+    pulseGlassMotion();
     expect(document.documentElement.dataset.glassMotion).toBe('active');
-    act(() => exitWritingLock());
-    expect(document.documentElement.dataset.glassMotion).toBe('active');
-    act(() => vi.advanceTimersByTime(210));
+    vi.advanceTimersByTime(210);
     expect(document.documentElement.dataset.glassMotion).toBeUndefined();
+  });
+
+  it('keeps both glass attributes and cached blur coverage through consecutive strokes', () => {
+    vi.useFakeTimers();
+    const glass = document.createElement('div');
+    glass.className = 'pane-tab-strip';
+    const measure = vi.spyOn(glass, 'getBoundingClientRect');
+    document.body.append(glass);
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.documentElement, { attributeFilter: ['data-ink-lock', 'data-glass-motion'] });
+    try {
+      enterWritingLock();
+      expect(observer.takeRecords()).toHaveLength(2);
+      exitWritingLock();
+      vi.advanceTimersByTime(850);
+      pulseGlassMotion();
+      enterWritingLock();
+      exitWritingLock();
+      vi.advanceTimersByTime(899);
+
+      expect(observer.takeRecords()).toHaveLength(0);
+      expect(getGlassTelemetry().lockState).toBe('GLASS_INK_LOCK');
+      expect(measure).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(observer.takeRecords()).toHaveLength(2);
+      expect(getGlassTelemetry().lockState).toBe('GLASS_LIVE');
+      expect(measure).toHaveBeenCalledOnce();
+    } finally {
+      observer.disconnect();
+      vi.runOnlyPendingTimers();
+    }
   });
 
   it('shares a single on-demand frame and cancels pending work before visual unlock', () => {
@@ -298,7 +324,7 @@ describe('Liquid Glass optical primitives', () => {
     expect(request).toHaveBeenCalledTimes(2);
     expect(target.classList.contains('is-proximity-faded')).toBe(false);
     expect(document.documentElement.dataset.inkLock).toBe('writing');
-    vi.advanceTimersByTime(210);
+    vi.runOnlyPendingTimers();
   });
 
   it('keeps full-tier glass backdrop-filter and refraction intact during writing and glass motion', () => {
@@ -346,7 +372,7 @@ describe('Liquid Glass optical primitives', () => {
     expect(getOpticalTier()).toBe('full');
 
     exitWritingLock();
-    vi.advanceTimersByTime(250);
+    vi.runOnlyPendingTimers();
     expect(document.documentElement.dataset.opticalTier).toBe('full');
     rafSpy.mockRestore();
     nowSpy.mockRestore();
@@ -374,7 +400,7 @@ describe('Liquid Glass optical primitives', () => {
     expect(measure).toHaveBeenCalledTimes(2);
     expect(target.classList.contains('is-proximity-faded')).toBe(false);
     exitWritingLock();
-    vi.advanceTimersByTime(210);
+    vi.runOnlyPendingTimers();
   });
 
   it('adds keyboard navigation focus state on Tab and removes it on pointer input', () => {

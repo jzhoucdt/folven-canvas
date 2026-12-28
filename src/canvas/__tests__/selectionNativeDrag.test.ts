@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ isTauri, invoke }));
 
 import { isNativeSelectionDragActive, resetNativeSelectionDragStateForTests, stageSelectionNativeDrag, startSelectionNativeDrag,
   subscribeNativeSelectionDrag, beginPointerDragPreview, movePointerDragPreview, endPointerDragPreview,
-  dropPngIntoWebPane, copyDragPngToClipboard } from '../selectionNativeDrag';
+  dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, copyDragPngToClipboard } from '../selectionNativeDrag';
 
 describe('selection native drag payload', () => {
   let clipboardDescriptor: PropertyDescriptor | undefined;
@@ -91,6 +91,19 @@ describe('selection native drag payload', () => {
     await copyDragPngToClipboard('staged-1');
     expect(invoke).toHaveBeenNthCalledWith(1, 'drop_png_into_web_pane', { label: 'pane-1', stagedId: 'staged-1', localX: 6, localY: 9 });
     expect(invoke).toHaveBeenNthCalledWith(2, 'copy_drag_png_to_clipboard', { stagedId: 'staged-1' });
+  });
+
+  it.each([true, false])('passes screen coordinates to the cross-window drop and returns %s', async (dropped) => {
+    invoke.mockResolvedValue(dropped);
+    const options = { stagedId: 'staged-1', screenX: -640, screenY: 192 };
+    await expect(dropPngIntoAnyWebPaneAtCursor(options)).resolves.toBe(dropped);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('drop_png_into_any_web_pane_at_cursor', options);
+  });
+
+  it('reports a cross-window drop miss outside Tauri without invoking a command', async () => {
+    isTauri.mockReturnValue(false);
+    await expect(dropPngIntoAnyWebPaneAtCursor({ stagedId: 'staged-1' })).resolves.toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('passes physical screen origin and staged metadata without copying after native release', async () => {

@@ -10,12 +10,14 @@ import { useInkStore } from '../../store/useInkStore';
 import type { InkDocument, VirtualPdfPage } from '../../types/ink';
 import { PdfWorkspace } from '../PdfWorkspace';
 
+const firstPageCleanup = vi.fn();
+
 vi.mock('../pdfLoader', () => ({
   loadPdf: () => ({
     promise: Promise.resolve({ numPages: 3, getPage: async () => ({
       getViewport: ({ scale }: { scale: number }) => ({ width: 400 * scale, height: 540 * scale }),
       render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
-      cleanup: vi.fn(),
+      cleanup: firstPageCleanup,
     }) }),
     destroy: async () => undefined,
   }),
@@ -31,6 +33,7 @@ afterEach(async () => {
   await useInkStore.getState().flushPersistence();
   useInkStore.setState(initialStore);
   vi.restoreAllMocks();
+  firstPageCleanup.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -68,6 +71,7 @@ it.each(['store', 'standalone'] as const)('deletes and restores a page in the %s
   }));
   try {
     await act(() => root.render(<Reader />));
+    expect(firstPageCleanup).toHaveBeenCalled();
     await act(() => mount.querySelector<HTMLButtonElement>('.pdf-thumbnail-open')!.click());
     expect(useInkStore.getState().pdfCurrentPage).toBe(3);
     expect(mount.querySelector('.pdf-scroll-stage')?.hasAttribute('inert')).toBe(true);

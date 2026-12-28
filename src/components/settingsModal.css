@@ -107,6 +107,17 @@
 }
 
 .settings-row-control { flex: 0 0 auto; max-width: 100%; }
+.settings-stylus-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--lg-well-bg);
+  color: var(--ink-text-secondary);
+  font-size: var(--ink-fs-xs);
+  white-space: nowrap;
+}
 .settings-row-deferred { opacity: .84; }
 .settings-row-control .lg-select-trigger { max-width: 100%; }
 .settings-theme-option { display: inline-flex; align-items: center; gap: 5px; }
