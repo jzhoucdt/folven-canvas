@@ -27,6 +27,8 @@ class PreviewBuckets<T extends { targetId: CanvasTargetId }> {
 
   get(key: string): T | undefined { return this.items.get(key); }
 
+  hasTarget(targetId: string): boolean { return this.targets.has(targetId as CanvasTargetId); }
+
   set(key: string, item: T): void {
     const previous = this.items.get(key);
     if (previous && previous.targetId !== item.targetId) this.delete(key);
@@ -161,6 +163,7 @@ interface CollabStore extends RoomState {
   resumeFollow(): void;
   setLastBlobSource(source: Omit<BlobSource, 'updatedAt'> | null): void;
   setCommittedStrokes(targetId: string, documentId: string, strokeIds: StrokeIdLookup): void;
+  reconcileCommittedStrokes(targetId: string): void;
   clearCommittedStrokes(targetId: string): void;
   setHydration(progress: RoomState['hydration']): void;
   setHydrationPriorityTarget(targetId: string | null): void;
@@ -239,10 +242,16 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     get().setFollowingClientId(presenter);
   },
   setLastBlobSource: (source) => set({ lastBlobSource: source ? { ...source, updatedAt: Date.now() } : null }),
-  setCommittedStrokes: (targetId, documentId, strokeIds) => set((state) => ({
-    committedStrokeIdsByTarget: { ...state.committedStrokeIdsByTarget, [targetId]: strokeIds },
-    targetDocumentIds: { ...state.targetDocumentIds, [targetId]: documentId },
-  })),
+  setCommittedStrokes: (targetId, documentId, strokeIds) => {
+    set((state) => ({
+      committedStrokeIdsByTarget: { ...state.committedStrokeIdsByTarget, [targetId]: strokeIds },
+      targetDocumentIds: { ...state.targetDocumentIds, [targetId]: documentId },
+    }));
+    reconcileRoomStrokes?.(targetId);
+  },
+  reconcileCommittedStrokes: (targetId) => {
+    reconcileRoomStrokes?.(targetId);
+  },
   setHydration: (hydration) => set({ hydration }),
   setHydrationPriorityTarget: (hydrationPriorityTargetId) => set({ hydrationPriorityTargetId }),
   clearCommittedStrokes: (targetId) => set((state) => {
@@ -257,6 +266,7 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
 
 let currentClient: CollabRoomClient | undefined;
 let detachCurrent: (() => void) | undefined;
+let reconcileRoomStrokes: ((targetId: string) => void) | undefined;
 const lastViewports = new Map<string, RemoteViewportEvent>();
 let desiredFollowingClientId: string | null = null;
 let staleFollowClearBudget = 0;
@@ -372,6 +382,13 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       remoteLiveStrokesByTarget: strokes.publish(current.remoteLiveStrokesByTarget, snapshotStroke),
     }));
   }
+  // A room op can arrive before the canvas applies it. Hand off only once that target has the ink.
+  reconcileRoomStrokes = (targetId) => {
+    if (!strokes.hasTarget(targetId)) return;
+    const committed = state.getState().committedStrokeIdsByTarget[targetId];
+    if (!committed) return;
+    removePreviews((stroke) => stroke.targetId === targetId && committed.has(stroke.details.strokeId));
+  };
   const staleCutoff = setInterval(() => {
     const cutoff = Date.now() - 10_000;
     cursors.retain(({ receivedAt }) => receivedAt > cutoff);
@@ -385,11 +402,6 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     if (!current.followPaused && current.followingClientId === event.clientId) state.setState({ followedViewport: event });
   }
   const unsubscribes = [
-    // A room op can arrive before the canvas applies it. Hand off only once that target has the ink.
-    state.subscribe(({ committedStrokeIdsByTarget }, previous) => {
-      if (committedStrokeIdsByTarget === previous.committedStrokeIdsByTarget) return;
-      removePreviews(({ targetId, details }) => committedStrokeIdsByTarget[targetId]?.has(details.strokeId) ?? false);
-    }),
     client.on('welcome', (event) => {
       lastViewports.clear();
       const followStatesByClient = { ...(event.followStates ?? {}) };
@@ -537,6 +549,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     if (currentClient !== client) return;
     currentClient = undefined;
     detachCurrent = undefined;
+    reconcileRoomStrokes = undefined;
     for (const unsubscribe of unsubscribes) unsubscribe();
     cancelFrame?.();
     clearInterval(staleCutoff);

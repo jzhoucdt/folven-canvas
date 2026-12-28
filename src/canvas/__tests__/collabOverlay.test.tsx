@@ -338,4 +338,131 @@ describe('multiplayer overlays', () => {
       useInkStore.setState(previous);
     }
   });
+
+  it('maintains committed stroke IDs incrementally without waking collabStore or re-rendering on idle local edits', () => {
+    const onRender = vi.fn();
+    act(() => root.render(<Profiler id="overlay" onRender={onRender}>
+      <CollabOverlay targetId={targetId} camera={{ x: 40, y: -6, zoom: 2 }} />
+    </Profiler>));
+    onRender.mockClear();
+
+    const collabListener = vi.fn();
+    const unsubscribe = useCollabStore.subscribe(collabListener);
+    try {
+      const committed = () => useCollabStore.getState().committedStrokeIdsByTarget[targetId];
+      const baseStroke = {
+        id: 'local-1', targetId: 'pdf-page:document:7' as const, layerId: 'tool:pen' as const,
+        brush: { id: 'gel', name: 'Gel', kind: 'gel' as const, color: '#111111', size: 2, opacity: 1, smoothing: 0.5 },
+        points: [
+          { x: 0, y: 0, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: 0 },
+          { x: 10, y: 10, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: 10 },
+        ],
+        bbox: { minX: 0, minY: 0, maxX: 10, maxY: 10 },
+        cluster_id: null, dirty: false, createdAt: 1, updatedAt: 1,
+      };
+
+      // Local commit via store action (recorded incremental append)
+      act(() => { useInkStore.getState().addStroke(baseStroke); });
+      expect(committed().has('local-1')).toBe(true);
+      expect(collabListener).not.toHaveBeenCalled();
+      expect(onRender).not.toHaveBeenCalled();
+
+      // In-place update (same ID appears in both removed and inserted)
+      const existing = useInkStore.getState().strokesByTarget[targetId][0];
+      act(() => {
+        useInkStore.setState((state) => ({
+          strokesByTarget: { ...state.strokesByTarget, [targetId]: [{ ...existing, updatedAt: 2 }] },
+        }));
+      });
+      expect(committed().has('local-1')).toBe(true);
+      expect(collabListener).not.toHaveBeenCalled();
+      expect(onRender).not.toHaveBeenCalled();
+
+      // Local erase / removal
+      act(() => {
+        useInkStore.setState((state) => ({
+          strokesByTarget: { ...state.strokesByTarget, [targetId]: [] },
+        }));
+      });
+      expect(committed().has('local-1')).toBe(false);
+      expect(collabListener).not.toHaveBeenCalled();
+      expect(onRender).not.toHaveBeenCalled();
+
+      // Unrecorded setState replacement adding a stroke
+      act(() => {
+        useInkStore.setState((state) => ({
+          strokesByTarget: { ...state.strokesByTarget, [targetId]: [{ id: 'local-2' } as never] },
+        }));
+      });
+      expect(committed().has('local-2')).toBe(true);
+      expect(collabListener).not.toHaveBeenCalled();
+      expect(onRender).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+
+    // Remote live stroke handoff still removes the preview when the stroke lands in useInkStore
+    receive({ ...stroke, strokeId: 'remote-1', phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, strokeId: 'remote-1', phase: 'end', points: [{ x: 4, y: 5 }] });
+    expect(mount.querySelector('[data-live-stroke="remote-1"]')).toBeTruthy();
+    act(() => {
+      useInkStore.setState((state) => ({
+        strokesByTarget: {
+          ...state.strokesByTarget,
+          [targetId]: [...(state.strokesByTarget[targetId] ?? []), { id: 'remote-1' } as never],
+        },
+      }));
+    });
+    expect(mount.querySelector('[data-live-stroke="remote-1"]')).toBeNull();
+    expect(useCollabStore.getState().remoteLiveStrokesByTarget[targetId]).toBeUndefined();
+    expect(useCollabStore.getState().committedStrokeIdsByTarget[targetId].has('remote-1')).toBe(true);
+  });
+
+  it('re-registers committed stroke IDs and document ID when bindCollabRoom resets room state while mounted', () => {
+    act(() => useInkStore.setState({ strokesByTarget: { [targetId]: [{ id: 'persisted-1' } as never] } }));
+    expect(useCollabStore.getState().committedStrokeIdsByTarget[targetId].has('persisted-1')).toBe(true);
+    expect(useCollabStore.getState().targetDocumentIds[targetId]).toBe('document');
+
+    const nextClient = new CollabRoomClient({ serverUrl, mode: 'owner', shareId: share.id, nickname: '房主' });
+    detach = bindCollabRoom(nextClient, serverUrl, { mode: 'owner', share });
+    nextClient.connect();
+    room = RoomSocket.connected;
+    room.receive({ type: 'welcome', clientId: 'owner', nickname: '房主', color: '#6f537d', role: 'owner', shareId: share.id, workspaceId,
+      permission: 'edit', allowMathOcr: false, expiresAt: null, participants: [] });
+
+    expect(useCollabStore.getState().committedStrokeIdsByTarget[targetId]?.has('persisted-1')).toBe(true);
+    expect(useCollabStore.getState().targetDocumentIds[targetId]).toBe('document');
+
+    receive({ ...stroke, strokeId: 'after-rebind', phase: 'start', points: [{ x: 2, y: 3 }] });
+    expect(mount.querySelector('[data-live-stroke="after-rebind"]')).toBeTruthy();
+    act(() => {
+      useInkStore.setState((state) => ({
+        strokesByTarget: {
+          ...state.strokesByTarget,
+          [targetId]: [...(state.strokesByTarget[targetId] ?? []), { id: 'after-rebind' } as never],
+        },
+      }));
+    });
+    expect(mount.querySelector('[data-live-stroke="after-rebind"]')).toBeNull();
+  });
+
+  it('renders participant avatars via the indexed map across camera pans without scanning participants', () => {
+    const participants = [
+      { clientId: 'owner', nickname: '房主', color: '#6f537d', role: 'owner' as const },
+      { clientId: teammate.clientId, nickname: teammate.nickname, color: teammate.color,
+        role: 'guest' as const, avatarUrl: 'https://example.test/avatar.png' },
+      { clientId: 'peer-2', nickname: '小李', color: '#10b981', role: 'guest' as const },
+    ];
+    receive({ type: 'presence', participants }, cursor);
+    expect(mount.querySelector('.collab-cursor .collaborator-avatar img')?.getAttribute('src'))
+      .toBe('https://example.test/avatar.png');
+
+    const findSpy = vi.spyOn(useCollabStore.getState().participants, 'find');
+    act(() => root.render(<CollabOverlay targetId={targetId} camera={{ x: 20, y: 10, zoom: 1.5 }} />));
+    act(() => root.render(<CollabOverlay targetId={targetId} camera={{ x: -5, y: 18, zoom: 2.5 }} />));
+    expect(findSpy).not.toHaveBeenCalled();
+    expect(mount.querySelector('.collab-cursor .collaborator-avatar img')?.getAttribute('src'))
+      .toBe('https://example.test/avatar.png');
+    expect(mount.querySelector<HTMLElement>('.collab-cursor')?.style.transform).toBe('translate(77.5px, 170.5px)');
+  });
 });
