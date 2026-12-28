@@ -1903,7 +1903,14 @@ def register_share_routes(
                     response.raw_headers = list(message.get("headers", ()))
                     cache_control = response.headers.get("Cache-Control")
                     service.apply_share_privacy_headers(response)
-                    if getattr(request.state, "share_bundle_immutable", False) and cache_control:
+                    preserve_cache = (
+                        getattr(request.state, "share_bundle_immutable", False)
+                        or (
+                            getattr(request.state, "share_blob_immutable", False)
+                            and message.get("status") in (200, 206, 304)
+                        )
+                    )
+                    if preserve_cache and cache_control:
                         response.headers["Cache-Control"] = cache_control
                     message = {**message, "headers": response.raw_headers}
                 await send(message)
@@ -2075,7 +2082,10 @@ def register_share_routes(
                         signed["url"], status_code=302,
                         headers={"ETag": f'"{sha256}"', "Accept-Ranges": "bytes", "Cache-Control": "private, no-store"},
                     )
-        return blob_response(sha256, request, share["blob_owner"], head_only=request.method == "HEAD")
+        response = blob_response(sha256, request, share["blob_owner"], head_only=request.method == "HEAD")
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.websocket("/api/share/{token}/ws")
     async def public_ws(websocket: WebSocket, token: str):

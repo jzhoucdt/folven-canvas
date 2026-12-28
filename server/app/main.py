@@ -1201,11 +1201,17 @@ def create_app(
 
     @app.head("/api/blobs/{sha256}")
     def head_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        return blobs.response(sha256, request, account, head_only=True)
+        response = blobs.response(sha256, request, account, head_only=True)
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.get("/api/blobs/{sha256}")
     def get_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        return blobs.response(sha256, request, account)
+        response = blobs.response(sha256, request, account)
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.post("/api/blobs/uploads")
     def init_blob_upload(body: BlobUpload, request: Request, account: Annotated[str, Depends(owner)]):

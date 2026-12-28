@@ -99,6 +99,24 @@ def _stream_memory_range(data: bytes, start: int, end: int) -> Iterator[bytes]:
         yield bytes(view[offset:min(offset + DEFAULT_STREAM_CHUNK_BYTES, end + 1)])
 
 
+def _if_none_match_matches(request: Request, etag: str) -> bool:
+    values = request.headers.getlist("if-none-match")
+    if not values:
+        return False
+    for header in values:
+        for token in header.split(","):
+            candidate = token.strip(" \t")
+            if not candidate:
+                continue
+            if candidate == "*":
+                return True
+            if candidate.startswith("W/"):
+                candidate = candidate[2:]
+            if candidate == etag:
+                return True
+    return False
+
+
 def build_blob_response(
     request: Request,
     sha256: str,
@@ -117,16 +135,19 @@ def build_blob_response(
     elif total_size is None:
         raise ValueError("A blob file or blob bytes are required")
 
+    etag = f'"{sha256}"'
     headers = {
         "Accept-Ranges": "bytes",
-        "ETag": f'"{sha256}"',
+        "ETag": etag,
         "Cache-Control": "private, max-age=31536000, immutable",
     }
+    range_headers = request.headers.getlist("range")
+    if not range_headers and _if_none_match_matches(request, etag):
+        return Response(status_code=304, headers=headers)
     if head_only:
         headers["Content-Length"] = str(total_size)
         return Response(media_type=content_type, headers=headers)
 
-    range_headers = request.headers.getlist("range")
     if range_headers:
         try:
             start, end = parse_byte_range(",".join(range_headers), total_size)
@@ -328,8 +349,8 @@ class BlobTransfer:
 
     def response(self, digest, request, owner, *, head_only=False):
         store, key, size, path = self._location(owner, digest)
-        if head_only:
-            return build_blob_response(request, digest, total_size=size, head_only=True)
+        if head_only or (not request.headers.getlist("range") and _if_none_match_matches(request, f'"{digest}"')):
+            return build_blob_response(request, digest, total_size=size, head_only=head_only)
         if store.backend == "local":
             if path is not None:
                 return build_blob_response(request, digest, file_path=path, total_size=size)

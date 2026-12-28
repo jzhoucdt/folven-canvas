@@ -4,7 +4,7 @@ import { inkDb } from '../../db/inkDb';
 import { newDocument, flushLibrary } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import { clearOnDemandCache, evictOnDemandCacheLru, getOnDemandCacheStats, recordOnDemandCacheAccess,
-  touchWorkspaceOnDemandCache } from '../onDemandCache';
+  recordOnDemandChunkCacheAccess, touchWorkspaceOnDemandCache } from '../onDemandCache';
 
 const day = 86_400_000;
 const now = 100 * day;
@@ -88,5 +88,22 @@ describe('on-demand workspace cache', () => {
     expect(result.evictedSha256s).toEqual(['one']);
     expect(await inkDb.blobs.get('two')).toBeDefined();
     expect(await getOnDemandCacheStats()).toEqual({ totalBytes: 0, itemCount: 0, items: [] });
+  });
+
+  it('tracks cloud-only PDF chunk cache usage and evicts blob_chunks under LRU cap', async () => {
+    const doc = { ...newDocument('pdf', 'chunked-pdf', 'chunked-pdf'), syncState: 'cloud-only' as const, sourceSha256: 'chunk-sha' };
+    await inkDb.documents.put(doc);
+    await inkDb.blob_chunks.bulkPut([
+      { sha256: 'chunk-sha', chunkIndex: 0, totalLength: 100, data: new Blob([new Uint8Array(25)]), cachedAt: now, lastAccessedAt: now },
+      { sha256: 'chunk-sha', chunkIndex: 1, totalLength: 100, data: new Blob([new Uint8Array(30)]), cachedAt: now, lastAccessedAt: now },
+    ]);
+    const recorded = await recordOnDemandChunkCacheAccess('chunked-pdf', 'chunk-sha', now);
+    expect(recorded).toBe(55);
+    expect(await getOnDemandCacheStats()).toMatchObject({ totalBytes: 55, itemCount: 1 });
+
+    const evicted = await evictOnDemandCacheLru({ maxBytes: 10, now: now + 1000 });
+    expect(evicted).toEqual({ evictedSha256s: ['chunk-sha'], freedBytes: 55, remainingBytes: 0 });
+    expect(await inkDb.blob_chunks.count()).toBe(0);
+    expect((await inkDb.documents.get('chunked-pdf'))?.onDemandCachedAt).toBeNull();
   });
 });

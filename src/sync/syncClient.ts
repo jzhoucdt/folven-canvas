@@ -700,7 +700,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     syncRequestHeaders.add(headers);
     const response = await fetch(`${base}${path}`, {
       ...init, signal, headers, credentials: trusted && !shareHeaders ? init?.credentials ?? 'omit' : 'omit',
-      redirect: 'error', cache: 'no-store',
+      redirect: 'error', cache: init?.cache ?? 'no-store',
       ...(sharedBlob ? { referrerPolicy: 'no-referrer' } : {}),
     });
     signal?.throwIfAborted();
@@ -723,11 +723,15 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   async function requestBlob(sha256: string, init?: RequestInit): Promise<Response> {
     const hash = encodeURIComponent(sha256);
     const edgePath = `/api/blobs/${hash}`;
-    if (!sharePath) return request(edgePath, init);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const blobInit: RequestInit | undefined = method === 'GET'
+      ? { ...init, cache: init?.cache ?? 'default' }
+      : init;
+    if (!sharePath) return request(edgePath, blobInit);
     let edgeResponse: Response | undefined;
     if (!fallbackBlobs.has(sha256)) {
       try {
-        const response = await request(edgePath, init, true);
+        const response = await request(edgePath, blobInit, true);
         const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
         const ranges = response.headers.get('Accept-Ranges')?.trim().toLowerCase() === 'bytes';
         const placeholder = type === 'text/html' || (type === 'application/json' && !ranges && !response.headers.has('ETag'));
@@ -744,7 +748,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       }
     }
     try {
-      const response = await request(`${sharePath}/${hash}`, init, true);
+      const response = await request(`${sharePath}/${hash}`, blobInit, true);
       void edgeResponse?.body?.cancel().catch(() => undefined);
       fallbackBlobs.add(sha256);
       return response;
@@ -864,8 +868,10 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   async function fetchSigned(url: string, init: RequestInit): Promise<Response> {
     const signal = sessionSignal(init.signal);
     signal?.throwIfAborted();
+    const method = (init.method ?? 'GET').toUpperCase();
+    const cache: RequestCache = init.cache ?? (method === 'GET' ? 'default' : 'no-store');
     const response = await fetch(url, {
-      ...init, signal, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      ...init, signal, credentials: 'omit', redirect: 'error', cache, referrerPolicy: 'no-referrer',
     });
     signal?.throwIfAborted();
     if (!response.ok) {
