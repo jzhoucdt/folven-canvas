@@ -9,6 +9,7 @@ export enum PdfRasterPriority {
   CachedPreview = -1,
   Background = 0,
   Thumbnail,
+  Detail,
   Overscan,
   Visible,
   FocusedPane,
@@ -191,7 +192,7 @@ export class PdfRasterPool {
     const candidates: Array<{ surface: PdfRasterSurface; pixels: number }> = [];
     for (const [surface, raster] of this.retained) {
       if (surface === job.surface || activeSurfaces.has(surface) ||
-        surface.priority > PdfRasterPriority.Overscan || surface.priority >= priority) continue;
+        surface.priority >= PdfRasterPriority.Visible || surface.priority >= priority) continue;
       candidates.push({ surface, pixels: raster.pixels });
     }
     candidates.sort((a, b) => a.surface.priority - b.surface.priority);

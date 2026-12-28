@@ -116,6 +116,7 @@ interface ScrollState {
   left: number;
   width: number;
   height: number;
+  zoom: number;
 }
 
 interface ScrollAnchor {
@@ -413,7 +414,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   // = 42px plus breathing room; embedded: the pane header hosts the button, so only the label needs clearance.
   const firstPageTop = embeddedInMultiPane ? 44 : 82;
   const [measured, setMeasured] = useState<ReadonlyMap<number, PageSize>>(loaded.measured);
-  const [scroll, setScroll] = useState<ScrollState>({ top: 0, left: 0, width: 0, height: 0 });
+  const [scroll, setScroll] = useState<ScrollState>({ top: 0, left: 0, width: 0, height: 0, zoom });
   const [isScrolling, setIsScrolling] = useState(false);
   const [jumpInput, setJumpInput] = useState<string | null>(null);
   const [pulse, setPulse] = useState<{ page: number; nonce: number; bbox?: BBox } | null>(null);
@@ -509,8 +510,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const updateScroll = useCallback((activatedPage?: number) => {
     const element = pane.current;
     if (!element) return;
-    const next = { top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight };
-    setScroll((previous) => previous.top === next.top && previous.left === next.left && previous.width === next.width && previous.height === next.height ? previous : next);
+    const next = { top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight,
+      zoom: currentView.current.zoom };
+    setScroll((previous) => previous.top === next.top && previous.left === next.left && previous.width === next.width &&
+      previous.height === next.height && previous.zoom === next.zoom ? previous : next);
     if (liveMarginRef.current !== null) return;
     if (!isPanning.current && (deferredJump.current === null || activatedPage !== undefined)) {
       const current = currentView.current;
@@ -1074,7 +1077,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     setPulse((current) => current?.nonce === nonce ? null : current);
   }, []);
 
-  const renderWindow = pageRenderWindow(pageAt(layout, scroll.top), pageAt(layout, scroll.top + scroll.height),
+  // The layout effect reanchors scroll after zoom. Keep the old viewport's frames mounted until that position commits.
+  const previousView = currentView.current;
+  const viewportLayout = scroll.zoom !== zoom && scroll.zoom === previousView.zoom && previousView.pages === pages
+    ? previousView.layout : layout;
+  const renderWindow = pageRenderWindow(pageAt(viewportLayout, scroll.top), pageAt(viewportLayout, scroll.top + scroll.height),
     layout.frames.length, embeddedInMultiPane ? 1 : 2);
   const { first, last } = renderWindow;
   const openPageNotes = embeddedInMultiPane ? onOpenPageNotes : scratchpadOpen ? undefined : () => {
@@ -1158,8 +1165,9 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
             const pageNumber = first + index + 1;
             const orderedPage = pages[pageNumber - 1];
             const isActive = pageNumber === currentPage;
+            const viewportFrame = viewportLayout.frames[pageNumber - 1];
             const visible = scroll.height > 0
-              ? frame.top + frame.height > scroll.top && frame.top < scroll.top + scroll.height
+              ? viewportFrame.top + viewportFrame.height > scroll.top && viewportFrame.top < scroll.top + scroll.height
               : isActive;
             const rasterPriority = !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
               : isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.FocusedPane;
