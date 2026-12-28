@@ -11,7 +11,7 @@ import {
   newDocument, openResourceInDropZone,
   renameWorkspaceGroup, toggleWorkspaceGroupCollapsed,
 } from '../../store/library';
-import { MIN_WORKSPACE_SIDEBAR_WIDTH, useInkStore } from '../../store/useInkStore';
+import { MAX_WORKSPACE_SIDEBAR_WIDTH, MIN_WORKSPACE_SIDEBAR_WIDTH, useInkStore } from '../../store/useInkStore';
 import {
   createNamedCanvasResource, getVisiblePanes, getWorkspaceGroupResources, resolveStudyWorkspace,
   type WorkspaceDropZone,
@@ -20,6 +20,10 @@ import type { InkDocument, WorkspaceResource } from '../../types/ink';
 import type { ImportFolders } from '../FolderImportPicker';
 import { bindWorkspaceSidebarShortcut, readWorkspaceResourceDrag, WORKSPACE_FOLDER_MIME,
   WORKSPACE_RESOURCE_MIME, WorkspaceExplorer } from '../WorkspaceExplorer';
+import workspaceStyles from '../../workspace.css?raw';
+import floatingPenBoxStyles from '../floatingPenBox.css?raw';
+import radialWheelStyles from '../radialWheel.css?raw';
+import studyWorkspaceStyles from '../studyWorkspace.css?raw';
 import explorerStyles from '../workspaceExplorer.css?raw';
 
 const workspaceId = 'explorer-test';
@@ -467,5 +471,42 @@ describe('Workspace Explorer', () => {
     await expect(onImportFolders.mock.calls[0][0]).resolves.toMatchObject({
       items: [{ file: fromFolder, groupPath: ['Supplement', 'Videos'] }],
     });
+  });
+
+  it('clamps workspace explorer width to viewport bounds and stacks it between pen controls and TopBar', async () => {
+    useInkStore.setState({ workspaceSidebarWidth: MAX_WORKSPACE_SIDEBAR_WIDTH });
+    await act(() => root.render(<><style>{explorerStyles}</style>
+      <WorkspaceExplorer workspaceId={workspaceId} config={config} documents={[workspace]} /></>));
+    const explorer = container.querySelector<HTMLElement>('.workspace-explorer')!;
+    expect(explorer.style.width).toBe(`${MAX_WORKSPACE_SIDEBAR_WIDTH}px`);
+    expect(getComputedStyle(explorer).maxWidth).toBe('calc(100vw - 28px)');
+    expect(getComputedStyle(explorer).zIndex).toBe('45');
+
+    const parseZIndex = (css: string, selectorPattern: RegExp) => {
+      const rule = css.match(selectorPattern);
+      expect(rule).not.toBeNull();
+      const zMatch = rule?.[1].match(/z-index:\s*(\d+)\s*;/);
+      expect(zMatch).not.toBeNull();
+      return Number(zMatch?.[1]);
+    };
+
+    const explorerZ = parseZIndex(explorerStyles, /\.workspace-explorer\s*\{([\s\S]*?)\}/);
+    const penBoxZ = parseZIndex(floatingPenBoxStyles, /\.ink-pen-box\s*\{([\s\S]*?)\}/);
+    const radialWheelZ = parseZIndex(radialWheelStyles, /\.rpw-root\s*\{([\s\S]*?)\}/);
+    const topBarZ = parseZIndex(workspaceStyles, /\.ink-top-bar\[data-workspace-stage="true"\]\s*\{([\s\S]*?)\}/);
+
+    expect(explorerZ).toBe(45);
+    expect(explorerZ).toBeGreaterThan(penBoxZ);
+    expect(explorerZ).toBeGreaterThan(radialWheelZ);
+    expect(explorerZ).toBeLessThan(topBarZ);
+  });
+
+  it('offsets study handoff pill above the bottom pen dock and clamps it to narrow viewports', () => {
+    const handoffRule = studyWorkspaceStyles.match(/\.study-handoff-pill\s*\{([\s\S]*?)\}/);
+    expect(handoffRule).not.toBeNull();
+    expect(handoffRule?.[1]).toMatch(/bottom:\s*calc\(var\(--pen-dock-clearance,\s*24px\)\s*\+\s*12px\)\s*;/);
+    expect(handoffRule?.[1]).toMatch(/max-width:\s*calc\(100vw\s*-\s*24px\)\s*;/);
+    expect(handoffRule?.[1]).toMatch(/flex-wrap:\s*wrap\s*;/);
+    expect(floatingPenBoxStyles).toMatch(/\.study-workspace:has\(~ \.ink-pen-bottom\)\s*\{[^}]*--pen-dock-clearance:\s*calc\(var\(--pen-dock-inset\)\s*\+\s*3rem\)/);
   });
 });
