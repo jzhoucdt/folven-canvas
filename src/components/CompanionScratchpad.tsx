@@ -7,6 +7,7 @@ import { useCollabStore } from '../store/collabStore';
 import { resolveScratchpadPaper, useInkStore } from '../store/useInkStore';
 import type { CanvasTargetId, PaperConfig, PaperPattern, ReadingState, ScratchpadCamera } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { Tooltip } from '../ui/Tooltip';
 import { PaperSettingsPopover } from './PaperSettingsPopover';
 import { Popover } from './Popover';
 import { scratchpadTargetId } from './scratchpadAnchors';
@@ -90,7 +91,6 @@ const companionChromeStyles = `
     outline: 1px solid var(--accent);
     outline-offset: 2px;
   }
-  .scratchpad-divider .scratchpad-divider-tip { border-radius: 999px; }
   .scratchpad[data-split-direction='stacked'] {
     min-width: 0;
     min-height: 110px;
@@ -105,11 +105,6 @@ const companionChromeStyles = `
   }
   .scratchpad[data-split-direction='stacked'] .scratchpad-divider-pill { width: 38px; height: 12px; }
   .scratchpad[data-split-direction='stacked'] .scratchpad-divider-pill svg { transform: rotate(90deg); }
-  .scratchpad[data-split-direction='stacked'] .scratchpad-divider-tip {
-    bottom: calc(100% + 8px);
-    right: 50%;
-    translate: 50% 0;
-  }
 `;
 
 interface CompanionNotesHeaderProps {
@@ -237,26 +232,26 @@ export function CompanionScratchpad({ docId, documentTitle, pageId, pinnedPageId
   return <aside className="scratchpad relative flex min-h-0 min-w-[236px] shrink-0 grow-0 flex-col bg-[var(--ink-surface)]" aria-label="随页笔记"
     data-split-direction={stacked ? 'stacked' : undefined}
     style={{ flexBasis: `${ratio * 100}%` }}>
-    <div className={`scratchpad-divider group absolute z-20 flex select-none items-center justify-center ${dragging ? 'is-dragging' : ''}`}
-      data-dragging={dragging || undefined}
-      role="separator" tabIndex={0} aria-label="调整草稿纸大小" aria-orientation={stacked ? 'horizontal' : 'vertical'}
-      title={dividerTip}
-      aria-valuemin={minSplitRatio * 100} aria-valuemax={maxSplitRatio * 100} aria-valuenow={Math.round(ratio * 100)} onKeyDown={resizeWithKeyboard}
-      onDoubleClick={() => setRatio(defaultSplitRatio)}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return;
-        drag.current = event.pointerId;
-        setDragging(true);
-        event.currentTarget.setPointerCapture(event.pointerId);
-      }}
-      onPointerMove={resize}
-      onPointerUp={() => { drag.current = null; setDragging(false); }}
-      onLostPointerCapture={() => { drag.current = null; setDragging(false); }}>
-      <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="scratchpad-divider-pill" aria-hidden="true">
-        <GripVertical size={11} strokeWidth={1.5} />
-      </LiquidSurface>
-      <span className="scratchpad-divider-tip" role="tooltip" aria-hidden="true">{dividerTip}</span>
-    </div>
+    <Tooltip content={dividerTip} placement={stacked ? 'top' : 'left'} align="center" disabled={dragging} contentClassName="ink-tooltip-pill">
+      <div className={`scratchpad-divider group absolute z-20 flex select-none items-center justify-center ${dragging ? 'is-dragging' : ''}`}
+        data-dragging={dragging || undefined}
+        role="separator" tabIndex={0} aria-label="调整草稿纸大小" aria-orientation={stacked ? 'horizontal' : 'vertical'}
+        aria-valuemin={minSplitRatio * 100} aria-valuemax={maxSplitRatio * 100} aria-valuenow={Math.round(ratio * 100)} onKeyDown={resizeWithKeyboard}
+        onDoubleClick={() => setRatio(defaultSplitRatio)}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          drag.current = event.pointerId;
+          setDragging(true);
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={resize}
+        onPointerUp={() => { drag.current = null; setDragging(false); }}
+        onLostPointerCapture={() => { drag.current = null; setDragging(false); }}>
+        <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="scratchpad-divider-pill" aria-hidden="true">
+          <GripVertical size={11} strokeWidth={1.5} />
+        </LiquidSurface>
+      </div>
+    </Tooltip>
     <div className="scratchpad-header relative z-10 flex shrink-0 flex-col gap-0.5 pb-1.5 pt-1">
       <CompanionNotesHeader documentTitle={doc?.title ?? documentTitle} pageNumber={isPinned ? pinnedPageNumber ?? readingPage : readingPage}
         followMode={isPinned ? 'pinned' : 'follow'} onTogglePin={onTogglePin} />

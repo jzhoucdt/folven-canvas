@@ -328,37 +328,6 @@ button.collab-presence-row[aria-pressed='true'] {
   animation: collab-live-breathe 2.4s ease-in-out 1;
 }
 
-.collab-presence-avatar[data-collab-tooltip]::after,
-.collab-presence > .collab-presence-strip [data-collab-tooltip]::after {
-  position: absolute;
-  z-index: 2;
-  inset-block-start: calc(100% + 8px);
-  inset-inline-start: 50%;
-  width: max-content;
-  max-width: 220px;
-  padding: 6px 9px;
-  transform: translate(-50%, -2px);
-  border: 0.5px solid var(--lg-outer-border);
-  border-radius: 8px;
-  background: var(--lg-surface-bg);
-  box-shadow: var(--lg-shadow-sm);
-  color: var(--ink-text-primary);
-  content: attr(data-collab-tooltip);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.35;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 140ms ease, transform 140ms ease;
-  white-space: nowrap;
-}
-
-.collab-presence-avatar[data-collab-tooltip]:hover::after,
-.collab-presence-avatar[data-collab-tooltip]:focus-visible::after {
-  transform: translate(-50%, 0);
-  opacity: 1;
-}
-
 .collab-presence-owner {
   position: relative;
 }

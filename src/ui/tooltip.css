@@ -1,0 +1,47 @@
+.ink-tooltip {
+  position: fixed;
+  z-index: 10010;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border: 0.5px solid var(--lg-outer-border, var(--ink-border));
+  border-radius: 8px;
+  background: var(--lg-surface-bg, var(--surface, var(--ink-surface)));
+  box-shadow: var(--lg-shadow-sm, var(--ink-shadow-md));
+  color: var(--ink-text-primary, var(--text-primary));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  pointer-events: auto;
+  animation: ink-tooltip-in 140ms ease-out;
+}
+
+.ink-tooltip-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.ink-tooltip.pdf-anchor-tip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  white-space: nowrap;
+  box-shadow: var(--ink-shadow-md);
+}
+
+@keyframes ink-tooltip-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-tooltip {
+    animation: none;
+  }
+}

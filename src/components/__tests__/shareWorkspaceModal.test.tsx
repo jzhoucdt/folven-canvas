@@ -463,12 +463,16 @@ describe('ShareWorkspaceModal', () => {
 
     const buttonByLabel = (label: string) => mount.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
     expect(buttonByLabel('分享 · 1').querySelector('.collab-live-dot')).not.toBeNull();
-    expect(buttonByLabel('跟随 晓晓 · 协作者').title).toBe('点击跟随 晓晓');
+    const followBtn = buttonByLabel('跟随 晓晓 · 协作者');
+    expect(followBtn.hasAttribute('title')).toBe(false);
+    await act(() => { followBtn.focus(); });
+    expect(document.getElementById(followBtn.getAttribute('aria-describedby') ?? '')?.textContent).toBe('点击跟随 晓晓');
     expect(buttonByLabel('召唤大家跟我看').dataset.testid).toBe('spotlight-button');
     await act(() => buttonByLabel('跟随 晓晓 · 协作者').click());
     expect(useCollabStore.getState().followingClientId).toBe(participant.clientId);
     expect(mount.textContent).toContain('正在跟随 晓晓');
-    expect(buttonByLabel('跟随 晓晓 · 协作者').title).toBe('正在跟随 晓晓 · 点击退出');
+    await act(() => { buttonByLabel('跟随 晓晓 · 协作者').focus(); });
+    expect(document.getElementById(buttonByLabel('跟随 晓晓 · 协作者').getAttribute('aria-describedby') ?? '')?.textContent).toBe('正在跟随 晓晓 · 点击退出');
     await act(() => buttonByLabel('设置').click());
     expect(useCollabStore.getState()).toMatchObject({ followingClientId: participant.clientId, followPaused: false });
     await act(() => buttonByLabel('放大').click());

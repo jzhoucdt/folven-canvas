@@ -16,6 +16,7 @@ import { PaperPickerBody } from '../components/PaperSettingsPopover';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import type { BBox, CanvasTargetId, PaperConfig, PdfClipCard, ReadingState } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { Tooltip } from '../ui/Tooltip';
 import { useEntityImageUrl } from '../sync/clipBlobStorage';
 import { clampMarginPx, MAX_PDF_MARGIN_PX } from './margin';
 import type { OrderedPdfPage } from './pdfPageOrder';
@@ -791,22 +792,27 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
             <div aria-hidden="true" className={`pdf-anchor-rect pointer-events-none absolute rounded-[3px] border transition-colors ${hovered
               ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--accent-ring)] border-dashed'}`}
               style={{ left: margin + rect.minX * zoom, top: rect.minY * zoom, width: (rect.maxX - rect.minX) * zoom, height: (rect.maxY - rect.minY) * zoom }} />
-            <button type="button" className="pdf-anchor-badge group/anchor ink-glass absolute flex h-5 items-center gap-0.5 rounded-full border border-[var(--accent-ring)] px-1.5 text-[var(--accent)] transition-all hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
-              style={{ left: badge.left, top: badge.top, boxShadow: 'var(--ink-shadow-sm)' }} aria-label={label} title={label}
-              data-clip-id={clip.id}
-              onPointerDown={(event) => event.stopPropagation()}
-              onPointerEnter={() => setHoveredAnchor(clip.id)} onPointerLeave={() => setHoveredAnchor(null)}
-              onFocus={() => setHoveredAnchor(clip.id)} onBlur={() => setHoveredAnchor(null)}
-              onClick={(event) => { event.stopPropagation(); onAnchor?.(anchor); }}>
-              <Link2 className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-              <span role="tooltip" className={`pdf-anchor-tip ink-glass pointer-events-none absolute top-full mt-1.5 flex items-center gap-2 rounded-[8px] border border-[var(--ink-border)] p-1.5 text-[11px] whitespace-nowrap text-[var(--ink-text-primary)] opacity-0 transition-opacity group-hover/anchor:opacity-100 group-focus-visible/anchor:opacity-100 ${badge.side === 'right' ? 'left-0' : 'right-0'}`}
-                style={{ boxShadow: 'var(--ink-shadow-md)' }}>
+            <Tooltip
+              placement="bottom"
+              align={badge.side === 'right' ? 'start' : 'end'}
+              contentClassName="pdf-anchor-tip"
+              content={<>
                 <ClipAnchorPreview clip={clip} />
                 <span className="grid gap-0.5 text-left">
                   <span className="font-medium">{destination}</span>
                 </span>
-              </span>
-            </button>
+              </>}
+            >
+              <button type="button" className="pdf-anchor-badge ink-glass absolute flex h-5 items-center gap-0.5 rounded-full border border-[var(--accent-ring)] px-1.5 text-[var(--accent)] transition-all hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                style={{ left: badge.left, top: badge.top, boxShadow: 'var(--ink-shadow-sm)' }} aria-label={label}
+                data-clip-id={clip.id}
+                onPointerDown={(event) => event.stopPropagation()}
+                onPointerEnter={() => setHoveredAnchor(clip.id)} onPointerLeave={() => setHoveredAnchor(null)}
+                onFocus={() => setHoveredAnchor(clip.id)} onBlur={() => setHoveredAnchor(null)}
+                onClick={(event) => { event.stopPropagation(); onAnchor?.(anchor); }}>
+                <Link2 className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </Tooltip>
           </div>;
         })}
       </div>}

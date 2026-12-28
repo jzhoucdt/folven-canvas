@@ -2,6 +2,7 @@ import { Eye, Presentation, X } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { captureCurrentViewport, getCollabRoomClient, useCollabStore } from '../store/collabStore';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { Tooltip } from '../ui/Tooltip';
 import type { CollabParticipant } from '../sync/collabClient';
 import { Popover } from './Popover';
 import './collabPresence.css';
@@ -66,12 +67,14 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
       {expanded && <span className="collab-presence-name">{label}</span>}
     </>;
     const className = expanded ? 'collab-presence-row' : 'collab-presence-avatar';
-    return self
-      ? <span key={clientId} className={className} title={label} data-collab-tooltip={label} data-presenting={presenting || undefined} role="img" aria-label={label}>{contents}</span>
-      : <button key={clientId} type="button" className={className} title={tooltip} data-menu-item
-        data-testid={`follow-peer-${clientId}`} data-collab-tooltip={tooltip} data-presenting={presenting || undefined}
+    const trigger = self
+      ? <span key={clientId} className={className} data-presenting={presenting || undefined} role="img" aria-label={label}>{contents}</span>
+      : <button key={clientId} type="button" className={className} data-menu-item
+        data-testid={`follow-peer-${clientId}`} data-presenting={presenting || undefined}
         aria-label={`跟随 ${label}`} aria-pressed={following}
         onClick={() => setFollowingId(following ? null : clientId)}>{contents}</button>;
+    if (expanded) return trigger;
+    return <Tooltip key={clientId} content={self ? label : tooltip} placement="bottom" align="center">{trigger}</Tooltip>;
   }
 
   const presentationLabel = isPresenting ? '结束演示模式' : '召唤大家跟我看';

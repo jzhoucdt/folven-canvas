@@ -674,30 +674,6 @@ html.dark .pdf-reader-zoom {
 .scratchpad-divider[data-dragging] .scratchpad-grip-dot {
   background: var(--on-accent, #fff);
 }
-.scratchpad-divider-tip {
-  position: absolute;
-  bottom: calc(50% + 28px);
-  right: calc(100% + 10px);
-  transform: translateX(4px);
-  padding: 4px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--ink-border);
-  background: var(--surface);
-  color: var(--text-primary);
-  box-shadow: var(--ink-shadow-md);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 160ms ease, transform 160ms ease;
-}
-.scratchpad-divider:hover .scratchpad-divider-tip,
-.scratchpad-divider:focus-visible .scratchpad-divider-tip,
-.scratchpad-divider[data-dragging] .scratchpad-divider-tip {
-  opacity: 1;
-  transform: translateX(0);
-}
 .scratchpad-canvas[data-focused] { box-shadow: inset 0 0 0 1px var(--accent-ring); transition: box-shadow 300ms ease; }
 
 /* Bidirectional PDF ↔ scratchpad anchors */
