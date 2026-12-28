@@ -362,17 +362,6 @@ def create_app(
     db = database or getattr(acl_service, "db", None) or Database(snapshot_dir=snapshot_dir)
     acl = acl_service if acl_service is not None else TreeAclService(db, allow_unregistered=True)
     hub = room_hub_class()
-    mcp_app = None
-    mcp_session_manager = None
-    try:
-        from mcp.ink_mcp_http import create_mounted_mcp_app
-
-        mcp_app = create_mounted_mcp_app(
-            share_room_hub=hub, token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
-        )
-        mcp_session_manager = mcp_app.state.session_manager
-    except ImportError as exc:
-        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     sync = sync_service_class(db, acl, hub)
     if database is not None and snapshot_dir is not None:
         db.snapshot_store = SnapshotStore(snapshot_dir)
@@ -402,6 +391,19 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
+    mcp_app = None
+    mcp_session_manager = None
+    try:
+        from mcp.ink_mcp_http import create_mounted_mcp_app
+
+        mcp_app = create_mounted_mcp_app(
+            share_room_hub=hub,
+            token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
+            access_checker=access_guard.require,
+        )
+        mcp_session_manager = mcp_app.state.session_manager
+    except ImportError as exc:
+        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}

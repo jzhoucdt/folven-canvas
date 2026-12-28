@@ -17,6 +17,7 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from server.app.access_guard import AccessError
 from server.app.services.acl_service import PermissionDeniedError, UserIdentity
 from .ink_mcp_server import READ_ONLY_TOOLS, TOOLS, RpcError, dispatch
 from .ink_store import request_actor, request_hub
@@ -45,10 +46,11 @@ class _InkFastMCP(FastMCP):
 
 
 class _BearerTokenMiddleware:
-    def __init__(self, app, *, room_hub, token_verifier=None):
+    def __init__(self, app, *, room_hub, token_verifier=None, access_checker=None):
         self.app = app
         self.room_hub = room_hub
         self.token_verifier = token_verifier
+        self.access_checker = access_checker
 
     async def __call__(self, scope, receive, send):
         authorization = Headers(scope=scope).getlist("authorization")
@@ -99,6 +101,14 @@ class _BearerTokenMiddleware:
                             actor_id, scope=",".join(sorted(effective)), via="mcp", role=role,
                             token_hash=actor.token_hash, delegated_from=delegated_from,
                         )
+                    if self.access_checker is not None:
+                        try:
+                            await self.access_checker(actor.user_id)
+                        except AccessError as exc:
+                            await JSONResponse(exc.body, status_code=exc.status, headers=exc.headers)(
+                                scope, receive, send,
+                            )
+                            return
                     key = request_actor.set(actor)
                     hub_key = request_hub.set(self.room_hub)
                     try:
@@ -145,7 +155,8 @@ def create_mcp_server():
     return server
 
 
-def _create_http_app(*, share_room_hub=None, token_verifier=None, mounted=False, manage_lifespan=True):
+def _create_http_app(*, share_room_hub=None, token_verifier=None, access_checker=None, mounted=False,
+                     manage_lifespan=True):
     server = create_mcp_server()
     server.streamable_http_app()  # Initializes the SDK session manager.
     manager = server.session_manager
@@ -155,7 +166,8 @@ def _create_http_app(*, share_room_hub=None, token_verifier=None, mounted=False,
         async with manager.run():
             yield
 
-    auth = [Middleware(_BearerTokenMiddleware, room_hub=share_room_hub, token_verifier=token_verifier)]
+    auth = [Middleware(_BearerTokenMiddleware, room_hub=share_room_hub, token_verifier=token_verifier,
+                       access_checker=access_checker)]
     mcp_endpoint = StreamableHTTPASGIApp(manager)
     routes = ([Route("/", endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"], middleware=auth)]
               if mounted else [
@@ -172,10 +184,10 @@ def create_http_app(*, share_room_hub=None):
     return _create_http_app(share_room_hub=share_room_hub)
 
 
-def create_mounted_mcp_app(*, share_room_hub=None, token_verifier=None):
+def create_mounted_mcp_app(*, share_room_hub=None, token_verifier=None, access_checker=None):
     """Create an app to mount at /mcp on the sync server."""
     return _create_http_app(share_room_hub=share_room_hub, token_verifier=token_verifier,
-                            mounted=True, manage_lifespan=False)
+                            access_checker=access_checker, mounted=True, manage_lifespan=False)
 
 
 app = create_http_app()
