@@ -2061,7 +2061,7 @@ def register_share_routes(
 
     @app.head("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
     @app.get("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
-    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool = False):
+    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool = True):
         share = service.authorize_share_blob(request, sha256, token=token)
         if redirect and request.method == "GET":
             transfer = getattr(blob_response, "__self__", None)

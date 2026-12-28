@@ -1,5 +1,6 @@
 """Store blobs alongside existing flat files and serve them via authenticated routes."""
 
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -69,6 +70,40 @@ class LocalDiskStorage:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def put_file(
+        self,
+        key: str,
+        path: Path | str,
+        content_type: str = "application/octet-stream",
+        content_md5: str | None = None,
+        forbid_overwrite: bool = False,
+        chunk_size: int = 64 * 1024,
+    ) -> None:
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        source_path = Path(path)
+        target = self.path_for(key)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        md5 = hashlib.md5() if content_md5 is not None else None
+        stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with source_path.open("rb") as source, stream:
+                while chunk := source.read(chunk_size):
+                    if md5 is not None:
+                        md5.update(chunk)
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if md5 is not None and base64.b64encode(md5.digest()).decode() != content_md5:
+                raise ValueError("Content-MD5 mismatch")
+            if forbid_overwrite:
+                os.link(temporary, target)
+            else:
+                os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def verify_object(self, key, expected_size=None, expected_sha256=None):
         try:
             with self.path_for(key).open("rb") as source:
@@ -90,6 +125,21 @@ class LocalDiskStorage:
             return self.path_for(key).read_bytes()
         except FileNotFoundError:
             return None
+
+    def iter_bytes(self, key: str, chunk_size: int = 64 * 1024):
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        try:
+            source = self.path_for(key).open("rb")
+        except FileNotFoundError:
+            return None
+
+        def chunks():
+            with source:
+                while chunk := source.read(chunk_size):
+                    yield chunk
+
+        return chunks()
 
     def get_range(self, key: str, start: int, end: int) -> bytes | None:
         if start < 0 or end < start:

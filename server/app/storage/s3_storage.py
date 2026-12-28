@@ -1,9 +1,11 @@
 """Path-style S3 API with SigV4 query authentication, including multipart uploads."""
 
 import base64
+from collections.abc import Iterator
 from contextlib import suppress
 import hashlib
 import hmac
+from pathlib import Path
 import time
 from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -14,6 +16,23 @@ from .base import (
     DEFAULT_PART_SIZE, SHA256, ObjectMeta, PresignedDownload, PresignedMultipartUpload,
     PresignedPart, PresignedUpload, validate_content_md5, validate_key,
 )
+
+DEFAULT_CHUNK_SIZE = 64 * 1024
+
+
+def _normalize_checksum_sha256(value: str) -> str:
+    """Return a base64-encoded 32-byte SHA-256 digest from hex or base64 input."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Invalid SHA-256 checksum")
+    if SHA256.fullmatch(value):
+        return base64.b64encode(bytes.fromhex(value)).decode("ascii")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except Exception as exc:
+        raise ValueError("Invalid SHA-256 checksum") from exc
+    if len(raw) != 32:
+        raise ValueError("Invalid SHA-256 checksum")
+    return base64.b64encode(raw).decode("ascii")
 
 
 class S3CompatibleStorage:
@@ -87,12 +106,20 @@ class S3CompatibleStorage:
             headers["x-oss-meta-sha256"] = digest
         return headers
 
-    def presign_upload(self, key, size, content_type, content_md5=None, forbid_overwrite=True, ttl=900):
+    def presign_upload(
+        self, key, size, content_type, content_md5=None, forbid_overwrite=True, ttl=900, checksum_sha256=None,
+    ):
         validate_content_md5(content_md5)
         if size < 0:
             raise ValueError("Invalid object size")
         headers = self._metadata(key, content_type)
         headers.update({"Content-MD5": content_md5, "Content-Length": str(size)})
+        if checksum_sha256 is not None:
+            headers["x-amz-checksum-sha256"] = _normalize_checksum_sha256(checksum_sha256)
+        else:
+            digest = key.rsplit("/", 1)[-1]
+            if SHA256.fullmatch(digest):
+                headers["x-amz-checksum-sha256"] = _normalize_checksum_sha256(digest)
         if forbid_overwrite:
             headers.update({"x-oss-forbid-overwrite": "true", "If-None-Match": "*"})
         url, expires = self._sign("PUT", key, ttl, headers=headers)
@@ -105,8 +132,10 @@ class S3CompatibleStorage:
         url, expires = self._sign("GET", key, ttl, query=query)
         return PresignedDownload(url, expires, supports_range)
 
-    def _initiate_multipart(self, key, content_type, ttl=900):
+    def _initiate_multipart(self, key, content_type, ttl=900, *, checksum_algorithm=None):
         headers = self._metadata(key, content_type)
+        if checksum_algorithm:
+            headers["x-amz-checksum-algorithm"] = checksum_algorithm
         url, expires = self._sign("POST", key, ttl, headers=headers, query={"uploads": ""})
         response = self.client.post(url, headers=headers)
         response.raise_for_status()
@@ -115,13 +144,25 @@ class S3CompatibleStorage:
             raise ValueError("Missing multipart upload ID")
         return upload_id, expires
 
-    def presign_multipart_upload(self, key, size, content_type, part_size=DEFAULT_PART_SIZE, ttl=900):
+    def presign_multipart_upload(
+        self, key, size, content_type, part_size=DEFAULT_PART_SIZE, ttl=900, part_checksums=None,
+    ):
         if not 5 * 1024**2 <= part_size <= 5 * 1024**3 or not 0 < size <= 10000 * part_size:
             raise ValueError("Unsupported multipart size or part count")
-        upload_id, expires = self._initiate_multipart(key, content_type, ttl)
+        normalized_checksums = None
+        if part_checksums is not None:
+            part_count = (size + part_size - 1) // part_size
+            if len(part_checksums) != part_count:
+                raise ValueError("Part checksum count must match part count")
+            normalized_checksums = [_normalize_checksum_sha256(item) for item in part_checksums]
+        upload_id, expires = self._initiate_multipart(
+            key, content_type, ttl, checksum_algorithm="SHA256" if normalized_checksums is not None else None,
+        )
         parts = []
         for number, offset in enumerate(range(0, size, part_size), 1):
             headers = {"Content-Length": str(min(part_size, size - offset))}
+            if normalized_checksums is not None:
+                headers["x-amz-checksum-sha256"] = normalized_checksums[number - 1]
             url, _ = self._sign(
                 "PUT", key, ttl, headers=headers, query={"uploadId": upload_id, "partNumber": str(number)},
             )
@@ -138,6 +179,8 @@ class S3CompatibleStorage:
             entry = ET.SubElement(root, "Part")
             ET.SubElement(entry, "PartNumber").text = str(number)
             ET.SubElement(entry, "ETag").text = part["etag"]
+            if part.get("checksum_sha256"):
+                ET.SubElement(entry, "ChecksumSHA256").text = _normalize_checksum_sha256(part["checksum_sha256"])
         headers = {"Content-Type": "application/xml", "If-None-Match": "*", "x-oss-forbid-overwrite": "true"}
         url, _ = self._sign("POST", key, headers=headers, query={"uploadId": upload_id})
         response = self.client.post(url, content=ET.tostring(root, encoding="utf-8"), headers=headers)
@@ -192,13 +235,52 @@ class S3CompatibleStorage:
         actual = base64.b64encode(hashlib.md5(data).digest()).decode()
         if content_md5 is not None and actual != content_md5:
             raise ValueError("Content-MD5 mismatch")
-        upload = self.presign_upload(key, len(data), content_type, actual, forbid_overwrite)
+        checksum_sha256 = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+        upload = self.presign_upload(
+            key, len(data), content_type, actual, forbid_overwrite, checksum_sha256=checksum_sha256,
+        )
         response = self.client.put(upload.url, content=data, headers=upload.required_headers)
         self._check_write(response, key)
 
+    def put_file(
+        self,
+        key: str,
+        path: Path | str,
+        content_type: str = "application/octet-stream",
+        content_md5: str | None = None,
+        forbid_overwrite: bool = False,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> None:
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        source_path = Path(path)
+        size = source_path.stat().st_size
+        md5 = hashlib.md5()
+        sha256 = hashlib.sha256()
+        with source_path.open("rb") as source:
+            while chunk := source.read(chunk_size):
+                md5.update(chunk)
+                sha256.update(chunk)
+        actual_md5 = base64.b64encode(md5.digest()).decode("ascii")
+        if content_md5 is not None and actual_md5 != content_md5:
+            raise ValueError("Content-MD5 mismatch")
+        checksum_sha256 = base64.b64encode(sha256.digest()).decode("ascii")
+        upload = self.presign_upload(
+            key, size, content_type, actual_md5, forbid_overwrite, checksum_sha256=checksum_sha256,
+        )
+
+        def file_chunks() -> Iterator[bytes]:
+            with source_path.open("rb") as source:
+                while chunk := source.read(chunk_size):
+                    yield chunk
+
+        response = self.client.put(upload.url, content=file_chunks(), headers=upload.required_headers)
+        self._check_write(response, key)
+
     def verify_object(self, key, expected_size=None, expected_sha256=None):
-        url, _ = self._sign("HEAD", key)
-        response = self.client.head(url)
+        head_headers = {"x-amz-checksum-mode": "ENABLED"}
+        url, _ = self._sign("HEAD", key, headers=head_headers)
+        response = self.client.head(url, headers=head_headers)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -211,7 +293,14 @@ class S3CompatibleStorage:
             for header in ("x-amz-meta-sha256", "x-oss-meta-sha256"):
                 if header in response.headers and response.headers[header] != expected_sha256:
                     return None
-            # Metadata can be supplied by the sender. Hash the actual bytes, pinned to this version.
+            provider_checksum = response.headers.get("x-amz-checksum-sha256")
+            if provider_checksum is not None and "-" not in provider_checksum:
+                expected_b64 = _normalize_checksum_sha256(expected_sha256)
+                if hmac.compare_digest(provider_checksum.strip(), expected_b64):
+                    return ObjectMeta(size, etag.strip('"'), expected_sha256, content_md5)
+                return None
+            # Metadata can be supplied by the sender. When the provider omits a full-object
+            # checksum header, hash the actual bytes pinned to this object version.
             headers = {"If-Match": etag} if etag else {}
             url, _ = self._sign("GET", key, headers=headers)
             digest = hashlib.sha256()
@@ -229,6 +318,31 @@ class S3CompatibleStorage:
                 return None
             content_md5 = base64.b64encode(md5.digest()).decode()
         return ObjectMeta(size, etag.strip('"'), expected_sha256, content_md5)
+
+    def iter_bytes(self, key: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Iterator[bytes] | None:
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        url, _ = self._sign("GET", key)
+        stream_ctx = self.client.stream("GET", url)
+        response = stream_ctx.__enter__()
+        try:
+            if response.status_code == 404:
+                stream_ctx.__exit__(None, None, None)
+                return None
+            response.raise_for_status()
+        except BaseException:
+            stream_ctx.__exit__(None, None, None)
+            raise
+
+        def chunks() -> Iterator[bytes]:
+            try:
+                for chunk in response.iter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        yield chunk
+            finally:
+                stream_ctx.__exit__(None, None, None)
+
+        return chunks()
 
     def get_bytes(self, key):
         url, _ = self._sign("GET", key)

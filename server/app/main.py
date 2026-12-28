@@ -127,6 +127,7 @@ class PresignBlob(BaseModel):
     filename: str | None = Field(default=None, max_length=512)
     multipart_threshold: int = Field(default=16 * 1024 * 1024, ge=0)
     supports_unsigned_multipart: bool = False
+    part_checksums: list[str] | None = Field(default=None, max_length=10000)
 
 
 class BlobUploadUrl(PresignBlob):
@@ -136,6 +137,7 @@ class BlobUploadUrl(PresignBlob):
 class UploadedPart(BaseModel):
     part_number: int = Field(ge=1, le=10000)
     etag: str = Field(min_length=1, max_length=512)
+    checksum_sha256: str | None = Field(default=None, max_length=128)
 
 
 class CommitBlob(BaseModel):
@@ -1145,8 +1147,13 @@ def create_app(
         return blobs.response(sha256, request, account, head_only=True)
 
     @app.get("/api/blobs/{sha256}")
-    def get_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        return blobs.response(sha256, request, account)
+    def get_blob(
+        sha256: Sha256,
+        request: Request,
+        account: Annotated[str, Depends(resolve_blob_owner)],
+        redirect: bool = True,
+    ):
+        return blobs.response(sha256, request, account, redirect=redirect)
 
     @app.post("/api/blobs/uploads")
     def init_blob_upload(body: BlobUpload, request: Request, account: Annotated[str, Depends(owner)]):

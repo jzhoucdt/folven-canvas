@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 from anyio import CancelScope
 from fastapi import HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .access_guard import DEFAULT_MAX_FILE_BYTES, AccessError, file_too_large
@@ -105,6 +105,7 @@ def build_blob_response(
     *,
     file_path: Path | None = None,
     memory_bytes: bytes | None = None,
+    byte_stream: Iterator[bytes] | None = None,
     total_size: int | None = None,
     read_range: Callable[[int, int], bytes | None] | None = None,
     head_only: bool = False,
@@ -149,6 +150,8 @@ def build_blob_response(
         return StreamingResponse(stream, status_code=206, media_type=content_type, headers=headers)
 
     headers["Content-Length"] = str(total_size)
+    if byte_stream is not None:
+        return StreamingResponse(byte_stream, media_type=content_type, headers=headers)
     if file_path is not None and total_size:
         return StreamingResponse(
             stream_file_range(file_path, 0, total_size - 1), media_type=content_type, headers=headers,
@@ -326,7 +329,7 @@ class BlobTransfer:
         store.delete(key)
         (self.blob_dir / sha256).unlink(missing_ok=True)
 
-    def response(self, digest, request, owner, *, head_only=False):
+    def response(self, digest, request, owner, *, head_only=False, redirect=False, redirect_ttl=1800):
         store, key, size, path = self._location(owner, digest)
         if head_only:
             return build_blob_response(request, digest, total_size=size, head_only=True)
@@ -334,11 +337,28 @@ class BlobTransfer:
             if path is not None:
                 return build_blob_response(request, digest, file_path=path, total_size=size)
             data = self.db.get_blob(owner, digest)
-        elif request.headers.getlist("range") and hasattr(store, "get_range"):
-            return build_blob_response(
-                request, digest, total_size=size, read_range=lambda start, end: store.get_range(key, start, end),
-            )
         else:
+            if redirect:
+                signed = store.presign_download(key, ttl=redirect_ttl, supports_range=True)
+                if signed.direct:
+                    return RedirectResponse(
+                        signed.url,
+                        status_code=302,
+                        headers={
+                            "ETag": f'"{digest}"',
+                            "Accept-Ranges": "bytes",
+                            "Cache-Control": "private, no-store",
+                        },
+                    )
+            if request.headers.getlist("range") and hasattr(store, "get_range"):
+                return build_blob_response(
+                    request, digest, total_size=size, read_range=lambda start, end: store.get_range(key, start, end),
+                )
+            if hasattr(store, "iter_bytes"):
+                stream = store.iter_bytes(key, chunk_size=DEFAULT_STREAM_CHUNK_BYTES)
+                if stream is None:
+                    raise HTTPException(404, "Blob not found")
+                return build_blob_response(request, digest, total_size=size, byte_stream=stream)
             data = store.get_bytes(key)
         if data is None:
             raise HTTPException(404, "Blob not found")
@@ -358,6 +378,16 @@ class BlobTransfer:
         except FileExistsError:
             self._verified(self.primary, key, len(data), digest)
 
+    def _publish_file(self, key, digest, source, size, content_type, content_md5=None):
+        put_file = getattr(self.primary, "put_file", None)
+        if callable(put_file):
+            try:
+                put_file(key, source, content_type=content_type, content_md5=content_md5, forbid_overwrite=True)
+            except FileExistsError:
+                self._verified(self.primary, key, size, digest)
+        else:
+            self._publish_bytes(key, digest, source.read_bytes(), content_type, content_md5=content_md5)
+
     def store_file(self, owner, digest, source):
         key = blob_key(digest)
         size = source.stat().st_size
@@ -366,17 +396,18 @@ class BlobTransfer:
             destination.parent.mkdir(parents=True, exist_ok=True)
             publish_blob_file(source, destination)
         else:
-            self._publish_bytes(key, digest, source.read_bytes(), "application/octet-stream")
+            self._publish_file(key, digest, source, size, "application/octet-stream")
         return self.db.put_blob_owner(owner, digest, size=size, backend=self.primary.backend, key=key)
 
     def presign(self, owner, digest, body):
         if self.existing_blobs(owner, (digest,)):
             return {"already_exists": True}
         multipart = body.size > body.multipart_threshold
+        part_checksums = getattr(body, "part_checksums", None)
         if (
             self.primary.backend == "local"
             or (not multipart and not body.content_md5)
-            or (multipart and not getattr(body, "supports_unsigned_multipart", False))
+            or (multipart and not (getattr(body, "supports_unsigned_multipart", False) or part_checksums))
         ):
             return {"already_exists": False, "mode": "proxy", "direct": False,
                     "method": "PUT", "url": f"/api/blobs/{digest}"}
@@ -388,7 +419,15 @@ class BlobTransfer:
         if multipart:
             if not hasattr(self.primary, "complete_multipart_upload"):
                 raise HTTPException(503, "Multipart completion unavailable")
-            signed = self.primary.presign_multipart_upload(key, body.size, body.content_type)
+            if part_checksums is not None:
+                try:
+                    signed = self.primary.presign_multipart_upload(
+                        key, body.size, body.content_type, part_checksums=part_checksums,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            else:
+                signed = self.primary.presign_multipart_upload(key, body.size, body.content_type)
         else:
             try:
                 validate_content_md5(body.content_md5)
@@ -446,7 +485,7 @@ class BlobTransfer:
                     raise HTTPException(400, "Missing uploaded parts")
                 try:
                     self.primary.complete_multipart_upload(
-                        source, pending["upload_id"], [part.model_dump() for part in body.parts],
+                        source, pending["upload_id"], [part.model_dump(exclude_none=True) for part in body.parts],
                     )
                 except (FileExistsError, ValueError, httpx.HTTPStatusError) as exc:
                     if self.primary.verify_object(source) is None:
@@ -455,7 +494,7 @@ class BlobTransfer:
         if pending["content_md5"] and meta.content_md5 and pending["content_md5"] != meta.content_md5:
             raise HTTPException(409, "Content-MD5 mismatch")
         key = blob_key(digest)
-        promote = getattr(self.storage, "promote_verified", None)
+        promote = getattr(self.storage, "promote_verified", None) or getattr(self.primary, "promote_verified", None)
         if callable(promote):
             try:
                 promote(source, key, meta, pending["content_type"])
