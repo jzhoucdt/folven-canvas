@@ -5,6 +5,14 @@ import { accountCacheBlocked, accountSessionGeneration, hasForeignAccountCache, 
 import { authenticatedAccountId, matchesAccountOwner } from './accountOwnerScope';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { readWorkspaceDocuments, workspaceContainsTarget, workspaceContentScope } from '../db/workspaceContent';
+import {
+  applyStrokeChanges,
+  deleteStrokeFromChunks,
+  getStrokeById,
+  putStrokeToChunks,
+  streamAllStrokes,
+  streamScopeStrokes,
+} from '../db/strokeChunkStore';
 import { flushLibrary } from '../store/library';
 import { defaultReadingState } from '../store/libraryState';
 import { normalizePageFrame } from '../store/pageFrames';
@@ -63,7 +71,7 @@ const extendedCollections = new Set<SyncCollection>([
   'workspaces', 'spatialLinks', 'toolPresets', 'settings', 'preferences', 'sessionState', 'docRefs', 'pageFrames',
 ]);
 const dataTables = [inkDb.documents, inkDb.folders, ...inkCollections.map((name) => inkDb[name]),
-  inkDb.spatialLinks, inkDb.toolSets];
+  inkDb.stroke_chunks, inkDb.kv, inkDb.spatialLinks, inkDb.toolSets];
 const syncTables = [inkDb.syncOps, inkDb.syncVersions, inkDb.kv];
 const seedBatchSize = 200;
 const PUSH_BATCH_BYTE_BUDGET = 1.5 * 1024 * 1024;
@@ -394,7 +402,31 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
     const docId = documentIdForTarget(targetId);
     return documentIds.has(docId) ? docId : undefined;
   }
-  await seedRows(inkDb.strokes, 'strokes', seedInkDocumentId);
+  // Stream strokes from both spatial chunks and any remaining legacy db.strokes rows.
+  {
+    const operations: SyncOperation[] = [];
+    await streamAllStrokes(inkDb, (row) => {
+      const key = `strokes:${row.id}`;
+      seenKeys.add(key);
+      const docId = seedInkDocumentId(row);
+      if (docId === undefined || blockedIds.has(docId)) return;
+      seenContentDocIds.add(docId);
+      let timestamp = row.updatedAt ?? row.createdAt ?? 0;
+      const acknowledged = acknowledgedVersions.get(key);
+      if (acknowledged && !acknowledged.documentId) {
+        acknowledged.documentId = docId;
+        backfilledVersions.push(acknowledged);
+      }
+      if (acknowledged?.deleted) timestamp = Math.max(Date.now(), timestamp, acknowledged.timestamp + 1);
+      const pending = pendingVersions.get(key);
+      if ((!acknowledged || timestamp > acknowledged.timestamp) && (!pending || timestamp > pending.timestamp)) {
+        operations.push(createSyncOperation('strokes', docId, row.id, row, timestamp));
+      }
+    });
+    for (let i = 0; i < operations.length; i += seedBatchSize) {
+      await putCoalescedSyncOps(operations.slice(i, i + seedBatchSize));
+    }
+  }
   await seedRows(inkDb.notes, 'notes', seedInkDocumentId);
   await seedRows(inkDb.clips, 'clips', seedInkDocumentId);
   await seedRows(inkDb.images, 'images', seedInkDocumentId);
@@ -1182,9 +1214,10 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
   if (collection === 'settings' || collection === 'preferences') return;
   if (action === 'patch') {
     if (collection !== 'strokes' || !isRecord(value)) return;
-    const current = await db.strokes.get(entityId);
+    const hintTarget = typeof value.targetId === 'string' ? value.targetId as CanvasTargetId : undefined;
+    const current = await getStrokeById(db, entityId, hintTarget, operation.documentId);
     if (!current || current.targetId !== value.targetId || documentIdForTarget(current.targetId) !== operation.documentId) return;
-    await db.strokes.put(mergeStrokeMetadata(current, value));
+    await putStrokeToChunks(db, mergeStrokeMetadata(current, value));
     return;
   }
   if (collection === 'spatialLinks' || collection === 'toolPresets') {
@@ -1199,7 +1232,11 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
     return;
   }
   if (action === 'delete') {
-    await db[collection].delete(entityId);
+    if (collection === 'strokes') {
+      await deleteStrokeFromChunks(db, entityId, undefined, operation.documentId);
+    } else {
+      await db[collection].delete(entityId);
+    }
   } else if (collection === 'documents') {
     const stored = await db.documents.get(entityId);
     const document = retainMissingWorkspaceGroups(remoteDocument(operation, stored, accountId), stored);
@@ -1208,6 +1245,8 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
   } else if (collection === 'folders') {
     const folder = value as Folder;
     await db.folders.put({ ...folder, updatedAt: operation.timestamp, ownerAccountId: accountId });
+  } else if (collection === 'strokes') {
+    await putStrokeToChunks(db, remoteInkRow(operation) as Stroke);
   } else {
     const table: Table<InkRow, string> = db[collection];
     await table.put(remoteInkRow(operation));
@@ -1236,8 +1275,8 @@ export async function applyRoomOperation<T>(db: InkOSDB, operation: SyncOperatio
   validate: () => Promise<T | false>): Promise<T | false> {
   operation = stripSyncOperationLegacyPayload(operation);
   if (operation.collection === 'workspaceSnapshots') return false;
-  const tables = [db.documents, ...inkCollections.map((name) => db[name]), db.spatialLinks, db.syncVersions, db.syncOps];
-  return db.transaction('rw', guest ? tables : [...tables, db.kv], async () => {
+  const tables = [db.documents, ...inkCollections.map((name) => db[name]), db.stroke_chunks, db.kv, db.spatialLinks, db.syncVersions, db.syncOps];
+  return db.transaction('rw', tables, async () => {
     if (!guest) assertAccountBinding(scope, db);
     const accountId = guest ? undefined : await readSyncAccountScope(scope, db);
     if (!guest && (await blockedAccountIds(db, [operation.documentId], accountId)).size) return false;
@@ -1393,7 +1432,9 @@ export async function applyRemoteOperations(
     const table: Table<RemoteRow, string> = inkDb[collection === 'toolPresets' ? 'toolSets' : collection];
     const deleteIds = new Set(batch.filter(({ operation }) => operation.action === 'delete')
       .map(({ operation }) => operation.entityId));
-    const hasRows = deleteIds.size > 0 && await table.count() > 0;
+    const hasRows = deleteIds.size > 0 && (collection === 'strokes'
+      ? (await inkDb.stroke_chunks.count() > 0 || await inkDb.strokes.count() > 0)
+      : await table.count() > 0);
     const readIds = new Set<string>();
     if (collection === 'documents') {
       for (const { operation } of batch) if (operation.action === 'put') readIds.add(operation.entityId);
@@ -1410,7 +1451,21 @@ export async function applyRemoteOperations(
     const stored = new Map<string, RemoteRow | undefined>();
     if (readIds.size) {
       const ids = [...readIds];
-      (await table.bulkGet(ids)).forEach((row, index) => stored.set(ids[index], row));
+      if (collection === 'strokes') {
+        const hintById = new Map<string, { targetId?: CanvasTargetId; docId?: string }>();
+        for (const { operation } of batch) {
+          const val = operation.value;
+          const targetId = isRecord(val) && typeof val.targetId === 'string' ? val.targetId as CanvasTargetId : undefined;
+          hintById.set(operation.entityId, { targetId, docId: operation.documentId });
+        }
+        const rows = await Promise.all(ids.map((id) => {
+          const hint = hintById.get(id);
+          return getStrokeById(inkDb, id, hint?.targetId, hint?.docId);
+        }));
+        rows.forEach((row, index) => stored.set(ids[index], row));
+      } else {
+        (await table.bulkGet(ids)).forEach((row, index) => stored.set(ids[index], row));
+      }
     }
 
     // Stage changes in input order so document merges and repeated IDs see earlier writes in this batch.
@@ -1460,8 +1515,15 @@ export async function applyRemoteOperations(
       deletes.delete(row.id);
       staged.set(row.id, row);
     }
-    if (puts.size) await table.bulkPut([...puts.values()]);
-    if (deletes.size) await table.bulkDelete([...deletes]);
+    if (collection === 'strokes') {
+      const strokeChanges = new Map<string, Stroke | null>();
+      for (const [id, row] of puts) strokeChanges.set(id, row as Stroke);
+      for (const id of deletes) strokeChanges.set(id, null);
+      if (strokeChanges.size) await applyStrokeChanges(inkDb, strokeChanges);
+    } else {
+      if (puts.size) await table.bulkPut([...puts.values()]);
+      if (deletes.size) await table.bulkDelete([...deletes]);
+    }
   }));
   for (const operation of sessions) await applyOperation(operation);
   if (selectionColors) await persistSelectionColors(selectionColors);
@@ -1950,6 +2012,14 @@ function documentCollection(collection: typeof inkCollections[number], docId: st
 async function documentRows<Kind extends typeof inkCollections[number]>(
   collection: Kind, docId: string,
 ): Promise<NonNullable<InkSelection[Kind]>> {
+  if (collection === 'strokes') {
+    const scope = workspaceContentScope(docId, []);
+    const rows = new Map<string, Stroke>();
+    await streamScopeStrokes(inkDb, scope, (stroke) => {
+      if (documentIdForTarget(stroke.targetId) === docId) rows.set(stroke.id, stroke);
+    });
+    return [...rows.values()] as NonNullable<InkSelection[Kind]>;
+  }
   return (await documentCollection(collection, docId).toArray()) as NonNullable<InkSelection[Kind]>;
 }
 

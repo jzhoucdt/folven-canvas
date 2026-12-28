@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { inkDb } from '../../db/inkDb';
+import { collectTargetStrokes } from '../../db/strokeChunkStore';
 import { dropDockResource, flushLibrary, newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
@@ -81,6 +82,6 @@ it('follows PDF tab clicks A → B → A in one dock group and keeps page ink se
   expect(strokesByTarget[restoredTarget]?.map(({ id }) => id)).toEqual(['stroke-a']);
   expect(strokesByTarget[targetB]?.map(({ id }) => id)).toEqual(['stroke-b']);
   await act(() => useInkStore.getState().flushPersistence());
-  expect(await inkDb.strokes.where('targetId').equals(targetA).primaryKeys()).toEqual(['stroke-a']);
-  expect(await inkDb.strokes.where('targetId').equals(targetB).primaryKeys()).toEqual(['stroke-b']);
+  expect((await collectTargetStrokes(inkDb, targetA)).map(({ id }) => id)).toEqual(['stroke-a']);
+  expect((await collectTargetStrokes(inkDb, targetB)).map(({ id }) => id)).toEqual(['stroke-b']);
 });

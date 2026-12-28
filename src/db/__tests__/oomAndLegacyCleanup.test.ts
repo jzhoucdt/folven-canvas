@@ -7,6 +7,7 @@ import { StrokeSpatialIndex } from '../../engine/spatialIndex';
 import { hashStrokeIds } from '../../engine/transcriptionFingerprint';
 import { InkOSDB, inkDb } from '../inkDb';
 import { runLegacyDiskCleanupNow } from '../legacyStrokeCleanup';
+import { getStrokeById } from '../strokeChunkStore';
 import { readWorkspaceContent } from '../workspaceContent';
 import { putCoalescedSyncOps, readLatestPendingSyncOps } from '../../sync/pendingSyncOps';
 import { createSyncOperation, type SyncOperation } from '../../sync/syncClient';
@@ -188,7 +189,7 @@ describe('OOM protection and legacy strokeIds disk slimming', () => {
       }],
     }]);
     await readPopoutInkCheckpoint('pop-1');
-    const replayedStroke = await inkDb.strokes.get(bloated.id);
+    const replayedStroke = await getStrokeById(inkDb, bloated.id, `board:${wsId}`, wsId);
     expect(replayedStroke).toBeDefined();
     expect('strokeIds' in (replayedStroke?.transcription ?? {})).toBe(false);
     const replayedOp = await inkDb.syncOps.get('0000000000007000-pop');

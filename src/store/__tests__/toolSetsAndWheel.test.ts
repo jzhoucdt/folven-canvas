@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { composeWheelItems } from '../../components/RadialPenWheel';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import type { Stroke } from '../../types/ink';
 import { addBoard, addSource, initializeLibrary, openTab } from '../library';
 import { adaptToolWheelForCanvasOnly, applyToolSetToWheel, buildToolWheelFromStore, BUILT_IN_TOOL_SETS,
@@ -182,7 +183,7 @@ describe('workspace tool sets and wheels', () => {
     expect(state().strokesByTarget[targetId][0].shape).toEqual(shape);
     state().redo(targetId);
     await state().flushPersistence();
-    expect(await inkDb.strokes.get(stroke.id)).toMatchObject({ shape: { ...shape, revealed: true }, bbox: stroke.bbox });
+    expect(await getStrokeById(inkDb, stroke.id)).toMatchObject({ shape: { ...shape, revealed: true }, bbox: stroke.bbox });
     useInkStore.setState(useInkStore.getInitialState(), true);
     await state().hydrateWorkspace(board.id);
     expect(state().strokesByTarget[targetId][0].shape?.revealed).toBe(true);

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { CanvasPaneOffscreenContext } from '../../canvas/canvasPaneVisibility';
 import { inkDb } from '../../db/inkDb';
+import { collectTargetStrokes } from '../../db/strokeChunkStore';
 import { loadPdf } from '../../pdf/pdfLoader';
 import { listAllGroups } from '../../store/dockLayout';
 import { useCollabStore } from '../../store/collabStore';
@@ -365,7 +366,7 @@ describe('Wave 6 docking UI', () => {
       }
     });
     await useInkStore.getState().flushPersistence();
-    expect(await inkDb.strokes.where('targetId').equals(legacyTarget).count()).toBe(1);
+    expect((await collectTargetStrokes(inkDb, legacyTarget)).length).toBe(1);
     expect(await inkDb.notes.get('existing-note')).toMatchObject({ targetId: legacyTarget });
   });
 

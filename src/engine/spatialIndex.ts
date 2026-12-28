@@ -99,6 +99,24 @@ export class StrokeSpatialIndex {
     this.tree.insert(item);
   }
 
+  /** Incrementally bulk-inserts strokes without rebuilding the full RBush tree. */
+  insertBatch(strokes: readonly Stroke[]): void {
+    if (!strokes.length) return;
+    const toLoad: IndexedStroke[] = [];
+    for (let i = 0; i < strokes.length; i++) {
+      const stroke = strokes[i];
+      if (this.items.has(stroke.id)) this.remove(stroke.id);
+      const item = { ...this.boundsFor(stroke), stroke };
+      this.items.set(stroke.id, item);
+      toLoad.push(item);
+    }
+    if (toLoad.length <= 16) {
+      for (let i = 0; i < toLoad.length; i++) this.tree.insert(toLoad[i]);
+    } else {
+      this.tree.load(toLoad);
+    }
+  }
+
   /** Bulk-adds strokes, replacing any existing entries with the same IDs. */
   load(strokes: readonly Stroke[]): void {
     this.tree.clear();
@@ -116,6 +134,17 @@ export class StrokeSpatialIndex {
     if (item) {
       this.tree.remove(item);
       this.items.delete(id);
+    }
+  }
+
+  /** Incrementally removes a batch of stroke IDs without rebuilding the RBush tree. */
+  removeBatch(ids: Iterable<string>): void {
+    for (const id of ids) {
+      const item = this.items.get(id);
+      if (item) {
+        this.tree.remove(item);
+        this.items.delete(id);
+      }
     }
   }
 

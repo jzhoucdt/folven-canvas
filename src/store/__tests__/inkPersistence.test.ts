@@ -3,6 +3,7 @@ import Dexie from 'dexie';
 import { afterEach, expect, it, vi } from 'vitest';
 import { emptySelection } from '../../canvas/geometry';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import type { PdfClipCard, SpatialAnchor, SpatialLink, Stroke } from '../../types/ink';
 import * as library from '../library';
@@ -40,10 +41,10 @@ it('rolls back entities when the atomic sync queue write fails and retries the w
   await expect(useInkStore.getState().flushPersistence()).rejects.toThrow(failure);
   expect(enqueue).toHaveBeenCalledOnce();
   expect(scopes[0]).toEqual(expect.arrayContaining(['strokes', 'syncOpsV2']));
-  expect(await inkDb.strokes.get(stroke.id)).toBeUndefined();
+  expect(await getStrokeById(inkDb, stroke.id)).toBeUndefined();
   expect(await inkDb.syncOps.count()).toBe(0);
   await useInkStore.getState().flushPersistence();
-  expect(await inkDb.strokes.get(stroke.id)).toEqual(stroke);
+  expect(await getStrokeById(inkDb, stroke.id)).toEqual(stroke);
   expect(await inkDb.syncOps.count()).toBe(1);
 });
 
@@ -68,7 +69,7 @@ it('persists a stroke when its debounce fires during the library flush', async (
   releaseLibrary();
   await flush;
 
-  expect(await inkDb.strokes.get(stroke.id)).toEqual(stroke);
+  expect(await getStrokeById(inkDb, stroke.id)).toEqual(stroke);
 });
 
 it('flushes offline ink after a writing pause and lets explicit flushes bypass the freeze', async () => {
@@ -84,20 +85,20 @@ it('flushes offline ink after a writing pause and lets explicit flushes bypass t
   expect(addStroke(first)).toBe(true);
   await vi.advanceTimersByTimeAsync(600);
   expect(scheduledFlush).not.toHaveBeenCalled();
-  expect(await inkDb.strokes.get(first.id)).toBeUndefined();
+  expect(await getStrokeById(inkDb, first.id)).toBeUndefined();
 
   exitWritingFreeze(0);
   await vi.advanceTimersByTimeAsync(1);
   expect(scheduledFlush).toHaveBeenCalledOnce();
   await scheduledFlush.mock.results[0].value;
-  expect(await inkDb.strokes.get(first.id)).toEqual(first);
+  expect(await getStrokeById(inkDb, first.id)).toEqual(first);
 
   enterWritingFreeze();
   const second = makeStroke('explicitly-flushed-stroke');
   expect(addStroke(second)).toBe(true);
   await vi.advanceTimersByTimeAsync(600);
   await flushPersistence();
-  expect(await inkDb.strokes.get(second.id)).toEqual(second);
+  expect(await getStrokeById(inkDb, second.id)).toEqual(second);
   exitWritingFreeze(0);
   await vi.advanceTimersByTimeAsync(1);
   expect(scheduledFlush).toHaveBeenCalledOnce();
@@ -189,9 +190,9 @@ it('rolls back a local deletion when its tombstone cannot commit', async () => {
   vi.spyOn(inkDb.syncOps, 'bulkPut').mockImplementationOnce(() => Dexie.Promise.reject(new Error('tombstone failed')));
   useInkStore.getState().deleteSelection(stroke.targetId, [stroke.id]);
   await expect(useInkStore.getState().flushPersistence()).rejects.toThrow('tombstone failed');
-  expect(await inkDb.strokes.get(stroke.id)).toEqual(stroke);
+  expect(await getStrokeById(inkDb, stroke.id)).toEqual(stroke);
   expect(await inkDb.syncOps.count()).toBe(0);
   await useInkStore.getState().flushPersistence();
-  expect(await inkDb.strokes.get(stroke.id)).toBeUndefined();
+  expect(await getStrokeById(inkDb, stroke.id)).toBeUndefined();
   expect(await inkDb.syncOps.toArray()).toEqual([expect.objectContaining({ action: 'delete', entityId: stroke.id })]);
 });

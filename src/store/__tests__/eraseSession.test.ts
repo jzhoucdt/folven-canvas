@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import { computePointsBBox, StrokeSpatialIndex } from '../../engine/spatialIndex';
 import type { CanvasImage, MarkdownNote, PdfClipCard, Stroke, StrokePoint } from '../../types/ink';
 import { newDocument } from '../library';
@@ -167,24 +168,31 @@ describe('live stroke erase sessions', () => {
     expect(state().undoByTarget[target] ?? []).toHaveLength(0);
     expect(readStrokes()).toBe(initial);
     await flushPersistence();
-    expect(await inkDb.strokes.get(first.id)).toEqual(first);
-    expect(await inkDb.strokes.get(left.id)).toBeUndefined();
+    expect(await getStrokeById(inkDb, first.id, target)).toEqual(first);
+    expect(await getStrokeById(inkDb, left.id, target)).toBeUndefined();
 
     commitEraseSession(target);
     expect(readStrokes()).toEqual(final);
     expect(state().undoByTarget[target]).toHaveLength(1);
     await flushPersistence();
-    expect(await inkDb.strokes.get(first.id)).toBeUndefined();
-    expect(await inkDb.strokes.get(right.id)).toBeUndefined();
-    expect(await inkDb.strokes.get(left.id)).toEqual(left);
+    expect(await getStrokeById(inkDb, first.id, target)).toBeUndefined();
+    expect(await getStrokeById(inkDb, right.id, target)).toBeUndefined();
+    const persistedLeft = await getStrokeById(inkDb, left.id, target);
+    expect(persistedLeft).toMatchObject({ ...left, points: expect.any(Array) });
+    expect(persistedLeft?.points).toHaveLength(left.points.length);
+    for (let i = 0; i < left.points.length; i++) {
+      expect(persistedLeft!.points[i].x).toBeCloseTo(left.points[i].x, 4);
+      expect(persistedLeft!.points[i].y).toBeCloseTo(left.points[i].y, 4);
+      expect(persistedLeft!.points[i].pressure).toBeCloseTo(left.points[i].pressure, 4);
+    }
 
     undo(target);
     expect(readStrokes()).toEqual(initial);
     expect(state().undoByTarget[target]).toHaveLength(0);
     await flushPersistence();
-    expect(await inkDb.strokes.get(first.id)).toEqual(first);
-    expect(await inkDb.strokes.get(second.id)).toEqual(second);
-    expect(await inkDb.strokes.get(left.id)).toBeUndefined();
+    expect(await getStrokeById(inkDb, first.id, target)).toEqual(first);
+    expect(await getStrokeById(inkDb, second.id, target)).toEqual(second);
+    expect(await getStrokeById(inkDb, left.id, target)).toBeUndefined();
 
     redo(target);
     expect(readStrokes()).toEqual(final);

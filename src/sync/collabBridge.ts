@@ -2,6 +2,14 @@ import { liveQuery, type Table } from 'dexie';
 import { inkDb, openGuestInkDb, personalInkDb, type InkOSDB } from '../db/inkDb';
 import { accountCacheBlocked, classifyAuthRevocation, registerAccountDisconnector, registerGuestAccountResolver, revokeAccountSession } from '../db/accountSessionGuard';
 import { forEachTargetRow, readWorkspaceDocuments, workspaceContentScope } from '../db/workspaceContent';
+import {
+  bulkPutStrokesToChunks,
+  deleteStrokeChunksWhere,
+  deleteStrokeFromChunks,
+  getStrokeById,
+  putStrokeToChunks,
+  streamTargetStrokes,
+} from '../db/strokeChunkStore';
 import { handwritingFtsEntries, replaceTargetFts } from '../db/ftsIndex';
 import { bindCollabRoom, useCollabStore } from '../store/collabStore';
 import { flushLibrary, loadWorkspaceDocuments, refreshLibrary } from '../store/library';
@@ -31,7 +39,10 @@ const OWNER_PUMP_DEBOUNCE_MS = 150;
 const ROOM_REFRESH_INTERVAL_MS = 16;
 
 async function refreshHandwritingIndex(db: InkOSDB, targetId: CanvasTargetId): Promise<void> {
-  const strokes = await db.strokes.where('targetId').equals(targetId).toArray();
+  const strokes: Stroke[] = [];
+  await streamTargetStrokes(db, targetId, (stroke) => {
+    strokes.push(stroke);
+  });
   await replaceTargetFts(targetId, 'handwriting', handwritingFtsEntries(targetId, strokes), db);
 }
 
@@ -183,8 +194,10 @@ async function operationAllowed(db: InkOSDB, workspaceId: string, op: SyncOperat
       return permitted ? {} : false;
     }
     case 'strokes': case 'notes': case 'clips': case 'images': case 'docRefs': case 'pageFrames': {
-      const current = await db[op.collection].get(op.entityId);
       const target = value?.targetId;
+      const current = op.collection === 'strokes'
+        ? await getStrokeById(db, op.entityId, typeof target === 'string' ? target as CanvasTargetId : undefined, op.documentId)
+        : await db[op.collection].get(op.entityId);
       if (current && documentIdForTarget(current.targetId) !== op.documentId) return false;
       if (op.action === 'delete') return { previousTarget: current?.targetId };
       if (op.action === 'patch') {
@@ -212,7 +225,7 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
   const documents = new Map(bootstrap.documents.filter((doc) => ids.has(doc.id) && doc.trashedAt == null).map((doc) => [doc.id, doc]));
   documents.set(workspace.id, workspace);
   const patchedStrokeTargets = new Set<CanvasTargetId>();
-  await db.transaction('rw', [db.documents, ...contentCollections.map((name) => db[name]), db.spatialLinks, db.syncVersions, db.syncOps], async () => {
+  await db.transaction('rw', [db.documents, ...contentCollections.map((name) => db[name]), db.stroke_chunks, db.kv, db.spatialLinks, db.syncVersions, db.syncOps], async () => {
     const pending = replace ? await readLatestPendingSyncOps(db.syncOps) : [];
     const local = new Map<string, InkDocument>();
     if (replace) {
@@ -223,7 +236,7 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
     const scope = 'guest';
     if (replace) {
       await Promise.all([db.documents.clear(), ...contentCollections.map((name) => db[name].clear()),
-        db.spatialLinks.clear(), db.syncVersions.clear()]);
+        deleteStrokeChunksWhere(db, () => true), db.spatialLinks.clear(), db.syncVersions.clear()]);
     }
     const activeIds = new Map<string, Set<string>>([
       ['documents', new Set(documents.keys())],
@@ -246,7 +259,7 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
       await db.syncVersions.bulkPut(versionRecords.filter((version, index) => isNewer(version, existing[index])));
     }
     await db.documents.bulkPut([...documents.values()].map((document) => preserveGuestNavigation(document, local.get(document.id))));
-    await db.strokes.bulkPut(bootstrap.strokes.filter((row) => ids.has(documentIdForTarget(row.targetId)))
+    await bulkPutStrokesToChunks(db, bootstrap.strokes.filter((row) => ids.has(documentIdForTarget(row.targetId)))
       .map((row) => stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(row as unknown as Record<string, unknown>))));
     await db.notes.bulkPut(bootstrap.notes.filter((row) => ids.has(documentIdForTarget(row.targetId))));
     await db.clips.bulkPut(bootstrap.clips.filter((row) => ids.has(documentIdForTarget(row.targetId))));
@@ -271,17 +284,26 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
           else await db.documents.delete(op.entityId);
           break;
         case 'strokes': case 'notes': case 'clips': case 'images': case 'docRefs': case 'pageFrames': case 'spatialLinks': {
+          if (op.collection === 'strokes') {
+            if (op.action === 'put') {
+              const value = stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(op.value as Record<string, unknown>));
+              await putStrokeToChunks(db, value);
+            } else if (op.action === 'patch') {
+              const hintTarget = op.value && typeof op.value === 'object' && 'targetId' in op.value
+                ? (op.value as { targetId?: CanvasTargetId }).targetId : undefined;
+              const current = await getStrokeById(db, op.entityId, hintTarget, op.documentId);
+              if (current) {
+                await putStrokeToChunks(db, mergeStrokeMetadata(current, op.value as Record<string, unknown>));
+                patchedStrokeTargets.add(current.targetId);
+              }
+            } else {
+              await deleteStrokeFromChunks(db, op.entityId, undefined, op.documentId);
+            }
+            break;
+          }
           const table = db[op.collection];
           if (op.action === 'put') {
-            const value = op.collection === 'strokes'
-              ? stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(op.value as Record<string, unknown>)) : op.value;
-            await table.put(value as never);
-          } else if (op.action === 'patch' && op.collection === 'strokes') {
-            const current = await db.strokes.get(op.entityId);
-            if (current) {
-              await db.strokes.put(mergeStrokeMetadata(current, op.value as Record<string, unknown>));
-              patchedStrokeTargets.add(current.targetId);
-            }
+            await table.put(op.value as never);
           } else await table.delete(op.entityId);
           break;
         }
@@ -538,7 +560,7 @@ function bindOperationBridge(client: CollabRoomClient, db: InkOSDB, workspaceId:
         let changes = strokes.get(targetId);
         if (!changes) strokes.set(targetId, changes = new Map());
         const stroke = operation.action === 'put' ? operation.value as Stroke
-          : operation.action === 'patch' ? await db.strokes.get(operation.entityId) ?? null : null;
+          : operation.action === 'patch' ? await getStrokeById(db, operation.entityId, targetId, operation.documentId) ?? null : null;
         changes.set(operation.entityId, stroke);
         continue;
       }
@@ -951,9 +973,20 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
             docRefs: chunk.docRefs.filter((row) => row.targetId === chunk.targetId),
             pageFrames: chunk.pageFrames.filter((row) => row.targetId === chunk.targetId),
           };
-          await db.transaction('rw', [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames], async () => {
+          await db.transaction('rw', [db.strokes, db.stroke_chunks, db.kv, db.notes, db.clips, db.images, db.docRefs, db.pageFrames], async () => {
+            const existingStrokeIds = new Set<string>();
+            await streamTargetStrokes(db, chunk.targetId as CanvasTargetId, (stroke) => {
+              existingStrokeIds.add(stroke.id);
+            });
+            const missingStrokes = rows.strokes
+              .map((row) => stripLegacyTranscriptionStrokeIds(row as unknown as Stroke))
+              .filter((stroke) => {
+                if (existingStrokeIds.has(stroke.id)) return false;
+                existingStrokeIds.add(stroke.id);
+                return true;
+              });
             await Promise.all([
-              addMissingRows(db.strokes, rows.strokes.map((row) => stripLegacyTranscriptionStrokeIds(row as unknown as Stroke))),
+              missingStrokes.length ? bulkPutStrokesToChunks(db, missingStrokes) : Promise.resolve(),
               addMissingRows(db.notes, rows.notes as never[]), addMissingRows(db.clips, rows.clips as never[]),
               addMissingRows(db.images, rows.images as never[]), addMissingRows(db.docRefs, rows.docRefs as never[]),
               addMissingRows(db.pageFrames, rows.pageFrames.map((row) => normalizePageFrame(row as unknown as CanvasPageFrame))),

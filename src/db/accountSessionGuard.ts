@@ -1,4 +1,5 @@
 import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type InkOSDB } from './inkDb';
+import { deleteStrokeChunksWhere } from './strokeChunkStore';
 import { workspaceContentScope, workspaceContainsTarget } from './workspaceContent';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
 import { abortAuthenticatedSyncRequests, isObservedSyncRequest, isSameTrustedOrigin, markTransientAuthResponse } from '../sync/syncClient';
@@ -359,6 +360,7 @@ export async function purgeAccountLocalCache(accountId?: string | null, db = per
     for (const table of [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images]) {
       await table.filter(({ targetId }) => removeTarget(targetId)).delete();
     }
+    await deleteStrokeChunksWhere(db, removeTarget);
     const keptIds = new Set(remaining.map(({ id }) => id));
     const keptFolders = new Set(folders.filter(({ id }) => !folderIds.has(id)).map(({ id }) => id));
     const removeId = (id: string) => ids.has(id) || (all && !keptIds.has(id));

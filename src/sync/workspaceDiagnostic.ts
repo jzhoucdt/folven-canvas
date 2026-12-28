@@ -1,5 +1,6 @@
 import { inkDb } from '../db/inkDb';
 import { readWorkspaceDocuments, workspaceContentScope } from '../db/workspaceContent';
+import { streamScopeStrokes } from '../db/strokeChunkStore';
 import { sha256Text } from '../utils/sha256';
 import { SyncHttpError } from './syncClient';
 
@@ -25,9 +26,14 @@ export function emitWorkspaceDiagnostic(workspaceId: string | null, stage: Diagn
       ]);
       return rows.reduce((sum, n) => sum + n, 0);
     };
+    const countStrokes = async () => {
+      let total = 0;
+      await streamScopeStrokes(db, scope, () => { total++; });
+      return total;
+    };
     const [pending, pageFrames, strokes, availableSources] = await Promise.all([
       db.syncOps.where('documentId').anyOf([...scope.docIds]).count(),
-      count(db.pageFrames), count(db.strokes), db.blobs.where('sha256').anyOf(hashes).count(),
+      count(db.pageFrames), countStrokes(), db.blobs.where('sha256').anyOf(hashes).count(),
     ]);
     if (db !== inkDb) return;
     const errorKind = error instanceof SyncHttpError ? `http_${error.status}`

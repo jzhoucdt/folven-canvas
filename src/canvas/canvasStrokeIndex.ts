@@ -41,13 +41,14 @@ export class CanvasStrokeIndex {
       for (const stroke of strokes) this.trackHandwrittenBounds(stroke);
     } else {
       const remeasure = change.removed.some((stroke) => stroke === this.tallestHandwrittenStroke);
-      for (const stroke of change.removed) {
-        this.index.remove(stroke.id);
-        this.handwrittenBoundsOverrides.remove(stroke.id);
+      if (change.removed.length) {
+        const removedIds = change.removed.map((stroke) => stroke.id);
+        this.index.removeBatch(removedIds);
+        this.handwrittenBoundsOverrides.removeBatch(removedIds);
       }
-      for (const stroke of change.inserted) {
-        this.index.insert(stroke);
-        this.trackHandwrittenBounds(stroke);
+      if (change.inserted.length) {
+        this.index.insertBatch(change.inserted);
+        for (const stroke of change.inserted) this.trackHandwrittenBounds(stroke);
       }
       if (remeasure) {
         this.resetHandwrittenHeight();
@@ -72,6 +73,41 @@ export class CanvasStrokeIndex {
       this.index.remove(original.id);
       for (const fragment of fragments) this.index.insert(fragment);
       this.setReplacement(original, position, fragments);
+    }
+  }
+
+  /** Incrementally attaches a newly loaded spatial chunk without rebuilding the RBush tree. */
+  attachChunk(strokes: readonly Stroke[]): void {
+    if (!strokes.length) return;
+    const baseOrder = this.source?.length ?? this.order.size;
+    const toInsert: Stroke[] = [];
+    for (let i = 0; i < strokes.length; i++) {
+      const stroke = strokes[i];
+      if (this.index.get(stroke.id)) continue;
+      toInsert.push(stroke);
+      this.trackHandwrittenBounds(stroke);
+      this.appendOrder(stroke, baseOrder + toInsert.length - 1);
+    }
+    if (toInsert.length) this.index.insertBatch(toInsert);
+  }
+
+  /** Incrementally detaches evicted chunk strokes without rebuilding the RBush tree. */
+  detachChunk(strokeIds: Iterable<string>): void {
+    const ids: string[] = [];
+    let remeasure = false;
+    for (const id of strokeIds) {
+      const existing = this.index.get(id);
+      if (!existing) continue;
+      if (existing === this.tallestHandwrittenStroke) remeasure = true;
+      ids.push(id);
+      this.order.delete(id);
+    }
+    if (!ids.length) return;
+    this.index.removeBatch(ids);
+    this.handwrittenBoundsOverrides.removeBatch(ids);
+    if (remeasure) {
+      this.resetHandwrittenHeight();
+      for (const stroke of this.visibleStrokes()) this.trackHandwrittenBounds(stroke);
     }
   }
 

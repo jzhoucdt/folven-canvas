@@ -1,8 +1,11 @@
 import Dexie, { type Table } from 'dexie';
-import type { CanvasImage, CanvasPageFrame, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, SpatialLink, StoredWorkspaceSnapshotEntry, Stroke, ToolSet } from '../types/ink';
+import type { CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, SpatialLink, StoredWorkspaceSnapshotEntry, Stroke, ToolSet } from '../types/ink';
 import type { SyncOperation, SyncVersion } from '../sync/syncClient';
 import type { IndexedFtsEntry } from './ftsIndex';
 import { registerSyncOpsDirtyTracking } from './syncOpsDirty';
+import type { StrokeChunkRecord } from './strokeChunkStore';
+
+export type { StrokeChunkRecord } from './strokeChunkStore';
 
 export interface InkDbValue {
   key: string;
@@ -39,6 +42,7 @@ export interface PageThumbnail {
 
 export class InkOSDB extends Dexie {
   strokes!: Table<Stroke, string>;
+  stroke_chunks!: Table<StrokeChunkRecord, [CanvasTargetId, number, number]>;
   notes!: Table<MarkdownNote, string>;
   clips!: Table<PdfClipCard, string>;
   docRefs!: Table<DocRefCard, string>;
@@ -101,6 +105,9 @@ export class InkOSDB extends Dexie {
       // Dexie creates an empty table. Existing canvas entities need no data migration.
     });
     this.version(12).stores({ blob_chunks: '[sha256+chunkIndex], lastAccessedAt, cachedAt' });
+    this.version(13).stores({ stroke_chunks: '[targetId+chunkX+chunkY], targetId, lastAccessedAt' }).upgrade(() => {
+      // Dexie creates an empty table. Legacy db.strokes rows migrate lazily in the background.
+    });
     this.syncOps = this.table('syncOpsV2');
     registerSyncOpsDirtyTracking(this);
   }

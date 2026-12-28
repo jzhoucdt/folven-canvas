@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import * as workspaceContent from '../../db/workspaceContent';
 import type { CanvasImage, CanvasTargetId, MarkdownNote, PdfClipCard, SpatialLink, Stroke } from '../../types/ink';
 import { newDocument } from '../library';
@@ -190,7 +191,7 @@ it('flushes buffered rows before LRU eviction and restores them from IndexedDB w
   expect(state()).toMatchObject({ hydratedWorkspaceIds: ['outside', 'third'], spatialLinks: [] });
   for (const items of [state().strokesByTarget, state().notesByTarget, state().imagesByTarget, state().clipsByTarget,
     state().undoByTarget, state().redoByTarget, state().erasePreviewByTarget]) expect(Object.keys(items)).toEqual([]);
-  expect(await inkDb.strokes.get('stroke')).toBeDefined();
+  expect(await getStrokeById(inkDb, 'stroke')).toBeDefined();
   expect(await inkDb.notes.get('note')).toBeDefined();
   expect(await inkDb.images.get('image')).toBeDefined();
   expect(await inkDb.clips.get('clip')).toBeDefined();
@@ -269,7 +270,7 @@ it('refreshes only hydrated workspaces and ignores cross-window notifications fo
   const readDocuments = vi.spyOn(inkDb.documents, 'toArray');
   await state().refreshContent();
 
-  expect(reader).toHaveBeenCalledExactlyOnceWith('room', inkDb, documents);
+  expect(reader).toHaveBeenCalledExactlyOnceWith('room', inkDb, documents, { viewportOnly: true });
   expect(readDocuments).not.toHaveBeenCalled();
   expect(state()).toMatchObject({ strokesByTarget: {}, spatialLinks: [], hydratedWorkspaceIds: ['room'],
     notesByTarget: { [target]: [note('remote-note')] } });

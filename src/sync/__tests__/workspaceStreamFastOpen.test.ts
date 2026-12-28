@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { bulkGetStrokesById, collectAllStrokes } from '../../db/strokeChunkStore';
 import { flushLibrary, newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasTargetId, Stroke } from '../../types/ink';
@@ -53,8 +54,8 @@ describe('streamed workspace fast open', () => {
     const secondRequested = new Promise<void>((resolve) => { requestSecond = resolve; });
     let persistenceStarted!: () => void;
     const started = new Promise<void>((resolve) => { persistenceStarted = resolve; });
-    const originalBulkPut = inkDb.strokes.bulkPut.bind(inkDb.strokes);
-    vi.spyOn(inkDb.strokes, 'bulkPut').mockImplementation((rows, keys) => {
+    const originalBulkPut = inkDb.stroke_chunks.bulkPut.bind(inkDb.stroke_chunks);
+    vi.spyOn(inkDb.stroke_chunks, 'bulkPut').mockImplementation((rows, keys) => {
       persistenceStarted();
       return originalBulkPut(rows, keys);
     });
@@ -109,7 +110,7 @@ describe('streamed workspace fast open', () => {
     expect(useInkStore.getState().strokesByTarget['board:stream-ws'].find(({ id }) => id === localStroke.id))
       .toMatchObject({ id: localStroke.id, updatedAt: localStroke.updatedAt });
     await useInkStore.getState().flushPersistence();
-    expect(await inkDb.strokes.count()).toBe(402);
+    expect((await collectAllStrokes(inkDb)).length).toBe(402);
     expect((await inkDb.kv.get(stateKey))?.value).toMatchObject({ remoteHydratedWorkspaces: { [workspace.id]: 40 } });
   });
 
@@ -136,7 +137,7 @@ describe('streamed workspace fast open', () => {
     const t0 = performance.now();
     const { applyRemoteOperations } = await import('../workspaceSync');
     const changed = await inkDb.transaction('rw', [
-      inkDb.documents, inkDb.folders, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images,
+      inkDb.documents, inkDb.folders, inkDb.strokes, inkDb.stroke_chunks, inkDb.notes, inkDb.clips, inkDb.images,
       inkDb.docRefs, inkDb.pageFrames, inkDb.spatialLinks, inkDb.toolSets, inkDb.syncOps, inkDb.syncVersions, inkDb.kv,
     ], () => applyRemoteOperations(scope, operations));
     const elapsedMs = performance.now() - t0;
@@ -144,8 +145,8 @@ describe('streamed workspace fast open', () => {
     expect(changed).toBe(true);
     expect(elapsedMs).toBeLessThan(10_000);
     expect(versionPut).toHaveBeenCalledTimes(1);
-    expect(await inkDb.strokes.count()).toBe(8_000);
-    expect((await inkDb.strokes.bulkGet([rows[0].id, rows.at(-1)!.id, removed[0].id, removed.at(-1)!.id])))
+    expect((await collectAllStrokes(inkDb)).length).toBe(8_000);
+    expect((await bulkGetStrokesById(inkDb, [rows[0].id, rows.at(-1)!.id, removed[0].id, removed.at(-1)!.id])))
       .toEqual([rows[0], rows.at(-1), undefined, undefined]);
     expect((await inkDb.syncVersions.get(`${scope}:strokes:${removed[0].id}`))?.deleted).toBe(true);
     expect((await inkDb.syncVersions.get(`${scope}:strokes:${rows[0].id}`))?.timestamp).toBe(rows[0].updatedAt);

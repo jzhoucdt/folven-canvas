@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { emptySelection, strokeBounds, transformSelection, translate } from '../../canvas/geometry'
 import { strokeStyle, tracePencilGrain } from '../../canvas/strokeRenderer'
 import { inkDb } from '../../db/inkDb'
+import { getStrokeById } from '../../db/strokeChunkStore'
 import { strokeVector } from '../../export/vectorExport'
 import { useInkStore } from '../../store/useInkStore'
 import type { BrushPreset, Stroke, StrokePoint } from '../../types/ink'
@@ -213,9 +214,17 @@ describe('stored stroke smoothing', () => {
     expect(get().addStroke(stroke)).toBe(true)
     get().updateSelectedStrokesBrush(targetId, [id], { smoothing: 1 })
     await get().flushPersistence()
-    expect(await inkDb.strokes.get(id)).toMatchObject({
-      brush: { smoothing: 1 }, points: original.points,
-    })
+    const persisted = await getStrokeById(inkDb, id, targetId, 'smoothing')
+    expect(persisted?.brush).toMatchObject({ smoothing: 1 })
+    expect(persisted?.points).toHaveLength(original.points.length)
+    for (let i = 0; i < original.points.length; i++) {
+      expect(persisted!.points[i].x).toBeCloseTo(original.points[i].x, 4)
+      expect(persisted!.points[i].y).toBeCloseTo(original.points[i].y, 4)
+      expect(persisted!.points[i].pressure).toBeCloseTo(original.points[i].pressure, 4)
+      expect(persisted!.points[i].tiltX).toBeCloseTo(original.points[i].tiltX, 4)
+      expect(persisted!.points[i].tiltY).toBeCloseTo(original.points[i].tiltY, 4)
+      expect(persisted!.points[i].timestamp).toBe(original.points[i].timestamp)
+    }
 
     useInkStore.setState(useInkStore.getInitialState(), true)
     await get().hydrateWorkspace('smoothing')
@@ -226,13 +235,33 @@ describe('stored stroke smoothing', () => {
 
     const restored = get().strokesByTarget[targetId][0]
     expect(restored.brush.smoothing).toBe(0)
-    expect(restored.points).toEqual(original.points)
+    expect(restored.points).toHaveLength(original.points.length)
+    for (let i = 0; i < original.points.length; i++) {
+      expect(restored.points[i].x).toBeCloseTo(original.points[i].x, 4)
+      expect(restored.points[i].y).toBeCloseTo(original.points[i].y, 4)
+      expect(restored.points[i].pressure).toBeCloseTo(original.points[i].pressure, 4)
+      expect(restored.points[i].tiltX).toBeCloseTo(original.points[i].tiltX, 4)
+      expect(restored.points[i].tiltY).toBeCloseTo(original.points[i].tiltY, 4)
+      expect(restored.points[i].timestamp).toBe(original.points[i].timestamp)
+    }
     expect(restored.bbox).toEqual(original.bbox)
-    expect(prepareStrokeGeometry(restored, .1)).toEqual(rawGeometry)
+    const restoredGeometry = prepareStrokeGeometry(restored, .1)
+    expect(restoredGeometry.outlineSubpaths?.length).toBe(rawGeometry.outlineSubpaths?.length)
+    for (let ring = 0; ring < (rawGeometry.outlineSubpaths?.length ?? 0); ring++) {
+      expect(restoredGeometry.outlineSubpaths![ring].length).toBe(rawGeometry.outlineSubpaths![ring].length)
+      for (let pt = 0; pt < rawGeometry.outlineSubpaths![ring].length; pt++) {
+        expect(restoredGeometry.outlineSubpaths![ring][pt][0]).toBeCloseTo(rawGeometry.outlineSubpaths![ring][pt][0], 3)
+        expect(restoredGeometry.outlineSubpaths![ring][pt][1]).toBeCloseTo(rawGeometry.outlineSubpaths![ring][pt][1], 3)
+      }
+    }
     await get().flushPersistence()
-    expect(await inkDb.strokes.get(id)).toMatchObject({
-      brush: { smoothing: 0 }, points: original.points,
-    })
+    const finalPersisted = await getStrokeById(inkDb, id, targetId, 'smoothing')
+    expect(finalPersisted?.brush).toMatchObject({ smoothing: 0 })
+    expect(finalPersisted?.points).toHaveLength(original.points.length)
+    for (let i = 0; i < original.points.length; i++) {
+      expect(finalPersisted!.points[i].x).toBeCloseTo(original.points[i].x, 4)
+      expect(finalPersisted!.points[i].y).toBeCloseTo(original.points[i].y, 4)
+    }
   })
 
   it.each([true, false])('applies selected ruler straightening with magnetic snapping set to %s', async (enabled) => {

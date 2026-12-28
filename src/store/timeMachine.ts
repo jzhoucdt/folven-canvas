@@ -21,6 +21,7 @@ import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { cloudDocumentSources, isLocalOnlyDocument, isTrashedDocument } from '../sync/workspaceBlobReferences';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { applyStrokeChanges, getStrokeById, strokeChunkLocation, type StrokeChunkLocation } from '../db/strokeChunkStore';
 
 export const AUTO_SNAPSHOT_MAX_COUNT = 40;
 export const MAX_AUTO_SNAPSHOTS = AUTO_SNAPSHOT_MAX_COUNT;
@@ -30,7 +31,7 @@ export const DISK_SNAPSHOT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 type TargetEntity = { id: string; targetId: CanvasTargetId };
 const historyTables = (db: InkOSDB = inkDb) => [db.workspaceSnapshots, db.kv];
-const snapshotTables = (db: InkOSDB = inkDb) => [db.documents, db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames,
+const snapshotTables = (db: InkOSDB = inkDb) => [db.documents, db.strokes, db.stroke_chunks, db.notes, db.clips, db.images, db.docRefs, db.pageFrames,
   db.spatialLinks, ...historyTables(db)];
 const deletionPrefix = 'snapshot-delete:';
 const labels: Record<SnapshotKind, string> = { auto: '自动快照', manual: '手动快照', safety: '恢复前自动备份' };
@@ -74,7 +75,7 @@ async function workspacePayload(root: InkDocument, exactLiveRows = false, db: In
   const canvasTargets = snapshotCanvasTargets(root);
   const contentScope = workspaceContentScope(root.id, [root, ...childDocs], root);
   const [strokes, notes, clips, images, docRefs, pageFrames, spatialLinks] = await Promise.all([
-    exactLiveRows ? readTargetRows(db.strokes, contentScope) : readTargetStrokes(db, contentScope),
+    readTargetStrokes(db, contentScope),
     rowsForWorkspace(db.notes, root.id, docIds, canvasTargets),
     rowsForWorkspace(db.clips, root.id, docIds, canvasTargets), rowsForWorkspace(db.images, root.id, docIds, canvasTargets),
     rowsForWorkspace(db.docRefs, root.id, docIds, canvasTargets),
@@ -664,6 +665,60 @@ function planCollectionRestore<T extends Entity>(
   return { collection, table, total: changes.length, batches };
 }
 
+function planStrokeCollectionRestore(
+  db: InkOSDB, live: readonly Stroke[], saved: readonly Stroke[],
+  operation: (row: Stroke, deleted?: boolean) => SyncOperation,
+) {
+  const { puts, deletes } = planEntityRestore(live, saved);
+  const originals = new Map(live.map((row) => [row.id, row]));
+  const changes: RestoreChange<Stroke>[] = [
+    ...deletes.map((row) => ({ id: row.id, kind: 'delete' as const, before: row })),
+    ...puts.map((row) => ({ id: row.id, kind: 'put' as const, before: originals.get(row.id), after: row })),
+  ];
+  const batches: RestoreBatch[] = [];
+  for (let offset = 0; offset < changes.length; offset += RESTORE_BATCH_SIZE) {
+    const batch = changes.slice(offset, offset + RESTORE_BATCH_SIZE);
+    const readCurrent = () => Promise.all(batch.map((change) => {
+      const hint = change.before?.targetId ?? change.after?.targetId;
+      return getStrokeById(db, change.id, hint);
+    }));
+    const apply = async (rows: RestoreChange<Stroke>[], to: 'before' | 'after') => {
+      const strokeChanges = new Map<string, Stroke | null>();
+      const locations = new Map<string, StrokeChunkLocation>();
+      for (const change of rows) {
+        const target = change[to];
+        const prev = to === 'after' ? change.before : change.after;
+        if (prev) locations.set(prev.id, strokeChunkLocation(prev));
+        strokeChanges.set(change.id, target ?? null);
+      }
+      await applyStrokeChanges(db, strokeChanges, locations);
+    };
+    batches.push({
+      count: batch.length,
+      write: (signal) => db.transaction('rw', [db.strokes, db.stroke_chunks, db.kv], async () => {
+        signal?.throwIfAborted();
+        const current = await readCurrent();
+        if (current.some((row, index) => row && !batch[index].before)) throw new Error('快照记录与当前工作区之外的数据冲突');
+        if (current.some((row, index) => !sameEntityValue(row, batch[index].before))) throw new Error('恢复期间数据发生变化');
+        await apply(batch, 'after');
+        signal?.throwIfAborted();
+      }),
+      verify: async () => {
+        const current = await readCurrent();
+        if (current.some((row, index) => !sameEntityValue(row, batch[index].after))) throw new Error('恢复期间数据发生变化');
+      },
+      compensate: async () => {
+        const current = await readCurrent();
+        const restorable = batch.filter(({ after }, index) => sameEntityValue(current[index], after));
+        await apply(restorable, 'before');
+        return restorable.length === batch.length;
+      },
+      syncOperations: () => batch.map((change) => change.kind === 'put' ? operation(change.after) : operation(change.before, true)),
+    });
+  }
+  return { collection: 'strokes' as RestoreCollection, table: db.strokes as Table, total: changes.length, batches };
+}
+
 async function refreshRestoredWorkspace(workspaceId: string, restoreToolWheel: boolean): Promise<void> {
   await Promise.all([refreshLibrary(), useInkStore.getState().refreshContent()]);
   const state = useInkStore.getState();
@@ -731,7 +786,7 @@ async function restoreSnapshotInBatches(
       ...(scope === 'workspace' ? [planCollectionRestore('documents', db.documents, [root, ...live.childDocs], [restoredRoot, ...restoredChildren],
         (row, deleted) => createSyncOperation('documents', row.id, row.id, deleted ? undefined : row, timestamp),
         (row) => ({ ...row, updatedAt: timestamp, syncState: root.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const, syncError: undefined }))] : []),
-      planCollectionRestore('strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
+      planStrokeCollectionRestore(db, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
         scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), contentOp('strokes')),
       planCollectionRestore('notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
         scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), contentOp('notes')),
@@ -764,7 +819,7 @@ async function restoreSnapshotInBatches(
     }
     checkRestoreActive();
     if (committed.length) {
-      const tables = [...new Set(committed.map(({ table }) => table))];
+      const tables = [...new Set([...committed.map(({ table }) => table), db.stroke_chunks, db.kv])];
       await db.transaction('rw', [...tables, db.syncOps], async () => {
         checkRestoreActive();
         for (const { batch } of committed) {
@@ -780,7 +835,7 @@ async function restoreSnapshotInBatches(
     let rollbackProblem: unknown;
     if (committed.length) {
       try {
-        const tables = [...new Set(committed.map(({ table }) => table))];
+        const tables = [...new Set([...committed.map(({ table }) => table), db.stroke_chunks, db.kv])];
         await db.transaction('rw', tables, async () => {
           for (const { batch } of committed.reverse()) {
             if (!await batch.compensate()) rollback = 'failed';

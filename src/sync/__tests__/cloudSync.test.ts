@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { suiteConfig } from '../../config/suiteConfig';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById, patchStrokeInChunks } from '../../db/strokeChunkStore';
 import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, setWorkspaceResourceLocalSource,
   updateDocument, updateReadingState } from '../../store/library';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary } from '../../store/libraryState';
@@ -416,8 +417,8 @@ describe('cloud sync', () => {
     expect(await inkDb.folders.get(folder.id)).toEqual({
       ...folder, ownerAccountId: JSON.stringify([config.serverUrl, config.accountId]),
     });
-    expect(await inkDb.strokes.get(sampleStroke.id)).toMatchObject(sampleStroke);
-    expect((await inkDb.strokes.get(sampleStroke.id))?.points).toEqual([]);
+    expect(await getStrokeById(inkDb, sampleStroke.id)).toMatchObject(sampleStroke);
+    expect((await getStrokeById(inkDb, sampleStroke.id))?.points).toEqual([]);
     expect(await inkDb.notes.get('notes')).toMatchObject({ targetId: sampleStroke.targetId });
     expect(await inkDb.clips.get('clips')).toMatchObject({ targetId: sampleStroke.targetId });
     expect(await inkDb.images.get('images')).toMatchObject({ targetId: sampleStroke.targetId });
@@ -469,8 +470,8 @@ describe('cloud sync', () => {
     await inkDb.documents.update(workspace.id, {
       workspace: { ...resolveStudyWorkspace(workspace, []), groups }, updatedAt: 20,
     });
-    await inkDb.strokes.update(changed.id, { updatedAt: 21 });
-    const queuedStroke = { ...(await inkDb.strokes.get(changed.id))!, id: 'already-queued' };
+    await patchStrokeInChunks(inkDb, changed.id, (current) => ({ ...current, updatedAt: 21 }));
+    const queuedStroke = { ...(await getStrokeById(inkDb, changed.id))!, id: 'already-queued' };
     await inkDb.strokes.put(queuedStroke);
     const queued = createSyncOperation('strokes', workspace.id, queuedStroke.id, queuedStroke, queuedStroke.updatedAt);
     await inkDb.syncOps.put(queued);

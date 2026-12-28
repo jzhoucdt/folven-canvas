@@ -2,10 +2,10 @@ import { useEffect } from 'react';
 import { deferDuringWritingFreeze } from '../runtime/writingFreeze';
 import { handwritingFtsEntries, markdownFtsEntry, replaceTargetFts } from './ftsIndex';
 import { inkDb } from './inkDb';
+import { streamTargetStrokes } from './strokeChunkStore';
+import { getStrokeChunkManager } from '../store/strokeChunkManager';
 import { getIncrementalStrokeChanges, useInkStore } from '../store/useInkStore';
-import type { CanvasTargetId } from '../types/ink';
-import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
-import { enqueueLegacyStrokeIdsForCleanup } from './legacyStrokeCleanup';
+import type { CanvasTargetId, Stroke } from '../types/ink';
 
 export function useWorkspaceIndex(ready: boolean): void {
   useEffect(() => {
@@ -22,16 +22,23 @@ export function useWorkspaceIndex(ready: boolean): void {
             const notes = current.notesByTarget[targetId] ?? await inkDb.notes.where('targetId').equals(targetId).toArray();
             entries = notes.map(markdownFtsEntry);
           } else {
-            let strokes = current.strokesByTarget[targetId];
+            let strokes = getStrokeChunkManager(inkDb).isTargetChunked(targetId)
+              ? undefined
+              : current.strokesByTarget[targetId];
             if (!strokes) {
-              const streamed: typeof current.strokesByTarget[typeof targetId] = [];
-              const legacyIds: string[] = [];
-              await inkDb.strokes.where('targetId').equals(targetId).each((stroke) => {
-                if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
-                streamed.push(stripLegacyTranscriptionStrokeIds(stroke));
+              const streamed: Stroke[] = [];
+              await streamTargetStrokes(inkDb, targetId, (stroke) => {
+                streamed.push(stroke);
               });
-              if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(inkDb, legacyIds);
-              strokes = streamed;
+              // Overlay any in-memory resident strokes (including unflushed edits).
+              const resident = current.strokesByTarget[targetId];
+              if (resident?.length) {
+                const byId = new Map(streamed.map((s) => [s.id, s]));
+                for (const s of resident) byId.set(s.id, s);
+                strokes = [...byId.values()];
+              } else {
+                strokes = streamed;
+              }
             }
             entries = handwritingFtsEntries(targetId, strokes);
           }

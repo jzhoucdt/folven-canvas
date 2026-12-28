@@ -68,7 +68,7 @@ it('upgrades v6 without indexing the populated legacy queue and preserves local 
 
     await db.open();
 
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
     expect(legacy.isOpen()).toBe(false);
     expect(legacyStoreChanges[0]).toBe('deleteObjectStore');
     expect(await db.documents.toArray()).toEqual(documents);
@@ -136,13 +136,61 @@ it('adds an empty indexed page frame table without rewriting v10 canvas rows', a
     for (const [collection, row] of Object.entries(rows)) await legacy.table(collection).put(row);
     legacy.close();
     await db.open();
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
     expect(db.blob_chunks.schema.primKey.keyPath).toEqual(['sha256', 'chunkIndex']);
     expect(db.blob_chunks.schema.indexes.map(({ name }) => name)).toEqual(['lastAccessedAt', 'cachedAt']);
     expect(await db.blob_chunks.count()).toBe(0);
+    expect(db.stroke_chunks.schema.primKey.keyPath).toEqual(['targetId', 'chunkX', 'chunkY']);
+    expect(db.stroke_chunks.schema.indexes.map(({ name }) => name)).toEqual(['targetId', 'lastAccessedAt']);
+    expect(await db.stroke_chunks.count()).toBe(0);
     for (const [collection, row] of Object.entries(rows)) expect(await db.table(collection).toArray()).toEqual([row]);
     expect(await db.pageFrames.count()).toBe(0);
     expect(db.pageFrames.schema.indexes.map(({ name }) => name)).toEqual(['targetId', 'docId', '[targetId+layerId]']);
+  } finally {
+    legacy.close();
+    db.close();
+    await db.delete();
+  }
+});
+
+it('upgrades v12 to v13 by adding stroke_chunks while preserving all legacy strokes with zero data loss', async () => {
+  const db = new InkOSDB('InkOSDB-v12-to-v13-upgrade');
+  const legacy = new Dexie(db.name);
+  legacy.version(12).stores({
+    strokes: 'id, targetId, [targetId+layerId], cluster_id',
+    notes: 'id, targetId',
+    clips: 'id, targetId, sourceDocId',
+    kv: 'key',
+    images: 'id, targetId',
+    documents: 'id, folderId, sourceSha256, lastOpenedAt, parentWorkspaceId',
+    folders: 'id, parentId',
+    blobs: 'sha256',
+    blob_chunks: '[sha256+chunkIndex], lastAccessedAt, cachedAt',
+    thumbnails: 'key, sha256',
+    syncOpsV2: 'opId, documentId, [collection+entityId]',
+    syncVersions: 'key',
+    ftsEntries: 'id, docId, [targetId+source], updatedAt, *terms',
+    spatialLinks: 'id, workspaceId, createdAt',
+    workspaceSnapshots: 'id, workspaceId, createdAt, kind',
+    toolSets: 'id, createdAt',
+    docRefs: 'id, targetId, docId',
+    pageFrames: 'id, targetId, docId, [targetId+layerId]',
+  });
+  const legacyStrokes = [
+    { id: 'legacy-1', targetId: 'board:ws', layerId: 'main', points: [{ x: 10, y: 20, timestamp: 1, pressure: 0.5, tiltX: 0, tiltY: 0 }], bbox: { minX: 10, minY: 20, maxX: 10, maxY: 20 }, cluster_id: null },
+    { id: 'legacy-2', targetId: 'board:ws', layerId: 'main', points: [{ x: 5000, y: 6000, timestamp: 2, pressure: 0.5, tiltX: 0, tiltY: 0 }], bbox: { minX: 5000, minY: 6000, maxX: 5000, maxY: 6000 }, cluster_id: null },
+  ];
+  try {
+    await legacy.open();
+    await legacy.table('strokes').bulkPut(legacyStrokes);
+    legacy.close();
+    await db.open();
+
+    expect(db.verno).toBe(13);
+    expect(db.stroke_chunks.schema.primKey.keyPath).toEqual(['targetId', 'chunkX', 'chunkY']);
+    expect(db.stroke_chunks.schema.indexes.map(({ name }) => name)).toEqual(['targetId', 'lastAccessedAt']);
+    expect(await db.stroke_chunks.count()).toBe(0);
+    expect(await db.strokes.toArray()).toEqual(legacyStrokes);
   } finally {
     legacy.close();
     db.close();

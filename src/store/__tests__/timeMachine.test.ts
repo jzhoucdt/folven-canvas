@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import Dexie from 'dexie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb, openGuestInkDb, personalInkDb } from '../../db/inkDb';
+import { collectAllStrokes } from '../../db/strokeChunkStore';
 import { collectSnapshotMediaGarbage, encodeStoredWorkspaceSnapshot } from '../snapshotMedia';
 import * as snapshotMedia from '../snapshotMedia';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
@@ -98,7 +99,7 @@ describe('workspace Time Machine', () => {
     expect((await inkDb.documents.get(child.id))?.parentWorkspaceId).toBe(root.id);
     expect(await inkDb.documents.get(inserted.id)).toBeUndefined();
     expect(await inkDb.documents.get(foreign.id)).toEqual(foreign);
-    expect(await inkDb.strokes.toCollection().primaryKeys()).toEqual(['diagram', 'old', 'other']);
+    expect((await collectAllStrokes(inkDb)).map(({ id }) => id).sort()).toEqual(['diagram', 'old', 'other']);
     expect(state().notesByTarget[canvas]?.[0].content).toBe('before');
     expect(state().strokesByTarget[target]?.[0].id).toBe('old');
     expect(state().spatialLinks.map(({ id }) => id).sort()).toEqual(['original', 'other']);
@@ -189,7 +190,7 @@ describe('workspace Time Machine', () => {
     await inkDb.strokes.bulkPut(liveRows);
     await inkDb.syncOps.put(createSyncOperation('strokes', child.id, liveRows[0].id, liveRows[0]));
     await state().hydrateWorkspace(root.id);
-    const before = await inkDb.strokes.toArray();
+    const before = (await collectAllStrokes(inkDb)).sort((a, b) => a.id.localeCompare(b.id));
     const pendingBefore = await inkDb.syncOps.toArray();
     const controller = new AbortController();
     const progress: RestoreProgress[] = [];
@@ -203,7 +204,7 @@ describe('workspace Time Machine', () => {
     })).rejects.toMatchObject({ name: 'AbortError', rollback: 'restored' });
 
     expect(progress).toEqual([{ collection: 'strokes', processed: 100, total: 103 }]);
-    expect(await inkDb.strokes.toArray()).toEqual(before);
+    expect((await collectAllStrokes(inkDb)).sort((a, b) => a.id.localeCompare(b.id))).toEqual(before);
     expect(state().strokesByTarget[target]?.map(({ id }) => id)).toEqual(['live-only', 'saved-0']);
     expect(await inkDb.syncOps.toArray()).toEqual(pendingBefore);
     expect(await listWorkspaceSnapshots(root.id)).toEqual([
@@ -231,7 +232,7 @@ describe('workspace Time Machine', () => {
       { collection: 'strokes', processed: 203, total: 203 },
       { collection: 'notes', processed: 1, total: 1 },
     ]);
-    expect(await inkDb.strokes.count()).toBe(savedRows.length + 1);
+    expect((await collectAllStrokes(inkDb)).length).toBe(savedRows.length + 1);
     expect(await inkDb.notes.get(savedNote.id)).toEqual(savedNote);
     const pending = await inkDb.syncOps.toArray();
     expect(pending).toHaveLength(204);
@@ -273,7 +274,7 @@ describe('workspace Time Machine', () => {
     await inkDb.strokes.put(original);
     await restoreWorkspaceSnapshot(root.id, snapshot.id, 'workspace');
 
-    expect(await inkDb.strokes.toArray()).toEqual([final]);
+    expect(await collectAllStrokes(inkDb)).toEqual([final]);
     expect(await inkDb.syncOps.filter(({ collection, entityId }) => collection === 'strokes' && entityId === final.id).toArray())
       .toEqual([expect.objectContaining({ action: 'put', value: final })]);
   });

@@ -7,9 +7,18 @@ import { inkDb, personalInkDb } from '../db/inkDb';
 import { accountCacheBlocked, filterAccountDocuments, filterAccountFolders, invalidateAccountWork, isAccountRecordVisible } from '../db/accountSessionGuard';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { readWorkspaceContent, workspaceContainsTarget, workspaceContentScope, type WorkspaceContentScope } from '../db/workspaceContent';
-import { enqueueLegacyStrokeIdsForCleanup } from '../db/legacyStrokeCleanup';
+import {
+  applyStrokeChanges,
+  clearStrokeLocationIndex,
+  readTargetChunks,
+  scheduleTargetStrokeMigration,
+  streamTargetStrokes,
+  strokeChunkLocation,
+  type StrokeChunkLocation,
+} from '../db/strokeChunkStore';
+import { getStrokeChunkManager, resetStrokeChunkManager } from './strokeChunkManager';
 import { loadPersonalGlyphBank } from '../engine/personalGlyphBank';
-import { hasLegacyTranscriptionStrokeIds, sanitizeInkTranscription, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { sanitizeInkTranscription, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import {
   computePointsBBox, createEraserSegmentIndex, sliceStrokeByEraserBatch, StrokeSpatialIndex,
   type EraserSegmentIndex,
@@ -512,6 +521,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   /** Loads persisted preferences and tool presets from IndexedDB. */
   hydrateFromDb(): Promise<void>;
   hydrateWorkspace(workspaceId: string, options?: { force?: boolean; protectWorkspaceIds?: readonly string[] }): Promise<void>;
+  syncViewportChunks(targetId: CanvasTargetId, viewport: BBox, options?: { prefetchAdjacent?: boolean }): Promise<void>;
   applyRemoteWorkspaceBatch(workspaceId: string, batch: RemoteWorkspaceBatch): void;
   applyRoomStrokes(workspaceId: string, targetId: CanvasTargetId, changes: ReadonlyMap<string, Stroke | null>): boolean;
   finishRemoteWorkspaceBatches(workspaceId: string): void;
@@ -1175,6 +1185,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   let toolBeforeClip: (Pick<InkStore, 'activeTool' | 'activeBrushPreset'> & { slotId?: string }) | undefined;
   let pendingEntities = emptyPendingEntities();
   let writingEntities: PendingEntities | undefined;
+  let pendingStrokeLocations = new Map<string, StrokeChunkLocation>();
+  const idlePrefetchTimers = new Map<CanvasTargetId, () => void>();
   const streamLocalEdits = new Map<string, Set<string>>();
   let pendingTargets = new Set<CanvasTargetId>();
   let pendingClipCreations = new Map<string, PdfClipCard>();
@@ -1199,6 +1211,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   api.setState = ((state: Parameters<typeof setStoreState>[0], replace?: boolean) => {
     if (replace && state === api.getInitialState()) {
       workspaceCaches = new WeakMap();
+      for (const cancel of idlePrefetchTimers.values()) cancel();
+      idlePrefetchTimers.clear();
+      resetStrokeChunkManager(inkDb);
+      clearStrokeLocationIndex(inkDb);
+      pendingStrokeLocations = new Map();
       const sessions = [...eraseSessions];
       for (const [targetId] of sessions) discardEraseSession(targetId);
       targetStrokeIndexes.clear();
@@ -1221,6 +1238,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function clearAccountWorkspaceMemory(): void {
     workspaceCaches.delete(inkDb);
+    for (const cancel of idlePrefetchTimers.values()) cancel();
+    idlePrefetchTimers.clear();
+    resetStrokeChunkManager(inkDb);
+    clearStrokeLocationIndex(inkDb);
     contentRevision++;
     previewRequest++;
     streamLocalEdits.clear();
@@ -1702,10 +1723,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }
     if (edit.collection === 'strokesByTarget') {
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      for (const { entity } of removed) {
+        if (!pendingStrokeLocations.has(entity.id)) pendingStrokeLocations.set(entity.id, strokeChunkLocation(entity));
+      }
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
+      const removedEntities = removed.map(({ entity }) => entity);
+      const insertedEntities = inserted.map(({ entity }) => entity);
       const previous = state.strokesByTarget[targetId];
       const next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
-      recordIncrementalStrokeChange(previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
+      recordIncrementalStrokeChange(previous, next, removedEntities, insertedEntities);
+      getStrokeChunkManager(inkDb).trackStrokeMutations(targetId, removedEntities, insertedEntities);
       return {
         strokesByTarget: {
           ...state.strokesByTarget,
@@ -2274,7 +2301,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const pendingStrokes = new Map([...pendingEntities.strokesByTarget].map(([id, stroke]) =>
       [id, stroke ? stripLegacyTranscriptionStrokeIds(stroke) : null]));
     const remote = entry.remoteRows;
-    const strokes = reconcile(data.strokes.map(stripLegacyTranscriptionStrokeIds), state.strokesByTarget, pendingStrokes, remote?.strokesByTarget);
+    const strokes = reconcile(data.strokes, state.strokesByTarget, pendingStrokes, remote?.strokesByTarget);
     const notes = reconcile(data.notes, state.notesByTarget, pendingEntities.notesByTarget, remote?.notesByTarget);
     const clips = reconcile(data.clips, state.clipsByTarget, pendingEntities.clipsByTarget, remote?.clipsByTarget);
     const docRefs = reconcile(data.docRefs, state.docRefsByTarget, pendingEntities.docRefsByTarget, remote?.docRefsByTarget);
@@ -2320,6 +2347,165 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         ? [...state.hydratedWorkspaceIds.filter((id) => id !== workspaceId), workspaceId] : state.hydratedWorkspaceIds,
     });
     invalidateAnchorPreviewCache();
+    if (data.chunkHydration) {
+      const db = inkDb;
+      const manager = getStrokeChunkManager(db);
+      for (const [targetId, result] of data.chunkHydration.migratedTargets) {
+        if (result.manifest) {
+          manager.registerLoadedChunks(targetId, result.manifest, result.loadedChunks, data.chunkHydration.viewport);
+          scheduleAdjacentChunkPrefetch(db, targetId, data.chunkHydration.viewport);
+        }
+      }
+      for (const targetId of data.chunkHydration.unmigratedTargets) {
+        scheduleTargetStrokeMigration(db, targetId);
+      }
+      const primaryTarget = [...data.chunkHydration.migratedTargets.keys()][0];
+      evictOffscreenChunks(db, primaryTarget, data.chunkHydration.viewport);
+    }
+  }
+
+  function collectProtectedStrokeIds(): Set<string> {
+    const protectedIds = new Set<string>();
+    for (const id of pendingEntities.strokesByTarget.keys()) protectedIds.add(id);
+    if (writingEntities) {
+      for (const id of writingEntities.strokesByTarget.keys()) protectedIds.add(id);
+    }
+    const selectionByTarget = get().selectionByTarget;
+    for (const ids of Object.values(selectionByTarget)) {
+      if (!ids) continue;
+      for (let i = 0; i < ids.length; i++) protectedIds.add(ids[i]);
+    }
+    return protectedIds;
+  }
+
+  function evictOffscreenChunks(db: typeof inkDb, activeTargetId?: CanvasTargetId | null, activeViewport?: BBox | null): void {
+    if (inkDb !== db) return;
+    const manager = getStrokeChunkManager(db);
+    const protectedTargetIds = new Set<CanvasTargetId>(eraseSessions.keys());
+    const plan = manager.evictOverBudget({
+      activeTargetId,
+      activeViewport,
+      protectedTargetIds,
+      protectedStrokeIds: collectProtectedStrokeIds(),
+    });
+    if (!plan.evictedChunkCount) return;
+
+    const state = get();
+    let nextStrokesByTarget: ByTarget<Stroke> | undefined;
+    for (const [targetId, { strokeIds }] of plan.evictedByTarget) {
+      if (!strokeIds.size || eraseSessions.has(targetId)) continue;
+      const previous = state.strokesByTarget[targetId];
+      if (!previous?.length) continue;
+      const removed: Stroke[] = [];
+      const kept: Stroke[] = [];
+      for (let i = 0; i < previous.length; i++) {
+        const stroke = previous[i];
+        if (strokeIds.has(stroke.id)) removed.push(stroke);
+        else kept.push(stroke);
+      }
+      if (!removed.length) continue;
+      recordIncrementalStrokeChange(previous, kept, removed, []);
+      nextStrokesByTarget ??= { ...state.strokesByTarget };
+      nextStrokesByTarget[targetId] = kept;
+    }
+    if (nextStrokesByTarget) {
+      set({ strokesByTarget: nextStrokesByTarget });
+    }
+  }
+
+  function mergeChunkStrokesIntoTarget(targetId: CanvasTargetId, incoming: readonly Stroke[]): void {
+    if (!incoming.length) return;
+    const state = get();
+    const previous = state.strokesByTarget[targetId] ?? [];
+    const existingIds = new Set<string>();
+    for (let i = 0; i < previous.length; i++) existingIds.add(previous[i].id);
+
+    const added: Stroke[] = [];
+    for (let i = 0; i < incoming.length; i++) {
+      const stroke = incoming[i];
+      if (existingIds.has(stroke.id)) continue;
+      if (pendingEntities.strokesByTarget.get(stroke.id) === null) continue;
+      if (writingEntities?.strokesByTarget.get(stroke.id) === null) continue;
+      existingIds.add(stroke.id);
+      added.push(stroke);
+    }
+    if (!added.length) return;
+
+    added.sort(compareTargetRows);
+    // Merge-sort with `previous` to preserve deterministic z-order stability.
+    const merged: Stroke[] = [];
+    let p = 0;
+    let a = 0;
+    while (p < previous.length && a < added.length) {
+      if (compareTargetRows(added[a], previous[p]) < 0) merged.push(added[a++]);
+      else merged.push(previous[p++]);
+    }
+    while (p < previous.length) merged.push(previous[p++]);
+    while (a < added.length) merged.push(added[a++]);
+
+    recordIncrementalStrokeChange(previous, merged, [], added);
+    set((curr) => ({
+      strokesByTarget: { ...curr.strokesByTarget, [targetId]: merged },
+    }));
+  }
+
+  function scheduleAdjacentChunkPrefetch(db: typeof inkDb, targetId: CanvasTargetId, viewport: BBox): void {
+    idlePrefetchTimers.get(targetId)?.();
+    const run = () => {
+      idlePrefetchTimers.delete(targetId);
+      if (inkDb !== db || !db.isOpen()) return;
+      const manager = getStrokeChunkManager(db);
+      const missing = manager.getMissingChunksForViewport(targetId, viewport, 1);
+      if (!missing.length) return;
+      void readTargetChunks(db, targetId, missing).then((loaded) => {
+        if (inkDb !== db || !loaded.size) return;
+        const targetState = manager.getTarget(targetId);
+        if (!targetState) return;
+        manager.registerLoadedChunks(targetId, targetState.manifest, loaded);
+        const incoming: Stroke[] = [];
+        for (const payload of loaded.values()) {
+          for (let i = 0; i < payload.strokes.length; i++) incoming.push(payload.strokes[i]);
+        }
+        mergeChunkStrokesIntoTarget(targetId, incoming);
+        evictOffscreenChunks(db, targetId, targetState.lastViewport ?? viewport);
+      }).catch(() => undefined);
+    };
+
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      const handle = globalThis.requestIdleCallback(run, { timeout: 1500 });
+      idlePrefetchTimers.set(targetId, () => globalThis.cancelIdleCallback?.(handle));
+    } else {
+      const handle = setTimeout(run, 32);
+      idlePrefetchTimers.set(targetId, () => clearTimeout(handle));
+    }
+  }
+
+  async function syncViewportChunks(
+    targetId: CanvasTargetId,
+    viewport: BBox,
+    options?: { prefetchAdjacent?: boolean },
+  ): Promise<void> {
+    const db = inkDb;
+    const manager = getStrokeChunkManager(db);
+    if (!manager.isTargetChunked(targetId)) return;
+    const missing = manager.getMissingChunksForViewport(targetId, viewport, 0);
+    if (missing.length) {
+      const loaded = await readTargetChunks(db, targetId, missing);
+      if (inkDb !== db) return;
+      const targetState = manager.getTarget(targetId);
+      if (targetState && loaded.size) {
+        manager.registerLoadedChunks(targetId, targetState.manifest, loaded, viewport);
+        const incoming: Stroke[] = [];
+        for (const payload of loaded.values()) {
+          for (let i = 0; i < payload.strokes.length; i++) incoming.push(payload.strokes[i]);
+        }
+        mergeChunkStrokesIntoTarget(targetId, incoming);
+      }
+    }
+    evictOffscreenChunks(db, targetId, viewport);
+    if (options?.prefetchAdjacent !== false) {
+      scheduleAdjacentChunkPrefetch(db, targetId, viewport);
+    }
   }
 
   function loadWorkspace(workspaceId: string, cache: WorkspaceCache, entry: WorkspaceCacheEntry, makeRecent: boolean): Promise<void> {
@@ -2334,7 +2520,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         if (document && !isAccountRecordVisible(document, get().workspaceSettings)) return;
       }
       await readAfterConcurrentWrites(
-        () => readWorkspaceContent(workspaceId, db, db === inkDb ? get().documents : undefined),
+        () => readWorkspaceContent(workspaceId, db, db === inkDb ? get().documents : undefined, { viewportOnly: true }),
         () => isCurrent() && !entry.deleted,
         (data) => applyWorkspaceContent(workspaceId, cache, entry, data, makeRecent),
       );
@@ -2535,6 +2721,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     for (const target of [...targetStrokeIndexes.keys()]) {
       if (remove(target)) targetStrokeIndexes.delete(target);
     }
+    const chunkManager = getStrokeChunkManager(db);
+    for (const target of [...(entry.targets ?? []), ...Object.keys(state.strokesByTarget) as CanvasTargetId[]]) {
+      if (!remove(target)) continue;
+      idlePrefetchTimers.get(target)?.();
+      idlePrefetchTimers.delete(target);
+      chunkManager.removeTarget(target);
+    }
     cache.entries.delete(workspaceId);
     set({
       strokesByTarget: withoutWorkspace(state.strokesByTarget),
@@ -2605,7 +2798,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   async function writeBatch(entities: PendingEntities, preferences: Partial<InkPreferences>, ops: Map<string, SyncOperation>,
-    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint): Promise<void> {
+    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint,
+    strokeLocations?: ReadonlyMap<string, StrokeChunkLocation>): Promise<void> {
     const db = inkDb;
     const imageMetadata = new Map<string, ReturnType<typeof extractInlineImageToBlob>>();
     async function storedImage<T extends { imageDataUrl: string }>(entity: T): Promise<T> {
@@ -2630,7 +2824,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           !operation.value || typeof operation.value !== 'object' || Array.isArray(operation.value)) return operation;
       return { ...operation, value: await storedImage(operation.value as { imageDataUrl: string }) };
     }));
-    const tables = [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks, db.toolSets, db.syncOps].filter(Boolean);
+    const tables = [db.strokes, db.stroke_chunks, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks, db.toolSets, db.syncOps].filter(Boolean);
     await db.transaction('rw', tables, async () => {
       if (checkpoint && await isPopoutBatchCommitted(checkpoint)) return false;
       const writes: PromiseLike<unknown>[] = [];
@@ -2644,8 +2838,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         if (puts.length > 0) writes.push(table.bulkPut(puts));
         if (deletes.length > 0) writes.push(table.bulkDelete(deletes));
       }
-      writeEntities(db.strokes, new Map([...entities.strokesByTarget].map(([targetId, stroke]) =>
-        [targetId, stroke ? stripLegacyTranscriptionStrokeIds(stroke) : null])));
+      if (entities.strokesByTarget.size > 0) {
+        writes.push(applyStrokeChanges(db, entities.strokesByTarget, strokeLocations));
+      }
       writeEntities(db.notes, entities.notesByTarget);
       writeEntities(db.clips, persistedEntities.clipsByTarget);
       writeEntities(db.docRefs, entities.docRefsByTarget);
@@ -2688,6 +2883,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (!get().hydrated) await hydrateFromDb();
       while (hasPendingInkWork()) {
         const entities = pendingEntities;
+        const strokeLocations = pendingStrokeLocations;
         const targets = pendingTargets;
         const clips = pendingClipCreations;
         const linkWorkspaces = pendingLinkWorkspaces;
@@ -2701,6 +2897,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         pendingToolWheel = undefined;
         writingEntities = entities;
         pendingEntities = emptyPendingEntities();
+        pendingStrokeLocations = new Map();
         pendingTargets = new Set();
         pendingClipCreations = new Map();
         pendingLinkWorkspaces = new Set();
@@ -2708,7 +2905,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         pendingOps = new Map();
         pendingSettingsMigration = false;
         try {
-          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint));
+          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint, strokeLocations));
           contentRevision++;
         } catch (error) {
           pendingEntities = {
@@ -2721,6 +2918,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
             spatialLinks: new Map([...entities.spatialLinks, ...pendingEntities.spatialLinks]),
             toolSets: new Map([...entities.toolSets, ...pendingEntities.toolSets]),
           };
+          pendingStrokeLocations = new Map([...strokeLocations, ...pendingStrokeLocations]);
           pendingTargets = new Set([...targets, ...pendingTargets]);
           pendingLinkWorkspaces = new Set([...linkWorkspaces, ...pendingLinkWorkspaces]);
           pendingClipCreations = new Map([...clips, ...pendingClipCreations]);
@@ -2874,16 +3072,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     if (targetsByCollection) contentRevision++;
     const revision = contentRevision;
     const [strokes, notes, clips, docRefs, pageFrames, images, links] = await db.transaction(
-      'r', [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.spatialLinks],
+      'r', [db.strokes, db.stroke_chunks, db.kv, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.spatialLinks],
       async () => Promise.all([
         strokeTargets.length ? (async () => {
           const rows: Stroke[] = [];
-          const legacyIds: string[] = [];
-          await db.strokes.where('targetId').anyOf(strokeTargets).each((stroke) => {
-            if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
-            rows.push(stripLegacyTranscriptionStrokeIds(stroke));
-          });
-          if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(db, legacyIds);
+          for (const targetId of strokeTargets) {
+            await streamTargetStrokes(db, targetId, (stroke) => rows.push(stroke));
+          }
           return rows;
         })() : [],
         noteTargets.length ? db.notes.where('targetId').anyOf(noteTargets).toArray() : [],
@@ -4008,6 +4203,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     redo: (targetId, workspaceId) => replayHistory(false, targetId, workspaceId),
     hydrateFromDb,
     hydrateWorkspace,
+    syncViewportChunks,
     applyRemoteWorkspaceBatch,
     applyRoomStrokes,
     finishRemoteWorkspaceBatches,

@@ -2,8 +2,7 @@ import { dataUrl, selectionPng } from '../canvas/clipboard';
 import { objectCorners } from '../canvas/geometry';
 import { resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { inkDb } from '../db/inkDb';
-import { enqueueLegacyStrokeIdsForCleanup } from '../db/legacyStrokeCleanup';
-import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { streamTargetStrokes } from '../db/strokeChunkStore';
 import { releaseCanvas } from '../pdf/pdfClipCapture';
 import { renderPdfPage } from '../pdf/pdfPageLifetime';
 import { pdfRasterPool, PdfRasterPriority } from '../pdf/pdfRasterPool';
@@ -95,12 +94,9 @@ async function readTargetContent(targetId: CanvasTargetId, collections: TargetCo
   const [strokes, notes, clips, images, docRefs] = await Promise.all([
     collections.strokesByTarget?.[targetId] ?? (async () => {
       const rows: Stroke[] = [];
-      const legacyIds: string[] = [];
-      await inkDb.strokes.where('targetId').equals(targetId).each((stroke) => {
-        if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
-        rows.push(stripLegacyTranscriptionStrokeIds(stroke));
+      await streamTargetStrokes(inkDb, targetId, (stroke) => {
+        rows.push(stroke);
       });
-      if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(inkDb, legacyIds);
       return rows;
     })(),
     collections.notesByTarget?.[targetId] ?? inkDb.notes.where('targetId').equals(targetId).toArray(),

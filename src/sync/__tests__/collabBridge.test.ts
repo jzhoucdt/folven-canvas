@@ -2,6 +2,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { bulkGetStrokesById, collectAllStrokes, getStrokeById } from '../../db/strokeChunkStore';
 import { finishAccountLogin, getAccountGuardState, restoreAccountSessionGuard } from '../../db/accountSessionGuard';
 import { enterWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import { useCollabStore } from '../../store/collabStore';
@@ -272,7 +273,7 @@ it('paints accepted stroke batches and deletes without flushing unrelated edits 
   const after = useInkStore.getState().strokesByTarget[targetId];
   expect(after).toEqual([original, updated]);
   expect(getIncrementalStrokeChanges(added, after)).toMatchObject({ recorded: true, inserted: [updated], removed: [early, last] });
-  expect(await inkDb.strokes.bulkGet([early.id, last.id])).toEqual([undefined, updated]);
+  expect(await bulkGetStrokesById(inkDb, [early.id, last.id])).toEqual([undefined, updated]);
   expect(await inkDb.syncVersions.get('guest:strokes:early')).toMatchObject({ timestamp: 17, deleted: true });
   expect(await inkDb.syncOps.count()).toBe(0);
   for (const read of [refresh, flush, scans]) expect(read).not.toHaveBeenCalled();
@@ -294,7 +295,7 @@ it('merges a metadata patch into the existing stroke without replacing its geome
   await room.applyIncremental([operation]);
 
   const live = useInkStore.getState().strokesByTarget[targetId][0];
-  const stored = await inkDb.strokes.get(original.id);
+  const stored = await getStrokeById(inkDb, original.id);
   expect(live.points).toEqual(current.points);
   expect(live.brush).toEqual(current.brush);
   expect(live.cluster_id).toBe('cluster-a');
@@ -321,7 +322,7 @@ it('arbitrates a pending local stroke before a stale remote delete and refreshes
   await vi.waitFor(() => expect(useInkStore.getState().strokesByTarget[other.targetId]).toEqual([other]));
   expect(refresh).toHaveBeenCalledWith([other.targetId], [], expect.any(Function), { strokesByTarget: new Set([other.targetId]) });
   expect(useInkStore.getState().strokesByTarget[targetId][0].id).toBe(local.id);
-  expect(await inkDb.strokes.get(local.id)).toBeDefined();
+  expect(await getStrokeById(inkDb, local.id)).toBeDefined();
   expect(await inkDb.syncOps.toArray()).toMatchObject([{ entityId: local.id, action: 'put' }]);
 });
 
@@ -527,7 +528,7 @@ it('rejects a late lower-version A operation after bootstrapping A@200 and B@210
   } });
   await vi.waitFor(async () => expect(await inkDb.documents.get(workspaceId)).toMatchObject({ title: 'Cursor advanced' }));
   expect(await inkDb.syncVersions.get('guest:strokes:A')).toMatchObject({ timestamp: 200, opId: 'A@200' });
-  expect((await inkDb.strokes.toArray()).map(({ id, points }) => ({ id, x: points[0]?.x })).sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+  expect((await collectAllStrokes(inkDb)).map(({ id, points }) => ({ id, x: points[0]?.x })).sort((a, b) => a.id.localeCompare(b.id))).toEqual([
     { id: 'A', x: 20 }, { id: 'B', x: 80 },
   ]);
   expect(useInkStore.getState().strokesByTarget[targetId]?.map(({ id }) => id).sort()).toEqual(['A', 'B']);
@@ -664,7 +665,7 @@ it('counts distinct accepted MCP edits across room messages and carries attribut
   await vi.waitFor(() => expect(useInkStore.getState().recentAiBatch).toEqual({
     batchId: 'batch-a', documentId: workspaceId, count: 1, timestamp: 3,
   }));
-  expect(await personalDb.strokes.get('first')).toMatchObject({ authorUserId: 'artist', via: 'mcp', batchId: 'batch-a' });
+  expect(await getStrokeById(personalDb, 'first')).toMatchObject({ authorUserId: 'artist', via: 'mcp', batchId: 'batch-a' });
 
   send('first', 4, 'batch-a');
   send('second', 5, 'batch-a');
@@ -672,7 +673,7 @@ it('counts distinct accepted MCP edits across room messages and carries attribut
   send('first', 7, 'stale', 'mcp', 1);
   send('human', 8, 'manual', 'gui');
   send('unnamed', 9, '');
-  await vi.waitFor(async () => expect((await personalDb.strokes.get('unnamed'))?.updatedAt).toBe(9));
+  await vi.waitFor(async () => expect((await getStrokeById(personalDb, 'unnamed'))?.updatedAt).toBe(9));
   expect(useInkStore.getState().recentAiBatch).toMatchObject({ batchId: 'batch-a', count: 3, timestamp: 6 });
   send('fourth', 10, 'batch-b');
   await vi.waitFor(() => expect(useInkStore.getState().recentAiBatch).toMatchObject({ batchId: 'batch-b', count: 1 }));
@@ -712,14 +713,14 @@ it('persists and sends consecutive owner strokes in order while writing is froze
   for (const id of ['first', 'second', 'third']) {
     expect(useInkStore.getState().addStroke(stroke(id, 42, Date.now()))).toBe(true);
     await vi.waitFor(() => expect(sent().at(-1)?.entityId).toBe(id), { interval: 1 });
-    expect(await personalDb.strokes.get(id)).toBeDefined();
+    expect(await getStrokeById(personalDb, id)).toBeDefined();
     expect(await personalDb.syncOps.get(sent().at(-1)!.opId)).toMatchObject({ entityId: id, action: 'put' });
   }
   useInkStore.getState().undo(targetId);
   await vi.waitFor(() => expect(sent().at(-1)?.action).toBe('delete'), { interval: 1 });
   expect(Date.now() - started).toBeLessThan(80);
   expect(sent().map(({ entityId }) => entityId)).toEqual(['first', 'second', 'third', 'third']);
-  expect(await personalDb.strokes.get('third')).toBeUndefined();
+  expect(await getStrokeById(personalDb, 'third')).toBeUndefined();
   expect(await personalDb.syncOps.count()).toBe(3);
 });
 

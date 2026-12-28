@@ -9,6 +9,7 @@ import { emptySelection, transformSelection, translate } from '../../canvas/geom
 import { InkCanvas } from '../../canvas/InkCanvas';
 import { WorkspaceExplorer } from '../../components/WorkspaceExplorer';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import { insertImportedPageFrames } from '../../pdf/canvasPageFrameImport';
 import { listPdfPages } from '../../pdf/pdfPageOrder';
 import type { SyncCollection } from '../../sync/syncClient';
@@ -99,7 +100,7 @@ async function pendingOperation(collection: SyncCollection, entityId: string) {
 async function expectPersisted<T extends { id: string }>(
   collection: SyncCollection, table: Pick<Table<T, string>, 'get'>, id: string, value: T | undefined,
 ) {
-  const persisted = await table.get(id);
+  const persisted = collection === 'strokes' ? (await getStrokeById(inkDb, id)) as unknown as T | undefined : await table.get(id);
   const inlineImage = value && (collection === 'images' || collection === 'clips') &&
     'imageDataUrl' in value && typeof value.imageDataUrl === 'string' && value.imageDataUrl.startsWith('data:image/');
   if (inlineImage) {
@@ -207,7 +208,7 @@ describe('PDF page history', () => {
     await get().flushPersistence();
     expect(await inkDb.documents.get(sourceId)).toMatchObject({ pageCount: 4, virtualPages: [], hiddenPages: [1, 2, 3] });
     expect(await pendingOperation('documents', sourceId)).toMatchObject({ action: 'put', value: { hiddenPages: [1, 2, 3] } });
-    expect(await inkDb.strokes.get(annotation.id)).toEqual(originalAnnotations[0]);
+    expect(await getStrokeById(inkDb, annotation.id)).toEqual(originalAnnotations[0]);
   });
 
   it('rejects removing the final original or virtual page and avoids adding no-op history', () => {

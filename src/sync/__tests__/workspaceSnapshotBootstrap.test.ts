@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { bulkGetStrokesById, collectAllStrokes, getStrokeById } from '../../db/strokeChunkStore';
 import { flushLibrary, newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasTargetId, Stroke } from '../../types/ink';
@@ -85,7 +86,7 @@ describe('snapshot-first workspace bootstrap', () => {
       if (input === signedUrl) return new Response(gzip);
       if (input.endsWith('?mode=meta')) return Response.json(meta);
       if (new URL(input).pathname === '/api/sync/ops') {
-        expect(await inkDb.strokes.get('baseline')).toEqual(baseline.strokes[0]);
+        expect(await getStrokeById(inkDb, 'baseline')).toEqual(baseline.strokes[0]);
         const operations = ops.map((row) => ({
           ...createSyncOperation('strokes', row === tail ? child.id : workspace.id, row.id, row, row.updatedAt),
           cursor: row.updatedAt,
@@ -103,7 +104,7 @@ describe('snapshot-first workspace bootstrap', () => {
     expect(fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get('Authorization')))
       .toEqual(['Bearer test-token', null, 'Bearer test-token']);
     expect(fetchMock.mock.calls[1][1]?.credentials).toBe('omit');
-    expect(await inkDb.strokes.toArray()).toEqual([...baseline.strokes, tail]);
+    expect((await collectAllStrokes(inkDb)).sort((a, b) => a.id.localeCompare(b.id))).toEqual([...baseline.strokes, tail].sort((a, b) => a.id.localeCompare(b.id)));
     expect((await inkDb.kv.get(stateKey))?.value).toMatchObject({ cursor: 42, remoteHydratedWorkspaces: { study: 30 } });
     expect(await ensureWorkspaceSynced(config, workspace.id)).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -126,7 +127,7 @@ describe('snapshot-first workspace bootstrap', () => {
       const url = new URL(input);
       if (url.pathname !== '/api/sync/ops') throw new Error(`Unexpected request ${input}`);
       expect(machine.getState().phase).toBe('CATCHING_UP');
-      expect(await inkDb.strokes.get('baseline')).toEqual(baseline.strokes[0]);
+      expect(await getStrokeById(inkDb, 'baseline')).toEqual(baseline.strokes[0]);
       if (url.searchParams.get('since') === '20') return Response.json({ operations: [], cursor: 25, hasMore: true });
       const op = createSyncOperation('strokes', workspace.id, tail.id, tail, tail.updatedAt);
       return Response.json({ operations: [{ ...op, cursor: 30 }], cursor: 30, hasMore: false });
@@ -144,7 +145,7 @@ describe('snapshot-first workspace bootstrap', () => {
       `${config.serverUrl}/api/sync/ops?since=20&limit=1000&until=30&workspaceId=study`,
       `${config.serverUrl}/api/sync/ops?since=25&limit=1000&until=30&workspaceId=study`,
     ]);
-    expect(await inkDb.strokes.toArray()).toEqual([...baseline.strokes, local, tail]);
+    expect((await collectAllStrokes(inkDb)).sort((a, b) => a.id.localeCompare(b.id))).toEqual([...baseline.strokes, local, tail].sort((a, b) => a.id.localeCompare(b.id)));
     expect((await inkDb.kv.get(stateKey))?.value).toMatchObject({ cursor: 42, remoteHydratedWorkspaces: { study: 30 } });
   });
 
@@ -164,7 +165,7 @@ describe('snapshot-first workspace bootstrap', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     expect(await ensureWorkspaceSynced(config, workspace.id)).toBe(true);
-    expect(await inkDb.strokes.toArray()).toEqual(baseline.strokes);
+    expect(await collectAllStrokes(inkDb)).toEqual(baseline.strokes);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -201,7 +202,7 @@ describe('snapshot-first workspace bootstrap', () => {
       const stream = new URL(requests.at(-1)!);
       expect(stream.pathname).toBe(path + '/stream');
       expect(stream.searchParams.get('cold')).toBe(String(cold));
-      expect(await inkDb.strokes.toCollection().primaryKeys()).toEqual(cold ? ['streamed'] : ['local', 'streamed']);
+      expect((await collectAllStrokes(inkDb)).map(({ id }) => id).sort()).toEqual(cold ? ['streamed'] : ['local', 'streamed']);
     },
   );
 
@@ -262,9 +263,9 @@ describe('snapshot-first workspace bootstrap', () => {
     ]);
 
     // 快照 + 两段增量合并后与全量收敛一致，每条只落库一次（不重复 apply）。
-    const stored = await inkDb.strokes.bulkGet([snapshotStroke.id, pageOne.id, pageTwo.id]);
+    const stored = await bulkGetStrokesById(inkDb, [snapshotStroke.id, pageOne.id, pageTwo.id]);
     expect(stored).toEqual([snapshotStroke, pageOne, pageTwo]);
-    expect(await inkDb.strokes.count()).toBe(3);
+    expect((await collectAllStrokes(inkDb)).length).toBe(3);
     expect(await inkDb.syncVersions.get(`${scope}:strokes:s1`)).toMatchObject({ timestamp: 10, opId: 'op-s1' });
     expect(await inkDb.syncVersions.get(`${scope}:strokes:s2`)).toMatchObject({ timestamp: 25 });
     expect(await inkDb.syncVersions.get(`${scope}:strokes:s3`)).toMatchObject({ timestamp: 28 });
@@ -294,7 +295,7 @@ describe('snapshot-first workspace bootstrap', () => {
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
     const calls = fetchMock.mock.calls.map(([input]) => new URL(input).pathname);
     expect(calls).toEqual([path, path + '/stream', path]);
-    expect(await inkDb.strokes.get(incoming.id)).toEqual(incoming);
+    expect(await getStrokeById(inkDb, incoming.id)).toEqual(incoming);
   });
 
   it('快照游标与增量不重叠：快照已含的实体不在增量段重复出现', async () => {
@@ -326,6 +327,6 @@ describe('snapshot-first workspace bootstrap', () => {
     });
 
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
-    expect(await inkDb.strokes.get(snapshotStroke.id)).toEqual(snapshotStroke);
+    expect(await getStrokeById(inkDb, snapshotStroke.id)).toEqual(snapshotStroke);
   });
 });

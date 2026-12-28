@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import { initialLibrary, defaultWorkspaceSettings } from '../../store/libraryState';
 import { useTransferStore } from '../../store/transferStore';
 import { useInkStore } from '../../store/useInkStore';
@@ -98,7 +99,7 @@ describe('v0.2.10 断线补收与游标重放', () => {
 
     await syncWorkspace(config);
     for (let index = 0; index < 5; index++) {
-      expect(await inkDb.strokes.get(`s-${index}`)).toMatchObject({ v: index });
+      expect(await getStrokeById(inkDb, `s-${index}`)).toMatchObject({ v: index });
     }
 
     // 本地游标回退到已回收区间之前；服务端对 since=1 返回 409 cursor_expired。
@@ -110,7 +111,7 @@ describe('v0.2.10 断线补收与游标重放', () => {
     await syncWorkspace(config);
 
     for (let index = 0; index < 5; index++) {
-      expect(await inkDb.strokes.get(`s-${index}`)).toMatchObject({ v: index });
+      expect(await getStrokeById(inkDb, `s-${index}`)).toMatchObject({ v: index });
     }
     const replayed = await syncState();
     expect(replayed?.value).not.toHaveProperty('needsReplay');

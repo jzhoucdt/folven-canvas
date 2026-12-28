@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { getStrokeById } from '../../db/strokeChunkStore';
 import type { CanvasTargetId, Stroke } from '../../types/ink';
 import { newDocument } from '../library';
 import { selectCanUndo, selectDocumentLayers, useInkStore } from '../useInkStore';
@@ -101,9 +102,9 @@ describe('resource-scoped layer actions', () => {
 
     await get().flushPersistence();
     expect((await inkDb.documents.get(sourceId))?.layers?.some(({ id }) => id === 'tool:gel')).toBe(false);
-    expect(await inkDb.strokes.get(pageInk.id)).toBeUndefined();
-    expect(await inkDb.strokes.get(companionInk.id)).toBeUndefined();
-    expect(await inkDb.strokes.get(canvasInk.id)).toEqual(canvasInk);
+    expect(await getStrokeById(inkDb, pageInk.id)).toBeUndefined();
+    expect(await getStrokeById(inkDb, companionInk.id)).toBeUndefined();
+    expect(await getStrokeById(inkDb, canvasInk.id)).toEqual(canvasInk);
 
     get().undo(sourcePage);
     expect(layer(sourceId, 'tool:gel')).toBeDefined();
@@ -111,8 +112,8 @@ describe('resource-scoped layer actions', () => {
     expect(get().strokesByTarget[companionPage]).toEqual([companionInk]);
     await get().flushPersistence();
     expect((await inkDb.documents.get(sourceId))?.layers?.some(({ id }) => id === 'tool:gel')).toBe(true);
-    expect(await inkDb.strokes.get(pageInk.id)).toEqual(pageInk);
-    expect(await inkDb.strokes.get(companionInk.id)).toEqual(companionInk);
+    expect(await getStrokeById(inkDb, pageInk.id)).toEqual(pageInk);
+    expect(await getStrokeById(inkDb, companionInk.id)).toEqual(companionInk);
 
     get().redo(companionPage);
     expect(layer(sourceId, 'tool:gel')).toBeUndefined();

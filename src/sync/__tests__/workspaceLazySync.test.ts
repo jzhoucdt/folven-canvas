@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { bulkGetStrokesById, collectAllStrokes, getStrokeById } from '../../db/strokeChunkStore';
 import { readWorkspaceContent } from '../../db/workspaceContent';
 import { flushLibrary, newDocument, refreshLibrary } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
@@ -103,7 +104,7 @@ describe('metadata-first workspace sync', () => {
     await syncing;
     expect(stages.at(-1)).toBe('pending');
     expect(stages).not.toContain('done');
-    expect(await inkDb.strokes.get('from-cloud')).toBeDefined();
+    expect(await getStrokeById(inkDb, 'from-cloud')).toBeDefined();
     expect(await workspaceDownloadState(config, workspace.id)).toBe('ready');
   });
 
@@ -373,7 +374,7 @@ describe('metadata-first workspace sync', () => {
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(false);
     expect(fetchMock.mock.calls.map(([input]) => new URL(input).pathname))
       .toEqual(['/api/sync/bootstrap-metadata', '/api/sync/ops']);
-    expect(await inkDb.strokes.bulkGet([existing.id, incoming.id])).toEqual([existing, incoming]);
+    expect(await bulkGetStrokesById(inkDb, [existing.id, incoming.id])).toEqual([existing, incoming]);
   });
 
   it.each([100, 7000])('realigns cursor %i and retains groups through a newer queued layout edit', async (cursor) => {
@@ -410,7 +411,7 @@ describe('metadata-first workspace sync', () => {
 
     await expect(syncWorkspace(config, async () => {
       expect(await inkDb.syncOps.get(pending.opId)).toEqual(pending);
-      expect(await inkDb.strokes.get(latest.id)).toBeUndefined();
+      expect(await getStrokeById(inkDb, latest.id)).toBeUndefined();
       expect(await inkDb.documents.get(other.id)).toBeDefined();
       expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: {
         cursor: 5000, remoteHydratedWorkspaces: {}, localWorkspaces: { 'local-only': 7 },
@@ -421,7 +422,7 @@ describe('metadata-first workspace sync', () => {
     expect(await workspaceDownloadState(config, workspace.id)).toBe('cached');
     expect(await workspaceDownloadState(config, other.id)).toBe('required');
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
-    expect(await inkDb.strokes.get(latest.id)).toEqual(latest);
+    expect(await getStrokeById(inkDb, latest.id)).toEqual(latest);
     expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: { cursor: 5001, remoteHydratedWorkspaces: { study: 5000 } } });
   });
 
@@ -462,14 +463,14 @@ describe('metadata-first workspace sync', () => {
     mockApi(() => Response.json({ ...complete, ...invalid }));
 
     await expect(ensureWorkspaceSynced(config, workspace.id)).rejects.toThrow('同步返回的工作区数据不完整');
-    expect(await inkDb.strokes.count()).toBe(0);
+    expect((await collectAllStrokes(inkDb)).length).toBe(0);
     expect(await inkDb.syncOps.count()).toBe(0);
     expect((await inkDb.kv.get(stateKey))?.value).not.toHaveProperty('remoteHydratedWorkspaces.study');
     expect(await workspaceDownloadState(config, workspace.id)).toBe('required');
 
     mockApi(() => Response.json(complete));
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
-    expect(await inkDb.strokes.get(incoming.id)).toEqual(incoming);
+    expect(await getStrokeById(inkDb, incoming.id)).toEqual(incoming);
     expect(await workspaceDownloadState(config, workspace.id)).toBe('ready');
   });
 
@@ -484,7 +485,7 @@ describe('metadata-first workspace sync', () => {
 
     await expect(ensureWorkspaceSynced(config, workspace.id)).rejects.toThrow('同步返回的工作区数据不完整');
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(await inkDb.strokes.count()).toBe(0);
+    expect((await collectAllStrokes(inkDb)).length).toBe(0);
     expect((await inkDb.kv.get(stateKey))?.value).not.toHaveProperty('remoteHydratedWorkspaces.study');
     expect(await workspaceDownloadState(config, workspace.id)).toBe('required');
   });
@@ -510,7 +511,7 @@ describe('metadata-first workspace sync', () => {
     });
 
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
-    expect(await inkDb.strokes.toArray()).toEqual([relevant]);
+    expect(await collectAllStrokes(inkDb)).toEqual([relevant]);
     expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: { cursor, remoteHydratedWorkspaces: { study: 40 } } });
   });
 
@@ -535,7 +536,7 @@ describe('metadata-first workspace sync', () => {
       '/api/sync/ops?since=30&limit=1000&until=40&workspaceId=study',
       '/api/sync/workspace/study',
     ]);
-    expect(await inkDb.strokes.get(incoming.id)).toEqual(incoming);
+    expect(await getStrokeById(inkDb, incoming.id)).toEqual(incoming);
     expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: { cursor: 40, remoteHydratedWorkspaces: { study: 40 } } });
   });
 
@@ -601,7 +602,7 @@ describe('metadata-first workspace sync', () => {
       [expect.objectContaining({ type: 'ink-target-updated', workspaceId: workspace.id, targetId: gone.targetId })],
       [{ type: 'spatial-links-updated', workspaceId: workspace.id }],
     ]);
-    expect(await inkDb.strokes.bulkGet([local.id, pendingDelete.id, gone.id, incoming.id, unrelated.id]))
+    expect(await bulkGetStrokesById(inkDb, [local.id, pendingDelete.id, gone.id, incoming.id, unrelated.id]))
       .toEqual([local, undefined, undefined, incoming, unrelated]);
     expect(await inkDb.syncOps.bulkGet(pending.map(({ opId }) => opId))).toEqual(pending);
     expect(await inkDb.spatialLinks.get(link.id)).toBeUndefined();
@@ -642,7 +643,7 @@ describe('metadata-first workspace sync', () => {
       return Response.json({ ...emptyWorkspace, strokes: [incoming] } satisfies WorkspaceSyncResponse);
     });
     await expect(ensureWorkspaceSynced(config, workspace.id)).resolves.toBe(true);
-    const stored = await inkDb.strokes.get(incoming.id);
+    const stored = await getStrokeById(inkDb, incoming.id);
     expect(stored?.transcription).toEqual(cleanTranscription);
     expect(stored?.transcription).not.toHaveProperty('strokeIds');
 
@@ -697,7 +698,7 @@ describe('metadata-first workspace sync', () => {
       });
       await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
       expect(machine.getState().phase).toBe('EDITING');
-      expect(await inkDb.strokes.get(incoming.id)).toBeUndefined();
+      expect(await getStrokeById(inkDb, incoming.id)).toBeUndefined();
       up();
       await pending;
       expect(machine.getState()).toMatchObject({ phase: 'FADE_IN_NEW', newStrokeIds: new Set([incoming.id]) });
@@ -724,7 +725,7 @@ describe('metadata-first workspace sync', () => {
     });
 
     await syncWorkspace(config, () => useInkStore.getState().refreshContent());
-    expect(await inkDb.strokes.bulkGet([active.id, inactive.id])).toEqual([active, inactive]);
+    expect(await bulkGetStrokesById(inkDb, [active.id, inactive.id])).toEqual([active, inactive]);
     expect(useInkStore.getState().hydratedWorkspaceIds).toEqual([workspace.id]);
     expect(useInkStore.getState().strokesByTarget).toEqual({ 'board:study': [active] });
   });

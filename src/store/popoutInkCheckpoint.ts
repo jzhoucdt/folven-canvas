@@ -1,5 +1,6 @@
 import type { Table } from 'dexie';
 import { inkDb } from '../db/inkDb';
+import { deleteStrokeFromChunks, getStrokeById, putStrokeToChunks } from '../db/strokeChunkStore';
 import { stripSyncOperationLegacyPayload } from '../sync/legacySyncPayload';
 import { documentIdForTarget, type SyncOperation } from '../sync/syncClient';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
@@ -70,7 +71,7 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
   try { journal = JSON.parse(serialized) as typeof journal; } catch { journal = null; }
   const { writerId, batches } = journal ?? {};
   if (typeof writerId !== 'string' || !Array.isArray(batches)) return { targets, workspaceIds };
-  await inkDb.transaction('rw', [inkDb.kv, inkDb.syncOps, ...checkpointCollections.map(opTable)], async () => {
+  await inkDb.transaction('rw', [inkDb.kv, inkDb.syncOps, inkDb.stroke_chunks, ...checkpointCollections.map(opTable)], async () => {
     for (const batch of batches as CheckpointBatch[]) {
       if (!Number.isSafeInteger(batch?.revision) || !Array.isArray(batch.ops)) continue;
       for (const target of batch.targetIds ?? []) if (typeof target === 'string') targets.set(target, documentIdForTarget(target));
@@ -83,14 +84,20 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
         const value = cleanOp.action === 'put'
           ? cleanOp.collection === 'strokes' ? decodeStrokeFromWire(cleanOp.value as Record<string, unknown>) as CheckpointEntity
             : cleanOp.value as CheckpointEntity
-          : await table.get(cleanOp.entityId);
+          : cleanOp.collection === 'strokes'
+            ? await getStrokeById(inkDb, cleanOp.entityId, undefined, cleanOp.documentId)
+            : await table.get(cleanOp.entityId);
         if (value && 'targetId' in value) targets.set(value.targetId, cleanOp.documentId);
         if (cleanOp.collection === 'spatialLinks') workspaceIds.add(cleanOp.documentId);
         if (committed) continue;
-        if (cleanOp.action === 'delete') await table.delete(cleanOp.entityId);
-        else if (cleanOp.action === 'patch' && cleanOp.collection === 'strokes' && value) {
-          await inkDb.strokes.put(mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>));
-        }
+        if (cleanOp.collection === 'strokes') {
+          if (cleanOp.action === 'delete') await deleteStrokeFromChunks(inkDb, cleanOp.entityId, undefined, cleanOp.documentId);
+          else if (cleanOp.action === 'patch' && value) {
+            await putStrokeToChunks(inkDb, mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>));
+          } else if (value) {
+            await putStrokeToChunks(inkDb, value as Stroke);
+          }
+        } else if (cleanOp.action === 'delete') await table.delete(cleanOp.entityId);
         else if (value) await table.put(value);
         await putCoalescedSyncOps([cleanOp], inkDb.syncOps);
       }

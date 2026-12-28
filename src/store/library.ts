@@ -5,6 +5,7 @@ import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, 
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { bulkPutStrokesToChunks, deleteTargetStrokeChunks } from '../db/strokeChunkStore';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
 import { multiWindowSync } from '../sync/multiWindowSync';
@@ -1596,7 +1597,7 @@ export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (ac
     const { ensureWorkspaceSynced } = await import('../sync/workspaceSync');
     await ensureWorkspaceSynced(sync, workspaceId);
   }
-  const tables = [inkDb.documents, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.spatialLinks];
+  const tables = [inkDb.documents, inkDb.strokes, inkDb.stroke_chunks, inkDb.kv, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.spatialLinks];
   const transfer = await inkDb.transaction('r', tables, async () => {
     const documents = await readWorkspaceDocuments(workspaceId, inkDb);
     const root = documents.find(({ id }) => id === workspaceId);
@@ -1704,7 +1705,7 @@ async function saveWorkspaceCopy(
     ...doc, syncState: local ? 'local-only' as const : doc.syncState, ownerAccountId,
   }));
   const [copy] = documents;
-  const tables = [inkDb.documents, inkDb.blobs, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs,
+  const tables = [inkDb.documents, inkDb.blobs, inkDb.strokes, inkDb.stroke_chunks, inkDb.kv, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs,
     inkDb.pageFrames, inkDb.spatialLinks, inkDb.syncOps];
   await enqueue(() => inkDb.transaction('rw', tables, async () => {
     assertCurrent();
@@ -1726,7 +1727,7 @@ async function saveWorkspaceCopy(
     }
     for (const link of spatialLinks) operations.push(createSyncOperation('spatialLinks', document.id, link.id, link));
     await Promise.all([
-      inkDb.strokes.bulkAdd(content.strokes), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
+      bulkPutStrokesToChunks(inkDb, content.strokes), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
       inkDb.clips.bulkAdd(content.clips), inkDb.docRefs.bulkAdd(content.docRefs ?? []), inkDb.spatialLinks.bulkAdd(spatialLinks),
       inkDb.pageFrames.bulkAdd(content.pageFrames), putCoalescedSyncOps(operations.map((operation) => ({ ...operation, ownerAccountId }))),
     ]);
@@ -1748,7 +1749,7 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
   await store.getState().flushPersistence();
   await flushLibrary();
   const documentsBeforeDelete = store.getState().documents;
-  const tables = [inkDb.documents, inkDb.blobs, inkDb.blob_chunks, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.syncOps,
+  const tables = [inkDb.documents, inkDb.blobs, inkDb.blob_chunks, inkDb.strokes, inkDb.stroke_chunks, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.syncOps,
     inkDb.ftsEntries, inkDb.kv, inkDb.spatialLinks, inkDb.workspaceSnapshots];
   const deletedWorkspaces: string[] = [];
   await enqueue(() => inkDb.transaction('rw', tables, async () => {
@@ -1789,6 +1790,8 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
         await inkDb[collection].bulkDelete(entities.map(({ id }) => id));
         await enqueueDeletes(doc.id, entities.map(({ id }) => createSyncOperation(collection, doc.id, id)));
       }
+      const deletedStrokeTargets = new Set<CanvasTargetId>([...scope.exactTargets, ...strokes.map((s) => s.targetId)]);
+      await deleteTargetStrokeChunks(inkDb, [...deletedStrokeTargets]);
       const docRefLinks = (await inkDb.spatialLinks.bulkGet(docRefs.map(({ id }) => docRefLinkId(id))))
         .filter((link) => link !== undefined);
       await inkDb.spatialLinks.bulkDelete(docRefLinks.map(({ id }) => id));

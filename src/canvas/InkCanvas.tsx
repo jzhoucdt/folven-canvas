@@ -48,6 +48,7 @@ import { pulseGlassMotion } from '../ui/glass/glassEngine';
 import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
+import { viewportWorldBounds } from '../store/strokeChunkManager';
 import { canvasBackingDpr } from './canvasBackingDpr';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
@@ -953,6 +954,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount]);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
+
+  useEffect(() => {
+    if (viewport.width <= 0 || viewport.height <= 0) return;
+    void useInkStore.getState().syncViewportChunks(
+      targetId,
+      viewportWorldBounds({ x: camera.x, y: camera.y, zoom: camera.zoom }, viewport.width, viewport.height),
+    );
+  }, [targetId, camera.x, camera.y, camera.zoom, viewport.width, viewport.height]);
   const roundBackingSize = finiteViewport ? Math.ceil : Math.round;
   const backingWidth = roundBackingSize(viewport.width * viewport.dpr);
   const backingHeight = roundBackingSize(viewport.height * viewport.dpr);

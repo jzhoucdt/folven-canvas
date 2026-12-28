@@ -1,6 +1,7 @@
 import { inkDb, type InkOSDB } from '../db/inkDb';
 import { signOutAccount } from '../db/accountSessionGuard';
 import { readWorkspaceContent, readWorkspaceDocuments, workspaceContainsTarget, workspaceContentScope } from '../db/workspaceContent';
+import { deleteStrokeChunksWhere } from '../db/strokeChunkStore';
 import { flushLibrary, refreshLibrary } from '../store/library';
 import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
@@ -222,6 +223,7 @@ async function pruneWorkspaceCaches(db: InkOSDB, workspaceIds: readonly string[]
     for (const table of [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames]) {
       await table.filter((row) => removeTarget(row.targetId)).delete();
     }
+    await deleteStrokeChunksWhere(db, removeTarget);
     await db.documents.bulkDelete([...ids]);
     await db.syncOps.filter((op) => ids.has(op.documentId)).delete();
     await db.ftsEntries.filter((row) => ids.has(row.docId)).delete();
