@@ -20,7 +20,7 @@ import {
   type DiskSnapshot, type RemoteOperation, type SyncOperation, type SyncProgress,
 } from '../syncClient';
 import { assertWorkspaceSyncAccount, downloadDocumentBlob, ownerRoomVersionScope, prepareOwnerRoomOperation, syncWorkspace,
-  BlobUploadError, waitForBlobRetry, type WorkspaceSnapshot } from '../workspaceSync';
+  uploadDocumentBlobs, uploadEntityImageBlobs, BlobUploadError, waitForBlobRetry, type WorkspaceSnapshot } from '../workspaceSync';
 
 const config = { serverUrl: 'https://sync.example.test', authToken: 'test-session', accountId: 'test-account' };
 const contents = 'source PDF bytes';
@@ -245,8 +245,8 @@ describe('cloud sync', () => {
     useInkStore.setState(useInkStore.getInitialState(), true);
   });
 
-  it('reads at most two workspace blobs while overlapping uploads are in progress', async () => {
-    const entries = await Promise.all(['First paper', 'Second paper', 'Third paper'].map(async (title, index) => {
+  it('reads at most four workspace blobs while overlapping uploads are in progress', async () => {
+    const entries = await Promise.all(['First paper', 'Second paper', 'Third paper', 'Fourth paper', 'Fifth paper'].map(async (title, index) => {
       const blob = new Blob([title], { type: 'application/pdf' });
       const sha256 = await hashSource(await blob.arrayBuffer());
       return { blob, sha256, document: { ...newDocument('pdf', title, `paper-${index}`), sourceSha256: sha256 } };
@@ -271,10 +271,10 @@ describe('cloud sync', () => {
     const uploads = entries.map(({ document }) => prepareOwnerRoomOperation(config,
       createSyncOperation('documents', document.id, document.id, document)));
     try {
-      await vi.waitFor(() => expect(pendingUploads).toHaveLength(2));
-      expect(getBlob).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(pendingUploads).toHaveLength(4));
+      expect(getBlob).toHaveBeenCalledTimes(4);
       pendingUploads.shift()?.(new Response(null, { status: 204 }));
-      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledTimes(5));
     } finally {
       releaseAll = true;
       for (const finish of pendingUploads) finish(new Response(null, { status: 204 }));
@@ -764,15 +764,26 @@ describe('cloud sync', () => {
     const good = await addResourceToWorkspace(root.id, { kind: 'video', title: 'good.mp4', blob: new Blob(['good']) });
     await inkDb.syncOps.put(createSyncOperation('notes', root.id, 'note', { id: 'note', targetId: `board:${root.id}` }));
     const fallback = cloud.fetchMock.getMockImplementation()!;
-    const put = vi.fn((hash: string) => hash === bad.blobId ? Response.json(errorBody, { status }) : Response.json({ stored: true }));
+    const uploaded = new Set<string>();
+    const put = vi.fn((hash: string) => {
+      if (hash === bad.blobId) return Response.json(errorBody, { status });
+      uploaded.add(hash);
+      return Response.json({ stored: true });
+    });
     cloud.fetchMock.mockImplementation(async (url, init) => {
-      if (url.endsWith('/api/blobs/check')) return Response.json({ present: [], missing: JSON.parse(String(init?.body)).hashes });
+      if (url.endsWith('/api/blobs/check')) {
+        const hashes = JSON.parse(String(init?.body)).hashes as string[];
+        return Response.json({
+          present: hashes.filter((hash) => uploaded.has(hash)),
+          missing: hashes.filter((hash) => !uploaded.has(hash)),
+        });
+      }
       if (url.includes('/api/blobs/')) return init?.method === 'PUT' ? put(url.split('/').at(-1)!) : new Response(null, { status: 404 });
       return fallback(url, init);
     });
     const onProgress = vi.fn();
     await expect(syncWorkspace(config, undefined, { onProgress })).rejects.toBeInstanceOf(BlobUploadError);
-    expect(put.mock.calls).toEqual([[bad.blobId]]);
+    expect(put.mock.calls.filter(([hash]) => hash === bad.blobId)).toHaveLength(1);
     expect(cloud.pushed).toEqual([]);
     expect(await inkDb.syncOps.count()).toBeGreaterThan(0);
     expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'failed' }));
@@ -1123,5 +1134,230 @@ describe('cloud sync', () => {
     expect(await inkDb.syncOps.count()).toBe(0);
     const pushedDoc = cloud.pushed.find((op) => op.collection === 'documents' && op.entityId === storedBoard.id);
     expect((pushedDoc?.value as { workspace?: { groups?: unknown[] } })?.workspace?.groups).toEqual(storedBoard.workspace.groups);
+  });
+
+  it('uploads 20 missing document blobs with concurrency 4 and achieves >= 3.5x speedup at simulated 80ms RTT', async () => {
+    const entries = Array.from({ length: 20 }, (_, index) => {
+      const sha256 = ('a' + index.toString(16).padStart(63, '0'));
+      const blob = new Blob([`doc-blob-${index}`], { type: 'application/pdf' });
+      const document = { ...newDocument('pdf', `Paper ${index}`, `doc-${index}`), sourceSha256: sha256 };
+      return { sha256, blob, document };
+    });
+    await inkDb.documents.bulkPut(entries.map(({ document }) => document));
+    await inkDb.blobs.bulkPut(entries.map(({ sha256, blob }) => ({ sha256, blob })));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const uploaded = new Set<string>();
+    const delay = <T,>(ms: number, value: () => T, signal?: AbortSignal) => new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(value()), ms);
+      signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (url.pathname.startsWith('/api/blobs/') && init?.method === 'HEAD') {
+        return delay(80, () => new Response(null, { status: 404 }), init.signal ?? undefined);
+      }
+      if (url.pathname.endsWith('/presign-upload')) {
+        const hash = url.pathname.split('/')[3];
+        return delay(80, () => Response.json({
+          already_exists: false, direct: true, mode: 'single', session_id: `s-${hash}`,
+          url: `https://storage.example.test/${hash}`, method: 'PUT', required_headers: {},
+        }), init?.signal ?? undefined);
+      }
+      if (url.origin === 'https://storage.example.test' && init?.method === 'PUT') {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          return await delay(80, () => {
+            uploaded.add(url.pathname.slice(1));
+            return new Response(null, { status: 204 });
+          }, init.signal ?? undefined);
+        } finally {
+          inFlight--;
+        }
+      }
+      if (url.pathname.endsWith('/commit')) {
+        return delay(80, () => Response.json({ status: 'ok', sha256: url.pathname.split('/')[3], stored: true }), init?.signal ?? undefined);
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = createSyncClient(config);
+    const start = performance.now();
+    await uploadDocumentBlobs(config, client, entries.map(({ document }) => document));
+    const elapsedMs = performance.now() - start;
+
+    expect(uploaded.size).toBe(20);
+    expect(maxInFlight).toBe(4);
+    // Sequential 20 blobs * 4 RTT * 80ms = 6400ms; concurrency 4 completes in ~1600ms (~4.0x speedup).
+    expect(6400 / elapsedMs).toBeGreaterThanOrEqual(3.5);
+  }, 10_000);
+
+  it('chunks uploadEntityImageBlobs checkBlobs into <=250-hash batches for >800 hashes, preloads documents via bulkGet, and uploads missing blobs concurrently', async () => {
+    const docA = newDocument('board', 'Board A', 'doc-a');
+    const docB = newDocument('board', 'Board B', 'doc-b');
+    await inkDb.documents.bulkPut([docA, docB]);
+
+    const totalUnique = 805;
+    const hashes = Array.from({ length: totalUnique }, (_, index) => ('b' + index.toString(16).padStart(63, '0')));
+    const missingSet = new Set(hashes.slice(0, 12));
+    await inkDb.blobs.bulkPut([...missingSet].map((sha256) => ({
+      sha256,
+      blob: new Blob([`img-${sha256.slice(-4)}`], { type: 'image/png' }),
+    })));
+
+    const operations: SyncOperation[] = hashes.map((hash, index) => createSyncOperation(
+      index % 2 === 0 ? 'images' : 'clips',
+      index % 2 === 0 ? docA.id : docB.id,
+      `entity-${index}`,
+      index % 2 === 0
+        ? { id: `entity-${index}`, targetId: `board:${docA.id}`, imageSha256: hash }
+        : { id: `entity-${index}`, targetId: `board:${docB.id}`, imageBlobHash: hash },
+    ));
+    // Add a duplicate reference to hashes[0] under docB to verify first-match owner (docA) is preserved.
+    operations.push(createSyncOperation('images', docB.id, 'entity-dup', {
+      id: 'entity-dup', targetId: `board:${docB.id}`, imageSha256: hashes[0],
+    }));
+
+    const checkBatchSizes: number[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const uploaded = new Set<string>();
+    const pendingPuts: Array<() => void> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const body = JSON.parse(String(init?.body)) as { hashes: string[] };
+        if (body.hashes.length > 800) return new Response(null, { status: 422 });
+        checkBatchSizes.push(body.hashes.length);
+        return Response.json({
+          present: body.hashes.filter((h) => !missingSet.has(h)),
+          missing: body.hashes.filter((h) => missingSet.has(h)),
+        });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          pendingPuts.push(resolve);
+          if (pendingPuts.length >= 4 || uploaded.size + pendingPuts.length >= missingSet.size) {
+            while (pendingPuts.length) pendingPuts.shift()?.();
+          }
+        });
+        inFlight--;
+        uploaded.add(hash);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const bulkGetSpy = vi.spyOn(inkDb.documents, 'bulkGet');
+    try {
+      await uploadEntityImageBlobs(config, createSyncClient(config), operations);
+      expect(checkBatchSizes).toEqual([250, 250, 250, 55]);
+      expect(bulkGetSpy).toHaveBeenCalledTimes(1);
+      expect(bulkGetSpy).toHaveBeenCalledWith(expect.arrayContaining([docA.id, docB.id]));
+    } finally {
+      bulkGetSpy.mockRestore();
+    }
+    expect(uploaded.size).toBe(12);
+    expect(maxInFlight).toBe(4);
+    const firstTransfer = Object.values(useTransferStore.getState().items).find((item) => item.sha256 === hashes[0]);
+    expect(firstTransfer?.documentId).toBe(docA.id);
+  });
+
+  it('aborts in-flight sibling document blob uploads on non-retryable error or external abort', async () => {
+    const entries = Array.from({ length: 6 }, (_, index) => {
+      const sha256 = ('c' + index.toString(16).padStart(63, '0'));
+      const blob = new Blob([`abort-doc-${index}`], { type: 'application/pdf' });
+      const document = { ...newDocument('pdf', `Abort Paper ${index}`, `abort-doc-${index}`), sourceSha256: sha256 };
+      return { sha256, blob, document };
+    });
+    await inkDb.documents.bulkPut(entries.map(({ document }) => document));
+    await inkDb.blobs.bulkPut(entries.map(({ sha256, blob }) => ({ sha256, blob })));
+
+    // Case 1: non-retryable HTTP 403 in worker 0 aborts all 3 in-flight sibling workers immediately.
+    const abortedOnFailure: string[] = [];
+    let failFirst!: () => void;
+    const firstReady = new Promise<void>((resolve) => { failFirst = resolve; });
+    let inFlightPuts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        inFlightPuts++;
+        if (inFlightPuts === 4) failFirst();
+        if (hash === entries[0].sha256) {
+          await firstReady;
+          return Response.json({ detail: 'Forbidden' }, { status: 403 });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            abortedOnFailure.push(hash);
+            reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          if (init.signal?.aborted) onAbort();
+          else init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = createSyncClient(config);
+    await expect(uploadDocumentBlobs(config, client, entries.map(({ document }) => document)))
+      .rejects.toMatchObject({ name: 'BlobUploadError', retryable: false, httpError: { status: 403 } });
+    expect(abortedOnFailure).toHaveLength(3);
+
+    // Case 2: external AbortSignal aborts all 4 in-flight workers and rejects with AbortError.
+    const controller = new AbortController();
+    const abortedExternal: string[] = [];
+    let startedPuts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        startedPuts++;
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            abortedExternal.push(hash);
+            reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          if (init.signal?.aborted) onAbort();
+          else init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const externalPromise = uploadDocumentBlobs(config, client, entries.map(({ document }) => document), controller.signal);
+    await vi.waitFor(() => expect(startedPuts).toBe(4));
+    controller.abort(new DOMException('Sync aborted', 'AbortError'));
+    await expect(externalPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortedExternal).toHaveLength(4);
   });
 });
