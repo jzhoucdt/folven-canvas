@@ -6,7 +6,8 @@ import { pdfjsClassicWorkerPlugin, pdfjsWasmAssetsPlugin } from './scripts/pdfjs
 export default defineConfig({
   plugins: [react(), tailwindcss(), pdfjsClassicWorkerPlugin(), pdfjsWasmAssetsPlugin()],
   build: {
-    target: 'es2020',
+    target: ['es2020', 'chrome83'],
+    cssTarget: 'chrome83',
   },
   worker: {
     format: 'iife',
