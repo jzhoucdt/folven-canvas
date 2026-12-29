@@ -33,15 +33,34 @@
   letter-spacing: -0.015em;
 }
 
-.settings-rail-nav { display: flex; flex-direction: column; gap: 3px; }
+.settings-rail-nav {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.settings-rail-group-label {
+  padding: 8px 10px 3px;
+  color: var(--ink-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.settings-rail-group-label:first-of-type { padding-top: 2px; }
+
 .settings-tab-btn {
   position: relative;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 38px;
-  padding: 7px 10px;
+  min-height: 33px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 12px;
   color: var(--ink-text-primary);
@@ -107,6 +126,17 @@
 }
 
 .settings-row-control { flex: 0 0 auto; max-width: 100%; }
+.settings-stylus-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--lg-well-bg);
+  color: var(--ink-text-secondary);
+  font-size: var(--ink-fs-xs);
+  white-space: nowrap;
+}
 .settings-row-deferred { opacity: .84; }
 .settings-row-control .lg-select-trigger { max-width: 100%; }
 .settings-theme-option { display: inline-flex; align-items: center; gap: 5px; }
@@ -326,6 +356,9 @@
   .settings-rail-nav::-webkit-scrollbar {
     display: none;
   }
+  .settings-rail-group-label {
+    display: none;
+  }
   .settings-rail-nav > .lg-sel-lens-prominent {
     border-radius: 999px;
   }
@@ -454,4 +487,43 @@
   --lg-prominent-bg: var(--fv-accent-fill);
   --lg-prominent-open: var(--fv-accent-fill);
   background: var(--fv-accent-fill);
+}
+
+.settings-advanced-disclosure {
+  border-top: 0.5px solid var(--set-divider);
+}
+
+.settings-advanced-trigger {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.settings-advanced-trigger:hover {
+  background: var(--lg-well-bg);
+}
+
+.settings-advanced-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.settings-advanced-chevron {
+  flex: none;
+  color: var(--ink-text-muted);
+}
+
+.settings-advanced-trigger[aria-expanded="true"] .settings-advanced-chevron {
+  transform: rotate(90deg);
+}
+
+.settings-advanced-body {
+  border-top: 0.5px solid var(--set-divider);
+  background: var(--lg-well-bg);
 }

@@ -27,7 +27,7 @@ describe('PDF raster pool', () => {
     const background = enqueue(PdfRasterPriority.Background);
     const thumbnail = enqueue(PdfRasterPriority.Thumbnail);
     const interactive = [PdfRasterPriority.Clip, PdfRasterPriority.FocusedPage, PdfRasterPriority.FocusedPane,
-      PdfRasterPriority.Visible, PdfRasterPriority.Overscan];
+      PdfRasterPriority.Visible, PdfRasterPriority.Overscan, PdfRasterPriority.Detail];
     await Promise.all(interactive.map(enqueue));
     exitWritingFreeze();
     await vi.advanceTimersByTimeAsync(499);
@@ -105,6 +105,72 @@ describe('PDF raster pool', () => {
     await Promise.all(backlog);
     expect(order).toEqual(['evict', 'focus', 'visible', 'overscan']);
   });
+
+  it.each([
+    [PdfRasterPriority.Detail, PdfRasterPriority.Overscan],
+    [PdfRasterPriority.Detail, PdfRasterPriority.Visible],
+    [PdfRasterPriority.Detail, PdfRasterPriority.FocusedPane],
+    [PdfRasterPriority.Detail, PdfRasterPriority.FocusedPage],
+    [PdfRasterPriority.Clip, PdfRasterPriority.Visible],
+    [PdfRasterPriority.Clip, PdfRasterPriority.FocusedPane],
+    [PdfRasterPriority.Clip, PdfRasterPriority.FocusedPage],
+  ])('blocks priority %s from evicting a priority %s base raster', async (priority, basePriority) => {
+    const pool = new PdfRasterPool(1, 10, 2);
+    const base = { priority: basePriority };
+    const disposeBase = vi.fn();
+    await pool.schedule({ pixels: 8, surface: base, priority: basePriority, signal: newSignal(),
+      run: (_, retain) => retain(disposeBase) }).promise;
+
+    const controller = new AbortController();
+    const surface = priority === PdfRasterPriority.Detail ? { priority } : undefined;
+    const run = vi.fn();
+    const { promise } = pool.schedule({ pixels: 4, surface, priority, signal: controller.signal, run });
+    await tick();
+    expect(pool.usage).toMatchObject({ queued: 1, inFlight: 0, retainedPixels: 8 });
+    expect(run).not.toHaveBeenCalled();
+    expect(disposeBase).not.toHaveBeenCalled();
+
+    controller.abort();
+    await expect(promise).rejects.toBe(controller.signal.reason);
+    pool.release(base);
+  });
+
+  it.each([PdfRasterPriority.Overscan, PdfRasterPriority.Visible, PdfRasterPriority.FocusedPage])(
+    'evicts detail first and keeps the base raster visible while rendering its priority %s replacement', async (priority) => {
+      const pool = new PdfRasterPool(2, 14, 4);
+      const base = { priority };
+      const overscan = { priority: PdfRasterPriority.Overscan };
+      const detail = { priority: PdfRasterPriority.Detail };
+      const disposeBase = vi.fn();
+      const disposeOverscan = vi.fn();
+      const disposeDetail = vi.fn();
+      await pool.schedule({ pixels: 4, surface: base, priority, signal: newSignal(),
+        run: (_, retain) => retain(disposeBase) }).promise;
+      await pool.schedule({ pixels: 3, surface: overscan, priority: overscan.priority, signal: newSignal(),
+        run: (_, retain) => retain(disposeOverscan) }).promise;
+      await pool.schedule({ pixels: 3, surface: detail, priority: detail.priority, signal: newSignal(),
+        run: (_, retain) => retain(disposeDetail) }).promise;
+
+      const gate = deferred();
+      const disposeReplacement = vi.fn();
+      const { promise } = pool.schedule({ pixels: 7, surface: base, priority, signal: newSignal(),
+        run: async (_, retain) => {
+          await gate.promise;
+          retain(disposeReplacement);
+        } });
+      await tick();
+      expect(disposeDetail).toHaveBeenCalledExactlyOnceWith(true);
+      expect(disposeBase).not.toHaveBeenCalled();
+      expect(disposeOverscan).not.toHaveBeenCalled();
+      expect(pool.usage).toMatchObject({ retainedPixels: 7, inFlightPixels: 7, totalPixels: 14 });
+
+      gate.resolve();
+      await promise;
+      expect(disposeBase).toHaveBeenCalledExactlyOnceWith(false);
+      expect(disposeReplacement).not.toHaveBeenCalled();
+      expect(pool.usage).toMatchObject({ retainedPixels: 10, inFlightPixels: 0 });
+    },
+  );
 
   it('keeps an aborted task charged until settlement and drops canceled waiters immediately', async () => {
     const pool = new PdfRasterPool(1, 10, 2);

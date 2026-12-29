@@ -419,24 +419,78 @@ describe('VideoWorkspace', () => {
     active.volume = 0.6;
     act(() => rotate('https://media.example.test/renewed'));
     const next = container.querySelectorAll('video')[1];
+    expect(next.preload).toBe('auto');
     fireEvent.loadedMetadata(next);
+    expect(container.querySelector('video')).toBe(active);
+    expect(next.currentTime).toBe(32.5);
     expect(active.paused).toBe(false);
     seek(active, 33.25);
+    Object.defineProperty(next, 'readyState', { value: HTMLMediaElement.HAVE_FUTURE_DATA });
     await act(async () => { fireEvent.canPlay(next); });
     expect(container.querySelectorAll('video')).toHaveLength(1);
     expect(container.querySelector('video')).toBe(next);
+    expect(container.querySelector('.video-loading[data-visible]')).toBeNull();
+    expect(active.hasAttribute('src')).toBe(false);
     expect(next.paused).toBe(false);
+    expect(next.preload).toBe('auto');
     expect(next.currentTime).toBe(33.25);
     expect(next.playbackRate).toBe(1.5);
     expect(next.volume).toBe(0.6);
-    fireEvent.click(screen.getByLabelText('暂停'));
+  });
+
+  it('hands off a paused renewal at loadedmetadata and clears the loading overlay', () => {
+    const { container, video } = show();
+    seek(video, 33.25);
+    expect(video.paused).toBe(true);
+    expect(container.querySelector('.video-loading[data-visible]')).toBeTruthy();
     act(() => rotate('https://media.example.test/paused'));
-    const paused = container.querySelectorAll('video')[1];
-    fireEvent.loadedMetadata(paused);
-    fireEvent.canPlay(paused);
-    expect(container.querySelector('video')).toBe(paused);
-    expect(paused.currentTime).toBe(33.25);
-    expect(paused.paused).toBe(true);
+    const next = container.querySelectorAll('video')[1];
+    expect(next.preload).toBe('metadata');
+    Object.defineProperty(next, 'readyState', { value: HTMLMediaElement.HAVE_METADATA });
+    fireEvent.loadedMetadata(next);
+    expect(container.querySelectorAll('video')).toHaveLength(1);
+    expect(container.querySelector('video')).toBe(next);
+    expect(container.querySelector('.video-loading[data-visible]')).toBeNull();
+    expect(next.currentTime).toBe(33.25);
+    expect(next.paused).toBe(true);
+    expect(next.preload).toBe('metadata');
+  });
+
+  it('keeps paused initial load and seeks on metadata while play uses auto', () => {
+    const { video } = show();
+    expect(video.preload).toBe('metadata');
+    fireEvent.click(screen.getByLabelText('播放'));
+    expect(video.preload).toBe('auto');
+    fireEvent.click(screen.getByLabelText('暂停'));
+    expect(video.preload).toBe('metadata');
+    fireEvent.click(screen.getByLabelText('播放'));
+    expect(video.preload).toBe('auto');
+    fireEvent.click(screen.getByLabelText('暂停'));
+    expect(video.preload).toBe('metadata');
+    fireEvent.seeking(video);
+    expect(video.preload).toBe('auto');
+    fireEvent.seeked(video);
+    expect(video.preload).toBe('metadata');
+
+    fireEvent.pause(video);
+    expect(video.preload).toBe('metadata');
+    fireEvent.play(video);
+    expect(video.preload).toBe('auto');
+  });
+
+  it('upgrades a pending paused renewal when playback resumes', async () => {
+    const { container, video } = show();
+    act(() => rotate('https://media.example.test/resumed'));
+    const next = container.querySelectorAll('video')[1];
+    expect(next.preload).toBe('metadata');
+    fireEvent.click(screen.getByLabelText('播放'));
+    expect(video.paused).toBe(false);
+    expect(next.preload).toBe('auto');
+    fireEvent.loadedMetadata(next);
+    expect(container.querySelector('video')).toBe(video);
+    await act(async () => { fireEvent.canPlay(next); });
+    expect(container.querySelector('video')).toBe(next);
+    expect(next.paused).toBe(false);
   });
 
   it('focuses the video panel on screen clicks and takes over Space without a second button action', () => {
@@ -663,5 +717,36 @@ describe('VideoWorkspace', () => {
     fireEvent.keyDown(sections[1], { key: 'ArrowRight', code: 'ArrowRight' });
     expect(videos[0].currentTime).toBe(20);
     expect(videos[1].currentTime).toBe(25);
+  });
+
+  it('persists playback speed across episodes and restores it if Chromium resets playbackRate after reload', async () => {
+    const first = render(<VideoWorkspace workspaceId={workspaceId} paneId="p-rate" resource={resource} />);
+    const video = first.container.querySelector('video')!;
+    fireEvent.click(first.getByRole('combobox', { name: '播放速度' }));
+    fireEvent.click(first.getByRole('option', { name: '1.5×' }));
+    expect(video.defaultPlaybackRate).toBe(1.5);
+    expect(video.playbackRate).toBe(1.5);
+    expect(first.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
+
+    // Simulate Chromium resetting playbackRate to 1.0 during a stall recovery reload.
+    video.playbackRate = 1;
+    fireEvent.loadStart(video);
+    expect(video.playbackRate).toBe(1.5);
+    video.playbackRate = 1;
+    fireEvent.loadedMetadata(video);
+    expect(video.playbackRate).toBe(1.5);
+    video.playbackRate = 1;
+    fireEvent.playing(video);
+    expect(video.playbackRate).toBe(1.5);
+    expect(first.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
+
+    // Switching to the next episode / remounting carries over the persisted 1.5x speed.
+    first.unmount();
+    const nextEpisode = { ...resource, id: `${resource.id}-next-ep`, label: 'Episode 2.mp4' };
+    const second = render(<VideoWorkspace workspaceId={workspaceId} paneId="p-rate" resource={nextEpisode} />);
+    const nextVideo = second.container.querySelector('video')!;
+    expect(nextVideo.defaultPlaybackRate).toBe(1.5);
+    expect(nextVideo.playbackRate).toBe(1.5);
+    expect(second.getByRole('combobox', { name: '播放速度' }).textContent).toContain('1.5×');
   });
 });

@@ -25,6 +25,11 @@ export const scaleAround = (pivot: Point, sx: number, sy = sx): Matrix => ({
 export const flipMatrix = (pivot: Point, axis: 'horizontal' | 'vertical'): Matrix =>
   scaleAround(pivot, axis === 'horizontal' ? -1 : 1, axis === 'vertical' ? -1 : 1);
 
+export function isTranslationOrUniformScale(m: Matrix): boolean {
+  return Math.abs(m.b) < 1e-6 && Math.abs(m.c) < 1e-6 && m.a > 1e-6
+    && Math.abs(m.a - m.d) <= 1e-5 * Math.max(1, Math.abs(m.a));
+}
+
 export function rotateAround(pivot: Point, radians: number): Matrix {
   const a = Math.cos(radians), b = Math.sin(radians);
   return { a, b, c: -b, d: a, e: pivot.x * (1 - a) + pivot.y * b, f: pivot.y * (1 - a) - pivot.x * b };
@@ -77,9 +82,25 @@ export function objectCorners(object: Positioned | CanvasPageFrame): Point[] {
 }
 
 export function getSelectionBounds({ strokes, notes, clips, images, docRefs = [], pageFrames }: InkSelection): BBox | null {
-  const points = [...strokes.flatMap(({ bbox }) => boxCorners(bbox)),
-    ...[...notes, ...clips, ...images, ...docRefs, ...pageFrames].flatMap(objectCorners)];
-  return points.length ? computePointsBBox(points) : null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const { bbox } of strokes) {
+    minX = Math.min(minX, bbox.minX, bbox.maxX);
+    minY = Math.min(minY, bbox.minY, bbox.maxY);
+    maxX = Math.max(maxX, bbox.minX, bbox.maxX);
+    maxY = Math.max(maxY, bbox.minY, bbox.maxY);
+  }
+  for (const objects of [notes, clips, images, docRefs, pageFrames]) {
+    for (const object of objects) {
+      for (const { x, y } of objectCorners(object)) {
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+  }
+  return strokes.length || notes.length || clips.length || images.length || docRefs.length || pageFrames.length
+    ? { minX, minY, maxX, maxY } : null;
 }
 
 function transformShape(shape: SnappedShape, m: Matrix): SnappedShape {
@@ -245,11 +266,13 @@ export function transformSelection(selection: InkSelection, m: Matrix, { scaleSt
       const shape = stroke.shape && transformShapeStroke(stroke.shape, m, widthScale, scaleStrokeWidth);
       const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) :
         stroke.points.map((p) => ({ ...p, ...applyMatrix(p, m) }));
+      const preserveTranscription = isTranslationOrUniformScale(m) && Boolean(stroke.transcription);
       const next = { ...stroke, shape, points,
         snappedShape: stroke.snappedShape && transformShape(stroke.snappedShape, m),
         rulerSnap: stroke.rulerSnap && { start: applyMatrix(stroke.rulerSnap.start, m), end: applyMatrix(stroke.rulerSnap.end, m) },
         brush: scaleStrokeWidth ? { ...stroke.brush, size: Math.max(.25, stroke.brush.size * widthScale) } : stroke.brush,
-        cluster_id: null, transcription: undefined, dirty: true, updatedAt: now };
+        cluster_id: preserveTranscription ? stroke.cluster_id : null,
+        transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: now };
       return { ...next, bbox: strokeBounds(next) };
     }),
     notes: selection.notes.map((note) => ({ ...object(note), updatedAt: now })),

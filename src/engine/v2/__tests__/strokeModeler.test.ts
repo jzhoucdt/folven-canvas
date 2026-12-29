@@ -110,6 +110,87 @@ describe('StrokeModelerV2', () => {
 		expect(streamed).toEqual(batch);
 	});
 
+	it('subdivides sparse 27ms circle chords and follows the circle between raw vertices', () => {
+		const radius = 96;
+		const angleStep = 2 * Math.PI / 20;
+		const points = Array.from({ length: 21 }, (_, index) => point(
+			radius * Math.cos(index * angleStep), radius * Math.sin(index * angleStep), index * 27,
+		));
+		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		for (const sample of points) modeler.feed(sample);
+		const preview = modeler.getPreviewSamples();
+		expect(preview.length).toBeLessThanOrEqual(1 + 8 * (points.length - 1));
+		expect(preview.some((sample) => sample.isCornerPin)).toBe(false);
+		const interior = preview.filter(({ timestamp }) => timestamp >= 54 && timestamp <= 486);
+		expect(interior.length).toBeGreaterThan(5 * 16);
+		const polygonError = radius * (1 - Math.cos(angleStep / 2));
+		const maxRadiusError = Math.max(...interior.map(({ x, y }) => Math.abs(Math.hypot(x, y) - radius)));
+		expect(maxRadiusError).toBeLessThan(0.65 * polygonError);
+		for (let index = 2; index < interior.length; index++) {
+			const a = interior[index - 2], b = interior[index - 1], c = interior[index];
+			const inX = b.x - a.x, inY = b.y - a.y;
+			const outX = c.x - b.x, outY = c.y - b.y;
+			const turn = Math.atan2(inX * outY - inY * outX, inX * outX + inY * outY);
+			expect(Math.abs(turn)).toBeLessThan(angleStep / 2);
+		}
+		expect(modeler.finish()).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain));
+	});
+
+	it('preserves the original contact cadence for a single sparse chord', () => {
+		const points = [point(0, 0, 0), point(32, 0, 28)];
+		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		for (const sample of points) modeler.feed(sample);
+		expect(modeler.getPreviewSamples().map(({ timestamp }) => timestamp)).toEqual([0, 28]);
+		expect(modeler.finish()).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain));
+	});
+
+	it('interpolates time, pressure, and tilt linearly at a sparse stroke endpoint', () => {
+		const start = { ...point(0, 0, 0), pressure: 0.2, tiltX: -20, tiltY: 5 };
+		const end = { ...point(32, 0, 28), pressure: 0.8, tiltX: 20, tiltY: 15 };
+		const preview = modelStrokeV2([start, end, point(64, 0, 56)], brush, V2_BRUSH_PROFILES.fountain, { isFinal: false });
+		const firstSpan = preview.filter(({ timestamp }) => timestamp <= 28);
+		expect(firstSpan).toHaveLength(9);
+		for (const [index, sample] of firstSpan.entries()) {
+			expect(sample.timestamp).toBe(index * 3.5);
+			expect(sample.rawX).toBe(index * 4);
+			expect(sample.y).toBe(0);
+			expect(sample.pressure).toBeCloseTo(0.2 + 0.6 * sample.x / 32);
+			expect(sample.tiltX).toBeCloseTo(-20 + 40 * sample.x / 32);
+			expect(sample.tiltY).toBeCloseTo(5 + 10 * sample.x / 32);
+		}
+	});
+
+	it.each([90, 45])('keeps a sparse %i° apex pinned and both legs straight', (interiorAngle) => {
+		const turn = (180 - interiorAngle) * Math.PI / 180;
+		const direction = { x: Math.cos(turn), y: Math.sin(turn) };
+		const points = Array.from({ length: 7 }, (_, index) => {
+			const offset = (index - 3) * 28;
+			return point(offset <= 0 ? offset : offset * direction.x, offset <= 0 ? 0 : offset * direction.y, index * 27);
+		});
+		const result = modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain);
+		const pins = result.filter((sample) => sample.isCornerPin);
+		expect(pins).toHaveLength(1);
+		expect(pins[0]).toMatchObject({ x: 0, y: 0, timestamp: 81 });
+		for (const { x, y, timestamp } of result) {
+			if (timestamp <= 81) {
+				expect(Math.abs(y)).toBeLessThan(0.02);
+				expect(x).toBeLessThanOrEqual(0);
+			} else {
+				expect(Math.abs(x * direction.y - y * direction.x)).toBeLessThan(0.02);
+				expect(x * direction.x + y * direction.y).toBeGreaterThan(0);
+			}
+		}
+	});
+
+	it('leaves the contact cadence unchanged at 250Hz and 1–3px spacing', () => {
+		const points = Array.from({ length: 48 }, (_, index) => point(index * 2, 10 * Math.sin(index / 12), index * 4));
+		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		for (const sample of points) modeler.feed(sample);
+		const preview = modeler.getPreviewSamples();
+		expect(preview.map(({ timestamp }) => timestamp)).toEqual(points.map(({ timestamp }) => timestamp));
+		expect(preview).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain, { isFinal: false }));
+	});
+
 	it('feedBatch updates long strokes without quadratic point feeding', () => {
 		const points = Array.from({ length: 500 }, (_, index) => point(index * 0.3, Math.sin(index * 0.08) * 4, index * 4));
 		const batched = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);

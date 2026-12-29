@@ -236,7 +236,7 @@ describe('WCAG 2.2 Level A ARIA contract checks (vitest-axe)', () => {
     const { container, rerender } = renderTopBar();
 
     // Push buttons must omit aria-pressed
-    for (const name of ['撤销 (Ctrl+Z)', '重做 (Ctrl+Y)', '搜索 (Ctrl+K / Ctrl+F)', '导出', '设置']) {
+    for (const name of ['撤销 (Ctrl+Z)', '重做 (Ctrl+Y)', '搜索 (Ctrl+K / Ctrl+F)', '设置']) {
       const btn = screen.getByRole('button', { name });
       expect(btn.getAttribute('aria-pressed'), `push button "${name}" should omit aria-pressed`).toBeNull();
     }
@@ -248,11 +248,9 @@ describe('WCAG 2.2 Level A ARIA contract checks (vitest-axe)', () => {
 
     // Toggle buttons must expose accurate aria-pressed
     const clipBtn = screen.getByRole('button', { name: '区域摘录' });
-    const timeMachineBtn = screen.getByRole('button', { name: '时光机' });
     expect(clipBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(timeMachineBtn.getAttribute('aria-pressed')).toBe('false');
 
-    useInkStore.setState({ clipMode: true, timeMachineOpen: true });
+    useInkStore.setState({ clipMode: true });
     rerender(
       <TopBar
         document={pdf}
@@ -271,7 +269,6 @@ describe('WCAG 2.2 Level A ARIA contract checks (vitest-axe)', () => {
       />,
     );
     expect(screen.getByRole('button', { name: '区域摘录' }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByRole('button', { name: '时光机' }).getAttribute('aria-pressed')).toBe('true');
 
     await expectNoAriaContractViolations(container);
   });

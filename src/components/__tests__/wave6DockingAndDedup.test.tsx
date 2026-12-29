@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { act, memo, Profiler, StrictMode, useContext, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { CanvasPaneOffscreenContext } from '../../canvas/canvasPaneVisibility';
@@ -210,14 +211,15 @@ describe('Wave 6 docking UI', () => {
       useInkStore.setState(({ documents: [pdf, ...rest] }) => ({ documents: [{ ...pdf, sourceSha256: sha256 }, ...rest] }));
       root.render(<StrictMode><Harness /></StrictMode>);
     });
-    expect(readBytes).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(inkDb.blobs.get).toHaveBeenCalledWith(sha256));
+    await waitFor(() => expect(readBytes).toHaveBeenCalledTimes(1));
 
     await openFromMenu(topicId);
     await act(async () => {
       groups()[0].querySelector<HTMLButtonElement>('[data-dock-tab-kind="pdf"] [data-dock-tab-button]')!.click();
       await flushLibrary();
     });
-    expect(readBytes).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(readBytes).toHaveBeenCalledTimes(2));
   });
 
   it('keeps the mounted PDF ink surface isolated while changing a neighboring tab and resizing', async () => {

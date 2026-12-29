@@ -1,4 +1,5 @@
 import type { DockTab } from '../store/dockLayout';
+import { runtimeAdapter } from './adapter';
 
 export interface PopoutParams {
   workspaceId: string;
@@ -156,6 +157,7 @@ export async function focusMainWindow(): Promise<void> {
 export async function closeCurrentPopoutWindow(): Promise<void> {
   if (isTauriRuntime()) {
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    await runtimeAdapter.webPane?.closeAll().catch(() => undefined);
     closingProgrammatically = true;
     try {
       await getCurrentWebviewWindow().close();

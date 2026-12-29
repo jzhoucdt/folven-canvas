@@ -24,6 +24,8 @@ function renderMarginFrames() {
     pdf: { getPage: () => new Promise(() => undefined) } as unknown as PDFDocumentProxy,
     docId: 'margin-test',
     zoom: 2,
+    scrollViewport: { top: 0, left: 0, width: 1200, height: 900 },
+    layoutWidth: 1200,
     marginPx: 70,
     pulse: null,
     onReadingStateChange,

@@ -27,6 +27,12 @@ export interface SpatialLinkLayerProps {
   margin?: number;
   project?(bbox: BBox): BBox;
   viewportCull?: boolean;
+  /** Places badges and their anchors in world units inside a transformed canvas layer. */
+  worldSpace?: boolean;
+  /** Visible world-space bounds, including overscan, used to cull anchors in world mode. */
+  worldBounds?: BBox;
+  /** Reads the live camera zoom during imperative canvas gestures. */
+  getLiveZoom?(): number;
   hideClipLinks?: boolean;
   excludeIds?: ReadonlySet<string>;
   previewTransforms?: readonly SpatialAnchorTransform[];
@@ -41,7 +47,7 @@ const HOVER_DELAY_MS = 220;
 const DISMISS_GRACE_MS = 160;
 const CLICK_DELAY_MS = 320;
 const DRAG_THRESHOLD = 5;
-const BADGE_WIDTH = 144;
+const BADGE_MAX_WIDTH = 144;
 const BADGE_HEIGHT = 24;
 const BADGE_ACTIONS_WIDTH = 39;
 const BADGE_GAP = 4;
@@ -73,9 +79,28 @@ function placeViewportBadge(anchor: SpatialAnchor, frameWidth: number, frameHeig
   };
 }
 
+function intersectsBounds(bbox: BBox, bounds: BBox) {
+  return bbox.maxX >= bounds.minX && bbox.minX <= bounds.maxX && bbox.maxY >= bounds.minY && bbox.minY <= bounds.maxY;
+}
+
+function estimateBadgeWidth(label: string, frameWidth: number) {
+  return Math.min(BADGE_MAX_WIDTH, frameWidth, Math.max(42, 30 + label.length * 5.8));
+}
+
+function placeWorldBadge(anchor: SpatialAnchor, width: number, bounds?: BBox) {
+  const { minX, minY, maxX } = anchor.bbox;
+  const right = maxX + BADGE_GAP;
+  const left = minX - BADGE_GAP - width;
+  const naturalX = bounds && right + width > bounds.maxX ? left : right;
+  return {
+    left: naturalX + (anchor.badgeOffset?.dx ?? 0),
+    top: minY + (anchor.badgeOffset?.dy ?? 0),
+  };
+}
+
 export const SpatialLinkLayer = memo(function SpatialLinkLayer({
   targetId, workspaceId, resources, allDocs, frameWidth, frameHeight, zoom = 1, margin = 0, project, excludeIds,
-  viewportCull = false, hideClipLinks = false, previewTransforms, editable = true, onBadgeClick,
+  viewportCull = false, worldSpace = false, worldBounds, getLiveZoom, hideClipLinks = false, previewTransforms, editable = true, onBadgeClick,
 }: SpatialLinkLayerProps) {
   const docIds = useMemo(() => new Set(collectWorkspaceDocIds(workspaceId, allDocs)), [workspaceId, allDocs]);
   const links = useInkStore((state) => linksForTarget(state.spatialLinks, targetId));
@@ -88,21 +113,25 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
     [workspaceId, spatialLinks, clips, allDocs, resources]);
   const targetLinks = useMemo(() => getSpatialLinksForTarget(effectiveLinks, targetId)
     .filter(({ link, localAnchor }) => localAnchor.kind !== 'document' && !isDocRefSpatialLink(link) && !excludeIds?.has(link.id)
-      && (!hideClipLinks || link.kind !== 'clip')),
-  [effectiveLinks, targetId, excludeIds, hideClipLinks]);
+      && (!hideClipLinks || link.kind !== 'clip') && (!worldSpace || !worldBounds || intersectsBounds(localAnchor.bbox, worldBounds))),
+  [effectiveLinks, targetId, excludeIds, hideClipLinks, worldSpace, worldBounds]);
   const layoutAnchors = useMemo(() => targetLinks.map((item) => {
     const preview = previewTransforms?.find(({ linkId, side }) => linkId === item.link.id && side === item.side);
     const bbox = preview?.bbox ?? item.localAnchor.bbox;
     return { ...item.localAnchor, bbox: project ? project(bbox) : bbox,
       badgeOffset: preview?.badgeOffset ?? item.localAnchor.badgeOffset };
   }), [targetLinks, previewTransforms, project]);
-  const badgeWidth = Math.min(BADGE_WIDTH, frameWidth);
-  const layout = useMemo(() => viewportCull
-    ? layoutAnchors.map((anchor) => placeViewportBadge(anchor, frameWidth, frameHeight, badgeWidth, zoom))
+  const labels = useMemo(() => targetLinks.map(({ link, remoteAnchor }) => link.label || formatSpatialAnchorLabel(remoteAnchor, resources, allDocs)),
+    [targetLinks, resources, allDocs]);
+  const badgeWidths = useMemo(() => labels.map((label) => estimateBadgeWidth(label, frameWidth)), [labels, frameWidth]);
+  const layout = useMemo(() => worldSpace
+    ? layoutAnchors.map((anchor, index) => placeWorldBadge(anchor, badgeWidths[index], worldBounds))
+    : viewportCull
+    ? layoutAnchors.map((anchor, index) => placeViewportBadge(anchor, frameWidth, frameHeight, badgeWidths[index], zoom))
     : layoutSpatialBadges(layoutAnchors, {
       frameWidth, frameHeight, zoom: project ? 1 : zoom, offsetZoom: zoom, margin: project ? 0 : margin,
-      badgeWidth, badgeHeight: BADGE_HEIGHT, repositionZeroMarginBadges: !project,
-    }), [layoutAnchors, frameWidth, frameHeight, zoom, margin, project, badgeWidth, viewportCull]);
+      badgeWidth: Math.max(0, ...badgeWidths), badgeHeight: BADGE_HEIGHT, repositionZeroMarginBadges: !project,
+    }), [layoutAnchors, frameWidth, frameHeight, zoom, margin, project, badgeWidths, viewportCull, worldSpace, worldBounds]);
 
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [menu, setMenu] = useState<BadgeMenu | null>(null);
@@ -207,20 +236,21 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
       const { link, side, localAnchor, remoteAnchor } = item;
       const key = badgeKey(item);
       const pos = layout[index];
-      if (!pos || (!localAnchor.badgeOffset && (pos.top > frameHeight || pos.top < -BADGE_HEIGHT))) return null;
-      const label = link.label || formatSpatialAnchorLabel(remoteAnchor, resources, allDocs);
+      if (!pos || (!worldSpace && !localAnchor.badgeOffset && (pos.top > frameHeight || pos.top < -BADGE_HEIGHT))) return null;
+      const label = labels[index];
+      const badgeWidth = badgeWidths[index];
       const moving = dragPreview?.key === key ? dragPreview : null;
       const editing = editable && editingKey === key;
       const Arrow = arrowForSide(side);
-      const moveLeft = (dx: number) => viewportCull ? pos.left + dx : clamp(pos.left + dx, frameWidth - badgeWidth);
-      const moveTop = (dy: number) => viewportCull ? pos.top + dy : clamp(pos.top + dy, frameHeight - BADGE_HEIGHT);
-      const actionsOnLeft = pos.left >= BADGE_ACTIONS_WIDTH && pos.left + badgeWidth + BADGE_ACTIONS_WIDTH > frameWidth;
+      const moveLeft = (dx: number) => worldSpace || viewportCull ? pos.left + dx : clamp(pos.left + dx, frameWidth - badgeWidth);
+      const moveTop = (dy: number) => worldSpace || viewportCull ? pos.top + dy : clamp(pos.top + dy, frameHeight - BADGE_HEIGHT);
+      const actionsOnLeft = !worldSpace && pos.left >= BADGE_ACTIONS_WIDTH && pos.left + badgeWidth + BADGE_ACTIONS_WIDTH > frameWidth;
       return <div key={key}
         ref={(el) => { if (el) badgeEls.current.set(key, el); else badgeEls.current.delete(key); }}
         role="button" tabIndex={editing ? -1 : 0} className="spatial-badge lg-control" data-spatial-link-badge={link.id}
         data-spatial-link-side={side} data-dragging={moving ? 'true' : undefined} data-actions-side={actionsOnLeft ? 'left' : undefined}
         aria-label={`跳转到关联 ${label}`} title={label}
-        style={{ left: moving ? moveLeft(moving.dx) : pos.left, top: moving ? moveTop(moving.dy) : pos.top, width: badgeWidth }}
+        style={{ left: moving ? moveLeft(moving.dx) : pos.left, top: moving ? moveTop(moving.dy) : pos.top }}
         onPointerDown={(e) => {
           e.stopPropagation();
           if (e.button !== 0 || editing || drag.current) return;
@@ -262,8 +292,8 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
               suppressClick.current = true;
               const old = localAnchor.badgeOffset ?? { dx: 0, dy: 0 };
               editLink(link, (store) => store.updateSpatialAnchorOffset(link.id, side, {
-                dx: old.dx + (moveLeft(dx) - pos.left) / zoom,
-                dy: old.dy + (moveTop(dy) - pos.top) / zoom,
+                dx: old.dx + (moveLeft(dx) - pos.left) / (worldSpace ? Math.max(0.001, getLiveZoom?.() ?? zoom) : zoom),
+                dy: old.dy + (moveTop(dy) - pos.top) / (worldSpace ? Math.max(0.001, getLiveZoom?.() ?? zoom) : zoom),
               }));
             } else scheduleJump(item);
           }, options);

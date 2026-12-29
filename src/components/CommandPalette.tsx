@@ -1,19 +1,24 @@
-import { ArrowLeft, ArrowRight, Clock, FileCode2, FileText, Folder, Hash, PenTool, Pin, Search, Sparkles, X, Zap, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Clock, FileCode2, FileText, Folder, Globe, Hash, Image as ImageIcon, Link2, LoaderCircle, PenTool, Pin, Search, Sparkles, Video, X, Zap, type LucideIcon } from 'lucide-react';
 import { liveQuery } from 'dexie';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { searchFts, type FtsEntry } from '../db/ftsIndex';
+import { isSearchableFtsQuery, searchFts, type FtsEntry } from '../db/ftsIndex';
+import { inkDb } from '../db/inkDb';
 import { indexPdfDocument } from '../db/pdfTextIndex';
 import { focusOrOpenDockResource, openTab, removeRecent, updateDocument } from '../store/library';
+import { openResourceAnchor } from '../store/spatialLinkNavigation';
+import { formatSpatialAnchorLabel } from '../store/spatialLinks';
 import { useInkStore } from '../store/useInkStore';
-import { DEFAULT_GLOBAL_CANVAS_TITLE, getDockResources, isTopLevelWorkspace, resolveCanvasTargetId, resolveStudyWorkspace, workspaceTargetFilter } from '../store/workspaceModel';
-import type { InkDocument } from '../types/ink';
+import { useWorkspaceOcrProgress } from '../engine/ocrProgress';
+import { DEFAULT_GLOBAL_CANVAS_TITLE, extractShortLabel, getDockResources, isTopLevelWorkspace, resolveCanvasTargetId, resolveStudyWorkspace, workspaceTargetFilter } from '../store/workspaceModel';
+import type { InkDocument, SpatialLink, WorkspaceResource } from '../types/ink';
 import { LiquidPillButton, LiquidSegmented, LiquidSurface } from '../ui/glass';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { recentDocuments, type LibraryFilter } from './LibraryView';
+import { resolveLibraryWelcomeLocale } from './libraryWelcomeState';
 
 type Action = { label: string; keywords?: string; run(): void };
-type Group = '操作' | '最近打开' | '文档' | '文件夹' | '标签' | FtsEntry['source'];
-type Result = Action & { id: string; group: Group; doc?: InkDocument; entry?: FtsEntry; excerpt?: string; location?: string; keepOpen?: boolean };
+type Group = '操作' | '最近打开' | '文档' | '文件夹' | '标签' | '工作区资源' | '空间链接' | FtsEntry['source'];
+type Result = Action & { id: string; group: Group; doc?: InkDocument; entry?: FtsEntry; excerpt?: string; location?: string; keepOpen?: boolean; icon?: LucideIcon };
 type SourceFilter = 'all' | FtsEntry['source'];
 
 function fuzzyScore(value: string, query: string): number {
@@ -36,9 +41,26 @@ const sources: { id: SourceFilter; label: string }[] = [
 const groupMeta: Record<Group, { label: string; icon: LucideIcon }> = {
   操作: { label: '操作', icon: Zap }, 最近打开: { label: '最近打开', icon: Clock }, 文档: { label: '文档', icon: FileText },
   文件夹: { label: '文件夹', icon: Folder }, 标签: { label: '标签', icon: Hash },
+  '工作区资源': { label: '工作区资源', icon: FileText }, '空间链接': { label: '空间链接', icon: Link2 },
   'pdf-text': { label: 'PDF 正文', icon: FileText }, markdown: { label: 'Markdown 笔记', icon: FileCode2 }, handwriting: { label: '手写转录', icon: PenTool },
 };
 const GLASS_BTN_STYLE = { boxShadow: 'inset 0 0.5px 0 var(--lg-rim-top), var(--lg-shadow-sm)' } as const;
+
+function CommandPaletteOcrHint({ selectingDocRef }: { selectingDocRef: boolean }) {
+  const progress = useWorkspaceOcrProgress();
+  const ocrDisabled = useInkStore((state) => state.workspaceSettings.ocrProvider === 'disabled');
+  if (selectingDocRef || ocrDisabled || !progress.active || progress.total <= 1) return null;
+  const language = (typeof document !== 'undefined' ? document.documentElement.lang : '')
+    || (typeof navigator !== 'undefined' ? navigator.language : '');
+  const locale = resolveLibraryWelcomeLocale(language);
+  const label = locale === 'en'
+    ? `Indexing handwriting in background (${progress.completed}/${progress.total}); results update live`
+    : `后台正在识别手写笔迹 (${progress.completed}/${progress.total})，结果将实时更新`;
+  return <div className="ink-spotlight-ocr-hint" role="status" aria-live="polite">
+    <LoaderCircle size={12} strokeWidth={1.7} aria-hidden="true" />
+    <span className="font-mono-tabular">{label}</span>
+  </div>;
+}
 
 function highlightExcerpt(excerpt: string, query: string) {
   const phrase = query.trim().replace(/\s+/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -79,6 +101,9 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
   const folders = useInkStore((state) => state.folders);
   const recentIds = useInkStore((state) => state.recentIds);
   const activeTabId = useInkStore((state) => state.activeTabId);
+  const openTabIds = useInkStore((state) => state.openTabIds);
+  const spatialLinks = useInkStore((state) => state.spatialLinks);
+  const [persistedLinks, setPersistedLinks] = useState<SpatialLink[]>([]);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const [filter, setFilter] = useState<SourceFilter>('all');
@@ -115,19 +140,46 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
       .map((doc) => [doc.id, doc]));
   }, [documents]);
   const availableIds = useMemo(() => new Set(availableById.keys()), [availableById]);
-  const activePdf = useMemo(() => {
-    const selected = availableById.get(activePdfProp?.id ?? activeTabId ?? '');
-    return selected?.kind === 'pdf' ? selected : undefined;
-  }, [activePdfProp, activeTabId, availableById]);
+  const openWorkspaces = useMemo(() => {
+    const ids = new Set([...(activeTabId ? [activeTabId] : []), ...openTabIds]);
+    return [...ids].map((id) => availableById.get(id)).filter((doc): doc is InkDocument => Boolean(doc &&
+      (doc.workspace || (doc.kind === 'board' && !doc.parentWorkspaceId))));
+  }, [activeTabId, availableById, openTabIds]);
+  const liveWorkspaces = useMemo(() => {
+    const prioritized = [...openWorkspaces, ...[...availableById.values()].filter((doc) => (doc.workspace || (doc.kind === 'board' && !doc.parentWorkspaceId))
+      && !openWorkspaces.some(({ id }) => id === doc.id))];
+    return prioritized;
+  }, [availableById, openWorkspaces]);
+  const searchablePdfs = useMemo(() => {
+    const ids = new Set<string>();
+    if (activePdfProp?.kind === 'pdf') ids.add(activePdfProp.id);
+    for (const id of [activeTabId, ...openTabIds]) {
+      const doc = id ? availableById.get(id) : undefined;
+      if (doc?.kind === 'pdf') ids.add(doc.id);
+    }
+    for (const workspace of openWorkspaces) {
+      const config = resolveStudyWorkspace(workspace, documents);
+      for (const resource of config.resources) {
+        if (resource.kind !== 'pdf') continue;
+        const doc = availableById.get(resource.docId ?? resource.id);
+        if (doc?.kind === 'pdf') ids.add(doc.id);
+      }
+      for (const doc of availableById.values()) {
+        if (doc.parentWorkspaceId === workspace.id && doc.kind === 'pdf') ids.add(doc.id);
+      }
+    }
+    return [...ids].flatMap((id) => {
+      const doc = availableById.get(id);
+      return doc?.kind === 'pdf' && doc.sourceSha256 ? [doc] : [];
+    });
+  }, [activePdfProp, activeTabId, availableById, documents, openTabIds, openWorkspaces]);
   useEffect(() => {
     const normalizedQuery = query.trim();
-    if (selectingDocRef || normalizedQuery.length < 2) {
+    if (selectingDocRef || !isSearchableFtsQuery(normalizedQuery)) {
       setMatches({ query, entries: [] });
       return;
     }
-    if (activePdf?.sourceSha256) {
-      void indexPdfDocument(activePdf.id, activePdf.sourceSha256, activePdf.updatedAt).catch(() => undefined);
-    }
+    for (const pdf of searchablePdfs) void indexPdfDocument(pdf.id, pdf.sourceSha256!, pdf.updatedAt).catch(() => undefined);
     const filters = new Map<string, ReturnType<typeof workspaceTargetFilter>>();
     const visible = (entry: FtsEntry) => {
       const doc = availableById.get(entry.docId);
@@ -140,7 +192,14 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
       next: (entries) => setMatches({ query, entries }), error: () => setMatches({ query, entries: [] }),
     });
     return () => subscription.unsubscribe();
-  }, [activePdf, availableIds, availableById, documents, query, selectingDocRef]);
+  }, [searchablePdfs, availableIds, availableById, documents, query, selectingDocRef]);
+  useEffect(() => {
+    const workspaceIds = new Set(liveWorkspaces.map(({ id }) => id));
+    const subscription = liveQuery(() => workspaceIds.size ? inkDb.spatialLinks.where('workspaceId').anyOf([...workspaceIds]).toArray() : []).subscribe({
+      next: setPersistedLinks, error: () => setPersistedLinks([]),
+    });
+    return () => subscription.unsubscribe();
+  }, [liveWorkspaces]);
   const results = useMemo<Result[]>(() => {
     const normalized = query.normalize('NFKC').toLowerCase().trim();
     const content: Result[] = !selectingDocRef && normalized && matches.query === query ? matches.entries.flatMap((entry) => {
@@ -161,7 +220,43 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
       id: doc.id, group: '文档', doc, run: () => selectingDocRef ? onInsertDocRef?.(doc.id) : open(doc) }));
     const workspace = availableById.get(activeTabId ?? '');
     const blockDocuments = workspace?.workspace?.resources.filter(({ kind }) => kind === 'blockdoc') ?? [];
+    const resourceEntries: Result[] = liveWorkspaces.flatMap((root) => resolveStudyWorkspace(root, documents).resources.flatMap((resource) => {
+      const linkedDoc = resource.docId ? availableById.get(resource.docId) : undefined;
+      const hasExtraMetadata = Boolean(resource.url || resource.externalSource?.path || resource.externalOrigin?.remotePath || resource.externalOrigin?.fileName);
+      const sameLabel = Boolean(linkedDoc && (resource.label.trim() === linkedDoc.title.trim() || resource.label.trim() === extractShortLabel(linkedDoc.title)));
+      if (linkedDoc && !hasExtraMetadata && sameLabel) return [];
+      const queryText = [resource.label, resource.url, resource.externalSource?.path, resource.externalOrigin?.remotePath,
+        resource.externalOrigin?.fileName, resource.kind, resource.externalSource?.provider, resource.externalOrigin?.provider].filter(Boolean).join(' ');
+      const keywords = `${queryText} ${resource.kind === 'video' ? 'video 视频 百度网盘 baidu' : ''} ${resource.kind === 'web' ? 'web 网页' : ''} ${resource.kind === 'image' ? 'image 图片' : ''} ${resource.kind === 'pdf' ? 'pdf' : ''} ${resource.kind === 'docx' ? 'docx' : ''} ${resource.kind === 'canvas' ? 'canvas 画布' : ''} ${resource.kind === 'blockdoc' ? 'blockdoc 块文档' : ''}`;
+      if (!normalized || !queryText.toLowerCase().includes(normalized) && fuzzyScore(keywords, normalized) < 0) return [];
+      const icons: Record<WorkspaceResource['kind'], LucideIcon> = { video: Video, web: Globe, image: ImageIcon, pdf: FileText, docx: FileText, canvas: Sparkles, blockdoc: FileCode2, companion: FileText };
+      const Icon = icons[resource.kind];
+      return [{ id: `resource:${root.id}:${resource.id}`, label: `${resource.label} · ${resource.kind}`, group: '工作区资源', location: root.title,
+        keywords, icon: Icon, run: () => { openTab(root.id); void focusOrOpenDockResource(root.id, resource.id); } }];
+    }));
+    const liveWorkspaceIds = new Set(liveWorkspaces.map(({ id }) => id));
+    const links = [...spatialLinks, ...persistedLinks].filter((link, position, all) => liveWorkspaceIds.has(link.workspaceId)
+      && all.findIndex((candidate) => candidate.id === link.id) === position);
+    const linkEntries: Result[] = links.flatMap((link) => {
+      const root = availableById.get(link.workspaceId);
+      if (!root) return [];
+      const config = resolveStudyWorkspace(root, documents);
+      const anchorLabel = formatSpatialAnchorLabel(link.to, config.resources, documents);
+      const sourceLabel = formatSpatialAnchorLabel(link.from, config.resources, documents);
+      const referenced = `${availableById.get(link.from.docId)?.title ?? ''} ${availableById.get(link.to.docId)?.title ?? ''}`;
+      const text = `${link.label ?? ''} ${anchorLabel} ${sourceLabel} ${link.from.url ?? ''} ${link.to.url ?? ''} ${referenced}`;
+      if (!normalized || !text.toLowerCase().includes(normalized) && fuzzyScore(text, normalized) < 0) return [];
+      return [{ id: `spatial:${link.id}`, label: link.label || anchorLabel, group: '空间链接', location: `${root.title} · ${anchorLabel}`,
+        keywords: text, run: () => {
+          openTab(root.id);
+          const anchor = link.to ?? link.from;
+          if (anchor.resourceId) void openResourceAnchor(root.id, anchor);
+          else onJump({ id: `spatial-jump:${link.id}`, docId: anchor.docId, targetId: anchor.targetId, source: 'handwriting',
+            bbox: anchor.bbox, text: link.label ?? anchorLabel, updatedAt: link.createdAt });
+        } }];
+    });
     const entries: Result[] = selectingDocRef ? documentEntries : [
+      ...resourceEntries, ...linkEntries,
       ...actions.map((action) => ({ ...action, id: `action:${action.label}`, group: '操作' as const })),
       ...blockDocuments.map((resource) => ({
         id: 'blockdoc:' + resource.id, label: '打开块文档 · ' + resource.label, group: '操作' as const,
@@ -179,7 +274,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
       fuzzyScore(entry.keywords ?? '', normalized) - 25) })).filter(({ score }) => score >= 0)
       .sort((a, b) => b.score - a.score).slice(0, 60).map(({ entry }) => entry) : entries.filter((entry) => selectingDocRef || entry.group !== '文档').slice(0, 40);
     return [...content.slice(0, 40), ...ranked].slice(0, 80);
-  }, [activeTabId, availableById, folders, recentIds, actions, matches, onFilter, onJump, onInsertDocRef, query, filter, selectingDocRef]);
+  }, [activeTabId, availableById, folders, recentIds, actions, matches, onFilter, onJump, onInsertDocRef, query, filter, selectingDocRef, liveWorkspaces, documents, spatialLinks, persistedLinks]);
   const activeIndex = Math.min(index, results.length - 1);
   const current = results[activeIndex];
   const activeRecentDoc = !selectingDocRef && current?.group === '最近打开' ? current.doc : undefined;
@@ -260,7 +355,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
           </span>
           {results.map((result, position) => {
             const meta = groupMeta[result.group];
-            const Icon = result.doc?.kind === 'board' && result.group !== '操作' ? Sparkles : meta.icon;
+            const Icon = result.icon ?? (result.doc?.kind === 'board' && result.group !== '操作' ? Sparkles : meta.icon);
             const active = position === activeIndex;
             return <div key={`${result.group}:${result.id}`} id={`ink-command-result-${position}`} role="option" aria-selected={active}
               onClick={() => run(result)} onMouseEnter={() => setIndex(position)}
@@ -312,6 +407,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
         </p>}
       </aside>}
     </div>
+    <CommandPaletteOcrHint selectingDocRef={selectingDocRef} />
     </LiquidSurface>
   </div>;
 }

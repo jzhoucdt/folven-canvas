@@ -38,7 +38,7 @@ import { invalidateAnchorPreviewCache } from './spatialLinkPreview';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
 import { isPopoutBatchCommitted, markPopoutBatchCommitted, readPopoutInkCheckpoint, writePopoutInkCheckpoint,
   type CheckpointBatch, type PopoutInkCheckpoint } from './popoutInkCheckpoint';
-import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot } from './timeMachine';
+import { listWorkspaceSnapshots, previewWorkspaceSnapshot, recordWorkspaceEditForAutoSnapshot, scheduleWorkspaceDiskSnapshotSync } from './timeMachine';
 import { adaptToolWheelForCanvasOnly, applyToolSetToWheel, buildToolWheelFromStore, BUILT_IN_TOOL_SETS,
   cloneToolWheel, defaultBrushes, DEFAULT_ERASER, DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS,
   LAST_ACTIVE_TOOL_WHEEL_KEY, wheelSlotTool, type WheelSlotInput } from './toolSets';
@@ -278,7 +278,7 @@ function sameEntity<T extends { id: string }>(a: T | undefined, b: T | undefined
     const y = right.transcription;
     if (x !== y && (!x || !y || x.clusterId !== y.clusterId || x.text !== y.text || x.latex !== y.latex
       || x.source !== y.source || x.updatedAt !== y.updatedAt || x.strokeCount !== y.strokeCount
-      || x.strokeHash !== y.strokeHash || !sameValue(x.bbox, y.bbox))) return false;
+      || x.strokeHash !== y.strokeHash || x.geometryHash !== y.geometryHash || !sameValue(x.bbox, y.bbox))) return false;
     return sameValue(left.snappedShape, right.snappedShape) && sameValue(left.rulerSnap, right.rulerSnap)
       && sameValue(left.shape, right.shape);
   }
@@ -816,7 +816,7 @@ export function selectCanRedo(state: InkStore, targetId?: CanvasTargetId, worksp
 }
 
 type IncrementalStrokeChange = {
-  previous: WeakRef<readonly Stroke[]>;
+  previous: symbol;
   removed: Stroke[];
   inserted: Stroke[];
 };
@@ -824,8 +824,19 @@ type IncrementalStrokeChange = {
 type StrokeChanges = Pick<IncrementalStrokeChange, 'removed' | 'inserted'> & { changed: boolean; recorded: boolean };
 
 const incrementalStrokeChanges = new WeakMap<readonly Stroke[], IncrementalStrokeChange>();
-const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: WeakRef<readonly Stroke[]> }>();
+const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: symbol }>();
+const strokeArrayIdentities = new WeakMap<readonly Stroke[], symbol>();
 const strokeIdsBySource = new WeakMap<readonly Stroke[], Set<string>>();
+
+// Store an array's identity without keeping the array alive from another revision.
+function strokeArrayIdentity(source: readonly Stroke[]): symbol {
+  let identity = strokeArrayIdentities.get(source);
+  if (identity === undefined) {
+    identity = Symbol();
+    strokeArrayIdentities.set(source, identity);
+  }
+  return identity;
+}
 
 function strokeIdsForSource(source: readonly Stroke[]): Set<string> {
   let ids = strokeIdsBySource.get(source);
@@ -848,7 +859,7 @@ export function getRecordedStrokeChanges(
   if (!previous) return undefined;
   if (previous === current) return { removed: [], inserted: [], changed: false, recorded: false };
   const recorded = incrementalStrokeChanges.get(current);
-  if (recorded?.previous.deref() === previous) return { ...recorded, changed: true, recorded: true };
+  if (recorded && recorded.previous === strokeArrayIdentities.get(previous)) return { ...recorded, changed: true, recorded: true };
   const run = strokeAppendRuns.get(previous);
   if (run && strokeAppendRuns.get(current) === run && current.length > previous.length) {
     return { removed: [], inserted: current.slice(previous.length), changed: true, recorded: true };
@@ -885,15 +896,16 @@ function recordIncrementalStrokeChange(
     strokeIdsBySource.set(current, ids);
   }
   if (!previous || previous.length - removed.length + inserted.length !== current.length) return;
+  const previousIdentity = strokeArrayIdentity(previous);
   incrementalStrokeChanges.set(current, {
-    previous: new WeakRef(previous), removed: [...removed], inserted: [...inserted],
+    previous: previousIdentity, removed: [...removed], inserted: [...inserted],
   });
   if (removed.length || !inserted.length || !inserted.every((stroke, index) => current[previous.length + index] === stroke)) return;
   // Batched renders can skip array revisions. Continue the run only at its latest revision so a
   // new append after restoring an older array cannot be mistaken for an append to another branch.
-  const latest = new WeakRef(current);
+  const latest = strokeArrayIdentity(current);
   let run = strokeAppendRuns.get(previous);
-  if (run?.latest.deref() === previous) run.latest = latest;
+  if (run?.latest === previousIdentity) run.latest = latest;
   else {
     run = { latest };
     strokeAppendRuns.set(previous, run);
@@ -3139,6 +3151,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setTimeMachineOpen: (timeMachineOpen) => {
       if (!timeMachineOpen) previewRequest++;
       set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+      if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
       const request = ++previewRequest;
