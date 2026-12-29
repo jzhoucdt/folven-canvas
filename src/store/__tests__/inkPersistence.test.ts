@@ -11,6 +11,7 @@ import { getRecordedStrokeChanges, useInkStore } from '../useInkStore';
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   resetWritingFreezeForTest();
   await useInkStore.getState().flushPersistence();
@@ -146,8 +147,9 @@ it('commits an unlinked stroke without traversing existing links and replays lin
   expect(state().spatialLinks.map(({ id }) => id)).not.toContain(managedLinks[0].id);
 });
 
-it('tracks fresh appends across batched writes and checks IDs against replaced stroke arrays', async () => {
+it('tracks batched appends and checks IDs against replaced stroke arrays without WeakRef', async () => {
   await inkDb.open();
+  vi.stubGlobal('WeakRef', undefined);
   const first = makeStroke('first');
   const second = makeStroke('second');
   const third = makeStroke('third');
@@ -157,6 +159,7 @@ it('tracks fresh appends across batched writes and checks IDs against replaced s
   useInkStore.setState({ strokesByTarget: { [targetId]: base } });
   expect(state().addStroke(second)).toBe(true);
   const beforeThird = state().strokesByTarget[targetId];
+  expect(getRecordedStrokeChanges(base, beforeThird)).toMatchObject({ removed: [], inserted: [second], recorded: true });
   expect(state().addStroke(third)).toBe(true);
   const withThird = state().strokesByTarget[targetId];
   expect(getRecordedStrokeChanges(base, withThird)).toMatchObject({ removed: [], inserted: [second, third], recorded: true });

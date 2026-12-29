@@ -12,6 +12,8 @@ from time import monotonic
 from typing import NamedTuple
 from weakref import finalize
 
+from ..stroke_codec import compact_points_bounds
+
 
 _KINDS = {
     "strokes": "stroke", "notes": "note", "textNotes": "note", "clips": "clip",
@@ -96,9 +98,18 @@ def _rotate(bounds, angle):
     return _Box(x - dx, y - dy, x + dx, y + dy)
 
 
-def _element_box(value):
-    if "x" in value and ("width" in value or "w" in value) and not value.get("points"):
+def _element_box(value, pad_degenerate, *, strict=False):
+    if ("x" in value and ("width" in value or "w" in value)
+            and not value.get("points") and "compactPoints" not in value):
         return _rotate(_box(value), value.get("rotation"))
+    # Read-only snapshots already carry the canonical bounds written alongside
+    # compact ink. Avoid decoding every point in large canvases on cache misses.
+    if (not strict and "compactPoints" in value and not value.get("points") and not value.get("vertices")
+            and value.get("bbox") is not None):
+        try:
+            return _box(value["bbox"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
     # Stroke points can extend beyond a stale client bbox. Keep both extents.
     boxes = []
     if value.get("bbox") is not None:
@@ -106,6 +117,8 @@ def _element_box(value):
             boxes.append(_box(value["bbox"]))
         except ValueError:
             pass
+    if "compactPoints" in value:
+        boxes.append(_box(compact_points_bounds(value["compactPoints"])))
     shape = value.get("shape") or value
     if "x1" in shape and "x2" in shape:
         x1, y1, x2, y2 = (_number(shape[k]) for k in ("x1", "y1", "x2", "y2"))
@@ -123,19 +136,21 @@ def _element_box(value):
     if not boxes:
         return None
     bounds = _union(boxes)
-    if bounds.left == bounds.right or bounds.top == bounds.bottom:
+    if pad_degenerate and (bounds.left == bounds.right or bounds.top == bounds.bottom):
         # A single pen sample or a horizontal line still occupies space.
         size = shape.get("strokeWidth") or (value.get("brush") or {}).get("size") or 1
         bounds = bounds.expand(max(0.5, _number(size) / 2))
-    return bounds
+    return _box(bounds)
 
 
-def element_bbox(value):
-    """Ignore malformed legacy geometry without hiding other valid canvas items."""
+def element_bbox(value, *, pad_degenerate=True, strict=False):
+    """Find element bounds, padding line and point extents for spatial queries."""
     try:
-        bounds = _element_box(value)
+        bounds = _element_box(value, pad_degenerate, strict=strict)
         return bounds.wire() if bounds else None
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        if strict:
+            raise ValueError(f"Invalid element geometry: {exc}") from exc
         return None
 
 
@@ -376,7 +391,7 @@ class CanvasIndex:
         width, height, margin = _number(width), _number(height), _number(margin)
         if width <= 0 or height <= 0 or margin < 0:
             raise ValueError("Size must be positive and margin nonnegative")
-        if strategy not in ("closest", "right", "bottom", "margin"):
+        if strategy not in ("closest", "right", "bottom", "margin", "left", "above", "below"):
             raise ValueError("Unknown placement strategy")
         reserved = [_box(rect) for rect in reserve_rects or ()]
         extent = self.extent or _Box(0, 0, 0, 0)
@@ -386,6 +401,12 @@ class CanvasIndex:
             x0 = (origin if near is not None and strategy == "right" else extent).right + margin
         elif strategy == "bottom":
             y0 = (origin if near is not None else extent).bottom + margin
+        elif strategy == "left":
+            x0 = origin.left - width - margin
+        elif strategy == "above":
+            y0 = origin.top - height - margin
+        elif strategy == "below":
+            y0 = origin.bottom + margin
 
         # Best-first search visits the edges of actual blockers. The four outer
         # candidates bound the search even with a dense or adversarial layout.
@@ -426,6 +447,39 @@ class CanvasIndex:
             free.append(_Box(x, y0, x + width, y0 + height))
         return {"recommendedBbox": free[0].wire(), "confidence": confidence,
                 "alternatives": [box.wire() for box in free[1:]]}
+
+    def find_open_spaces(self, canvas_target_id, requests, *, exclude_layers=None, reserve_rects=None):
+        """Allocate a deterministic batch of disjoint rectangles on this snapshot."""
+        self._check_target(canvas_target_id)
+        if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= 32:
+            raise ValueError("requests must contain between 1 and 32 items")
+        reserved = [_box(rect) for rect in reserve_rects or ()]
+        spaces, unplaced = [], []
+        side_map = {"closest": "closest", "bottom": "bottom", "right": "right", "margin": "margin",
+                    "left": "left", "above": "above", "below": "below"}
+        for index, request in enumerate(requests):
+            width, height = _number(request["width"]), _number(request["height"])
+            margin = _number(request.get("margin", 16))
+            side = request.get("preferredSide", "closest")
+            if width <= 0 or height <= 0 or margin < 0:
+                raise ValueError("Size must be positive and margin nonnegative")
+            if side not in side_map:
+                raise ValueError("Unknown placement strategy")
+            near = request.get("nearBbox", request.get("near"))
+            result = self.find_free_rect(canvas_target_id, width, height, near=near,
+                                         strategy=side_map[side], margin=margin,
+                                         exclude_layers=exclude_layers, reserve_rects=reserved)
+            if result["confidence"] != "high":
+                unplaced.append(index)
+                continue
+            rect = _box(result["recommendedBbox"])
+            spaces.append({"index": index, "bbox": rect.wire()})
+            reserved.append(rect.expand(margin))
+        placed = len(spaces)
+        return {"spaces": spaces, "requestedCount": len(requests), "placedCount": placed,
+                "unplacedIndices": unplaced,
+                "status": "ok" if not unplaced else "partial" if placed else "no_space",
+                "cursor": self.cursor, "coordinateSystem": self.coordinate_system}
 
     def anchor_to(self, canvas_target_id, target_ref, placement, width, height, gap=16, cascade=False, layer_id=None):
         self._check_target(canvas_target_id)

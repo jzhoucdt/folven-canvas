@@ -23,10 +23,10 @@ import {
   brushLabels, localizeBrushName, penKinds, placeBeside, shapeLabels, useDarkPenSurface, engineeringModes, type PenKind,
 } from './penBoxShared';
 import { progressToValue, valueToProgress } from './penSliderScale';
-import {
-  attributeRange, clampAttribute, formatSize, useOutsideDismiss, usePenBoxController, useRadialWheelInput,
+import { usePenBoxController, useRadialWheelInput, attributeRange, clampAttribute, formatSize, useOutsideDismiss,
   type PenBoxController, type ScrubAttribute, type ShapeColorChannel,
 } from './usePenBoxController';
+import { useRegisterPenBoxVisible } from './penBoxVisibility';
 import { usePresence } from './usePresence';
 import {
   ORBITAL_GEOMETRY as orbit, ORBITAL_ORIENTATIONS, PEN_WHEEL_DRAG_THRESHOLD,
@@ -951,6 +951,7 @@ function QuickIsland({ controller, orientation, onExpand }: {
 }
 
 export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clipAvailable = false }: RadialPenWheelProps) {
+  useRegisterPenBoxVisible(true);
   const controller = usePenBoxController();
   const { isWriting, subscribeWriting } = useCanvasInteraction();
   const tool = useInkStore((s) => s.activeTool);

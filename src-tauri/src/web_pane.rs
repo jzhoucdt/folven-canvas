@@ -821,17 +821,66 @@ pub(crate) async fn web_pane_set_bounds(
     let view = child(&webview, &pane)?;
     if bounds.hidden() {
         view.hide().map_err(message)?;
+        parking::suspend_webview(&view);
     } else {
         view.set_position(bounds.position()).map_err(message)?;
         view.set_size(bounds.size()).map_err(message)?;
         if pane.bounds.hidden() {
             view.show().map_err(message)?;
+            parking::resume_webview(&view);
         }
     }
     if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
         entry.bounds = bounds;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod parking {
+    use super::*;
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+    };
+    use windows_core::Interface;
+
+    pub(super) fn suspend_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let handler = TrySuspendCompletedHandler::create(Box::new(|status, suspended| {
+                let _ = (status, suspended);
+                Ok(())
+            }));
+            let _ = core.TrySuspend(&handler);
+        });
+        let _ = result;
+    }
+
+    pub(super) fn resume_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let _ = core.Resume();
+        });
+        let _ = result;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod parking {
+    use super::Webview;
+
+    pub(super) fn suspend_webview(_view: &Webview) {}
+    pub(super) fn resume_webview(_view: &Webview) {}
 }
 
 #[tauri::command]
