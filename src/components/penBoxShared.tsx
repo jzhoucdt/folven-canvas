@@ -16,6 +16,7 @@ import './floatingPenBox.css';
 import {
   attributeRange, clampAttribute, formatSize, type PenBoxController, type ScrubAttribute,
 } from './usePenBoxController';
+import { usePresence } from './usePresence';
 
 export type PenKind = Exclude<BrushKind, 'eraser'>;
 export const brushIcons: Record<PenKind, LucideIcon> = { gel: Pen, fountain: Feather, ballpoint: Pen, pencil: Pencil, highlighter: Highlighter, engineering: ArrowUpRight, neon: Sparkles };
@@ -526,7 +527,8 @@ export function placeBeside(rect: DOMRect, w: number, h: number): { left: number
  * panel's rendered size and returns viewport coordinates; it re-runs on resize, on content resize and whenever
  * `placeKey` changes.
  */
-export function FloatingPanel({ place, placeKey, className = '', children, ...rest }: {
+export function FloatingPanel({ open = true, place, placeKey, className = '', children, ...rest }: {
+  open?: boolean;
   place(width: number, height: number): { left: number; top: number };
   placeKey: string;
   className?: string;
@@ -534,10 +536,18 @@ export function FloatingPanel({ place, placeKey, className = '', children, ...re
 } & Omit<React.HTMLAttributes<HTMLElement>, 'children' | 'className'> & Record<`data-${string}`, string | undefined>) {
   const darkTone = useDarkPenSurface();
   const ref = useRef<HTMLElement>(null);
+  const { mounted, phase } = usePresence(open, ref);
   const placeRef = useRef(place);
   placeRef.current = place;
+  const lastChildrenRef = useRef<React.ReactNode>(children);
+  if (open) lastChildrenRef.current = children;
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {
+    if (!mounted) {
+      setPos(null);
+      return;
+    }
+    if (!open) return;
     const element = ref.current;
     if (!element) return;
     const update = () => {
@@ -552,10 +562,13 @@ export function FloatingPanel({ place, placeKey, className = '', children, ...re
       window.removeEventListener('resize', update);
       observer?.disconnect();
     };
-  }, [placeKey]);
+  }, [placeKey, mounted, open]);
+  if (!mounted) return null;
+  const exiting = phase === 'exiting';
   return createPortal(<LiquidSurface as="section" ref={ref} {...rest} tier="surface" bucket="lg-refract-card" darkTone={darkTone}
+    data-presence={phase} aria-hidden={exiting ? true : undefined} inert={exiting ? true : undefined}
     className={`ink-pen-panel fixed z-[55] overflow-y-auto rounded-[20px] text-[var(--ink-text-primary)] ${className}`}
     style={{ left: pos?.left ?? 0, top: pos?.top ?? 0, visibility: pos ? undefined : 'hidden', boxShadow: 'var(--ink-shadow-lg)' }}>
-    {children}
+    {open ? children : lastChildrenRef.current}
   </LiquidSurface>, document.body);
 }

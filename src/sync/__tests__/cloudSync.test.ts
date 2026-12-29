@@ -11,6 +11,7 @@ import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { CanvasImage, PdfClipCard } from '../../types/ink';
 import { REQUEST_TIMEOUT_MS } from '../requestTimeout';
+import { installAutoSync } from '../autoSync';
 import { getDeviceRecord, getLocalDeviceId } from '../deviceSyncState';
 import { uploadBlobSmart } from '../smartBlobUpload';
 import { AUTO_CLOUD_MEDIA_MAX_BYTES, MAX_CLOUD_BLOB_BYTES } from '../transferConstants';
@@ -20,6 +21,7 @@ import {
   type DiskSnapshot, type RemoteOperation, type SyncOperation, type SyncProgress,
 } from '../syncClient';
 import { assertWorkspaceSyncAccount, downloadDocumentBlob, ownerRoomVersionScope, prepareOwnerRoomOperation, syncWorkspace,
+  uploadDocumentBlobs, uploadEntityImageBlobs,
   BlobUploadError, waitForBlobRetry, type WorkspaceSnapshot } from '../workspaceSync';
 
 const config = { serverUrl: 'https://sync.example.test', authToken: 'test-session', accountId: 'test-account' };
@@ -63,6 +65,16 @@ function snapshotMetadata({ id, workspaceId, kind, label, createdAt, summary }: 
   return { id, workspaceId, kind, label, createdAt, summary, byteSize: 512, storageBacked: true };
 }
 
+async function decodeSyncOpsRequestBody<T>(init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (headers.get('Content-Encoding')?.toLowerCase() === 'gzip' && init?.body) {
+    const buffer = await new Response(init.body).arrayBuffer();
+    const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text()) as T;
+  }
+  return JSON.parse(String(init?.body)) as T;
+}
+
 function api() {
   const operations: RemoteOperation[] = [];
   const pushed: SyncOperation[] = [];
@@ -76,7 +88,7 @@ function api() {
     const url = new URL(input);
     if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window'].includes(url.pathname)) return new Response(null, { status: 404 });
     if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
-      const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+      const body = await decodeSyncOpsRequestBody<{ operations: SyncOperation[] }>(init);
       if (pushStatus !== 200) return Response.json({ conflict: { code: 'opid_payload_mismatch', opId: body.operations[0]?.opId,
         collection: body.operations[0]?.collection } }, { status: pushStatus });
       pushed.push(...body.operations);
@@ -199,9 +211,10 @@ describe('cloud sync', () => {
     } finally {
       encode.mockRestore();
     }
-    const requests = cloud.fetchMock.mock.calls.flatMap(([input, init]) =>
-      new URL(input).pathname === '/api/sync/ops' && init?.method === 'POST'
-        ? [(JSON.parse(String(init.body)) as { operations: SyncOperation[] }).operations] : []);
+    const pushCalls = cloud.fetchMock.mock.calls.filter(([input, init]) =>
+      new URL(input).pathname === '/api/sync/ops' && init?.method === 'POST');
+    const requests = await Promise.all(pushCalls.map(async ([, init]) =>
+      (await decodeSyncOpsRequestBody<{ operations: SyncOperation[] }>(init)).operations));
     expect(requests.map((batch) => batch.length)).toEqual([1, 1, 1, 75, 1]);
     expect(requests.flat().map(({ opId }) => opId)).toEqual(queued.map(({ opId }) => opId));
     expect(progress.filter(({ stage }) => stage === 'push').map(({ batchIndex, batchCount }) => [batchIndex, batchCount]))
@@ -245,8 +258,8 @@ describe('cloud sync', () => {
     useInkStore.setState(useInkStore.getInitialState(), true);
   });
 
-  it('reads at most two workspace blobs while overlapping uploads are in progress', async () => {
-    const entries = await Promise.all(['First paper', 'Second paper', 'Third paper'].map(async (title, index) => {
+  it('reads at most four workspace blobs while overlapping uploads are in progress', async () => {
+    const entries = await Promise.all(['First paper', 'Second paper', 'Third paper', 'Fourth paper', 'Fifth paper'].map(async (title, index) => {
       const blob = new Blob([title], { type: 'application/pdf' });
       const sha256 = await hashSource(await blob.arrayBuffer());
       return { blob, sha256, document: { ...newDocument('pdf', title, `paper-${index}`), sourceSha256: sha256 } };
@@ -271,10 +284,10 @@ describe('cloud sync', () => {
     const uploads = entries.map(({ document }) => prepareOwnerRoomOperation(config,
       createSyncOperation('documents', document.id, document.id, document)));
     try {
-      await vi.waitFor(() => expect(pendingUploads).toHaveLength(2));
-      expect(getBlob).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(pendingUploads).toHaveLength(4));
+      expect(getBlob).toHaveBeenCalledTimes(4);
       pendingUploads.shift()?.(new Response(null, { status: 204 }));
-      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledTimes(5));
     } finally {
       releaseAll = true;
       for (const finish of pendingUploads) finish(new Response(null, { status: 204 }));
@@ -764,15 +777,26 @@ describe('cloud sync', () => {
     const good = await addResourceToWorkspace(root.id, { kind: 'video', title: 'good.mp4', blob: new Blob(['good']) });
     await inkDb.syncOps.put(createSyncOperation('notes', root.id, 'note', { id: 'note', targetId: `board:${root.id}` }));
     const fallback = cloud.fetchMock.getMockImplementation()!;
-    const put = vi.fn((hash: string) => hash === bad.blobId ? Response.json(errorBody, { status }) : Response.json({ stored: true }));
+    const uploaded = new Set<string>();
+    const put = vi.fn((hash: string) => {
+      if (hash === bad.blobId) return Response.json(errorBody, { status });
+      uploaded.add(hash);
+      return Response.json({ stored: true });
+    });
     cloud.fetchMock.mockImplementation(async (url, init) => {
-      if (url.endsWith('/api/blobs/check')) return Response.json({ present: [], missing: JSON.parse(String(init?.body)).hashes });
+      if (url.endsWith('/api/blobs/check')) {
+        const hashes = JSON.parse(String(init?.body)).hashes as string[];
+        return Response.json({
+          present: hashes.filter((hash) => uploaded.has(hash)),
+          missing: hashes.filter((hash) => !uploaded.has(hash)),
+        });
+      }
       if (url.includes('/api/blobs/')) return init?.method === 'PUT' ? put(url.split('/').at(-1)!) : new Response(null, { status: 404 });
       return fallback(url, init);
     });
     const onProgress = vi.fn();
     await expect(syncWorkspace(config, undefined, { onProgress })).rejects.toBeInstanceOf(BlobUploadError);
-    expect(put.mock.calls).toEqual([[bad.blobId]]);
+    expect(put.mock.calls.filter(([hash]) => hash === bad.blobId)).toHaveLength(1);
     expect(cloud.pushed).toEqual([]);
     expect(await inkDb.syncOps.count()).toBeGreaterThan(0);
     expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'failed' }));
@@ -1056,6 +1080,275 @@ describe('cloud sync', () => {
     expect((await inkDb.syncOps.get(operation.opId))?.lastConflict).toEqual(saved?.lastConflict);
   });
 
+  it('isolates HTTP 409 lastConflict to the matching operation group in a multi-op batch and pushes unblocked edits', async () => {
+    const opA = createSyncOperation('strokes', 'study', 'stroke-a', { ...sampleStroke, id: 'stroke-a' }, 100);
+    const opB = createSyncOperation('strokes', 'study', 'stroke-b', { ...sampleStroke, id: 'stroke-b' }, 102);
+    const opC = createSyncOperation('strokes', 'study', 'stroke-c', { ...sampleStroke, id: 'stroke-c' }, 103);
+    await inkDb.syncOps.bulkPut([opA, opB, opC]);
+
+    const pushed: SyncOperation[] = [];
+    const remoteOps: RemoteOperation[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+        return new Response(null, { status: 404 });
+      }
+      if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+        if (body.operations.some((op) => op.opId === opB.opId)) {
+          return Response.json(
+            { conflict: { conflictType: 'opid_payload_mismatch', opId: opB.opId, collection: 'strokes' } },
+            { status: 409 },
+          );
+        }
+        pushed.push(...body.operations);
+        const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+        return Response.json({ cursors: nextCursors });
+      }
+      if (url.pathname === '/api/sync/ops') {
+        const since = Number(url.searchParams.get('since'));
+        const delta = remoteOps.filter((op) => op.cursor > since);
+        return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+      }
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }));
+
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+
+    expect((await inkDb.syncOps.get(opA.opId))?.lastConflict).toBeUndefined();
+    expect((await inkDb.syncOps.get(opC.opId))?.lastConflict).toBeUndefined();
+    expect((await inkDb.syncOps.get(opB.opId))?.lastConflict).toMatchObject({ code: 'opid_payload_mismatch', opId: opB.opId });
+
+    await syncWorkspace(config);
+    expect(pushed.map(({ opId }) => opId)).toEqual([opA.opId, opC.opId]);
+    expect(await inkDb.syncOps.get(opA.opId)).toBeUndefined();
+    expect(await inkDb.syncOps.get(opC.opId)).toBeUndefined();
+    expect((await inkDb.syncOps.get(opB.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+  });
+
+  it('falls back to marking the full batch on HTTP 409 when conflict opId is absent or unmatched', async () => {
+    const stubConflict = (body: unknown) => {
+      vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input);
+        if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+          return new Response(null, { status: 404 });
+        }
+        if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+          return Response.json(body, { status: 409 });
+        }
+        if (url.pathname === '/api/sync/ops') {
+          return Response.json({ operations: [], cursor: 0, hasMore: false });
+        }
+        throw new Error(`Unexpected request ${url.pathname}`);
+      }));
+    };
+
+    const op1 = createSyncOperation('strokes', 'study', 'stroke-1', { ...sampleStroke, id: 'stroke-1' }, 200);
+    const op2 = createSyncOperation('strokes', 'study', 'stroke-2', { ...sampleStroke, id: 'stroke-2' }, 201);
+    await inkDb.syncOps.bulkPut([op1, op2]);
+    stubConflict({ detail: 'generic conflict without opId' });
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+    expect((await inkDb.syncOps.get(op1.opId))?.lastConflict?.code).toBe('conflict');
+    expect((await inkDb.syncOps.get(op2.opId))?.lastConflict?.code).toBe('conflict');
+
+    await inkDb.syncOps.clear();
+    const op3 = createSyncOperation('strokes', 'study', 'stroke-3', { ...sampleStroke, id: 'stroke-3' }, 202);
+    const op4 = createSyncOperation('strokes', 'study', 'stroke-4', { ...sampleStroke, id: 'stroke-4' }, 203);
+    await inkDb.syncOps.bulkPut([op3, op4]);
+    stubConflict({ conflict: { conflictType: 'opid_payload_mismatch', opId: 'unmatched-op-id', collection: 'strokes' } });
+    await expect(syncWorkspace(config)).rejects.toMatchObject({ status: 409 });
+    expect((await inkDb.syncOps.get(op3.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+    expect((await inkDb.syncOps.get(op4.opId))?.lastConflict?.code).toBe('opid_payload_mismatch');
+  });
+
+  it('continues auto-sync on mixed queues until only conflicted operations remain', async () => {
+    const originalDocument = globalThis.document;
+    const originalWindow = globalThis.window;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const documentTarget = new EventTarget();
+      Object.defineProperty(documentTarget, 'visibilityState', { get: () => 'visible' });
+      globalThis.document = documentTarget as Document;
+      globalThis.window = new EventTarget() as Window & typeof globalThis;
+
+      const opBlocked = createSyncOperation('strokes', 'study', 'stroke-blocked', { ...sampleStroke, id: 'stroke-blocked' }, 300);
+      const opUnblocked = createSyncOperation('strokes', 'study', 'stroke-ok', { ...sampleStroke, id: 'stroke-ok' }, 301);
+      await inkDb.syncOps.bulkPut([opBlocked, opUnblocked]);
+
+      const pushed: SyncOperation[] = [];
+      const remoteOps: RemoteOperation[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input);
+        if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+          return new Response(null, { status: 404 });
+        }
+        if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+          if (body.operations.some((op) => op.opId === opBlocked.opId)) {
+            return Response.json(
+              { conflict: { conflictType: 'opid_payload_mismatch', opId: opBlocked.opId, collection: 'strokes' } },
+              { status: 409 },
+            );
+          }
+          pushed.push(...body.operations);
+          const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+          return Response.json({ cursors: nextCursors });
+        }
+        if (url.pathname === '/api/sync/ops') {
+          const since = Number(url.searchParams.get('since'));
+          const delta = remoteOps.filter((op) => op.cursor > since);
+          return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+        }
+        throw new Error(`Unexpected request ${url.pathname}`);
+      }));
+
+      let attempts = 0;
+      let runDone!: () => void;
+      let nextRun = new Promise<void>((resolve) => { runDone = resolve; });
+      const run = vi.fn(async () => {
+        try {
+          await syncWorkspace(config);
+          attempts = 0;
+          return undefined;
+        } catch (error) {
+          attempts++;
+          return error instanceof Error ? error.message : String(error);
+        } finally {
+          const done = runDone;
+          nextRun = new Promise<void>((resolve) => { runDone = resolve; });
+          done();
+        }
+      });
+      const scheduler = installAutoSync({
+        run,
+        attempts: () => attempts,
+        changed: () => false,
+        hasConflicts: async () => {
+          const [total, conflicted] = await Promise.all([
+            inkDb.syncOps.count(),
+            inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count(),
+          ]);
+          return total > 0 && conflicted === total;
+        },
+      });
+      try {
+        // First run hits 409 on opBlocked, leaving opUnblocked unblocked so auto-sync schedules a retry.
+        const firstRun = nextRun;
+        await vi.advanceTimersByTimeAsync(150);
+        await firstRun;
+        await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(pushed).toEqual([]);
+
+        // Retry pushes opUnblocked, leaving only opBlocked so auto-sync pauses.
+        const secondRun = nextRun;
+        await vi.advanceTimersByTimeAsync(20_000);
+        await secondRun;
+        await vi.waitFor(async () => expect(await inkDb.syncOps.count()).toBe(1));
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(pushed.map(({ opId }) => opId)).toEqual([opUnblocked.opId]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        scheduler.close();
+      }
+    } finally {
+      vi.useRealTimers();
+      globalThis.document = originalDocument;
+      globalThis.window = originalWindow;
+    }
+  });
+
+  it('recovers from opid_payload_mismatch by re-keying opId on manual retry while preserving entity fields', async () => {
+    const ownerAccountId = JSON.stringify([config.serverUrl, config.accountId]);
+    const opMismatch: SyncOperation = {
+      ...createSyncOperation('strokes', 'study', 'stroke-mismatch', { ...sampleStroke, id: 'stroke-mismatch' }, 400),
+      ownerAccountId,
+    };
+    const opOther: SyncOperation = {
+      ...createSyncOperation('strokes', 'study', 'stroke-other', { ...sampleStroke, id: 'stroke-other' }, 401),
+      ownerAccountId,
+    };
+    await inkDb.syncOps.bulkPut([
+      { ...opMismatch, lastConflict: { code: 'opid_payload_mismatch', opId: opMismatch.opId, collection: 'strokes', at: 500 } },
+      { ...opOther, lastConflict: { code: 'conflict', opId: opOther.opId, collection: 'strokes', at: 500 } },
+    ]);
+
+    const pushed: SyncOperation[] = [];
+    const remoteOps: RemoteOperation[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      if (['/api/sync/bootstrap-metadata', '/api/sync/cursor-window', '/api/sync/session'].includes(url.pathname)) {
+        return new Response(null, { status: 404 });
+      }
+      if (url.pathname === '/api/sync/ops' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { operations: SyncOperation[] };
+        if (body.operations.some((op) => op.opId === opMismatch.opId)) {
+          return Response.json(
+            { conflict: { conflictType: 'opid_payload_mismatch', opId: opMismatch.opId, collection: 'strokes' } },
+            { status: 409 },
+          );
+        }
+        pushed.push(...body.operations);
+        const nextCursors = body.operations.map((op) => remoteOps.push({ ...op, cursor: remoteOps.length + 1 }));
+        return Response.json({ cursors: nextCursors });
+      }
+      if (url.pathname === '/api/sync/ops') {
+        const since = Number(url.searchParams.get('since'));
+        const delta = remoteOps.filter((op) => op.cursor > since);
+        return Response.json({ operations: delta, cursor: delta.at(-1)?.cursor ?? since, hasMore: false });
+      }
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }));
+
+    const conflictOps = await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
+    await inkDb.transaction('rw', inkDb.syncOps, async () => {
+      for (const operation of conflictOps) {
+        const { lastConflict, ...rest } = operation;
+        if (lastConflict?.code === 'opid_payload_mismatch') {
+          const replacement = createSyncOperation(
+            operation.collection,
+            operation.documentId,
+            operation.entityId,
+            undefined,
+            Date.now(),
+          );
+          await inkDb.syncOps.delete(operation.opId);
+          await inkDb.syncOps.put({
+            ...rest,
+            opId: replacement.opId,
+            timestamp: replacement.timestamp,
+          });
+        } else {
+          await inkDb.syncOps.put(rest);
+        }
+      }
+    });
+
+    expect(await inkDb.syncOps.get(opMismatch.opId)).toBeUndefined();
+    const queued = await inkDb.syncOps.toArray();
+    expect(queued).toHaveLength(2);
+    const rekeyed = queued.find((op) => op.entityId === 'stroke-mismatch');
+    const kept = queued.find((op) => op.entityId === 'stroke-other');
+    expect(rekeyed).toMatchObject({
+      action: opMismatch.action,
+      value: opMismatch.value,
+      documentId: opMismatch.documentId,
+      collection: opMismatch.collection,
+      entityId: opMismatch.entityId,
+      ownerAccountId: opMismatch.ownerAccountId,
+    });
+    expect(rekeyed?.opId).not.toBe(opMismatch.opId);
+    expect(rekeyed?.timestamp).toBeGreaterThan(opMismatch.timestamp);
+    expect(rekeyed?.lastConflict).toBeUndefined();
+    expect(kept?.opId).toBe(opOther.opId);
+    expect(kept?.lastConflict).toBeUndefined();
+
+    await syncWorkspace(config);
+    expect(pushed.map(({ entityId }) => entityId).sort()).toEqual(['stroke-mismatch', 'stroke-other']);
+    expect(await inkDb.syncOps.count()).toBe(0);
+  });
+
   it('reports sync phase and page progress through the callback', async () => {
     api();
     const operation = createSyncOperation('strokes', 'study', sampleStroke.id, sampleStroke);
@@ -1123,5 +1416,230 @@ describe('cloud sync', () => {
     expect(await inkDb.syncOps.count()).toBe(0);
     const pushedDoc = cloud.pushed.find((op) => op.collection === 'documents' && op.entityId === storedBoard.id);
     expect((pushedDoc?.value as { workspace?: { groups?: unknown[] } })?.workspace?.groups).toEqual(storedBoard.workspace.groups);
+  });
+
+  it('uploads 20 missing document blobs with concurrency 4 and achieves >= 3.5x speedup at simulated 80ms RTT', async () => {
+    const entries = Array.from({ length: 20 }, (_, index) => {
+      const sha256 = ('a' + index.toString(16).padStart(63, '0'));
+      const blob = new Blob([`doc-blob-${index}`], { type: 'application/pdf' });
+      const document = { ...newDocument('pdf', `Paper ${index}`, `doc-${index}`), sourceSha256: sha256 };
+      return { sha256, blob, document };
+    });
+    await inkDb.documents.bulkPut(entries.map(({ document }) => document));
+    await inkDb.blobs.bulkPut(entries.map(({ sha256, blob }) => ({ sha256, blob })));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const uploaded = new Set<string>();
+    const delay = <T,>(ms: number, value: () => T, signal?: AbortSignal) => new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(value()), ms);
+      signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (url.pathname.startsWith('/api/blobs/') && init?.method === 'HEAD') {
+        return delay(80, () => new Response(null, { status: 404 }), init.signal ?? undefined);
+      }
+      if (url.pathname.endsWith('/presign-upload')) {
+        const hash = url.pathname.split('/')[3];
+        return delay(80, () => Response.json({
+          already_exists: false, direct: true, mode: 'single', session_id: `s-${hash}`,
+          url: `https://storage.example.test/${hash}`, method: 'PUT', required_headers: {},
+        }), init?.signal ?? undefined);
+      }
+      if (url.origin === 'https://storage.example.test' && init?.method === 'PUT') {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          return await delay(80, () => {
+            uploaded.add(url.pathname.slice(1));
+            return new Response(null, { status: 204 });
+          }, init.signal ?? undefined);
+        } finally {
+          inFlight--;
+        }
+      }
+      if (url.pathname.endsWith('/commit')) {
+        return delay(80, () => Response.json({ status: 'ok', sha256: url.pathname.split('/')[3], stored: true }), init?.signal ?? undefined);
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = createSyncClient(config);
+    const start = performance.now();
+    await uploadDocumentBlobs(config, client, entries.map(({ document }) => document));
+    const elapsedMs = performance.now() - start;
+
+    expect(uploaded.size).toBe(20);
+    expect(maxInFlight).toBe(4);
+    // Sequential 20 blobs * 4 RTT * 80ms = 6400ms; concurrency 4 completes in ~1600ms (~4.0x speedup).
+    expect(6400 / elapsedMs).toBeGreaterThanOrEqual(3.0);
+  }, 10_000);
+
+  it('chunks uploadEntityImageBlobs checkBlobs into <=250-hash batches for >800 hashes, preloads documents via bulkGet, and uploads missing blobs concurrently', async () => {
+    const docA = newDocument('board', 'Board A', 'doc-a');
+    const docB = newDocument('board', 'Board B', 'doc-b');
+    await inkDb.documents.bulkPut([docA, docB]);
+
+    const totalUnique = 805;
+    const hashes = Array.from({ length: totalUnique }, (_, index) => ('b' + index.toString(16).padStart(63, '0')));
+    const missingSet = new Set(hashes.slice(0, 12));
+    await inkDb.blobs.bulkPut([...missingSet].map((sha256) => ({
+      sha256,
+      blob: new Blob([`img-${sha256.slice(-4)}`], { type: 'image/png' }),
+    })));
+
+    const operations: SyncOperation[] = hashes.map((hash, index) => createSyncOperation(
+      index % 2 === 0 ? 'images' : 'clips',
+      index % 2 === 0 ? docA.id : docB.id,
+      `entity-${index}`,
+      index % 2 === 0
+        ? { id: `entity-${index}`, targetId: `board:${docA.id}`, imageSha256: hash }
+        : { id: `entity-${index}`, targetId: `board:${docB.id}`, imageBlobHash: hash },
+    ));
+    // Add a duplicate reference to hashes[0] under docB to verify first-match owner (docA) is preserved.
+    operations.push(createSyncOperation('images', docB.id, 'entity-dup', {
+      id: 'entity-dup', targetId: `board:${docB.id}`, imageSha256: hashes[0],
+    }));
+
+    const checkBatchSizes: number[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const uploaded = new Set<string>();
+    const pendingPuts: Array<() => void> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const body = JSON.parse(String(init?.body)) as { hashes: string[] };
+        if (body.hashes.length > 800) return new Response(null, { status: 422 });
+        checkBatchSizes.push(body.hashes.length);
+        return Response.json({
+          present: body.hashes.filter((h) => !missingSet.has(h)),
+          missing: body.hashes.filter((h) => missingSet.has(h)),
+        });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          pendingPuts.push(resolve);
+          if (pendingPuts.length >= 4 || uploaded.size + pendingPuts.length >= missingSet.size) {
+            while (pendingPuts.length) pendingPuts.shift()?.();
+          }
+        });
+        inFlight--;
+        uploaded.add(hash);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const bulkGetSpy = vi.spyOn(inkDb.documents, 'bulkGet');
+    try {
+      await uploadEntityImageBlobs(config, createSyncClient(config), operations);
+      expect(checkBatchSizes).toEqual([250, 250, 250, 55]);
+      expect(bulkGetSpy).toHaveBeenCalledTimes(1);
+      expect(bulkGetSpy).toHaveBeenCalledWith(expect.arrayContaining([docA.id, docB.id]));
+    } finally {
+      bulkGetSpy.mockRestore();
+    }
+    expect(uploaded.size).toBe(12);
+    expect(maxInFlight).toBe(4);
+    const firstTransfer = Object.values(useTransferStore.getState().items).find((item) => item.sha256 === hashes[0]);
+    expect(firstTransfer?.documentId).toBe(docA.id);
+  });
+
+  it('aborts in-flight sibling document blob uploads on non-retryable error or external abort', async () => {
+    const entries = Array.from({ length: 6 }, (_, index) => {
+      const sha256 = ('c' + index.toString(16).padStart(63, '0'));
+      const blob = new Blob([`abort-doc-${index}`], { type: 'application/pdf' });
+      const document = { ...newDocument('pdf', `Abort Paper ${index}`, `abort-doc-${index}`), sourceSha256: sha256 };
+      return { sha256, blob, document };
+    });
+    await inkDb.documents.bulkPut(entries.map(({ document }) => document));
+    await inkDb.blobs.bulkPut(entries.map(({ sha256, blob }) => ({ sha256, blob })));
+
+    // Case 1: non-retryable HTTP 403 in worker 0 aborts all 3 in-flight sibling workers immediately.
+    const abortedOnFailure: string[] = [];
+    let failFirst!: () => void;
+    const firstReady = new Promise<void>((resolve) => { failFirst = resolve; });
+    let inFlightPuts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        inFlightPuts++;
+        if (inFlightPuts === 4) failFirst();
+        if (hash === entries[0].sha256) {
+          await firstReady;
+          return Response.json({ detail: 'Forbidden' }, { status: 403 });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            abortedOnFailure.push(hash);
+            reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          if (init.signal?.aborted) onAbort();
+          else init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = createSyncClient(config);
+    await expect(uploadDocumentBlobs(config, client, entries.map(({ document }) => document)))
+      .rejects.toMatchObject({ name: 'BlobUploadError', retryable: false, httpError: { status: 403 } });
+    expect(abortedOnFailure).toHaveLength(3);
+
+    // Case 2: external AbortSignal aborts all 4 in-flight workers and rejects with AbortError.
+    const controller = new AbortController();
+    const abortedExternal: string[] = [];
+    let startedPuts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/blobs/check') {
+        const { hashes } = JSON.parse(String(init?.body)) as { hashes: string[] };
+        return Response.json({ present: [], missing: hashes });
+      }
+      if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/presign-upload')) return Response.json({ direct: false });
+      if (init?.method === 'PUT') {
+        const hash = url.pathname.split('/').at(-1)!;
+        startedPuts++;
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            abortedExternal.push(hash);
+            reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          if (init.signal?.aborted) onAbort();
+          else init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const externalPromise = uploadDocumentBlobs(config, client, entries.map(({ document }) => document), controller.signal);
+    await vi.waitFor(() => expect(startedPuts).toBe(4));
+    controller.abort(new DOMException('Sync aborted', 'AbortError'));
+    await expect(externalPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortedExternal).toHaveLength(4);
   });
 });

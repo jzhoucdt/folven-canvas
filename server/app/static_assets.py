@@ -2,8 +2,6 @@
 
 from email.utils import parsedate_to_datetime
 from datetime import timezone
-import gzip
-import io
 import mimetypes
 import os
 from pathlib import Path
@@ -12,8 +10,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
-from starlette.datastructures import Headers, MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.datastructures import Headers
+
+from .compression import ContentAwareGZipMiddleware
 
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 HTML_CACHE_CONTROL = "no-cache"
@@ -33,30 +32,6 @@ _NOT_MODIFIED_HEADERS = (
 # Matches content-hashed asset stems such as "index-B3x9k2_a" or "vendor.a1b2c3d4"
 # (at least 8 hash characters including at least one digit to avoid false positives on plain words).
 _HASHED_STEM_RE = re.compile(r"[-.](?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{8,}$")
-
-_COMPRESSIBLE_MEDIA_TYPES = frozenset({
-    "application/javascript",
-    "application/x-javascript",
-    "application/json",
-    "application/manifest+json",
-    "application/wasm",
-    "application/x-ndjson",
-    "application/xhtml+xml",
-    "application/xml",
-    "image/svg+xml",
-})
-
-
-def _is_compressible_content_type(content_type: str) -> bool:
-    media_type = content_type.split(";", 1)[0].strip().lower()
-    if not media_type or media_type == "text/event-stream":
-        return False
-    if media_type.startswith("text/"):
-        return True
-    if media_type in _COMPRESSIBLE_MEDIA_TYPES:
-        return True
-    return media_type.endswith(("+json", "+xml"))
-
 
 def _accepts_encoding(accept_encoding: str, coding_name: str) -> bool:
     qualities: dict[str, float] = {}
@@ -78,119 +53,11 @@ def _accepts_encoding(accept_encoding: str, coding_name: str) -> bool:
     return 0.0 < quality <= 1.0
 
 
-class _SelectiveGZipResponder:
-    """Version-independent ASGI gzip responder with status and media-type exclusions."""
+class CompressibleGZipMiddleware(ContentAwareGZipMiddleware):
+    """Compatibility name for the shared content-aware gzip middleware."""
 
-    def __init__(self, app: ASGIApp, minimum_size: int, compresslevel: int = 6) -> None:
-        self.app = app
-        self.minimum_size = minimum_size
-        self.compresslevel = compresslevel
-        self.send: Send
-        self.initial_message: Message = {}
-        self.started = False
-        self.excluded = False
-        self.gzip_buffer: io.BytesIO | None = None
-        self.gzip_file: gzip.GzipFile | None = None
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        self.send = send
-        try:
-            await self.app(scope, receive, self.send_with_gzip)
-        finally:
-            if self.gzip_file is not None and not self.gzip_file.closed:
-                self.gzip_file.close()
-
-    async def send_with_gzip(self, message: Message) -> None:
-        message_type = message["type"]
-        if message_type == "http.response.start":
-            self.initial_message = message
-            status = message.get("status", 200)
-            headers = Headers(raw=self.initial_message["headers"])
-            content_type = headers.get("content-type", "")
-            self.excluded = (
-                "content-encoding" in headers
-                or status < 200
-                or status in {204, 206, 304}
-                or not _is_compressible_content_type(content_type)
-            )
-            if self.excluded:
-                self.started = True
-                await self.send(message)
-            return
-
-        if message_type != "http.response.body" or self.excluded:
-            await self.send(message)
-            return
-
-        body = message.get("body", b"")
-        more_body = message.get("more_body", False)
-
-        if not self.started and not more_body:
-            self.started = True
-            if len(body) < self.minimum_size:
-                await self.send(self.initial_message)
-                await self.send(message)
-                return
-            compressed = gzip.compress(body, compresslevel=self.compresslevel)
-            headers = MutableHeaders(raw=self.initial_message["headers"])
-            headers["Content-Encoding"] = "gzip"
-            headers["Content-Length"] = str(len(compressed))
-            headers.add_vary_header("Accept-Encoding")
-            await self.send(self.initial_message)
-            await self.send({"type": "http.response.body", "body": compressed, "more_body": False})
-            return
-
-        if not self.started:
-            self.started = True
-            headers = MutableHeaders(raw=self.initial_message["headers"])
-            headers["Content-Encoding"] = "gzip"
-            if "content-length" in headers:
-                del headers["content-length"]
-            headers.add_vary_header("Accept-Encoding")
-            self.gzip_buffer = io.BytesIO()
-            self.gzip_file = gzip.GzipFile(
-                mode="wb",
-                fileobj=self.gzip_buffer,
-                compresslevel=self.compresslevel,
-            )
-            await self.send(self.initial_message)
-
-        assert self.gzip_file is not None and self.gzip_buffer is not None
-        if body:
-            self.gzip_file.write(body)
-        if not more_body:
-            self.gzip_file.close()
-        else:
-            self.gzip_file.flush()
-        chunk = self.gzip_buffer.getvalue()
-        self.gzip_buffer.seek(0)
-        self.gzip_buffer.truncate()
-        await self.send({"type": "http.response.body", "body": chunk, "more_body": more_body})
-
-
-class CompressibleGZipMiddleware:
-    """GZip middleware that only compresses compressible text/JSON/JS/CSS/SVG/WASM responses."""
-
-    def __init__(self, app: ASGIApp, minimum_size: int = 500, compresslevel: int = 6) -> None:
-        self.app = app
-        self.minimum_size = minimum_size
-        self.compresslevel = compresslevel
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("method") == "HEAD":
-            await self.app(scope, receive, send)
-            return
-
-        headers = Headers(scope=scope)
-        accept_encoding = headers.get("accept-encoding", "")
-        if _accepts_encoding(accept_encoding, "gzip"):
-            responder: ASGIApp = _SelectiveGZipResponder(
-                self.app, self.minimum_size, compresslevel=self.compresslevel,
-            )
-        else:
-            await self.app(scope, receive, send)
-            return
-        await responder(scope, receive, send)
+    def __init__(self, app, minimum_size: int = 500, compresslevel: int = 6) -> None:
+        super().__init__(app, minimum_size=minimum_size, compresslevel=compresslevel)
 
 
 def _has_unsafe_raw_path(request: Request) -> bool:

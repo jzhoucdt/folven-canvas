@@ -67,13 +67,28 @@ export function levelShapeRotation(angle: number, enabled = true): number | unde
   if (enabled && Math.abs(angle - turns * quarterTurn) <= 7 * degrees + epsilon) return turns;
 }
 
-export function snapBoundsTranslation(moving: readonly BBox[], targets: readonly BBox[], delta: Point, zoom: number): Point {
+export interface BoundsSnapGuides {
+  vertical: number[];
+  horizontal: number[];
+}
+
+export interface BoundsTranslationSnapResult extends Point {
+  guides: BoundsSnapGuides;
+}
+
+export function snapBoundsTranslation(
+  moving: readonly BBox[],
+  targets: readonly BBox[],
+  delta: Point,
+  zoom: number,
+): BoundsTranslationSnapResult {
   const tolerance = alignmentTolerance / zoom;
   const axes = (min: number, max: number) => [min, (min + max) / 2, max];
   const snap = (axis: Axis, min: 'minX' | 'minY', max: 'maxX' | 'maxY') => {
     const sourceLines = moving.flatMap((bounds) => axes(bounds[min], bounds[max]));
     let correction = 0;
     let nearest = tolerance + epsilon;
+    let matchedLine: number | undefined;
     for (const target of targets) {
       for (const line of axes(target[min], target[max])) {
         for (const source of sourceLines) {
@@ -81,11 +96,21 @@ export function snapBoundsTranslation(moving: readonly BBox[], targets: readonly
           if (Math.abs(offset) < nearest) {
             nearest = Math.abs(offset);
             correction = offset;
+            matchedLine = line;
           }
         }
       }
     }
-    return delta[axis] + correction;
+    return { value: delta[axis] + correction, guide: matchedLine };
   };
-  return { x: snap('x', 'minX', 'maxX'), y: snap('y', 'minY', 'maxY') };
+  const snappedX = snap('x', 'minX', 'maxX');
+  const snappedY = snap('y', 'minY', 'maxY');
+  return {
+    x: snappedX.value,
+    y: snappedY.value,
+    guides: {
+      vertical: snappedX.guide === undefined ? [] : [snappedX.guide],
+      horizontal: snappedY.guide === undefined ? [] : [snappedY.guide],
+    },
+  };
 }

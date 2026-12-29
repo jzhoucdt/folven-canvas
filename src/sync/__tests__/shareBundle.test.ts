@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newDocument } from '../../store/library';
-import type { ShareBootstrap } from '../collabClient';
-import { fetchShareBundle, readShareBundleMetrics, resetShareBundleMetrics } from '../shareBundle';
+import type { ShareBootstrap, ShareSkeleton } from '../collabClient';
+import { fetchShareBundle, fetchShareSkeletonBundle, readShareBundleMetrics, resetShareBundleMetrics } from '../shareBundle';
 import type { RemoteOperation } from '../syncClient';
 
 const serverUrl = 'https://sync.example.test';
@@ -184,6 +184,75 @@ describe('fetchShareBundle', () => {
     await expect(fetchShareBundle(serverUrl, token, sessionToken, controller.signal, callbacks)).rejects.toBe(cancellation);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(callbacks.onIncremental).not.toHaveBeenCalled();
+  });
+
+  it('forwards bearer auth on bundle manifest, chunk, fallback bootstrap, and skeleton chunk requests', async () => {
+    const authToken = 'share-bearer-token';
+    const { fetchMock } = await bundle(snapshot, [stroke]);
+    const callbacks = { onSnapshot: vi.fn(), onIncremental: vi.fn() };
+    await expect(fetchShareBundle(serverUrl, token, sessionToken, undefined, callbacks, authToken))
+      .resolves.toEqual({ cursor: 20, source: 'bundle' });
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${authToken}`);
+      expect(init?.credentials).toBe('omit');
+    }
+
+    const fallbackFetch = vi.fn(async (input: string, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${authToken}`);
+      expect(init?.credentials).toBe('omit');
+      if (new URL(input).pathname === bundlePath) return new Response(null, { status: 404 });
+      return Response.json(snapshot);
+    });
+    vi.stubGlobal('fetch', fallbackFetch);
+    await expect(fetchShareBundle(serverUrl, token, sessionToken, undefined, callbacks, authToken))
+      .resolves.toEqual({ cursor: 10, source: 'bootstrap' });
+    expect(fallbackFetch).toHaveBeenCalledTimes(2);
+
+    const meta = await split(JSON.stringify({ spatialLinks: [] }));
+    const targetPayload = await split(JSON.stringify({
+      targetId: `board:${workspace.id}`, strokes: [], notes: [], clips: [], images: [], docRefs: [], pageFrames: [],
+    }));
+    const skeleton: ShareSkeleton = {
+      share: snapshot.share,
+      cursor: 10,
+      workspace,
+      documents: [workspace],
+      participants: [],
+      blobHashes: [],
+      initialTargetId: `board:${workspace.id}`,
+      totalEntities: 0,
+      bundle: {
+        shareId: snapshot.share.id,
+        workspaceId: workspace.id,
+        cursor: 10,
+        encoding: 'identity',
+        chunkBytes,
+        createdAt: 100,
+        targets: [{ targetId: `board:${workspace.id}`, chunks: targetPayload.hashes, bytes: targetPayload.bytes, entityCount: 0 }],
+        metaChunks: meta.hashes,
+        metaBytes: meta.bytes,
+        opChunks: [],
+        opBytes: 0,
+      },
+    };
+    const skeletonFetch = vi.fn(async (input: string, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${authToken}`);
+      expect(init?.credentials).toBe('omit');
+      const path = new URL(input).pathname;
+      if (path.endsWith('/skeleton')) return Response.json(skeleton);
+      const hash = path.split('/').at(-1) ?? '';
+      const chunk = meta.chunks.get(hash) ?? targetPayload.chunks.get(hash);
+      if (!chunk) throw new Error(`Unexpected chunk ${hash}`);
+      return new Response(chunk);
+    });
+    vi.stubGlobal('fetch', skeletonFetch);
+    await expect(fetchShareSkeletonBundle(serverUrl, token, sessionToken, undefined, {
+      onSnapshot: vi.fn(),
+      onIncremental: vi.fn(),
+      onMeta: vi.fn(),
+      onTarget: vi.fn(),
+    }, authToken)).resolves.toEqual({ cursor: 10, source: 'bundle', skeleton: true });
+    expect(skeletonFetch).toHaveBeenCalledTimes(3);
   });
 
   it.each([true, false])('reads authorized chunks when the signed endpoint is available: %s', async (available) => {

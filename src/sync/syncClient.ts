@@ -1,3 +1,4 @@
+import type { LanguagePreference } from '../i18n/types';
 import type {
   CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, RemoteSessionState,
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
@@ -19,6 +20,8 @@ export const SYNC_IDLE_TIMEOUT_MS = 45_000;
 export const SNAPSHOT_UPLOAD_TIMEOUT_MS = 240_000;
 /** 快照请求体超过该长度才值得 gzip；小包压了反而多一次 CPU。 */
 export const SNAPSHOT_GZIP_MIN_BYTES = 64 * 1024;
+/** 同步操作推送超过 4 KB 时尝试 gzip 压缩。 */
+export const SYNC_OPS_GZIP_MIN_BYTES = 4 * 1024;
 /** 会话状态只是小字段，但也不能被 15s 默认超时卡住整次同步。 */
 export const SESSION_STATE_TIMEOUT_MS = 30_000;
 
@@ -86,6 +89,8 @@ export function isCloudQuotaError(error: unknown): error is CloudQuotaError {
 export interface AccountPreferences {
   inkos_startup_behavior?: 'restore_last' | 'always_bookshelf';
   inkos_default_sync_mode?: 'cloud' | 'local';
+  language?: LanguagePreference;
+  language_updated_at?: string;
 }
 
 export interface StorageWorkspaceItem {
@@ -466,17 +471,26 @@ export interface DiskSnapshotMetadata {
   storageBacked?: boolean;
 }
 
-export interface DiskSnapshot extends DiskSnapshotMetadata {
-  payload: WorkspaceSnapshotPayload;
+export interface DiskSnapshot<Payload = WorkspaceSnapshotPayload> extends DiskSnapshotMetadata {
+  payload: Payload;
 }
 
 export type DiskSnapshotInput = Pick<DiskSnapshot, 'id' | 'workspaceId' | 'label' | 'createdAt' | 'summary' | 'payload'> & {
   kind: 'manual' | 'safety';
 };
 
-function diskSnapshotsPath(workspaceId?: string, snapshotId?: string): string {
+function diskSnapshotsPath(
+  workspaceId?: string,
+  snapshotId?: string,
+  options?: { docId?: string; includePayload?: boolean },
+): string {
   const path = snapshotId === undefined ? '/api/snapshots' : `/api/snapshots/${encodeURIComponent(snapshotId)}`;
-  return workspaceId === undefined ? path : `${path}?${new URLSearchParams({ workspaceId })}`;
+  const params = new URLSearchParams();
+  if (workspaceId !== undefined) params.set('workspaceId', workspaceId);
+  if (options?.docId !== undefined) params.set('docId', options.docId);
+  if (options?.includePayload !== undefined) params.set('includePayload', String(options.includePayload));
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 let lastOperationOrder = 0;
@@ -559,15 +573,19 @@ function phoneAuthPath(basePath: string, suffix: string): string {
  * 快照上传体：优先 gzip（CompressionStream），环境不支持时回退明文 JSON。
  * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
  */
-export async function encodeSnapshotBody(
+async function encodeJsonBody(
   value: unknown,
+  minBytes: number,
+  strictGreater = false,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
   const text = JSON.stringify(value);
   const headers = new Headers({ 'Content-Type': 'application/json' });
+  const rawBytes = strictGreater ? new TextEncoder().encode(text).byteLength : text.length;
+  const shouldCompress = strictGreater ? rawBytes > minBytes : rawBytes >= minBytes;
   const CompressionStreamCtor = (globalThis as {
     CompressionStream?: new (format: string) => TransformStream<Uint8Array, Uint8Array>;
   }).CompressionStream;
-  if (typeof CompressionStreamCtor === 'function' && text.length >= SNAPSHOT_GZIP_MIN_BYTES) {
+  if (typeof CompressionStreamCtor === 'function' && shouldCompress) {
     try {
       const stream = new Blob([text]).stream().pipeThrough(new CompressionStreamCtor('gzip'));
       const blob = await new Response(stream).blob();
@@ -577,7 +595,19 @@ export async function encodeSnapshotBody(
       headers.delete('Content-Encoding');
     }
   }
-  return { body: text, headers, compressed: false, bytes: text.length };
+  return { body: text, headers, compressed: false, bytes: rawBytes };
+}
+
+export function encodeSnapshotBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(value, SNAPSHOT_GZIP_MIN_BYTES);
+}
+
+export function encodeSyncOpsBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(value, SYNC_OPS_GZIP_MIN_BYTES, true);
 }
 
 let authenticatedRequests = new AbortController();
@@ -596,10 +626,20 @@ export function isObservedSyncRequest(headers?: HeadersInit): boolean {
   return headers instanceof Headers && syncRequestHeaders.has(headers);
 }
 let activeSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string }) | undefined;
+let guestSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string } | undefined) | undefined;
 
 export function setActiveSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string }): () => void {
   activeSyncAccount = resolve;
   return () => { if (activeSyncAccount === resolve) activeSyncAccount = undefined; };
+}
+
+export function setGuestSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string } | undefined): () => void {
+  guestSyncAccount = resolve;
+  return () => { if (guestSyncAccount === resolve) guestSyncAccount = undefined; };
+}
+
+export function getGuestSyncAccount(): { serverUrl: string; authToken: string; accountId?: string } | undefined {
+  return guestSyncAccount?.();
 }
 
 export function abortAuthenticatedSyncRequests(): void {
@@ -655,6 +695,19 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     return token;
   }
 
+  function sharedRequestToken() {
+    if (!trusted || !shareHeaders) return undefined;
+    if (config.authToken?.trim() && config.trustedServerUrl && isSameTrustedOrigin(base, config.trustedServerUrl)) {
+      return config.authToken.trim();
+    }
+    const current = guestSyncAccount?.() ?? activeSyncAccount?.();
+    const currentToken = current?.authToken?.trim();
+    if (currentToken && isSameTrustedOrigin(base, current?.serverUrl.trim() || globalThis.location?.origin || 'http://localhost')) {
+      return currentToken;
+    }
+    return undefined;
+  }
+
   async function request(path: string, init?: RequestInit, sharedBlob = false): Promise<Response> {
     const signal = sessionSignal(init?.signal);
     signal?.throwIfAborted();
@@ -669,6 +722,8 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       headers.set('X-InkOS-Share-Token', shareHeaders['X-InkOS-Share-Token']);
       const session = shareHeaders['X-InkOS-Share-Session'];
       if (session) headers.set('X-InkOS-Share-Session', session);
+      sentToken = sharedRequestToken();
+      if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
     } else {
       sentToken = requestToken();
       if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
@@ -676,7 +731,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     syncRequestHeaders.add(headers);
     const response = await fetch(`${base}${path}`, {
       ...init, signal, headers, credentials: trusted && !shareHeaders ? init?.credentials ?? 'omit' : 'omit',
-      redirect: 'error', cache: 'no-store',
+      redirect: 'error', cache: init?.cache ?? 'no-store',
       ...(sharedBlob ? { referrerPolicy: 'no-referrer' } : {}),
     });
     signal?.throwIfAborted();
@@ -688,7 +743,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       const body: unknown = await response.clone().json().catch(() => undefined);
       const error = responseError(response.status, body, headers.get('X-Client-Request-Id') ?? undefined, notifyQuota,
         response.headers.get('X-InkOS-Error-Code') ?? undefined, response.headers.get('Retry-After'));
-      if (headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
+      if (!shareHeaders && headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
         reportAuthenticatedError(error, sentToken);
       }
       throw error;
@@ -699,11 +754,15 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   async function requestBlob(sha256: string, init?: RequestInit): Promise<Response> {
     const hash = encodeURIComponent(sha256);
     const edgePath = `/api/blobs/${hash}`;
-    if (!sharePath) return request(edgePath, init);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const blobInit: RequestInit | undefined = method === 'GET'
+      ? { ...init, cache: init?.cache ?? 'default' }
+      : init;
+    if (!sharePath) return request(edgePath, blobInit);
     let edgeResponse: Response | undefined;
     if (!fallbackBlobs.has(sha256)) {
       try {
-        const response = await request(edgePath, init, true);
+        const response = await request(edgePath, blobInit, true);
         const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
         const ranges = response.headers.get('Accept-Ranges')?.trim().toLowerCase() === 'bytes';
         const placeholder = type === 'text/html' || (type === 'application/json' && !ranges && !response.headers.has('ETag'));
@@ -720,7 +779,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       }
     }
     try {
-      const response = await request(`${sharePath}/${hash}`, init, true);
+      const response = await request(`${sharePath}/${hash}`, blobInit, true);
       void edgeResponse?.body?.cancel().catch(() => undefined);
       fallbackBlobs.add(sha256);
       return response;
@@ -733,13 +792,16 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function json<Result>(
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
-    stage: SyncStage = 'pull',
+    stage: SyncStage = 'pull', compressMinBytes?: number,
   ): Promise<Result> {
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
-      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encoded = body !== undefined && compressMinBytes !== undefined
+        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
+      const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', randomUuid());
       const response = await request(path, { method, signal: requestSignal, headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
       return parseApiJsonResponse<Result>(response, `${base}${path}`);
     }, timeoutMs);
     const requestId = randomUuid();
@@ -764,10 +826,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encoded = body !== undefined && compressMinBytes !== undefined
+        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
+      const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
       reset();
       assertApiResponseOrigin(response, `${base}${path}`);
       const reader = response.body?.getReader();
@@ -840,8 +905,10 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   async function fetchSigned(url: string, init: RequestInit): Promise<Response> {
     const signal = sessionSignal(init.signal);
     signal?.throwIfAborted();
+    const method = (init.method ?? 'GET').toUpperCase();
+    const cache: RequestCache = init.cache ?? (method === 'GET' ? 'default' : 'no-store');
     const response = await fetch(url, {
-      ...init, signal, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      ...init, signal, credentials: 'omit', redirect: 'error', cache, referrerPolicy: 'no-referrer',
     });
     signal?.throwIfAborted();
     if (!response.ok) {
@@ -1054,19 +1121,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   }
 
   return {
-    getPreferences: async (): Promise<AccountPreferences> => {
-      try { return await json<AccountPreferences>('/api/preferences'); }
+    folvenIdLanguage: {
+      getPreferences: (signal: AbortSignal) => json<unknown>('/api/preferences/language', 'GET', undefined, signal),
+      patchPreferences: (patch: AccountPreferences, signal: AbortSignal) =>
+        json<unknown>('/api/preferences/language', 'PATCH', patch, signal),
+    },
+    getPreferences: async (signal?: AbortSignal): Promise<AccountPreferences> => {
+      try { return await json<AccountPreferences>('/api/preferences', 'GET', undefined, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me');
+        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me', 'GET', undefined, signal);
         return me.preferences ?? {};
       }
     },
-    patchPreferences: async (patch: AccountPreferences): Promise<unknown> => {
-      try { return await json('/api/preferences', 'PATCH', patch); }
+    patchPreferences: async (patch: AccountPreferences, signal?: AbortSignal): Promise<unknown> => {
+      try { return await json('/api/preferences', 'PATCH', patch, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        return json('/api/id/me', 'PATCH', { preferences: patch });
+        return json('/api/id/me', 'PATCH', { preferences: patch }, signal);
       }
     },
     getStorageSummary: () => json<StorageSummary>('/api/storage/summary'),
@@ -1162,7 +1234,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
     }),
     pushOperations: (operations: SyncOperation[], sessionState?: RemoteSessionState, signal?: AbortSignal) =>
-      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push').then((value) =>
+      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', SYNC_OPS_GZIP_MIN_BYTES).then((value) =>
         validateSyncOpsPushResponse<{ cursors: number[]; sessionState?: RemoteSessionState }>(value)),
     pullOperations: (since: number, signal?: AbortSignal, until?: number, workspaceId?: string) => {
       const params = new URLSearchParams({ since: String(since), limit: '1000' });
@@ -1311,9 +1383,11 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     },
     listSnapshots: <State>(documentId: string) =>
       json<{ snapshots: Array<SyncSnapshot<State>> }>(`/api/documents/${encodeURIComponent(documentId)}/snapshots`),
-    listDiskSnapshots: (workspaceId?: string) => json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId)),
+    listDiskSnapshots: (workspaceId?: string, options?: { docId?: string; includePayload?: boolean }) =>
+      json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId, undefined, options)),
     createDiskSnapshot: (snapshot: DiskSnapshotInput) => json<DiskSnapshotMetadata>('/api/snapshots', 'POST', snapshot),
-    getDiskSnapshot: (snapshotId: string, workspaceId?: string) => json<DiskSnapshot>(diskSnapshotsPath(workspaceId, snapshotId)),
+    getDiskSnapshot: <Payload = WorkspaceSnapshotPayload>(snapshotId: string, workspaceId?: string, options?: { docId?: string }) =>
+      json<DiskSnapshot<Payload>>(diskSnapshotsPath(workspaceId, snapshotId, options)),
     deleteDiskSnapshot: (snapshotId: string, workspaceId?: string) =>
       json<{ deleted: true; id: string }>(diskSnapshotsPath(workspaceId, snapshotId), 'DELETE'),
   };

@@ -180,7 +180,7 @@ describe('live stroke erase sessions', () => {
 
     undo(target);
     expect(readStrokes()).toEqual(initial);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    expect(state().undoByTarget[target]).toBeUndefined();
     await flushPersistence();
     expect(await inkDb.strokes.get(first.id)).toEqual(first);
     expect(await inkDb.strokes.get(second.id)).toEqual(second);
@@ -188,7 +188,7 @@ describe('live stroke erase sessions', () => {
 
     redo(target);
     expect(readStrokes()).toEqual(final);
-    expect(state().redoByTarget[target]).toHaveLength(0);
+    expect(state().redoByTarget[target]).toBeUndefined();
     expect(state().strokesByTarget[otherPage][0]).toBe(onOtherPage);
     expect(state().imagesByTarget[target][0]).toBe(image);
     expect(state().clipsByTarget[target][0]).toBe(clip);
@@ -213,7 +213,7 @@ describe('live stroke erase sessions', () => {
     applyLiveErase(target, [{ x: 50, y: 100 }], 6, 'partial');
     commitEraseSession(target);
     expect(readStrokes()).toEqual([original]);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    expect(state().undoByTarget[target]).toBeUndefined();
     expect(state().redoByTarget[target]).toHaveLength(1);
 
     beginEraseSession(target);
@@ -223,7 +223,7 @@ describe('live stroke erase sessions', () => {
     cancelEraseSession(target);
     expect(readLiveStrokes()[0]).toBe(original);
     expect(readStrokes()[0]).toBe(original);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    expect(state().undoByTarget[target]).toBeUndefined();
     expect(state().redoByTarget[target]).toHaveLength(1);
 
     redo(target);

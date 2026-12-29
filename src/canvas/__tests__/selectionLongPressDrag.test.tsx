@@ -115,13 +115,19 @@ describe('selection long-press drag-out', () => {
     await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); });
     expect(mount.querySelector('.ink-selection')?.getAttribute('data-lifted')).toBe('true');
     expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
-    expect(mount.querySelector('[role="toolbar"]')).toBeNull();
+    const toolbar = mount.querySelector('[role="toolbar"]');
+    expect(toolbar?.classList.contains('is-transforming')).toBe(true);
+    expect(toolbar?.getAttribute('aria-hidden')).toBe('true');
     expect(renderCopyPng).toHaveBeenCalledWith(selection(), expect.objectContaining({ layers: expect.any(Array) }));
 
     expect(releaseCapture).toHaveBeenCalledWith(1);
     expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob), stagedId: 'stage-1', pointerType: 'mouse',
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }));
     await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    if (!tauri) {
+      expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
+      act(() => { vi.advanceTimersByTime(160); });
+    }
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
     expect(useInkStore.getState().strokesByTarget[targetId][0]).toEqual(original);
   });
@@ -193,6 +199,10 @@ describe('selection long-press drag-out', () => {
     expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
 
     await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    if (!tauri) {
+      expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
+      act(() => { vi.advanceTimersByTime(160); });
+    }
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
   });
 

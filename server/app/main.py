@@ -10,6 +10,7 @@ from functools import partial
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -30,22 +31,32 @@ from weakref import finalize
 
 import httpx
 import orjson
+from anyio import CancelScope
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query, Request, Response, WebSocket
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 try:
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 except ModuleNotFoundError as exc:
     if exc.name != "sidecar":
         raise
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 
 from . import pptx_converter
+from .compression import (
+    ContentAwareGZipMiddleware,
+    accepts_gzip as _accepts_gzip,
+    configured_gzip_level,
+    configured_gzip_minimum_size,
+)
 from .ocr_upstream import load_upstream, validate_png_base64
 from .config import API_VERSION, SERVER_VERSION, static_cdn_base_url
 from .access_guard import (
@@ -80,7 +91,7 @@ from .share_rooms import (
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
 from .snapshot_store import InvalidSnapshotId, SnapshotStore, validate_snapshot_id
-from .static_assets import CompressibleGZipMiddleware, register_static_routes
+from .static_assets import register_static_routes
 from .storage import (
     DualWriteStorage, LocalDiskStorage, MediaStorage, backup_key, converted_pdf_key, create_storage,
     is_remote_storage, primary_storage, thumbnail_key, validate_content_md5,
@@ -109,6 +120,7 @@ TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
 MAX_OPERATIONS_PER_BATCH = 500
 # 快照可能很大（gzip 9MB 对应原始 45–50MB）；解压上限防压缩炸弹。
 MAX_SNAPSHOT_BODY_BYTES = 512 * 1024 * 1024
+MAX_SYNC_OPS_BODY_BYTES = 32 * 1024 * 1024
 # Limit queued and active sync writes per owner in this process. The permanent
 # oplog has no per-owner consumer acknowledgement that would make it a queue.
 MAX_PENDING_OPERATIONS_PER_OWNER = 20_000
@@ -138,6 +150,7 @@ class PresignBlob(BaseModel):
     filename: str | None = Field(default=None, max_length=512)
     multipart_threshold: int = Field(default=16 * 1024 * 1024, ge=0)
     supports_unsigned_multipart: bool = False
+    part_checksums: list[str] | None = Field(default=None, max_length=10000)
 
 
 class BlobUploadUrl(PresignBlob):
@@ -153,6 +166,7 @@ class PresignObject(BaseModel):
 class UploadedPart(BaseModel):
     part_number: int = Field(ge=1, le=10000)
     etag: str = Field(min_length=1, max_length=512)
+    checksum_sha256: str | None = Field(default=None, max_length=128)
 
 
 class CommitBlob(BaseModel):
@@ -167,19 +181,58 @@ class TrashPurge(BaseModel):
     all: bool = False
 
 
+LanguagePreference = Literal["system", "zh-CN", "en-US"]
+
+
+class LanguagePreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: LanguagePreference
+    language_updated_at: AwareDatetime
+
+
 class PreferencesPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inkos_startup_behavior: Literal["restore_last", "always_bookshelf"] | None = None
     inkos_default_sync_mode: Literal["cloud", "local"] | None = None
+    language: LanguagePreference | None = None
+    language_updated_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_language_revision(self):
+        if (self.language is None) != (self.language_updated_at is None):
+            raise ValueError("language and language_updated_at must be set together")
+        return self
 
 
 class OcrRequest(BaseModel):
     clusterId: str = Field(min_length=1, max_length=256)
-    engine: Literal["rapidocr", "pix2text", "rapid-latex-ocr", "auto"] = "rapidocr"
-    mode: Literal["auto", "formula", "text"] | None = None
+    engine: OcrEngine = "rapidocr"
+    mode: OcrMode | None = None
     imageBase64: str = Field(min_length=1, max_length=ocr_worker.MAX_IMAGE_BASE64)
     evaluate: bool | None = None
+
+
+class MathEvalResult(BaseModel):
+    exact: str | None = None
+    numeric: str | None = None
+    latex: str | None = None
+    approximate: bool | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
+
+
+class OcrResponse(BaseModel):
+    clusterId: str = Field(min_length=1, max_length=256)
+    engine: OcrEngine | None = None
+    text: str
+    latex: str | None = None
+    available: bool | None = None
+    detail: str | None = None
+    evaluated: MathEvalResult | dict[str, Any] | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
 
 
 class MathEvalRequest(BaseModel):
@@ -257,20 +310,54 @@ def _bootstrap_response(payload, accept_encoding, encoding):
     return JSONResponse(payload, headers=headers)
 
 
-def _accepts_gzip(accept_encoding: str) -> bool:
-    qualities = {}
-    for entry in accept_encoding.split(","):
-        coding, *parameters = entry.strip().lower().split(";")
-        quality = 1.0
-        for parameter in parameters:
-            name, _, value = parameter.strip().partition("=")
-            if name.strip() == "q":
-                try:
-                    quality = float(value)
-                except ValueError:
-                    quality = 0.0
-        qualities[coding.strip()] = quality
-    return 0 < qualities.get("gzip", qualities.get("*", 0)) <= 1
+async def _read_bounded_request_body(request: Request, output, *, max_bytes: int, label: str) -> None:
+    encoding = (request.headers.get("content-encoding") or "").strip().lower()
+    compressed = encoding in {"gzip", "x-gzip"}
+    if not compressed and encoding not in {"", "identity"}:
+        raise HTTPException(415, f"Unsupported Content-Encoding: {encoding}")
+    inflater = None
+    seen_member = False
+    size = 0
+
+    def write(chunk: bytes) -> None:
+        nonlocal size
+        size += len(chunk)
+        if size > max_bytes:
+            detail = f"{label} too large after decompression" if compressed else f"{label} too large"
+            raise HTTPException(413, detail)
+        output.write(chunk)
+
+    def inflate_slice(pending: bytes) -> None:
+        nonlocal inflater, seen_member
+        while pending:
+            if inflater is None:
+                if seen_member:
+                    pending = pending.lstrip(b"\0")
+                    if not pending:
+                        break
+                inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                decoded = inflater.decompress(pending, min(CHUNK_SIZE, max_bytes - size + 1))
+            except zlib.error as exc:
+                raise HTTPException(400, f"Invalid gzip {label.lower()}") from exc
+            write(decoded)
+            if inflater.eof:
+                seen_member = True
+                pending = inflater.unused_data
+                inflater = None
+            else:
+                pending = inflater.unconsumed_tail
+
+    async for chunk in request.stream():
+        if not compressed:
+            if chunk:
+                await run_in_threadpool(write, chunk)
+            continue
+        for offset in range(0, len(chunk), CHUNK_SIZE):
+            await run_in_threadpool(inflate_slice, chunk[offset:offset + CHUNK_SIZE])
+    if compressed and (inflater is not None or not seen_member):
+        raise HTTPException(400, f"Invalid gzip {label.lower()}")
+    await run_in_threadpool(output.flush)
 
 
 def _compact_json_line(value):
@@ -289,7 +376,6 @@ def token_digest(token):
 
 
 def recognize_ocr(body: OcrRequest):
-    response = {"clusterId": body.clusterId, "engine": body.engine}
     try:
         result = ocr_worker.recognize(body.model_dump(exclude_none=True))
     except (ImportError, FileNotFoundError):
@@ -300,18 +386,31 @@ def recognize_ocr(body: OcrRequest):
                 raise ValueError("Empty base64 payload")
         except ValueError as exc:
             raise HTTPException(422, "Invalid OCR image base64") from exc
-        response.update(text="", latex=None, available=False, detail="OCR backend dependency not installed")
+        unavailable_fields: dict[str, Any] = {
+            "clusterId": body.clusterId,
+            "engine": body.engine,
+            "text": "",
+            "latex": None,
+            "available": False,
+            "detail": "OCR backend dependency not installed",
+        }
         if body.evaluate is True:
-            response.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
-        return response
+            unavailable_fields.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
+        return OcrResponse(**unavailable_fields).model_dump(exclude_unset=True)
     except (ValueError, OSError, SyntaxError) as exc:
         raise HTTPException(422, "Invalid OCR image") from exc
-    response.update(text=result["text"], latex=result.get("latex"), available=True)
+    response_fields: dict[str, Any] = {
+        "clusterId": body.clusterId,
+        "engine": body.engine,
+        "text": result["text"],
+        "latex": result.get("latex"),
+        "available": True,
+    }
     if body.evaluate is True:
-        response.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
+        response_fields.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
     if "evaluated" in result:
-        response["evaluated"] = result["evaluated"]
-    return response
+        response_fields["evaluated"] = result["evaluated"]
+    return OcrResponse(**response_fields).model_dump(exclude_unset=True)
 
 
 async def read_presentation_upload(
@@ -376,23 +475,14 @@ def create_app(
     acl_service: AclService | None = None,
     sync_service_class=SyncService,
     room_hub_class=ShareRoomHub,
+    gzip_level: int | None = None,
+    gzip_minimum_size: int | None = None,
 ) -> FastAPI:
     db = database or getattr(acl_service, "db", None) or Database(snapshot_dir=snapshot_dir)
     acl = acl_service if acl_service is not None else TreeAclService(db, allow_unregistered=True)
     broker = realtime_broker if realtime_broker is not None else build_realtime_broker_from_env()
     hub = room_hub_class(broker=broker) if room_hub_class is ShareRoomHub else room_hub_class()
     signaling = p2p_hub if p2p_hub is not None else P2PSignalingHub(broker=broker)
-    mcp_app = None
-    mcp_session_manager = None
-    try:
-        from mcp.ink_mcp_http import create_mounted_mcp_app
-
-        mcp_app = create_mounted_mcp_app(
-            share_room_hub=hub, token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
-        )
-        mcp_session_manager = mcp_app.state.session_manager
-    except ImportError as exc:
-        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     sync = sync_service_class(db, acl, hub)
     if database is not None and snapshot_dir is not None:
         db.snapshot_store = SnapshotStore(snapshot_dir)
@@ -422,6 +512,19 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
+    mcp_app = None
+    mcp_session_manager = None
+    try:
+        from mcp.ink_mcp_http import create_mounted_mcp_app
+
+        mcp_app = create_mounted_mcp_app(
+            share_room_hub=hub,
+            token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
+            access_checker=access_guard.require,
+        )
+        mcp_session_manager = mcp_app.state.session_manager
+    except ImportError as exc:
+        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}
@@ -478,10 +581,15 @@ def create_app(
             blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             db.initialize()
             if os.environ.get("INKOS_OCR_PREWARM", "").lower() in {"1", "true", "yes"}:
+                if ocr_upstream is None:
+                    try:
+                        await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
+                    except Exception as exc:
+                        logger.warning("OCR prewarm failed: %s", exc)
                 try:
-                    await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
+                    await run_in_threadpool(ocr_worker.warm_math_worker)
                 except Exception as exc:
-                    logger.warning("OCR prewarm failed: %s", exc)
+                    logger.warning("Math worker prewarm failed: %s", exc)
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(broker.close)
                 await broker.start()
@@ -576,7 +684,11 @@ def create_app(
     app.state.put_chunked_upload_part = uploads.put_chunk
     app.state.complete_chunked_upload = uploads.complete
     app.state.p2p_hub = signaling
-    app.add_middleware(CompressibleGZipMiddleware, minimum_size=500, compresslevel=6)
+    app.add_middleware(
+        ContentAwareGZipMiddleware,
+        minimum_size=configured_gzip_minimum_size() if gzip_minimum_size is None else gzip_minimum_size,
+        compresslevel=configured_gzip_level() if gzip_level is None else gzip_level,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -932,9 +1044,40 @@ def create_app(
 
     @app.patch("/api/preferences")
     def patch_preferences(body: PreferencesPatch, account: Annotated[str, Depends(owner)]):
-        result = db.patch_preferences(account, body.model_dump(exclude_none=True))
+        result = db.patch_preferences(account, body.model_dump(mode="json", exclude_none=True))
         access_guard.invalidate(account)
         return result
+
+    async def folven_language(request: Request, body: LanguagePreferencesPatch | None = None):
+        # The cloud shell supplies the trusted ID client. Standalone servers use their own preferences.
+        gateway = getattr(app.state, "lifeos_id_client", None)
+        authorization = request.headers.get("authorization", "")
+        if gateway is None or not gateway.base_url.is_absolute_url or not authorization.lower().startswith("bearer "):
+            raise HTTPException(404, "Folven ID preferences unavailable")
+        try:
+            options = {"json": {"prefs_json": body.model_dump(mode="json")}} if body else {}
+            result = await gateway.request(request.method, "/api/v1/preferences", headers={"Authorization": authorization},
+                                           follow_redirects=False, **options)
+            if result.status_code in {401, 404, 405, 501}:
+                # Older Canvas-only tokens still have a local account and preference store.
+                raise HTTPException(404, "Folven ID preferences unavailable")
+            result.raise_for_status()
+            payload = result.json()
+            preferences = payload.get("prefs_json") if isinstance(payload, dict) else None
+            if not isinstance(preferences, dict):
+                raise ValueError("Invalid preferences payload")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "Folven ID preferences temporarily unavailable") from None
+        return JSONResponse({key: preferences[key] for key in ("language", "language_updated_at") if key in preferences},
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/preferences/language")
+    async def get_folven_language(request: Request, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request)
+
+    @app.patch("/api/preferences/language")
+    async def patch_folven_language(request: Request, body: LanguagePreferencesPatch, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request, body)
 
     @app.post("/api/auth/register", status_code=201)
     def register(credentials: Credentials, request: Request):
@@ -1042,6 +1185,8 @@ def create_app(
                 latex = data.get("latex")
                 result = {"clusterId": body.clusterId, "engine": body.engine, "text": text,
                           "latex": latex, "available": True}
+                if "detail" in data:
+                    result["detail"] = data["detail"]
                 if body.evaluate is True:
                     for key in ("evalStatus", "evalError", "evaluated"):
                         if key in data:
@@ -1056,7 +1201,7 @@ def create_app(
                         except Exception:
                             result.setdefault("evalStatus", "syntax_error")
                             result.setdefault("evalError", "未识别到可求值的公式")
-                return result
+                return OcrResponse.model_validate(result).model_dump(exclude_unset=True)
             except (httpx.HTTPError, ValueError, TypeError) as exc:
                 logger.debug("OCR upstream request failed: %s", exc)
                 return fallback
@@ -1257,11 +1402,22 @@ def create_app(
 
     @app.head("/api/blobs/{sha256}")
     def head_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        return blobs.response(sha256, request, account, head_only=True)
+        response = blobs.response(sha256, request, account, head_only=True)
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.get("/api/blobs/{sha256}")
-    def get_blob(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)]):
-        return blobs.response(sha256, request, account)
+    def get_blob(
+        sha256: Sha256,
+        request: Request,
+        account: Annotated[str, Depends(resolve_blob_owner)],
+        redirect: bool = True,
+    ):
+        response = blobs.response(sha256, request, account, redirect=redirect)
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.post("/api/blobs/uploads")
     def init_blob_upload(body: BlobUpload, request: Request, account: Annotated[str, Depends(owner)]):
@@ -1509,11 +1665,18 @@ def create_app(
 
     @app.post("/api/sync/ops")
     async def push_operations(
-        body: OperationBatch,
         request: Request,
         account: Annotated[str, Depends(owner)],
         client_request_id: Annotated[str | None, Header(alias="X-Client-Request-Id")] = None,
     ):
+        raw_body = io.BytesIO()
+        await _read_bounded_request_body(
+            request, raw_body, max_bytes=MAX_SYNC_OPS_BODY_BYTES, label="Sync operations body",
+        )
+        try:
+            body = OperationBatch.model_validate_json(raw_body.getvalue())
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
         operations = [
             {"collection": entry.collection} if entry.collection == SNAPSHOT_COLLECTION
             else entry.model_dump(exclude_unset=True, exclude={"cursor"})
@@ -1823,49 +1986,9 @@ def create_app(
         return {"sessionState": db.put_session_state(account, body)}
 
     async def _read_snapshot_request(request: Request, output):
-        encoding = (request.headers.get("content-encoding") or "").strip().lower()
-        compressed = encoding in {"gzip", "x-gzip"}
-        if not compressed and encoding not in {"", "identity"}:
-            raise HTTPException(415, f"Unsupported Content-Encoding: {encoding}")
-        inflater = None
-        seen_member = False
-        size = 0
-
-        def write(chunk):
-            nonlocal size
-            size += len(chunk)
-            if size > MAX_SNAPSHOT_BODY_BYTES:
-                detail = "Snapshot body too large after decompression" if compressed else "Snapshot body too large"
-                raise HTTPException(413, detail)
-            output.write(chunk)
-
-        async for chunk in request.stream():
-            if not compressed:
-                write(chunk)
-                continue
-            for offset in range(0, len(chunk), CHUNK_SIZE):
-                pending = chunk[offset:offset + CHUNK_SIZE]
-                while pending:
-                    if inflater is None:
-                        if seen_member:
-                            pending = pending.lstrip(b"\0")
-                            if not pending:
-                                break
-                        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    try:
-                        decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
-                    except zlib.error as exc:
-                        raise HTTPException(400, "Invalid gzip snapshot body") from exc
-                    write(decoded)
-                    if inflater.eof:
-                        seen_member = True
-                        pending = inflater.unused_data
-                        inflater = None
-                    else:
-                        pending = inflater.unconsumed_tail
-        if compressed and (inflater is not None or not seen_member):
-            raise HTTPException(400, "Invalid gzip snapshot body")
-        output.flush()
+        await _read_bounded_request_body(
+            request, output, max_bytes=MAX_SNAPSHOT_BODY_BYTES, label="Snapshot body",
+        )
 
     def _persist_snapshot(account: str, doc_id: str, source, response):
         with tempfile.TemporaryFile() as extras:
@@ -1905,24 +2028,34 @@ def create_app(
                 account, doc_id, body.id or uuid4().hex,
                 body.createdAt if body.createdAt is not None else millis(), payload, response,
             )
+            size = response.tell()
+            response.seek(0)
+            return size
+
+    async def _close_snapshot_file(file):
+        with CancelScope(shield=True):
+            await run_in_threadpool(file.close)
 
     @app.post("/api/documents/{doc_id}/snapshots", status_code=201)
     async def save_snapshot(doc_id: Id, request: Request, account: Annotated[str, Depends(owner)]):
-        response = tempfile.TemporaryFile()
+        response = await run_in_threadpool(tempfile.TemporaryFile)
         try:
-            with tempfile.TemporaryFile() as source:
+            source = await run_in_threadpool(tempfile.TemporaryFile)
+            try:
                 await _read_snapshot_request(request, source)
-                await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
-            size = response.tell()
-            response.seek(0)
+                size = await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
+            finally:
+                await _close_snapshot_file(source)
         except BaseException:
-            response.close()
+            await _close_snapshot_file(response)
             raise
 
         async def stream_response():
-            with response:
+            try:
                 while chunk := await run_in_threadpool(response.read, CHUNK_SIZE):
                     yield chunk
+            finally:
+                await _close_snapshot_file(response)
 
         return StreamingResponse(
             stream_response(), status_code=201, media_type="application/json", headers={"Content-Length": str(size)},
@@ -1948,10 +2081,17 @@ def create_app(
         account: Annotated[str, Depends(owner)], workspaceId: str | None = None,
         docId: str | None = None, includePayload: bool = False,
     ):
-        workspace = workspaceId or docId
-        source, _ = workspace_reader(account, workspace) if workspace else (account, None)
-        payload = {"snapshots": db.list_workspace_snapshots(source, workspace, include_payload=includePayload)}
-        return viewer_canvas(source, workspace).filter_snapshot(payload, account)
+        target = workspaceId or docId
+        if workspaceId:
+            source, acl_workspace = workspace_reader(account, workspaceId)
+        elif docId:
+            source, acl_workspace = document_reader(account, docId)
+        else:
+            source, acl_workspace = account, None
+        payload = {"snapshots": db.list_workspace_snapshots(source, target, include_payload=includePayload)}
+        if not includePayload:
+            return payload
+        return viewer_canvas(source, acl_workspace or target).filter_snapshot(payload, account)
 
     @app.post("/api/snapshots", status_code=201)
     def save_workspace_snapshot(body: WorkspaceSnapshot, account: Annotated[str, Depends(owner)]):
@@ -1963,13 +2103,20 @@ def create_app(
 
     @app.get("/api/snapshots/{snapshot_id:path}")
     def get_workspace_snapshot(
-        snapshot_id: str, account: Annotated[str, Depends(owner)], workspaceId: str | None = None,
+        snapshot_id: str, account: Annotated[str, Depends(owner)],
+        workspaceId: str | None = None, docId: str | None = None,
     ):
-        source, _ = workspace_reader(account, workspaceId) if workspaceId else (account, None)
-        snapshot = db.get_workspace_snapshot(source, snapshot_id, workspaceId)
+        target = workspaceId or docId
+        if workspaceId:
+            source, acl_workspace = workspace_reader(account, workspaceId)
+        elif docId:
+            source, acl_workspace = document_reader(account, docId)
+        else:
+            source, acl_workspace = account, None
+        snapshot = db.get_workspace_snapshot(source, snapshot_id, target)
         if snapshot is None:
             raise HTTPException(404, "Snapshot not found")
-        return viewer_canvas(source, workspaceId or snapshot["workspaceId"]).filter_snapshot(snapshot, account)
+        return viewer_canvas(source, acl_workspace or target or snapshot["workspaceId"]).filter_snapshot(snapshot, account)
 
     @app.delete("/api/snapshots/{snapshot_id:path}")
     def delete_workspace_snapshot(
