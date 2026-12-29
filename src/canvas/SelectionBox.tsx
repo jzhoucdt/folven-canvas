@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Copy, Crop, FileOutput, FileText, Files, Link2, LockKeyhole, LockKeyholeOpen, Palette, Pencil, Plus, RotateCw, Scissors, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import type { PointerEvent } from 'react';
+import type { BoundsSnapGuides } from '../engine/magneticSnap';
 import { brushLabels, penKinds } from '../components/penBoxShared';
 import { useInkStore } from '../store/useInkStore';
 import { DOC_REF_SIZES, docRefPreviewHeight } from '../store/docRefCards';
@@ -59,6 +60,7 @@ interface Props {
   onEmbedBlock?: () => void;
   onLink?: () => void;
   lifted?: boolean;
+  snapGuides?: BoundsSnapGuides;
 }
 
 interface RangeProps {
@@ -151,8 +153,9 @@ function TransferDocuments({ targetId, onTransfer }: {
 }
 
 export function SelectionBox({ box, targetId, camera, preview, selection, anchors, rotationDegrees, scalePercent, isTransforming, lockStrokeWidth, onToggleLockStrokeWidth, onFlipHorizontal, onFlipVertical, viewport, toolbarTop = SELECTION_TOOLBAR_TOP_INSET, onStart,
-  brushDraft, onBrushPreview, onBrushChange, onCrop, onEditNote, onDocRefUpdate, onKeepForeground, onDuplicate, onCopy, onCut, onDelete, onTransfer, onEmbedBlock, onLink, lifted = false }: Props) {
+  brushDraft, onBrushPreview, onBrushChange, onCrop, onEditNote, onDocRefUpdate, onKeepForeground, onDuplicate, onCopy, onCut, onDelete, onTransfer, onEmbedBlock, onLink, lifted = false, snapGuides }: Props) {
   const [open, setOpen] = useState<'brush' | 'colors' | 'transfer' | 'doc-ref' | null>(null);
+  const hideToolbar = lifted || isTransforming;
   const colors = useInkStore((state) => state.selectionColors);
   const setColors = useInkStore((state) => state.setSelectionColors);
   const paletteToggle = useRef<HTMLButtonElement>(null);
@@ -176,6 +179,13 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
     window.addEventListener('pointerdown', closeOutside, true);
     return () => window.removeEventListener('pointerdown', closeOutside, true);
   }, [open, onBrushPreview]);
+  useEffect(() => {
+    if (!hideToolbar) return;
+    if (open === 'brush') onBrushPreview(null);
+    if (open !== null) setOpen(null);
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && toolbar.current?.contains(active)) active.blur();
+  }, [hideToolbar, open, onBrushPreview]);
   const position = (p: Point) => screen(applyMatrix(p, preview), camera);
   const corners = boxCorners(box).map(position);
   const top = position(handlePoint(box, 'n'));
@@ -222,6 +232,13 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
     const element = toolbar.current;
     if (!element) return;
     const measure = () => {
+      const layoutWidth = element.offsetWidth;
+      const layoutHeight = element.offsetHeight;
+      if (layoutWidth > 0 && layoutHeight > 0) {
+        setToolbarSize({ width: layoutWidth, height: layoutHeight });
+        return;
+      }
+      if (element.classList.contains('is-transforming')) return;
       const bounds = element.getBoundingClientRect();
       if (bounds.width > 0 && bounds.height > 0) setToolbarSize({ width: bounds.width, height: bounds.height });
     };
@@ -257,6 +274,18 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
       <line className="ink-guide-line" x1={0} y1={maxY} x2={viewport.width} y2={maxY} />
       <line className="ink-guide-line" x1={minX} y1={0} x2={minX} y2={viewport.height} />
 
+      {/* Active magnetic alignment guide lines */}
+      {snapGuides?.vertical.map((worldX) => {
+        const sx = screen({ x: worldX, y: 0 }, camera).x;
+        return <line key={`v-${worldX}`} className="ink-snap-guide-line" data-snap-axis="vertical" data-snap-coord={worldX}
+          x1={sx} y1={0} x2={sx} y2={viewport.height} />;
+      })}
+      {snapGuides?.horizontal.map((worldY) => {
+        const sy = screen({ x: 0, y: worldY }, camera).y;
+        return <line key={`h-${worldY}`} className="ink-snap-guide-line" data-snap-axis="horizontal" data-snap-coord={worldY}
+          x1={0} y1={sy} x2={viewport.width} y2={sy} />;
+      })}
+
       {/* Interactive interior */}
       <polygon className="ink-selection-interior" points={corners.map(({ x, y }) => `${x},${y}`).join(' ')}
         onPointerDown={(e) => onStart(e, 'move')} onDoubleClick={editNote && ((e) => {
@@ -283,7 +312,8 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
       const visualX = handle.includes('w') ? p.x - visualExpandX : handle.includes('e') ? p.x + visualExpandX : p.x;
       const visualY = handle.includes('n') ? p.y - visualExpandY : handle.includes('s') ? p.y + visualExpandY : p.y;
       return <button type="button" key={handle} className={`ink-corner-handle ink-corner-${handle}`}
-        aria-label={`缩放 ${handle}`} style={{ left: visualX, top: visualY }} onPointerDown={(e) => onStart(e, handle)} />;
+        aria-label={`缩放 ${handle}`} style={{ transform: `translate3d(${visualX}px, ${visualY}px, 0) translate(-50%, -50%)` }}
+        onPointerDown={(e) => onStart(e, handle)} />;
     })}
 
     {/* Invisible edge resize handles */}
@@ -291,20 +321,23 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
       handle === 'n' || handle === 's' ? screenHeight >= 56 : screenWidth >= 56).map((handle) => {
       const p = position(handlePoint(box, handle));
       return <button type="button" key={handle} className={`ink-edge-handle ink-edge-${handle}`}
-        aria-label={`缩放 ${handle}`} style={{ left: p.x, top: p.y }} onPointerDown={(e) => onStart(e, handle)} />;
+        aria-label={`缩放 ${handle}`} style={{ transform: `translate3d(${p.x}px, ${p.y}px, 0) translate(-50%, -50%)` }}
+        onPointerDown={(e) => onStart(e, handle)} />;
     })}
 
     <button type="button" className="ink-rotate-handle lg-control" aria-label="旋转"
-      style={{ left: rotate.x, top: rotateY }} onPointerDown={(e) => onStart(e, 'rotate')}>
+      style={{ transform: `translate3d(${rotate.x}px, ${rotateY}px, 0) translate(-50%, -50%)` }} onPointerDown={(e) => onStart(e, 'rotate')}>
       <RotateCw size={11} strokeWidth={1.5} />
     </button>
 
-    {(rotationDegrees !== null || scalePercent !== null) && <output className="ink-transform-pill lg-control font-mono-tabular" style={{ left: rotate.x + 32, top: rotateY + 10 }}>
+    {(rotationDegrees !== null || scalePercent !== null) && <output className="ink-transform-pill lg-control font-mono-tabular"
+      style={{ transform: `translate3d(${rotate.x + 32}px, ${rotateY + 10}px, 0) translate(-50%, -100%)` }}>
       {rotationDegrees !== null ? `${rotationDegrees}°` : `${scalePercent}%`}
     </output>}
 
-    {!lifted && !isTransforming && <LiquidSurface ref={toolbar} tier="control" bucket="lg-refract-pill-sm"
-      className="ink-selection-actions" role="toolbar" aria-label="选区操作"
+    <LiquidSurface ref={toolbar} tier="control" bucket="lg-refract-pill-sm"
+      className={`ink-selection-actions${hideToolbar ? ' is-transforming' : ''}`} role="toolbar" aria-label="选区操作"
+      aria-hidden={hideToolbar || undefined} inert={hideToolbar}
       style={{ left, top: toolbarPlacement.bottom, maxWidth: toolbarPlacement.maxWidth, maxHeight: toolbarPlacement.maxHeight }} onKeyDown={(e) => {
         if (e.key !== 'Escape' || !open) return;
         e.stopPropagation();
@@ -431,6 +464,6 @@ export function SelectionBox({ box, targetId, camera, preview, selection, anchor
       <button type="button" className="ink-selection-delete" title="删除 (Delete)" aria-label="删除" onClick={onDelete}>
         <Trash2 size={16} strokeWidth={1.5} />
       </button>
-    </LiquidSurface>}
+    </LiquidSurface>
   </div>;
 }

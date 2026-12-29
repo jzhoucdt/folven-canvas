@@ -1,12 +1,13 @@
 """Shared file metadata normalization for mounted cloud drives."""
 
-import mimetypes
 import asyncio
+import mimetypes
+import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 from typing import Literal
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 
 _KINDS = {
@@ -41,6 +42,60 @@ def guess_content_type(filename: str, fallback: str | None = None) -> str:
     if guessed and guessed != "application/octet-stream":
         return guessed
     return fallback or "application/octet-stream"
+
+
+_SAFE_INLINE_MIME_TYPES = frozenset({
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/avif",
+})
+_AUDIO_VIDEO_MIME = re.compile(r"(?:audio|video)/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
+_OGG_MIME_BY_SUFFIX = {".ogg": "video/ogg", ".oga": "audio/ogg", ".ogv": "video/ogg"}
+
+
+def _is_safe_inline_media_type(media_type: str) -> bool:
+    return media_type in _SAFE_INLINE_MIME_TYPES or (
+        "+xml" not in media_type and _AUDIO_VIDEO_MIME.fullmatch(media_type) is not None
+    )
+
+
+def resolve_safe_stream_headers(
+    upstream_content_type: str | None,
+    filename: str,
+    *,
+    download: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """Resolve a safe media_type and security headers for proxied cloud drive streams."""
+    upstream_type = (upstream_content_type or "").split(";", 1)[0].strip().lower()
+    guessed_type = guess_content_type(filename).split(";", 1)[0].strip().lower()
+
+    # For a generic Ogg container, use the app's media type for known Ogg suffixes.
+    if "application/ogg" in (upstream_type, guessed_type):
+        ogg_type = _OGG_MIME_BY_SUFFIX.get(PurePosixPath(filename).suffix.lower())
+        if guessed_type == "application/ogg" and ogg_type:
+            guessed_type = ogg_type
+        if upstream_type == "application/ogg" and guessed_type in {"audio/ogg", "video/ogg"}:
+            upstream_type = ogg_type or guessed_type
+
+    binary_type = "application/octet-stream"
+    media_type = guessed_type if upstream_type in {"", binary_type} else upstream_type
+    is_safe = (
+        _is_safe_inline_media_type(media_type)
+        and (guessed_type == binary_type or _is_safe_inline_media_type(guessed_type))
+    )
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+    }
+    if download or not is_safe:
+        safe_name = filename or "download"
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(safe_name, safe='')}"
+    return media_type if is_safe else binary_type, headers
 
 
 def normalize_tree_path(path: str) -> str:
