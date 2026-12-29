@@ -42,7 +42,18 @@ describe('StrokeGeometryCache', () => {
   afterEach(() => {
     strokeGeometryCache.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
+
+  it.each([[undefined, 192], [8, 192], [4, 96], [2, 64]])(
+    'uses a %s GiB device memory hint to choose a %s MiB cache budget',
+    (deviceMemory, maxMiB) => {
+      vi.stubGlobal('navigator', { deviceMemory });
+
+      expect(new StrokeGeometryCache().stats().maxBytes).toBe(maxMiB * 1024 * 1024);
+      expect(new StrokeGeometryCache(512).stats().maxBytes).toBe(512);
+    },
+  );
 
   it('compacts cached outlines into flat Float32Array buffers', () => {
     const cache = new StrokeGeometryCache(1024 * 1024);
@@ -82,6 +93,60 @@ describe('StrokeGeometryCache', () => {
     cache.evictToBytes(0);
     expect(cache.stats().bytes).toBe(0);
     expect(cache.getGeometry(s1, 1)).toBeUndefined();
+  });
+
+  it('protects viewport geometry and paths during insertion beyond the byte budget', () => {
+    const cache = new StrokeGeometryCache(0);
+    const visible = makeStroke('visible', 0);
+    const offscreen = makeStroke('offscreen', 100);
+    const unregister = cache.registerViewport((id) => id === visible.id);
+    const geometry = cache.setGeometry(visible, 1, prepareStrokeGeometry(visible, 1));
+    expect(cache.getGeometry(visible, 1)).toBe(geometry);
+
+    const primary = {} as Path2D;
+    cache.setPath(visible, primary);
+    expect(cache.getPath(visible)).toBe(primary);
+
+    const segment = prepareStrokeGeometry(visible, 1);
+    const custom = {} as Path2D;
+    cache.setCustomGeometryPath(visible, segment, custom);
+    expect(cache.getCustomGeometryPath(segment)).toBe(custom);
+
+    cache.setGeometry(offscreen, 1, prepareStrokeGeometry(offscreen, 1));
+    cache.setPath(offscreen, {} as Path2D);
+    expect(cache.getGeometry(offscreen, 1)).toBeUndefined();
+    expect(cache.getPath(offscreen)).toBeUndefined();
+    expect(cache.getGeometry(visible, 1)).toBe(geometry);
+    expect(cache.getPath(visible)).toBe(primary);
+    expect(cache.getCustomGeometryPath(segment)).toBe(custom);
+
+    unregister();
+    cache.evictToBytes(0);
+    expect(cache.stats().bytes).toBe(0);
+  });
+
+  it('keeps a geometry path on its primary variant and evicts ephemeral paths first', () => {
+    const cache = new StrokeGeometryCache();
+    const stroke = makeStroke('variant-path', 0);
+    const geometry = cache.setGeometry(stroke, .5, prepareStrokeGeometry(stroke, .5), true);
+    const primary = {} as Path2D;
+    cache.setPathForGeometry(stroke, geometry, primary);
+    const primaryStats = cache.stats();
+
+    expect(cache.getPath(stroke, .5, true)).toBe(primary);
+    expect(cache.getPathForGeometry(stroke, geometry)).toBe(primary);
+    expect(cache.getPath(stroke, .5)).toBeUndefined();
+    expect(cache.getCustomGeometryPath(geometry)).toBeUndefined();
+    expect(primaryStats).toMatchObject({ entries: 1, geometryEntries: 1, pathEntries: 1 });
+    cache.setPath(stroke, primary, .5, true);
+    expect(cache.stats()).toEqual(primaryStats);
+
+    const segment = prepareStrokeGeometry(stroke, 1);
+    cache.setPathForGeometry(stroke, segment, {} as Path2D);
+    cache.evictToBytes(primaryStats.bytes);
+    expect(cache.getPathForGeometry(stroke, segment)).toBeUndefined();
+    expect(cache.getPathForGeometry(stroke, geometry)).toBe(primary);
+    expect(cache.stats()).toEqual(primaryStats);
   });
 
   it('releases cached prepared geometry and Path2D on InkTileCache.clear()', () => {

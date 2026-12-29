@@ -1070,6 +1070,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const finiteViewport = finite ? finiteWindow ?? finiteSize : undefined;
   const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
   const [deviceDpr, setDeviceDpr] = useState(() => window.devicePixelRatio || 1);
+  // InkCanvasTarget is keyed by targetId, so each target starts with a fresh DPR latch.
   const [reduceBackingDpr, setReduceBackingDpr] = useState(false);
   useEffect(() => subscribeCanvasBackingDprPressure(setReduceBackingDpr), []);
   const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
