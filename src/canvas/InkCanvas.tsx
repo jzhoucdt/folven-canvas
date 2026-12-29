@@ -41,6 +41,7 @@ import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } f
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { useI18n } from '../i18n';
 import { detectStylusHardware } from '../runtime/adapter';
 import { canShowStylusHint, coolDownStylusHint, permanentlyDismissStylusHint, readStylusHintPreference,
   shouldOfferWindowsInkHint, STYLUS_ALLOW_HINT_STORAGE_KEY, StylusHintTracker, WINDOWS_INK_HINT } from './stylusHint';
@@ -73,7 +74,7 @@ import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer,
 import type { MathAnswer, MathAnswerContext } from './mathAnswerBubble';
 import { handwrittenMathOptions, MathAnswerEditor } from './MathAnswerEditor';
 import { notePlacementOnPaper } from './notePaper';
-import { TouchNavigation } from './palmRejection';
+import { isPalmRejectionActive, TouchNavigation } from './palmRejection';
 import { createPaperSnapResolver, getArtboardBounds, isDarkPaper, renderArtboard, renderPaper, resolvePaperForTheme } from './paperRenderer';
 import { applyModifierSelection, areaSelectionIds, areaSpatialAnchorIds, backgroundCardsInPaintOrder, foregroundSelectionIds, getSpatialSelectionBounds, selectedElementIds,
   spatialAnchorSelectionId, transformSpatialSelection } from './selection';
@@ -317,7 +318,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const releasePen = useRef<(() => void) | undefined>(undefined);
   const offscreen = offscreenProp || paneOffscreen;
   const { active, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, searchFocus, clearSearchFocus,
-    reportSelection, selectionBrushDraft, palm } = useCanvasTargetInteraction(targetId);
+    reportSelection, selectionBrushDraft, palm, palmHint } = useCanvasTargetInteraction(targetId);
+  const { t } = useI18n();
+  const palmRejectionEnabled = useInkStore((s) => s.stylusSettings.palmRejection);
+  const [palmRejectionHintVisible, setPalmRejectionHintVisible] = useState(false);
+  const palmRejectionHintTimer = useRef(0);
+  const showPalmRejectionHint = useCallback(() => {
+    if (!palmHint.tryShow()) return;
+    setPalmRejectionHintVisible(true);
+    window.clearTimeout(palmRejectionHintTimer.current);
+    palmRejectionHintTimer.current = window.setTimeout(() => setPalmRejectionHintVisible(false), 7000);
+  }, [palmHint]);
+  const hidePalmRejectionHint = useCallback(() => {
+    window.clearTimeout(palmRejectionHintTimer.current);
+    setPalmRejectionHintVisible(false);
+  }, []);
+  useEffect(() => () => window.clearTimeout(palmRejectionHintTimer.current), []);
   const timeMachinePreview = useInkStore((s) => {
     const preview = s.timeMachinePreview;
     return preview && targetBelongsToWorkspace(targetId, preview.workspaceId, collectWorkspaceDocIds(preview.workspaceId, s.documents))
@@ -671,6 +687,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (liftGhostUrl && !liftGhostExiting && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
   }, [liftGhostUrl, liftGhostExiting]);
   const pointerId = useRef<number | null>(null);
+  const activeTouchPoint = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
   const lassoOwner = useRef(Symbol(targetId)).current;
   const selectionTracking = useRef<AbortController | null>(null);
   const buttonLassoPreviousIds = useRef<readonly string[] | undefined>(undefined);
@@ -3311,6 +3328,21 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       e.target.matches('.ink-selection-interior, .ink-transform-handle');
     if (disabled || (e.target !== root.current && !selectionPan) || (e.pointerType !== 'pen' && e.button === 2)) return;
     if (e.pointerType === 'pen' && pointerId.current === e.pointerId) { move(e); return; }
+    if (e.pointerType === 'touch' && pointerId.current !== null && pointerId.current !== e.pointerId &&
+      activeTouchPoint.current?.pointerId === pointerId.current) {
+      const firstTouch = activeTouchPoint.current;
+      activeTouchPoint.current = null;
+      pointerId.current = null;
+      finish(undefined, true);
+      touches.clear();
+      touches.start(firstTouch);
+      if (!touches.start(e.nativeEvent)) return;
+      root.current!.focus({ preventScroll: true });
+      setActiveTarget(targetId);
+      lastCanvasPointer.current = null;
+      capturePointer(e.pointerId);
+      return;
+    }
     if (pointerId.current !== null) return;
     const state = useInkStore.getState();
     const settings = state.stylusSettings;
@@ -3319,6 +3351,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const { event } = latest;
     const p = local(event);
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
+    if (e.pointerType === 'touch' && !readOnly && !hasSelection &&
+      (brushKinds.has(tool) || tool === 'shape') && isPalmRejectionActive(settings, palm.stylusSeen) &&
+      settings.allowMouseAndTouchDraw) showPalmRejectionHint();
     if (e.pointerType === 'touch' && (readOnly || touches.size || palm.route(e, settings) === 'navigate')) {
       if (!touches.start(event)) return;
       panVelocityRef.current.reset(performance.now());
@@ -3345,12 +3380,20 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const { action, changed } = pen && !readOnly ? penButton(e.nativeEvent, contact, p) : { action: null, changed: false };
     if (action === 'undo' && changed) state.undo(targetId);
     positionNib(e, p, action);
-    if (contact) begin(e, latest, p, offset, action);
+    if (contact) {
+      activeTouchPoint.current = e.pointerType === 'touch'
+        ? { pointerId: e.pointerId, clientX: event.clientX, clientY: event.clientY }
+        : null;
+      begin(e, latest, p, offset, action);
+    }
   }
 
   function move(e: ReactPointerEvent<HTMLDivElement>): void {
     const eventStartedAt = import.meta.env.VITE_INKOS_DIAGNOSTICS === '1' ? performance.now() : 0;
     if (disabled) return;
+    if (e.pointerType === 'touch' && activeTouchPoint.current?.pointerId === e.pointerId) {
+      activeTouchPoint.current = { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY };
+    }
     if (pointerId.current !== null && pointerId.current !== e.pointerId) return;
     if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
       movePointerDragPreview({ clientX: e.clientX, clientY: e.clientY, viewportWidth: window.innerWidth,
@@ -4051,11 +4094,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       flushCameraFrame();
       flushWheelTransform();
       if (e.target instanceof Element && e.target.closest('.ink-math-answer')) return;
-      if ((e.pointerType === 'touch' && palm.penActive) || (pointerId.current !== null && pointerId.current !== e.pointerId)) {
+      const secondTouch = e.pointerType === 'touch' && !palm.penActive && pointerId.current !== null &&
+        pointerId.current !== e.pointerId && activeTouchPoint.current?.pointerId === pointerId.current;
+      if ((e.pointerType === 'touch' && palm.penActive) ||
+        (pointerId.current !== null && pointerId.current !== e.pointerId && !secondTouch)) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
+      if (secondTouch) return;
       const maskTool = tool === 'shape' || tool === 'pan' || isSelect(tool) || (brushKinds.has(tool) && tool !== 'eraser');
       const maskTarget = e.target === root.current || (e.target instanceof Element && e.target.matches('.ink-selection-interior'));
       const maskId = !editsBlocked && maskTool && maskTarget && e.button === 0 && !spaceHeld.current && isValidCoalescedPoint(e.nativeEvent)
@@ -4084,6 +4131,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     onPointerUpCapture={(e) => {
       trackZoomPointer(e);
       trackCanvasPointerMovement(e);
+      if (activeTouchPoint.current?.pointerId === e.pointerId) activeTouchPoint.current = null;
     }}
     onPointerCancelCapture={(e) => {
       trackZoomPointer(e, false);
@@ -4170,6 +4218,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget || !worldOverscanBounds} pinnedBounds={focus?.bbox} />
       </div>}
     {roomConnected && <CollabOverlay targetId={targetId} camera={objectCamera} cameraRef={liveCamera} viewport={viewport} />}
+    {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
+      className="ink-palm-rejection-hint" role="status" data-palm-rejection-hint="true"
+      onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+      <span className="ink-palm-rejection-hint-text">{t('canvas.palmHint')}</span>
+      <button type="button" className="ink-palm-rejection-hint-action" onClick={() => {
+        useInkStore.getState().setStylusSettings({ palmRejection: false });
+        hidePalmRejectionHint();
+      }}>{t('canvas.palmHintAction')}</button>
+      <button type="button" className="ink-palm-rejection-hint-close" aria-label={t('canvas.palmHintClose')} title={t('canvas.palmHintClose')}
+        onClick={() => { palmHint.dismiss(); hidePalmRejectionHint(); }}>×</button>
+    </LiquidSurface>}
     {stylusHint && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-stylus-hint" role="status">
       <span>{stylusHint === 'ink-hint' ? WINDOWS_INK_HINT : `鼠标绘制已关闭。${WINDOWS_INK_HINT}`}</span>
       {stylusHint === 'allow-hint' && <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
