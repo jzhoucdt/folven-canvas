@@ -18,6 +18,7 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   padding: 18px 12px 14px;
   border-inline-end: 0.5px solid var(--ink-hairline);
@@ -25,6 +26,7 @@
 }
 
 .settings-rail-head, .settings-rail-title, .settings-rail-nav, .settings-rail-version { position: relative; z-index: 2; }
+.settings-rail-head { flex: none; }
 .settings-rail-title {
   padding: 2px 10px 6px;
   color: var(--ink-text-primary);
@@ -40,10 +42,13 @@
   gap: 2px;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   scrollbar-width: none;
 }
 
 .settings-rail-group-label {
+  flex: none;
   padding: 8px 10px 3px;
   color: var(--ink-text-muted);
   font-size: 10.5px;
@@ -57,6 +62,7 @@
   position: relative;
   z-index: 2;
   display: flex;
+  flex: none;
   align-items: center;
   gap: 10px;
   min-height: 33px;
@@ -90,7 +96,7 @@
   box-shadow: none;
 }
 
-.settings-rail-version { margin-top: auto; padding: 12px 10px 0; color: var(--ink-text-secondary); font-size: 10.5px; }
+.settings-rail-version { flex: none; margin-top: auto; padding: 12px 10px 0; color: var(--ink-text-secondary); font-size: 10.5px; }
 
 .settings-content {
   display: flex;
@@ -341,6 +347,7 @@
   }
   .settings-rail-nav {
     display: flex;
+    flex: 0 0 auto;
     flex-direction: row;
     flex-wrap: nowrap;
     align-items: center;
@@ -527,3 +534,13 @@
   border-top: 0.5px solid var(--set-divider);
   background: var(--lg-well-bg);
 }
+
+.settings-language-sync-note {
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 36px;
+  color: var(--ink-text-secondary);
+  font-size: var(--ink-fs-xs);
+}
+
+.settings-language-sync-note svg { flex: none; }
