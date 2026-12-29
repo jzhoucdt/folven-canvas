@@ -16,8 +16,17 @@ API_VERSION = "1"
 
 # Reuse connections across blocking I/O in the app's thread pool.
 DEFAULT_DB_POOL_SIZE = 8
-# Rooms, session signing, and P2P signaling are local to each process.
+# A shared realtime broker is optional for deployments with multiple workers.
 DEFAULT_UVICORN_WORKERS = 1
+DEFAULT_ROOM_MAX_PARTICIPANTS = 32
+MIN_ROOM_MAX_PARTICIPANTS = 1
+MAX_ROOM_MAX_PARTICIPANTS = 1024
+
+DEFAULT_WS_EGRESS_BYTES_PER_SEC_R2 = 240_000
+DEFAULT_WS_EGRESS_BYTES_PER_SEC_ORIGIN = 160_000
+DEFAULT_WS_COALESCE_INTERVAL_MS = 50
+DEFAULT_WS_PEER_EPHEMERAL_RATE_LIMIT = 45
+DEFAULT_WS_MAX_FRAME_BYTES = 65_536
 
 
 def positive_int_env(name: str, default: int) -> int:
@@ -28,6 +37,76 @@ def positive_int_env(name: str, default: int) -> int:
     except ValueError:
         pass
     raise ValueError(f"{name} must be a positive integer")
+
+
+def room_max_participants() -> int:
+    """Return the configured maximum number of concurrent participants per share room."""
+    raw = os.environ.get("INKOS_ROOM_MAX_PARTICIPANTS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_ROOM_MAX_PARTICIPANTS
+        if MIN_ROOM_MAX_PARTICIPANTS <= value <= MAX_ROOM_MAX_PARTICIPANTS:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(
+        f"INKOS_ROOM_MAX_PARTICIPANTS must be an integer between "
+        f"{MIN_ROOM_MAX_PARTICIPANTS} and {MAX_ROOM_MAX_PARTICIPANTS}"
+    )
+
+
+def realtime_redis_url() -> str | None:
+    return os.environ.get("INKOS_REALTIME_REDIS_URL", "").strip() or None
+
+
+def resolve_uvicorn_workers() -> int:
+    workers = positive_int_env("INKOS_UVICORN_WORKERS", DEFAULT_UVICORN_WORKERS)
+    if workers > 1 and not realtime_redis_url():
+        logger.warning(
+            "INKOS_UVICORN_WORKERS=%s is configured without INKOS_REALTIME_REDIS_URL. "
+            "Rooms, password unlock sessions, and P2P signaling are process-local. "
+            "Use one worker or configure the shared broker. Sticky routing must otherwise "
+            "keep related clients and requests on the same worker.",
+            workers,
+        )
+    return workers
+
+
+def bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
+def ws_egress_bytes_per_sec() -> int:
+    backend = os.environ.get("INKOS_MEDIA_STORAGE_BACKEND", "local").strip().lower()
+    default = DEFAULT_WS_EGRESS_BYTES_PER_SEC_R2 if backend in {"s3", "dual"} else DEFAULT_WS_EGRESS_BYTES_PER_SEC_ORIGIN
+    return positive_int_env("INKOS_WS_ROOM_EGRESS_BYTES_PER_SEC", default)
+
+
+def ws_room_egress_bytes_per_sec() -> int:
+    return ws_egress_bytes_per_sec()
+
+
+def ws_coalesce_interval_ms() -> int:
+    return positive_int_env("INKOS_WS_COALESCE_INTERVAL_MS", DEFAULT_WS_COALESCE_INTERVAL_MS)
+
+
+def ws_peer_ephemeral_rate_limit() -> int:
+    return positive_int_env("INKOS_WS_PEER_EPHEMERAL_MAX_FPS", DEFAULT_WS_PEER_EPHEMERAL_RATE_LIMIT)
+
+
+def ws_per_message_deflate_enabled() -> bool:
+    return bool_env("INKOS_WS_PER_MESSAGE_DEFLATE", True)
+
+
+def ws_max_frame_bytes() -> int:
+    return positive_int_env("INKOS_WS_MAX_SIZE", DEFAULT_WS_MAX_FRAME_BYTES)
 
 
 def baidu_web_stream_proxy_mode() -> str:
