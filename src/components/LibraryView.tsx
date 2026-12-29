@@ -521,10 +521,10 @@ function CardMenu({ label, items, contextPoint, closeContext }: { label: string;
 }
 type AttachFolders = (workspaceId: string, extraction: Promise<FolderDropExtraction>) => Promise<void>;
 
-function DocumentCard({ doc, view, selecting, selected, syncEnabled, cloudOnly, toggle, retry, edit, exportDocument, reportError, startDrag, endDrag,
+function DocumentCard({ doc, view, selecting, selected, syncEnabled, cloudOnly, toggle, retry, edit, exportDocument, onTrash, reportError, startDrag, endDrag,
   summary, attach, onAttachFiles, onAttachFolders, onInsertDocRef, onDocRefDrop, onViewBacklinks }: {
   doc: InkDocument; view: 'grid' | 'list'; selecting: boolean; selected: boolean; syncEnabled: boolean; cloudOnly: boolean;
-  toggle(): void; retry(): void; edit(edit: Edit): void; exportDocument(): void; reportError(error: unknown): void;
+  toggle(): void; retry(): void; edit(edit: Edit): void; exportDocument(): void; onTrash(): void; reportError(error: unknown): void;
   startDrag(event: DragEvent<HTMLElement>): void; endDrag(): void; summary: ShelfSummary;
   /** `+ 添加资料`: attach a PDF / PPTX / DOCX, upgrading a single-doc card into a multi-resource workspace. */
   attach?(): void;
@@ -643,7 +643,7 @@ function DocumentCard({ doc, view, selecting, selected, syncEnabled, cloudOnly, 
     { label: t('library.card.pinOffline'), icon: CloudDownload,
       disabled: cloudActionBusy || !config || doc.syncState === 'local-only' || doc.syncState === 'pinned-offline',
       run: () => void runCloudAction(() => pinWorkspaceOffline(doc.id, config)) },
-    { label: t('library.card.moveToTrash'), icon: Trash2, danger: true, run: () => void updateDocument(doc.id, { trashedAt: Date.now() }).catch(reportError) },
+    { label: t('library.card.moveToTrash'), icon: Trash2, danger: true, run: onTrash },
   ];
   const subtitle = summary.category === 'pdf' ? 'PDF' : t('library.card.workspaceSubtitle', { count: summary.paneCount });
   const description = doc.description?.trim();
@@ -1039,7 +1039,74 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   const [docRefSource, setDocRefSource] = useState<InkDocument | null>(null);
   const [backlinkDocument, setBacklinkDocument] = useState<InkDocument | null>(null);
   const [error, setError] = useState('');
+  const [trashUndo, setTrashUndo] = useState<{ ids: string[]; label: string; key: number } | null>(null);
+  const [trashUndoPaused, setTrashUndoPaused] = useState(false);
+  const [restoringTrash, setRestoringTrash] = useState(false);
+  const trashUndoRemainingRef = useRef(5000);
+  const trashUndoStartedAtRef = useRef<number | null>(null);
   const reportError = (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason));
+
+  useEffect(() => {
+    if (!trashUndo || trashUndoPaused || restoringTrash) {
+      trashUndoStartedAtRef.current = null;
+      return;
+    }
+    const remaining = trashUndoRemainingRef.current;
+    if (remaining <= 0) {
+      setTrashUndo(null);
+      return;
+    }
+    trashUndoStartedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      trashUndoStartedAtRef.current = null;
+      trashUndoRemainingRef.current = 0;
+      setTrashUndo(null);
+    }, remaining);
+    return () => {
+      window.clearTimeout(timer);
+      if (trashUndoStartedAtRef.current !== null) {
+        const elapsed = Date.now() - trashUndoStartedAtRef.current;
+        trashUndoRemainingRef.current = Math.max(0, trashUndoRemainingRef.current - elapsed);
+        trashUndoStartedAtRef.current = null;
+      }
+    };
+  }, [trashUndo, trashUndoPaused, restoringTrash]);
+
+  function trashDocuments(targets: InkDocument[]) {
+    if (!targets.length) return;
+    const trashedAt = Date.now();
+    setError('');
+    void Promise.allSettled(targets.map(async (doc) => {
+      await updateDocument(doc.id, { trashedAt });
+      return doc;
+    })).then((results) => {
+      const completed = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+      if (completed.length) {
+        const label = completed.length === 1
+          ? t('library.trashUndo.single', { title: completed[0].title })
+          : t('library.trashUndo.multiple', { count: completed.length });
+        trashUndoRemainingRef.current = 5000;
+        setTrashUndoPaused(false);
+        setTrashUndo({ ids: completed.map((doc) => doc.id), label, key: Date.now() });
+      }
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) reportError(failure.reason);
+    });
+  }
+
+  function undoTrash() {
+    if (!trashUndo || restoringTrash) return;
+    const ids = trashUndo.ids;
+    setRestoringTrash(true);
+    setError('');
+    void Promise.allSettled(ids.map((id) => updateDocument(id, { trashedAt: null }))).then((results) => {
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) reportError(failure.reason);
+    }).finally(() => {
+      setRestoringTrash(false);
+      setTrashUndo(null);
+    });
+  }
   const exitSelect = () => { setSelecting(false); setSelectedDocIds(new Set()); setMoveMenu(false); };
   const toggleSelecting = () => selecting ? exitSelect() : setSelecting(true);
   const changeWorkspaceFilter = (next: WorkspaceFilter) => { exitSelect(); setWorkspaceFilter(next); };
@@ -1607,6 +1674,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
               {visible.map((doc) => <DocumentCard key={doc.id} doc={doc} view={view} selecting={selecting} selected={selectedDocIds.has(doc.id)}
                 syncEnabled={syncEnabled} cloudOnly={Boolean(syncEnabled && cachedHashes && summaries.get(doc.id)?.hashes.some((hash) => !cachedHashes.has(hash)))}
                 edit={setEdit} retry={onSync} reportError={reportError} exportDocument={() => onExport([doc])}
+                onTrash={() => trashDocuments([doc])}
                 startDrag={(event) => startDrag(event, doc)} endDrag={endDrag} toggle={() => toggle(doc.id)}
                 summary={summaries.get(doc.id)!} attach={onAttach && doc.trashedAt === null ? () => onAttach(doc.id) : undefined}
                 onInsertDocRef={() => setDocRefSource(doc)} onViewBacklinks={() => setBacklinkDocument(doc)}
@@ -1639,11 +1707,28 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
             </LiquidSurface>}
           </div>
           <PillButton icon={Trash2} label={t('app.delete')} danger onClick={() => {
-            void Promise.all(chosen.map((doc) => updateDocument(doc.id, { trashedAt: Date.now() }))).catch(reportError);
+            trashDocuments(chosen);
             exitSelect();
           }} />
         </>}
+        <span className="lib-batch-bar-divider" aria-hidden="true" />
         <GlassAction iconOnly onClick={exitSelect} aria-label={t('app.close')} title={t('app.close')}><X className="h-3.5 w-3.5" strokeWidth={1.5} /></GlassAction>
+      </LiquidSurface>}
+      {trashUndo && <LiquidSurface tier="control" bucket="lg-refract-pill-lg" role="status" aria-live="polite" aria-atomic="true"
+        className={`lib-trash-undo-toast${selecting && chosen.length > 0 ? ' has-batch-bar' : ''}`}
+        data-paused={trashUndoPaused || restoringTrash ? 'true' : undefined}
+        onMouseEnter={() => setTrashUndoPaused(true)}
+        onMouseLeave={() => setTrashUndoPaused(false)}
+        onFocusCapture={() => setTrashUndoPaused(true)}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setTrashUndoPaused(false);
+        }}>
+        <span className="lib-trash-undo-text">{trashUndo.label}</span>
+        <LiquidPillButton variant="prominent" size="sm" disabled={restoringTrash} onClick={undoTrash}>{t('library.trashUndo.action')}</LiquidPillButton>
+        <GlassAction iconOnly aria-label={t('library.trashUndo.dismiss')} title={t('library.trashUndo.dismiss')} disabled={restoringTrash} onClick={() => setTrashUndo(null)}>
+          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </GlassAction>
+        <span key={trashUndo.key} className="lib-trash-undo-progress" aria-hidden="true" />
       </LiquidSurface>}
     </main>
     {folderContextMenu && <FolderContextMenu state={folderContextMenu} items={folderMenuItems(folderContextMenu.folder)}

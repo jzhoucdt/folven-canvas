@@ -11,9 +11,9 @@
 }
 
 .ink-export-dialog .ink-dialog-body,
-.export-form,
-.export-fieldset {
+.export-form {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
   padding: 0;
@@ -21,8 +21,12 @@
 }
 
 .export-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
   min-width: 0;
   margin: 0;
+  padding: 0;
   border: 0;
 }
 
@@ -63,11 +67,9 @@
 }
 
 .export-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
   overscroll-behavior: contain;
   padding: 16px var(--export-pad);
 }
