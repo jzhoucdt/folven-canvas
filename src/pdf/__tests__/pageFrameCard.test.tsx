@@ -32,7 +32,7 @@ describe('canvas PDF page frame raster', () => {
     const cleanup = vi.fn();
     const getViewport = ({ scale }: { scale: number }) => ({ width: 400 * scale, height: 200 * scale });
     const renderPage = vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() }));
-    const getPage = vi.fn(async () => ({ getViewport, render: renderPage, cleanup }));
+    const getPage = vi.fn(async (pageNumber: number) => ({ pageNumber, getViewport, render: renderPage, cleanup }));
     const pdf = { numPages: 2, getPage } as unknown as PDFDocumentProxy;
     const destroy = vi.fn(async () => undefined);
     vi.mocked(loadPdf).mockReturnValue({ promise: Promise.resolve(pdf), destroy } as unknown as ReturnType<typeof loadPdf>);

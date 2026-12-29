@@ -1,5 +1,6 @@
 import { Hand, Highlighter, MapPin, Maximize, Minus, Pencil, Plus, ScanLine, Undo2 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from '../canvas/cameraMotion';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { inkDb } from '../db/inkDb';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
@@ -22,6 +23,7 @@ interface Gesture {
   id: number;
   tool: Tool;
   start: Point;
+  last: Point;
   origin: View;
   points: Point[];
 }
@@ -91,6 +93,25 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
   const [draft, setDraft] = useState<Gesture>();
   const fitted = size && viewport.width && viewport.height ? fit(viewport, size, region) : undefined;
   const current = view ?? fitted;
+  const currentRef = useRef(current);
+  currentRef.current = current;
+  const velocityRef = useRef(createVelocitySampler());
+  const motionRef = useRef<CameraMotionController | null>(null);
+  if (!motionRef.current) {
+    motionRef.current = createCameraMotionController({
+      read: () => {
+        const active = currentRef.current;
+        return active ? { x: active.x, y: active.y, zoom: active.scale } : { x: 0, y: 0, zoom: 1 };
+      },
+      apply: (camera) => {
+        const next: View = { x: camera.x, y: camera.y, scale: camera.zoom };
+        currentRef.current = next;
+        setView(next);
+        return camera;
+      },
+    });
+  }
+  useEffect(() => () => motionRef.current?.dispose(), []);
   const annotations = resource.annotations ?? [];
 
   useEffect(() => {
@@ -133,8 +154,14 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     if (anchor.kind !== 'image-region') return;
     const box = { ...anchor.bbox };
     setRegion(box);
-    setView(undefined);
     setPulse(box);
+    if (size && viewport.width && viewport.height && currentRef.current) {
+      const target = fit(viewport, size, box);
+      motionRef.current?.animateTo({ x: target.x, y: target.y, zoom: target.scale });
+    } else {
+      motionRef.current?.cancel();
+      setView(undefined);
+    }
   });
 
   const ready = Boolean(current && size);
@@ -149,23 +176,38 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     return () => window.clearTimeout(timer);
   }, [feedback]);
 
-  function zoom(scale: number, x = viewport.width / 2, y = viewport.height / 2) {
+  function zoom(scale: number, x = viewport.width / 2, y = viewport.height / 2, animate = false) {
     if (!current || gesture.current) return;
+    const base = animate && motionRef.current?.getTarget()
+      ? { x: motionRef.current.getTarget()!.x, y: motionRef.current.getTarget()!.y, scale: motionRef.current.getTarget()!.zoom }
+      : current;
     const next = Math.max(Math.min(0.01, fitted?.scale ?? 0.01), Math.min(32, scale));
-    setView({ scale: next, x: x - (x - current.x) * next / current.scale, y: y - (y - current.y) * next / current.scale });
+    const nextView = { scale: next, x: x - (x - base.x) * next / base.scale, y: y - (y - base.y) * next / base.scale };
+    if (animate) {
+      motionRef.current?.animateTo({ x: nextView.x, y: nextView.y, zoom: nextView.scale });
+    } else {
+      motionRef.current?.cancel();
+      setView(nextView);
+    }
   }
 
   useEffect(() => {
     const node = surface.current!;
     function wheel(event: WheelEvent) {
       event.preventDefault();
+      motionRef.current?.cancel();
       if (!current) return;
       const rect = node.getBoundingClientRect();
       zoom(current.scale * Math.exp(-normalizeWheelDelta(event.deltaY, event.deltaMode) * 0.002),
         event.clientX - rect.left, event.clientY - rect.top);
     }
+    const cancelOnInput = () => motionRef.current?.cancel();
     node.addEventListener('wheel', wheel, { passive: false });
-    return () => node.removeEventListener('wheel', wheel);
+    node.addEventListener('touchstart', cancelOnInput, { passive: true });
+    return () => {
+      node.removeEventListener('wheel', wheel);
+      node.removeEventListener('touchstart', cancelOnInput);
+    };
   }, [current]);
 
   function point(event: PointerEvent, origin: View): Point {
@@ -176,11 +218,14 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
   }
 
   function start(event: PointerEvent<HTMLDivElement>) {
+    motionRef.current?.cancel();
     if (!current || event.button !== 0 || gesture.current) return;
     const active = readOnly ? 'pan' : tool;
     if (active !== 'pan' && event.target === event.currentTarget) return;
     capturePointerSafely(event.currentTarget, event.pointerId);
-    gesture.current = { id: event.pointerId, tool: active, start: { x: event.clientX, y: event.clientY },
+    const startPoint = { x: event.clientX, y: event.clientY };
+    velocityRef.current.reset(performance.now());
+    gesture.current = { id: event.pointerId, tool: active, start: startPoint, last: startPoint,
       origin: current, points: [point(event, current)] };
   }
 
@@ -188,8 +233,14 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     const action = gesture.current;
     if (!action || action.id !== event.pointerId) return;
     if (action.tool === 'pan') {
-      setView({ ...action.origin, x: action.origin.x + event.clientX - action.start.x,
-        y: action.origin.y + event.clientY - action.start.y });
+      const dx = event.clientX - action.last.x;
+      const dy = event.clientY - action.last.y;
+      action.last = { x: event.clientX, y: event.clientY };
+      velocityRef.current.push(dx, dy, performance.now());
+      const next = { ...action.origin, x: action.origin.x + event.clientX - action.start.x,
+        y: action.origin.y + event.clientY - action.start.y };
+      currentRef.current = next;
+      setView(next);
     } else {
       const next = point(event, action.origin);
       if (action.tool === 'ink') action.points.push(next);
@@ -205,6 +256,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
   }
 
   function cancel() {
+    motionRef.current?.cancel();
     gesture.current = null;
     setDraft(undefined);
   }
@@ -213,9 +265,15 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     const action = gesture.current;
     if (!action || action.id !== event.pointerId) return;
     move(event);
-    cancel();
+    gesture.current = null;
+    setDraft(undefined);
     const { tool: kind, points } = action;
-    if (kind === 'pan' || readOnly) return;
+    if (kind === 'pan') {
+      const { vx, vy } = velocityRef.current.velocity(performance.now());
+      motionRef.current?.coast(vx, vy);
+      return;
+    }
+    if (readOnly) return;
     if (kind === 'highlight' || kind === 'region') {
       const bbox = bounds(points);
       if (bbox.minX === bbox.maxX || bbox.minY === bbox.maxY) return;
@@ -252,12 +310,27 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
         aria-pressed={tool === name} onClick={() => setTool(name)}><Icon /></button>)}
       {!readOnly && <button title="撤销标注" aria-label="撤销标注" disabled={!annotations.length}
         onClick={() => changeAnnotations((items) => items.slice(0, -1))}><Undo2 /></button>}
-      <button title="缩小" aria-label="缩小" onClick={() => current && zoom(current.scale / 1.25)}><Minus /></button>
-      <button title="原始大小 (100%)" aria-label="原始大小 (100%)" onClick={() => zoom(1)}>
+      <button title="缩小" aria-label="缩小" onClick={() => {
+        const baseScale = motionRef.current?.getTarget()?.zoom ?? current?.scale;
+        if (baseScale) zoom(baseScale / 1.25, viewport.width / 2, viewport.height / 2, true);
+      }}><Minus /></button>
+      <button title="原始大小 (100%)" aria-label="原始大小 (100%)" onClick={() => zoom(1, viewport.width / 2, viewport.height / 2, true)}>
         {current ? Math.round(current.scale * 100) + '%' : '100%'}
       </button>
-      <button title="放大" aria-label="放大" onClick={() => current && zoom(current.scale * 1.25)}><Plus /></button>
-      <button title="适应窗口" aria-label="适应窗口" onClick={() => { setRegion(fullImage); setView(undefined); }}><Maximize /></button>
+      <button title="放大" aria-label="放大" onClick={() => {
+        const baseScale = motionRef.current?.getTarget()?.zoom ?? current?.scale;
+        if (baseScale) zoom(baseScale * 1.25, viewport.width / 2, viewport.height / 2, true);
+      }}><Plus /></button>
+      <button title="适应窗口" aria-label="适应窗口" onClick={() => {
+        setRegion(fullImage);
+        if (size && viewport.width && viewport.height && current) {
+          const target = fit(viewport, size, fullImage);
+          motionRef.current?.animateTo({ x: target.x, y: target.y, zoom: target.scale });
+        } else {
+          motionRef.current?.cancel();
+          setView(undefined);
+        }
+      }}><Maximize /></button>
     </LiquidSurface>
   </section>;
 }

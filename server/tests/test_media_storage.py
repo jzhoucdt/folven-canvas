@@ -13,6 +13,7 @@ from server.app.storage import (
 
 DATA = b"test"
 DIGEST = hashlib.sha256(DATA).hexdigest()
+SHA256_B64 = base64.b64encode(bytes.fromhex(DIGEST)).decode("ascii")
 MD5 = base64.b64encode(hashlib.md5(DATA).digest()).decode()
 
 
@@ -147,9 +148,10 @@ def test_sigv4_known_answer_and_signed_headers(monkeypatch):
     upload = store.presign_upload(key, 4, "text/plain", MD5)
     params = parse_qs(urlsplit(upload.url).query)
     # Independent S3SigV4QueryAuth test vector, including temporary session credentials.
-    assert params["X-Amz-Signature"] == ["75ea9b37b2f489e76fe8e580e3c722f05fe926f34e2d71a1b6dacdcf041b83ac"]
+    assert params["X-Amz-Signature"] == ["44f7c32bbd095d599386385ae54f4f7e8cc278acf46ae3f55fedd9cc15965864"]
     assert upload.expires_at == 1700000900
     assert upload.required_headers["Content-MD5"] == MD5
+    assert upload.required_headers["x-amz-checksum-sha256"] == SHA256_B64
     assert upload.required_headers["x-oss-forbid-overwrite"] == "true"
     assert upload.required_headers["If-None-Match"] == "*"
     assert upload.required_headers["x-oss-meta-sha256"] == DIGEST
@@ -282,3 +284,133 @@ def test_promote_empty_object():
 
     digest = hashlib.sha256(b"").hexdigest()
     s3(handle).promote_verified("stage", blob_key(digest), ObjectMeta(0, sha256=digest), "text/plain")
+
+
+def test_s3_verify_object_uses_head_checksum_without_get():
+    methods = []
+    returned_checksum = SHA256_B64
+
+    def handle(request):
+        methods.append(request.method)
+        assert request.method == "HEAD", f"Unexpected {request.method} request"
+        assert request.headers["x-amz-checksum-mode"] == "ENABLED"
+        assert "x-amz-checksum-mode" in request.url.params["X-Amz-SignedHeaders"]
+        return httpx.Response(200, headers={
+            "Content-Length": str(len(DATA)),
+            "ETag": '"etag-1"',
+            "x-amz-checksum-sha256": returned_checksum,
+        })
+
+    store = s3(handle)
+    meta = store.verify_object(blob_key(DIGEST), len(DATA), DIGEST)
+    assert meta is not None and meta.size == len(DATA) and meta.etag == "etag-1" and meta.sha256 == DIGEST
+    assert methods == ["HEAD"]
+
+    returned_checksum = base64.b64encode(hashlib.sha256(b"corrupted").digest()).decode("ascii")
+    assert store.verify_object(blob_key(DIGEST), len(DATA), DIGEST) is None
+    assert methods == ["HEAD", "HEAD"]
+
+
+def test_s3_verify_object_falls_back_to_get_for_composite_checksum():
+    methods = []
+
+    def handle(request):
+        methods.append(request.method)
+        if request.method == "HEAD":
+            assert request.headers["x-amz-checksum-mode"] == "ENABLED"
+            return httpx.Response(200, headers={
+                "Content-Length": str(len(DATA)),
+                "ETag": '"multipart-2"',
+                "x-amz-checksum-sha256": f"{SHA256_B64}-2",
+            })
+        assert request.method == "GET" and request.headers["If-Match"] == '"multipart-2"'
+        return httpx.Response(200, content=DATA)
+
+    meta = s3(handle).verify_object(blob_key(DIGEST), len(DATA), DIGEST)
+    assert meta is not None and meta.sha256 == DIGEST and meta.content_md5 == MD5
+    assert methods == ["HEAD", "GET"]
+
+
+def test_s3_multipart_with_part_checksums():
+    part1_sha = base64.b64encode(hashlib.sha256(b"part1").digest()).decode("ascii")
+    part2_hex = hashlib.sha256(b"part2").hexdigest()
+    part2_sha = base64.b64encode(bytes.fromhex(part2_hex)).decode("ascii")
+
+    def handle(request):
+        if "uploads" in request.url.params:
+            assert request.headers["x-amz-checksum-algorithm"] == "SHA256"
+            return httpx.Response(200, text='<Upload xmlns="urn:s3"><UploadId>mp-sha</UploadId></Upload>')
+        root = ET.fromstring(request.content)
+        checksums = [el.text for el in root.findall("Part/ChecksumSHA256")]
+        assert checksums == [part1_sha, part2_sha]
+        return httpx.Response(200, text="<CompleteMultipartUploadResult/>")
+
+    store = s3(handle)
+    key = blob_key(DIGEST)
+    with pytest.raises(ValueError):
+        store.presign_multipart_upload(key, DEFAULT_PART_SIZE + 2, "application/pdf", part_checksums=[part1_sha])
+    upload = store.presign_multipart_upload(
+        key, DEFAULT_PART_SIZE + 2, "application/pdf", part_checksums=[part1_sha, part2_hex],
+    )
+    assert upload.parts[0].required_headers["x-amz-checksum-sha256"] == part1_sha
+    assert upload.parts[1].required_headers["x-amz-checksum-sha256"] == part2_sha
+    for part in upload.parts:
+        signed = parse_qs(urlsplit(part.url).query)["X-Amz-SignedHeaders"][0].split(";")
+        assert "x-amz-checksum-sha256" in signed
+    store.complete_multipart_upload(key, upload.upload_id, [
+        {"part_number": 1, "etag": '"e1"', "checksum_sha256": part1_sha},
+        {"part_number": 2, "etag": '"e2"', "checksum_sha256": part2_hex},
+    ])
+
+
+def test_s3_iter_bytes_streams_64kb_chunks_and_handles_404():
+    payload = b"A" * (150 * 1024)
+    key = blob_key(hashlib.sha256(payload).hexdigest())
+
+    def handle(request):
+        if request.url.path.endswith("/missing"):
+            return httpx.Response(404)
+        return httpx.Response(200, content=payload)
+
+    store = s3(handle)
+    assert store.iter_bytes("missing") is None
+    chunks = list(store.iter_bytes(key))
+    assert len(chunks) == 3
+    assert [len(c) for c in chunks] == [64 * 1024, 64 * 1024, 22 * 1024]
+    assert b"".join(chunks) == payload
+
+
+def test_s3_put_file_streams_without_read_bytes(tmp_path, monkeypatch):
+    payload = b"Z" * (200 * 1024)
+    digest = hashlib.sha256(payload).hexdigest()
+    expected_sha256_b64 = base64.b64encode(bytes.fromhex(digest)).decode("ascii")
+    expected_md5 = base64.b64encode(hashlib.md5(payload).digest()).decode("ascii")
+    staged = tmp_path / "staged.bin"
+    staged.write_bytes(payload)
+    received = bytearray()
+
+    def handle(request):
+        assert request.method == "PUT"
+        assert request.headers["Content-Length"] == str(len(payload))
+        assert request.headers["Content-MD5"] == expected_md5
+        assert request.headers["x-amz-checksum-sha256"] == expected_sha256_b64
+        received.extend(request.read())
+        return httpx.Response(200)
+
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("put_file must not call Path.read_bytes()"))
+    s3(handle).put_file(blob_key(digest), staged, forbid_overwrite=True)
+    assert bytes(received) == payload
+
+
+def test_dual_write_iter_bytes_preserves_legacy_local_fallback(tmp_path):
+    class Target(LocalDiskStorage):
+        backend = "target"
+
+    dual = DualWriteStorage(Target(tmp_path / "target"), LocalDiskStorage(tmp_path / "local"))
+    key = blob_key(DIGEST)
+    dual.legacy.put_bytes(key, DATA)
+    assert b"".join(dual.iter_bytes(key)) == DATA
+    assert dual.iter_bytes(key, storage_backend="target") is None
+

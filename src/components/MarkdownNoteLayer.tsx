@@ -1,11 +1,11 @@
 import { ArrowUpRight, Check, Eye, EyeOff, FileText, GripHorizontal, Image as ImageIcon, Minus, Plus, Trash2 } from 'lucide-react';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
-import { renderMarkdown } from '../canvas/markdown';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent } from 'react';
+import { isMarkdownLoaded, renderMarkdown, subscribeMarkdownLoaded } from '../canvas/markdown';
 import { notePaperSpacing, paperBlockPadding, paperLineStep, paperTextMargin } from '../canvas/notePaper';
 import { isDarkPaper } from '../canvas/paperRenderer';
 import { useInkStore } from '../store/useInkStore';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
-import type { CanvasImage, DocRefCard, InkSelection, MarkdownNote, PaperConfig, PdfClipCard } from '../types/ink';
+import type { CanvasImage, DocRefCard, InkDocument, InkSelection, MarkdownNote, PaperConfig, PdfClipCard } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { useEntityImageState } from '../sync/clipBlobStorage';
 import { capturePointerSafely } from '../utils/pointerCapture';
@@ -31,6 +31,7 @@ interface Props {
   editNoteId?: string | null;
   onEditNote?: (id: string) => void;
   onFinishNote?: () => void;
+  onGestureActiveChange?: (id: string, active: boolean) => void;
 }
 
 type Positioned = Pick<MarkdownNote, 'x' | 'y' | 'width' | 'height' | 'rotation' | 'skew'>;
@@ -60,7 +61,13 @@ export function positionStyle(object: Positioned): CSSProperties {
   };
 }
 
-function useObjectGesture(object: Positioned & Pick<DocRefCard, 'previewHeight'>, zoom: number, onCommit?: (patch: GesturePatch) => void) {
+function useObjectGesture(
+  id: string,
+  object: Positioned & Pick<DocRefCard, 'previewHeight'>,
+  getZoom: () => number,
+  onCommit?: (patch: GesturePatch) => void,
+  onGestureActiveChange?: (id: string, active: boolean) => void,
+) {
   const gesture = useRef<{ id: number; x: number; y: number; mode: GestureMode; patch?: GesturePatch } | null>(null);
   const [preview, setPreview] = useState<GesturePatch>();
   const enabled = !!onCommit;
@@ -69,8 +76,16 @@ function useObjectGesture(object: Positioned & Pick<DocRefCard, 'previewHeight'>
     if (!enabled && gesture.current?.mode === 'resize-preview') {
       gesture.current = null;
       setPreview(undefined);
+      onGestureActiveChange?.(id, false);
     }
-  }, [enabled]);
+  }, [enabled, id, onGestureActiveChange]);
+
+  useEffect(() => () => {
+    if (gesture.current) {
+      gesture.current = null;
+      onGestureActiveChange?.(id, false);
+    }
+  }, [id, onGestureActiveChange]);
 
   function start(event: PointerEvent, mode: GestureMode) {
     if (!onCommit || event.button !== 0 || gesture.current) return;
@@ -78,14 +93,17 @@ function useObjectGesture(object: Positioned & Pick<DocRefCard, 'previewHeight'>
     event.preventDefault();
     capturePointerSafely(event.currentTarget, event.pointerId);
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, mode };
+    onGestureActiveChange?.(id, true);
   }
 
   function move(event: PointerEvent) {
     const drag = gesture.current;
     if (!drag || drag.id !== event.pointerId) return;
     event.stopPropagation();
-    const dx = (event.clientX - drag.x) / zoom;
-    const dy = (event.clientY - drag.y) / zoom;
+    const currentZoom = getZoom();
+    const safeZoom = Number.isFinite(currentZoom) && currentZoom > 0 ? currentZoom : 1;
+    const dx = (event.clientX - drag.x) / safeZoom;
+    const dy = (event.clientY - drag.y) / safeZoom;
     if (drag.mode === 'move') {
       drag.patch = { x: object.x + dx, y: object.y + dy };
     } else {
@@ -116,6 +134,7 @@ function useObjectGesture(object: Positioned & Pick<DocRefCard, 'previewHeight'>
     event.stopPropagation();
     gesture.current = null;
     setPreview(undefined);
+    onGestureActiveChange?.(id, false);
     if (commit && drag.patch) onCommit?.(drag.patch);
   }
 
@@ -139,7 +158,11 @@ const MarkdownContent = memo(function MarkdownContent({ content, paperSpacing, f
   width: number;
 }) {
   const autoEvaluate = useInkStore((state) => state.workspaceSettings.mathAutoEval);
-  const html = useMemo(() => renderMarkdown(content, autoEvaluate), [content, autoEvaluate]);
+  const markdownReady = useSyncExternalStore(subscribeMarkdownLoaded, isMarkdownLoaded, isMarkdownLoaded);
+  const html = useMemo(() => {
+    void markdownReady;
+    return renderMarkdown(content, autoEvaluate);
+  }, [content, autoEvaluate, markdownReady]);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -211,9 +234,10 @@ const MarkdownContent = memo(function MarkdownContent({ content, paperSpacing, f
   return <div ref={containerRef} className="ink-markdown-content" dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
-function MarkdownCard({ note, zoom, paper, paperTone, interactive, edit, readOnly, opacity, selected, onUpdate, onDelete, onEdit, onFinish }: {
+const MarkdownCard = memo(function MarkdownCard({ note, getZoom, toolbarZoom, paper, paperTone, interactive, edit, readOnly, opacity, selected, onUpdate, onDelete, onEdit, onFinish, onGestureActiveChange }: {
   note: MarkdownNote;
-  zoom: number;
+  getZoom: () => number;
+  toolbarZoom?: number;
   paper?: PaperConfig;
   paperTone?: 'light' | 'dark';
   interactive: boolean;
@@ -225,6 +249,7 @@ function MarkdownCard({ note, zoom, paper, paperTone, interactive, edit, readOnl
   onDelete?: (id: string) => void;
   onEdit?: (id: string) => void;
   onFinish?: () => void;
+  onGestureActiveChange?: Props['onGestureActiveChange'];
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [dismissAutoEdit, setDismissAutoEdit] = useState(false);
@@ -236,7 +261,8 @@ function MarkdownCard({ note, zoom, paper, paperTone, interactive, edit, readOnl
   const editing = interactive && (draft !== null || (edit && !dismissAutoEdit));
   const content = readOnly ? note.content : draft ?? note.content;
   const hasLivePreview = editing && showLivePreview && !!content.trim();
-  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const effectiveZoom = toolbarZoom ?? getZoom();
+  const safeZoom = Number.isFinite(effectiveZoom) && effectiveZoom > 0 ? effectiveZoom : 1;
   const invZoom = 1 / safeZoom;
   const mathNote = note.layerId === 'ai-notes';
   const fontSize = note.fontSize ?? 15;
@@ -248,13 +274,13 @@ function MarkdownCard({ note, zoom, paper, paperTone, interactive, edit, readOnl
     ? `${lineStep}px`
     : String(customLineHeight ?? 1.55);
   const placeholder = mathNote ? '2 + 3 * 4 =' : '输入文字、Markdown 或 $LaTeX$...';
-  const gesture = useObjectGesture(note, safeZoom, interactive ? (patch) => {
+  const gesture = useObjectGesture(note.id, note, getZoom, interactive ? (patch) => {
     if (autoPaperLineHeight && patch.y !== undefined) {
       onUpdate(note.id, { ...patch, y: snapYToPaper(patch.y, spacing) });
     } else {
       onUpdate(note.id, patch);
     }
-  } : undefined);
+  } : undefined, onGestureActiveChange);
 
   useEffect(() => {
     if (!edit) setDismissAutoEdit(false);
@@ -463,18 +489,19 @@ function MarkdownCard({ note, zoom, paper, paperTone, interactive, edit, readOnl
         : <span className="ink-note-placeholder">{placeholder}</span>}
     </div>}
   </article>;
-}
+});
 
-function ClipCard({ clip, zoom, interactive, opacity, selected, onUpdate, onSource }: {
+const ClipCard = memo(function ClipCard({ clip, getZoom, interactive, opacity, selected, onUpdate, onSource, onGestureActiveChange }: {
   clip: PdfClipCard;
-  zoom: number;
+  getZoom: () => number;
   interactive: boolean;
   opacity: number;
   selected?: boolean;
   onUpdate: Props['onClipUpdate'];
   onSource: Props['onClipSource'];
+  onGestureActiveChange?: Props['onGestureActiveChange'];
 }) {
-  const gesture = useObjectGesture(clip, zoom, interactive ? (patch) => onUpdate(clip.id, patch) : undefined);
+  const gesture = useObjectGesture(clip.id, clip, getZoom, interactive ? (patch) => onUpdate(clip.id, patch) : undefined, onGestureActiveChange);
   const imageState = useEntityImageState(clip);
   return <figure className="ink-object ink-pdf-clip" style={{ ...gesture.style, opacity }} data-interactive={interactive}
     data-selected={selected || undefined}
@@ -485,20 +512,21 @@ function ClipCard({ clip, zoom, interactive, opacity, selected, onUpdate, onSour
       aria-label={`返回第 ${clip.sourcePage} 页`} onPointerDown={stop}
       onClick={() => onSource?.(clip.sourceDocId, clip.sourcePage)}>P.{clip.sourcePage}</button>
   </figure>;
-}
+});
 
-function DocumentReferenceCard({ card, zoom, interactive, opacity, selected, onUpdate, onOpen }: {
+const DocumentReferenceCard = memo(function DocumentReferenceCard({ card, document, getZoom, interactive, opacity, selected, onUpdate, onOpen, onGestureActiveChange }: {
   card: DocRefCard;
-  zoom: number;
+  document?: InkDocument;
+  getZoom: () => number;
   interactive: boolean;
   opacity: number;
   selected?: boolean;
   onUpdate: Props['onDocRefUpdate'];
   onOpen: Props['onDocRefOpen'];
+  onGestureActiveChange?: Props['onGestureActiveChange'];
 }) {
-  const document = useInkStore((state) => state.documents.find((doc) => doc.id === card.docId && doc.trashedAt === null));
   const title = document?.title ?? card.titleSnapshot;
-  const gesture = useObjectGesture(card, zoom, interactive && onUpdate ? (patch) => onUpdate(card.id, patch) : undefined);
+  const gesture = useObjectGesture(card.id, card, getZoom, interactive && onUpdate ? (patch) => onUpdate(card.id, patch) : undefined, onGestureActiveChange);
   return <figure className="ink-object ink-material-l1 ink-doc-ref" style={{ ...gesture.style, opacity }} data-interactive={interactive}
     data-selected={selected || undefined} onDoubleClick={interactive ? stop : undefined}>
     <div className="ink-doc-ref-title" style={{ height: DOC_REF_TITLE_HEIGHT }}>
@@ -516,7 +544,30 @@ function DocumentReferenceCard({ card, zoom, interactive, opacity, selected, onU
         onPointerDown={(event) => gesture.start(event, 'resize-preview')} {...gesture.handlers} />}
     </div>
   </figure>;
-}
+});
+
+const DocumentReferenceList = memo(function DocumentReferenceList({ cards, getZoom, interactive, opacity, selectedIds, onUpdate, onOpen, onGestureActiveChange }: {
+  cards: readonly DocRefCard[];
+  getZoom: () => number;
+  interactive: boolean;
+  opacity: number;
+  selectedIds?: ReadonlySet<string>;
+  onUpdate: Props['onDocRefUpdate'];
+  onOpen: Props['onDocRefOpen'];
+  onGestureActiveChange?: Props['onGestureActiveChange'];
+}) {
+  const documents = useInkStore((state) => state.documents);
+  const activeDocsById = useMemo(() => {
+    const map = new Map<string, InkDocument>();
+    for (const doc of documents) {
+      if (doc.trashedAt === null) map.set(doc.id, doc);
+    }
+    return map;
+  }, [documents]);
+  return <>{cards.map((card) => <DocumentReferenceCard key={card.id} card={card} document={activeDocsById.get(card.docId)}
+    getZoom={getZoom} interactive={interactive} selected={selectedIds?.has(card.id)} opacity={opacity}
+    onUpdate={onUpdate} onOpen={onOpen} onGestureActiveChange={onGestureActiveChange} />)}</>;
+});
 
 export function imageCropStyle(crop: CanvasImage['crop']): CSSProperties | undefined {
   if (!crop || crop.width <= 0 || crop.height <= 0) return undefined;
@@ -528,15 +579,16 @@ export function imageCropStyle(crop: CanvasImage['crop']): CSSProperties | undef
   };
 }
 
-function ImageCard({ image, zoom, interactive, opacity, selected, onUpdate }: {
+const ImageCard = memo(function ImageCard({ image, getZoom, interactive, opacity, selected, onUpdate, onGestureActiveChange }: {
   image: CanvasImage;
-  zoom: number;
+  getZoom: () => number;
   interactive: boolean;
   opacity: number;
   selected?: boolean;
   onUpdate: Props['onImageUpdate'];
+  onGestureActiveChange?: Props['onGestureActiveChange'];
 }) {
-  const gesture = useObjectGesture(image, zoom, interactive && onUpdate ? (patch) => onUpdate(image.id, patch) : undefined);
+  const gesture = useObjectGesture(image.id, image, getZoom, interactive && onUpdate ? (patch) => onUpdate(image.id, patch) : undefined, onGestureActiveChange);
   const imageState = useEntityImageState(image);
   return <figure className="ink-object ink-canvas-image" style={{ ...gesture.style, opacity }} data-interactive={interactive && !!onUpdate}
     data-selected={selected || undefined}
@@ -545,7 +597,7 @@ function ImageCard({ image, zoom, interactive, opacity, selected, onUpdate }: {
     {imageState.status === 'ready' && imageState.url ? <img src={imageState.url} alt="画布图片" draggable={false} style={imageCropStyle(image.crop)} /> :
       <ImageLoadSurface kind="image" status={imageState.status} retry={imageState.retry} />}
   </figure>;
-}
+});
 
 function ImageLoadSurface({ kind, status, retry }: {
   kind: 'clip' | 'image';
@@ -566,20 +618,26 @@ function ImageLoadSurface({ kind, status, retry }: {
 }
 
 export const MarkdownNoteLayer = memo(function MarkdownNoteLayer({ objects, interactive, notesInteractive = interactive, locked = false, readOnly = false, opacity = 1, selectedIds, zoom = 1, paper, onNoteUpdate,
-  onNoteDelete, onClipUpdate, onImageUpdate, onClipSource, onDocRefUpdate, onDocRefOpen, editNoteId, onEditNote, onFinishNote }: Props) {
+  onNoteDelete, onClipUpdate, onImageUpdate, onClipSource, onDocRefUpdate, onDocRefOpen, editNoteId, onEditNote, onFinishNote, onGestureActiveChange }: Props) {
   const editable = !readOnly && !locked;
   const paperTone = paper ? (isDarkPaper(paper) ? 'dark' : 'light') : undefined;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const getZoom = useCallback(() => zoomRef.current, []);
   return <div className="ink-object-layer">
-    {objects.images.map((image) => <ImageCard key={image.id} image={image} zoom={zoom} interactive={editable && interactive}
-      selected={selectedIds?.has(image.id)} opacity={opacity} onUpdate={onImageUpdate} />)}
-    {objects.clips.map((clip) => <ClipCard key={clip.id} clip={clip} zoom={zoom} interactive={editable && interactive}
+    {objects.images.map((image) => <ImageCard key={image.id} image={image} getZoom={getZoom} interactive={editable && interactive}
+      selected={selectedIds?.has(image.id)} opacity={opacity} onUpdate={onImageUpdate} onGestureActiveChange={onGestureActiveChange} />)}
+    {objects.clips.map((clip) => <ClipCard key={clip.id} clip={clip} getZoom={getZoom} interactive={editable && interactive}
       selected={selectedIds?.has(clip.id)} opacity={opacity}
-      onUpdate={onClipUpdate} onSource={onClipSource} />)}
-    {objects.docRefs?.map((card) => <DocumentReferenceCard key={card.id} card={card} zoom={zoom} interactive={editable && interactive}
-      selected={selectedIds?.has(card.id)} opacity={opacity} onUpdate={onDocRefUpdate} onOpen={onDocRefOpen} />)}
-    {objects.notes.map((note) => <MarkdownCard key={note.id} note={note} zoom={zoom} paper={paper} paperTone={paperTone}
+      onUpdate={onClipUpdate} onSource={onClipSource} onGestureActiveChange={onGestureActiveChange} />)}
+    {objects.docRefs?.length ? <DocumentReferenceList cards={objects.docRefs} getZoom={getZoom} interactive={editable && interactive}
+      selectedIds={selectedIds} opacity={opacity} onUpdate={onDocRefUpdate} onOpen={onDocRefOpen}
+      onGestureActiveChange={onGestureActiveChange} /> : null}
+    {objects.notes.map((note) => <MarkdownCard key={note.id} note={note} getZoom={getZoom}
+      toolbarZoom={editable && editNoteId === note.id ? zoom : undefined} paper={paper} paperTone={paperTone}
       interactive={editable && (notesInteractive || editNoteId === note.id)} edit={editable && editNoteId === note.id} readOnly={readOnly}
       selected={selectedIds?.has(note.id)} opacity={opacity}
-      onUpdate={onNoteUpdate} onDelete={onNoteDelete} onEdit={onEditNote} onFinish={onFinishNote} />)}
+      onUpdate={onNoteUpdate} onDelete={onNoteDelete} onEdit={onEditNote} onFinish={onFinishNote}
+      onGestureActiveChange={onGestureActiveChange} />)}
   </div>;
 });

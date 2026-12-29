@@ -136,6 +136,39 @@ def test_empty_blob(client):
     assert ranged.headers["content-range"] == "bytes */0"
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["disk", "sqlite"])
+def test_blob_etag_if_none_match_304(client, db, legacy):
+    contents = b"immutable-content-addressed-blob" * 32
+    sha256 = hashlib.sha256(contents).hexdigest()
+    url = f"/api/blobs/{sha256}"
+    etag = f'"{sha256}"'
+    if legacy:
+        assert db.put_blob("first", sha256, contents)
+    else:
+        assert client.put(url, headers=FIRST, content=contents).status_code == 200
+
+    for inm in (etag, f"W/{etag}", f'"other", W/{etag}, "another"', "*"):
+        for method in ("GET", "HEAD"):
+            resp = client.request(method, url, headers={**FIRST, "If-None-Match": inm})
+            assert resp.status_code == 304, (method, inm)
+            assert resp.content == b""
+            assert resp.headers["etag"] == etag
+            assert resp.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    # Non-matching ETag still returns 200 with full body
+    miss = client.get(url, headers={**FIRST, "If-None-Match": '"different-etag"'})
+    assert miss.status_code == 200
+    assert miss.content == contents
+
+    # Range request with matching If-None-Match still serves 206 Partial Content
+    ranged = client.get(url, headers={**FIRST, "If-None-Match": etag, "Range": "bytes=0-15"})
+    assert ranged.status_code == 206
+    assert ranged.content == contents[:16]
+
+    # Unauthorized account still gets 404 even with wildcard If-None-Match
+    assert client.get(url, headers={**SECOND, "If-None-Match": "*"}).status_code == 404
+
+
 def test_oversized_blob_is_not_published(client, monkeypatch):
     monkeypatch.setattr(main, "MAX_BLOB_BYTES", 5)
     contents = b"123456"
