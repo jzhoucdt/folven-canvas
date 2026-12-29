@@ -7,8 +7,24 @@ import os
 import secrets
 import uvicorn
 
-from .config import positive_int_env, resolve_uvicorn_workers
+from .config import (
+    positive_int_env,
+    resolve_uvicorn_workers,
+    ws_max_frame_bytes,
+    ws_per_message_deflate_enabled,
+)
 from .db import Database
+
+
+def uvicorn_run_kwargs() -> dict:
+    return {
+        "host": os.getenv("HOST", "127.0.0.1"),
+        "port": positive_int_env("PORT", 8000),
+        "workers": resolve_uvicorn_workers(),
+        "ws": os.getenv("INKOS_UVICORN_WS", "wsproto").strip() or "wsproto",
+        "ws_per_message_deflate": ws_per_message_deflate_enabled(),
+        "ws_max_size": ws_max_frame_bytes(),
+    }
 
 
 def main():
@@ -35,12 +51,7 @@ def main():
             return 0
         finally:
             db.close()
-    uvicorn.run(
-        "server.app.main:app",
-        host=os.getenv("HOST", "127.0.0.1"),
-        port=positive_int_env("PORT", 8000),
-        workers=resolve_uvicorn_workers(),
-    )
+    uvicorn.run("server.app.main:app", **uvicorn_run_kwargs())
 
 
 if __name__ == "__main__":
