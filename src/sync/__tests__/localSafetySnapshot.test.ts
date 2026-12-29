@@ -4,7 +4,7 @@ import { inkDb, openGuestInkDb } from '../../db/inkDb';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import * as hashing from '../../utils/sha256';
-import { createOfflineDetachSafetySnapshot, ensurePreCloudMergeSafetySnapshot, getLocalSafetySnapshot,
+import { createOfflineDetachSafetySnapshot, ensurePreCloudMergeSafetySnapshot, getLocalSafetySnapshot, LocalSafetySnapshotError,
   listLocalSafetySnapshots, restoreLocalSafetySnapshot, verifyPreCloudMergeSafetySnapshot } from '../localSafetySnapshot';
 
 const config = { serverUrl: 'https://sync.example.test', accountId: 'safety-test-account' };
@@ -43,7 +43,7 @@ describe('pre-cloud local safety snapshots', () => {
     expect(await listLocalSafetySnapshots()).toHaveLength(1);
 
     await inkDb.kv.delete(`${snapshotPrefix}${first!.id}`);
-    await expect(ensurePreCloudMergeSafetySnapshot(config)).rejects.toThrow(/failed verification/);
+    await expect(ensurePreCloudMergeSafetySnapshot(config)).rejects.toMatchObject({ code: 'checkpoint_verification_failed' });
   });
 
   it('allows an empty in-memory boot without IndexedDB and fails closed if local work is present', async () => {
@@ -51,7 +51,13 @@ describe('pre-cloud local safety snapshots', () => {
     useInkStore.setState({ documents: [] });
     await expect(ensurePreCloudMergeSafetySnapshot(config)).resolves.toBeUndefined();
     useInkStore.setState({ documents: [newDocument('board', 'Uncheckpointed', 'uncheckpointed')] });
-    await expect(ensurePreCloudMergeSafetySnapshot(config)).rejects.toThrow(/IndexedDB is unavailable/);
+    await expect(ensurePreCloudMergeSafetySnapshot(config)).rejects.toMatchObject({ code: 'storage_unavailable' });
+  });
+
+  it('returns a typed error when the selected checkpoint cannot be restored', async () => {
+    const restore = restoreLocalSafetySnapshot('missing');
+    await expect(restore).rejects.toBeInstanceOf(LocalSafetySnapshotError);
+    await expect(restore).rejects.toMatchObject({ code: 'checkpoint_missing' });
   });
 
   it('reads only the index and skips the records checksum after verifying a transition', async () => {

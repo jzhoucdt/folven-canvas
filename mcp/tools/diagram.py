@@ -109,15 +109,15 @@ def _note(target, layer, rect, stamp, content, latex=None):
     return value
 
 
-def _allocate(canvas, requests, reserve, auto_place):
+def _allocate(spatial_index, target, requests, reserve, auto_place):
     spaces = []
     for offset in range(0, len(requests), 32):
         part = requests[offset:offset + 32]
-        result = canvas.index().find_open_spaces(canvas.target, part, reserve_rects=reserve)
+        result = spatial_index.find_open_spaces(target, part, reserve_rects=reserve)
         if result["unplacedIndices"]:
             raise ValueError("Unable to place all diagram elements without collisions")
         by_index = {item["index"]: item["bbox"] for item in result["spaces"]}
-        spaces.extend(_box(by_index[index]) for index in range(len(part)) if index in by_index)
+        spaces.extend(_box(by_index[index_key]) for index_key in range(len(part)) if index_key in by_index)
         reserve.extend(spaces[-len(part):])
     return spaces
 
@@ -127,6 +127,7 @@ def _make_plan(canvas, layer, kind, items, edges, title, bounds, auto_place, dir
         raise ValueError("Diagram plans support at most 64 items")
     stamp = millis()
     operations, placed, reserve = [], [], []
+    spatial_index = canvas.index()
     ids = [item.id or f"item-{index + 1}" for index, item in enumerate(items)]
     if len(set(ids)) != len(ids):
         raise ValueError("Diagram item ids must be unique")
@@ -151,7 +152,7 @@ def _make_plan(canvas, layer, kind, items, edges, title, bounds, auto_place, dir
             width, height = item.width or 220, item.height or 120
             requests.append({"width": width, "height": height, "near": as_bbox(target_boxes[ids[index]]) if target_boxes[ids[index]] else None,
                              "preferredSide": item.preferredSide or "closest", "margin": margin})
-        boxes = _allocate(canvas, requests, reserve, auto_place) if requests else []
+        boxes = _allocate(spatial_index, canvas.target, requests, reserve, auto_place) if requests else []
         for item, key, rect in zip(items, ids, boxes):
             content = _text(item)
             note = _note(canvas.target, layer, rect, stamp, content, item.latex)
@@ -187,19 +188,19 @@ def _make_plan(canvas, layer, kind, items, edges, title, bounds, auto_place, dir
             else:
                 boxes.append(None)
         needs = [index for index, rect in enumerate(boxes) if rect is None]
-        spaces = _allocate(canvas, [{"width": items[i].width or 320, "height": items[i].height or 220,
+        spaces = _allocate(spatial_index, canvas.target, [{"width": items[i].width or 320, "height": items[i].height or 220,
                                     "near": as_bbox(_box(bounds)) if bounds else None,
                                     "preferredSide": "closest", "margin": margin} for i in needs], reserve, auto_place) if needs else []
-        for index, rect in zip(needs, spaces):
-            boxes[index] = rect
-        for index, (item, rect) in enumerate(zip(items, boxes)):
+        for idx, rect in zip(needs, spaces):
+            boxes[idx] = rect
+        for idx, (item, rect) in enumerate(zip(items, boxes)):
             stroke = _frame(canvas.target, layer, rect, stamp, item.color or "#246bfd")
             operations.append(make_operation(canvas.doc_id, "strokes", stroke["id"], stamp, stroke))
             reserve.append(rect)
             header_req = [{"width": min(300, rect[2] - rect[0]), "height": 48, "near": as_bbox(rect),
                            "preferredSide": "above", "margin": 4}]
-            header = _allocate(canvas, header_req, reserve, True)[0]
-            note = _note(canvas.target, layer, header, stamp, item.title or item.label or f"Section {index + 1}")
+            header = _allocate(spatial_index, canvas.target, header_req, reserve, True)[0]
+            note = _note(canvas.target, layer, header, stamp, item.title or item.label or f"Section {idx + 1}")
             operations.extend((make_operation(canvas.doc_id, "notes", note["id"], stamp, note),))
             placed.extend(({"id": stroke["id"], "kind": "stroke", "bbox": stroke["bbox"]},
                            {"id": note["id"], "kind": "note", "bbox": note["bbox"]}))
@@ -257,7 +258,7 @@ def _make_plan(canvas, layer, kind, items, edges, title, bounds, auto_place, dir
         region_req = [{"width": max(region_width, 1), "height": max(region_height, 1),
                        "near": as_bbox(_box(bounds)) if bounds else None,
                        "preferredSide": "closest", "margin": margin}] if items else []
-        region = _allocate(canvas, region_req, reserve, auto_place)[0] if region_req else None
+        region = _allocate(spatial_index, canvas.target, region_req, reserve, auto_place)[0] if region_req else None
         boxes = []
         if region and kind == "mindmap":
             origin_x, origin_y = region[0], region[1]
@@ -329,7 +330,7 @@ def _make_plan(canvas, layer, kind, items, edges, title, bounds, auto_place, dir
     if title and kind not in {"section_frames"}:
         anchor = _box(bounds) if bounds else (boxes[0] if "boxes" in locals() and boxes else (0, 0, 240, 120))
         req = [{"width": 280, "height": 48, "near": as_bbox(anchor), "preferredSide": "above", "margin": margin}]
-        header = _allocate(canvas, req, reserve, auto_place)[0]
+        header = _allocate(spatial_index, canvas.target, req, reserve, auto_place)[0]
         note = _note(canvas.target, layer, header, stamp, title)
         operations.append(make_operation(canvas.doc_id, "notes", note["id"], stamp, note))
         placed.append({"id": note["id"], "kind": "note", "bbox": note["bbox"]})

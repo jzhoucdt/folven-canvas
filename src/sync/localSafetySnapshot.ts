@@ -19,6 +19,9 @@ import {
   verifySafetyCheckpointInWorker,
 } from '../workers/snapshotStreamClient';
 import type { SyncConfig } from './syncClient';
+import { LocalSafetySnapshotError } from './syncErrors';
+
+export { LocalSafetySnapshotError, type LocalSafetySnapshotErrorCode } from './syncErrors';
 
 const INDEX_KEY = LOCAL_SAFETY_INDEX_KEY;
 const SNAPSHOT_PREFIX = LOCAL_SAFETY_RECORD_PREFIX;
@@ -149,7 +152,12 @@ async function createSafetySnapshot(
   if (typeof indexedDB === 'undefined') {
     const documents = useInkStore.getState().documents;
     const hasLocalWorkspaces = Array.isArray(documents) && documents.some((doc) => !doc.parentWorkspaceId);
-    if (hasLocalWorkspaces) throw new Error('Cannot create a durable pre-cloud safety checkpoint because IndexedDB is unavailable.');
+    if (hasLocalWorkspaces) {
+      throw new LocalSafetySnapshotError(
+        'storage_unavailable',
+        'Cannot create a durable pre-cloud safety checkpoint because IndexedDB is unavailable.',
+      );
+    }
     return undefined;
   }
   const db = inkDb;
@@ -163,7 +171,12 @@ async function createSafetySnapshot(
 
   if (existing) {
     const saved = await verifyStoredRecord(db, existing.id);
-    if (!saved) throw new Error('The saved pre-cloud safety checkpoint failed verification. Cloud sync was not enabled.');
+    if (!saved) {
+      throw new LocalSafetySnapshotError(
+        'checkpoint_verification_failed',
+        'The saved pre-cloud safety checkpoint failed verification. Cloud sync was not enabled.',
+      );
+    }
     const meta = saved.kind === 'chunked' ? saved.manifest : saved.snapshot;
     if (meta.transitionKey === transitionKey && matchesEntry(meta, existing)) {
       verified.set(transitionKey, { id: existing.id, createdAt: existing.createdAt });
@@ -182,13 +195,18 @@ async function createSafetySnapshot(
   const targetId = created.concurrentId ?? created.manifest.id;
   const readBack = await verifyStoredRecord(db, targetId);
   if (!readBack) {
-    throw new Error('Could not verify the pre-cloud local safety checkpoint. Cloud sync was not enabled.');
+    throw new LocalSafetySnapshotError(
+      'checkpoint_verification_failed',
+      'Could not verify the pre-cloud local safety checkpoint. Cloud sync was not enabled.',
+    );
   }
   const meta = readBack.kind === 'chunked' ? readBack.manifest : readBack.snapshot;
   if (!created.concurrentId && (meta.workspaceCount !== created.manifest.workspaceCount || meta.checksum !== created.manifest.checksum)) {
-    throw new Error('Could not verify the pre-cloud local safety checkpoint. Cloud sync was not enabled.');
+    throw new LocalSafetySnapshotError(
+      'checkpoint_verification_failed',
+      'Could not verify the pre-cloud local safety checkpoint. Cloud sync was not enabled.',
+    );
   }
-
   for (const [key, entry] of verified) {
     if (!created.latest.some((indexEntry) => indexEntry.transitionKey === key && matchesEntry(entry, indexEntry))) {
       verified.delete(key);
@@ -252,7 +270,12 @@ export async function restoreLocalSafetySnapshot(id: string): Promise<void> {
   const db = inkDb;
   verifiedSnapshotsByDb.delete(db);
   const verified = await verifyStoredRecord(db, id);
-  if (!verified) throw new Error('The selected local safety checkpoint is missing or failed verification.');
+  if (!verified) {
+    throw new LocalSafetySnapshotError(
+      'checkpoint_missing',
+      'The selected local safety checkpoint is missing or failed verification.',
+    );
+  }
   if (verified.kind === 'chunked') {
     await restoreSafetyCheckpointInWorker(db, verified.manifest);
   } else {
