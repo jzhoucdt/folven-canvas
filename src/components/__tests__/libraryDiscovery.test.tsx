@@ -58,7 +58,7 @@ describe('local-first bookshelf discovery', () => {
     const status = mount.querySelector<HTMLButtonElement>('#library-sidebar .lib-sidebar-sync-card')!;
     expect(status.nextElementSibling?.className).toBe('lib-sidebar-footer');
     expect(status.textContent).toContain('仅本机运行');
-    expect(status.textContent).toContain('开启同步 · 协作 · AI MCP →');
+    expect(status.textContent).toContain('开启同步 · 协作 · AI 助手 →');
     expect(status.querySelector('svg')?.getAttribute('width')).toBe('15');
     await act(() => status.click());
     expect(settingsOpened).toHaveBeenCalledTimes(1);
@@ -86,7 +86,7 @@ describe('local-first bookshelf discovery', () => {
     await render({ isInitialCloudHydrating: state === 'hydrating' });
     expect(mount.querySelector('.fv-welcome')?.getAttribute('data-welcome-state')).toBe(state);
     expect(mount.querySelector('.fv-welcome-discovery')).toBeNull();
-    expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toContain(state === 'self-hosted' ? '自托管已同步' : '织野云已同步 · MCP 就绪');
+    expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toContain(state === 'self-hosted' ? '自托管已同步' : '织野云已同步 · AI 助手就绪');
   });
 
   it('keeps the same connected status card in the mobile sidebar drawer', async () => {
@@ -127,6 +127,6 @@ describe('local-first bookshelf discovery', () => {
     expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Sample Paper');
     expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Blank Canvas');
     expect(mount.querySelector('.fv-welcome-templates')?.textContent).toContain('Reading Notes');
-    expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toBe('Local-onlySync · Collab · AI MCP →');
+    expect(mount.querySelector('.lib-sidebar-sync-card')?.textContent).toBe('Local-onlySync · Collab · AI Assistant →');
   });
 });

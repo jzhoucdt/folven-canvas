@@ -77,7 +77,7 @@ export function resolveLibrarySidebarStatus(settings: WelcomeSyncSettings & {
   const english = locale === 'en';
   if (!settings.syncEnabled) return {
     state: 'local', primary: english ? 'Local-only' : '仅本机运行',
-    secondary: english ? 'Sync · Collab · AI MCP →' : '开启同步 · 协作 · AI MCP →',
+    secondary: english ? 'Sync · Collab · AI Assistant →' : '开启同步 · 协作 · AI 助手 →',
   };
   const mode = resolveLibraryWelcomeState({ ...settings, syncStatus: undefined, isInitialCloudHydrating: false });
   const cloud = mode === 'cloud';
@@ -92,6 +92,6 @@ export function resolveLibrarySidebarStatus(settings: WelcomeSyncSettings & {
   const syncing = /^正在同步|^syncing/i.test(settings.syncStatus ?? '') || Boolean(settings.syncProgress
     && !['idle', 'done', 'pending', 'aborted', 'failed'].includes(settings.syncProgress.stage));
   if (syncing) return { state: 'syncing', primary: english ? `Syncing ${label}…` : `${label}同步中…`, secondary: undefined };
-  return { state: 'ready', primary: english ? `${label} synced${cloud ? ' · MCP ready' : ''}`
-    : `${label}已同步${cloud ? ' · MCP 就绪' : ''}`, secondary: undefined };
+  return { state: 'ready', primary: english ? `${label} synced${cloud ? ' · AI ready' : ''}`
+    : `${label}已同步${cloud ? ' · AI 助手就绪' : ''}`, secondary: undefined };
 }
