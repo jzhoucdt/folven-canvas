@@ -5,6 +5,7 @@ import { shapeFromDrag, shapeStrokePoints } from '../../engine/shapeStroke';
 import type { ShapeToolKind, Stroke, StrokePoint } from '../../types/ink';
 import { performGeometryRequest, prepareStrokeGeometry, type PreparedStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
+import { strokeGeometryCache } from '../strokeGeometryCache';
 import { adaptStrokeColorForSurface, createOverviewStrokeBatch, drawStroke, traceStroke } from '../strokeRenderer';
 
 function makeStroke(points: StrokePoint[], kind: Stroke['brush']['kind'] = 'fountain'): Stroke {
@@ -158,7 +159,10 @@ function render(stroke: Stroke, dark = false, opacity = 1, dimmed = false) {
   return { strokes, fills, context };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  strokeGeometryCache.clear();
+  vi.unstubAllGlobals();
+});
 
 describe('neon glow', () => {
   const stroke = makeStroke(samples.map((point) => ({ ...point, y: 30 })), 'neon');
@@ -180,24 +184,29 @@ describe('neon glow', () => {
 });
 
 describe('cached static paths', () => {
-  it('releases retained outline arrays after path compilation and reuses the compiled path', () => {
+  it.each([false, true])('releases outlines and reuses the compiled path with primary geometry=%s', (primary) => {
     vi.stubGlobal('Path2D', TestPath);
     const stroke = makeStroke(samples);
-    const geometry = prepareStrokeGeometry(stroke, 1);
-    const pathCalls: unknown[] = [];
+    const prepared = prepareStrokeGeometry(stroke, .5, { previewLegacyWithV2: true });
+    const geometry = primary ? strokeGeometryCache.setGeometry(stroke, .5, prepared, true) : prepared;
+    const pathCalls: Path2D[] = [];
     const context = {
       save: vi.fn(), restore: vi.fn(), globalAlpha: 1, fillStyle: '', strokeStyle: '',
-      globalCompositeOperation: 'source-over', fill: vi.fn((path: unknown) => pathCalls.push(path)),
+      globalCompositeOperation: 'source-over', fill: vi.fn((path: Path2D) => pathCalls.push(path)),
       stroke: vi.fn(), setLineDash: vi.fn(),
     } as unknown as CanvasRenderingContext2D;
 
     drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
     expect(geometry.outline).toBeUndefined();
+    expect(geometry.outlineFlat).toBeUndefined();
     expect(geometry.outlineSubpaths).toBeUndefined();
     drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
 
     expect(pathCalls).toHaveLength(2);
     expect(pathCalls[1]).toBe(pathCalls[0]);
+    expect(strokeGeometryCache.getPath(stroke, .5, true)).toBe(primary ? pathCalls[0] : undefined);
+    expect(strokeGeometryCache.getCustomGeometryPath(geometry)).toBe(primary ? undefined : pathCalls[0]);
+    expect(strokeGeometryCache.stats().pathEntries).toBe(1);
   });
 });
 

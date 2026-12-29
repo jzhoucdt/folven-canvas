@@ -11,6 +11,7 @@ import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore'
 import { getDockLayoutPreset, listAllTabs, type DockLayoutPreset } from '../store/dockLayout';
 import { addBoard, setWorkspaceDockPreset, showLibrary } from '../store/library';
 import type { SyncProgressState } from '../sync/syncProgress';
+import type { ManualSyncHandler } from '../sync/syncDisplay';
 import type { CanvasTargetId, InkDocument } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -50,7 +51,7 @@ interface TopBarProps {
   syncStatus?: string;
   syncDiagnostic?: string[];
   syncProgress?: SyncProgressState;
-  onSync?(): void;
+  onSync?: ManualSyncHandler;
   onCancelSync?(): void;
   onSyncForShare?: SyncBeforeShare;
   /** Attach a resource (PDF/PPTX/DOCX/Canvas) to the current workspace. Optional for backwards compatibility. */

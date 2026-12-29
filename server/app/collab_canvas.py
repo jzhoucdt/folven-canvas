@@ -7,6 +7,7 @@ _ELEMENTS = frozenset({"strokes", "notes", "clips", "images", "docRefs", "pageFr
 _ANNOTATED = _ELEMENTS | {"layers"}
 _DOCUMENTS = {"document", "documents", "workspace", "workspaces"}
 _OMIT = object()
+_AUTHORSHIP_CHUNK_SIZE = 500
 
 
 class CanvasRuleError(PermissionError):
@@ -328,15 +329,47 @@ def canvas_authorship(db, run, owner, workspace_id, operations):
               and not (op.get("authorUserId") and op.get("authorName"))}
     if not legacy:
         return operations
-    identifiers, args = db._ids(legacy)
-    rows = run(f"""SELECT op_id, owner, author_user_id, author_name FROM operations
-                   WHERE op_id IN ({identifiers}) AND (owner = ? OR (ops_namespace = 'shared' AND namespace_id = ?))
-                   ORDER BY cursor""", (args, owner, workspace_id))
-    authors = {row["op_id"]: (row["author_user_id"] or row["owner"], row["author_name"]) for row in rows}
+    shared_head = None
+    if workspace_id is not None:
+        shared_head = run("""SELECT cursor FROM operations
+                             WHERE ops_namespace = 'shared' AND namespace_id = ?
+                             ORDER BY cursor DESC LIMIT 1""", (workspace_id,)).fetchone()
+
+    columns = "cursor, op_id, owner, author_user_id, author_name"
+    id_filter = "op_id = ANY(CAST(? AS text[]))" if db.postgres else "op_id IN (SELECT value FROM json_each(?))"
+    authors = {}
+    ids = sorted(legacy)
+    for start in range(0, len(ids), _AUTHORSHIP_CHUNK_SIZE):
+        chunk = ids[start:start + _AUTHORSHIP_CHUNK_SIZE]
+        args = chunk if db.postgres else json.dumps(chunk)
+        rows = run(f"""SELECT {columns} FROM operations
+                       WHERE owner = ? AND {id_filter}""", (owner, args))
+        authors.update((row["op_id"], row) for row in rows)
+        if shared_head is None:
+            continue
+
+        # The same op_id can appear under different owners. Only skip owner
+        # matches that no shared row could supersede.
+        candidates = [op_id for op_id in chunk
+                      if op_id not in authors or authors[op_id]["cursor"] < shared_head["cursor"]]
+        if not candidates:
+            continue
+        args = candidates if db.postgres else json.dumps(candidates)
+        rows = run(f"""SELECT {columns} FROM operations
+                       WHERE ops_namespace = 'shared' AND namespace_id = ? AND owner <> ?
+                         AND {id_filter}""", (workspace_id, owner, args))
+        for row in rows:
+            previous = authors.get(row["op_id"])
+            if previous is None or row["cursor"] > previous["cursor"]:
+                authors[row["op_id"]] = row
+
     for index, op in enumerate(operations):
         if op["collection"] not in _ELEMENTS or op["opId"] not in legacy:
             continue
-        author, nickname = authors.get(op["opId"], (owner, None))
+        row = authors.get(op["opId"])
+        author, nickname = owner, None
+        if row is not None:
+            author, nickname = row["author_user_id"] or row["owner"], row["author_name"]
         author = op.get("authorUserId") or author
         nickname = nickname or author
         op = {**op, "authorUserId": author, "authorName": nickname}

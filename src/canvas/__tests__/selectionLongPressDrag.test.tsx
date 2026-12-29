@@ -14,14 +14,12 @@ const { renderCopyPng, renderRegionPng, nativeDrag, stageNative, beginPointer, m
   renderCopyPng: vi.fn(), renderRegionPng: vi.fn(), nativeDrag: vi.fn(), stageNative: vi.fn(), beginPointer: vi.fn(), movePointer: vi.fn(),
   endPointer: vi.fn(), dropPane: vi.fn(), dropCrossWindow: vi.fn(), copyDrag: vi.fn(),
 }));
-const hitPane = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...(await importOriginal<typeof import('@tauri-apps/api/core')>()), isTauri: vi.fn() }));
 vi.mock('../clipboard', async (importOriginal) => ({ ...(await importOriginal<typeof import('../clipboard')>()), renderSelectionCopyPng: renderCopyPng, renderRegionCopyPng: renderRegionPng }));
 vi.mock('../selectionNativeDrag', () => ({ startSelectionNativeDrag: nativeDrag, stageSelectionNativeDrag: stageNative,
   beginPointerDragPreview: beginPointer, movePointerDragPreview: movePointer, endPointerDragPreview: endPointer,
   dropPngIntoWebPane: dropPane, dropPngIntoAnyWebPaneAtCursor: dropCrossWindow,
   copyDragPngToClipboard: copyDrag, isNativeSelectionDragActive: () => false }));
-vi.mock('../../web/nativePane', () => ({ hitTestVisibleWebPane: hitPane }));
 
 const targetId = 'board:long-press';
 const board = newDocument('board', 'Long press', 'long-press');
@@ -54,7 +52,6 @@ describe('selection long-press drag-out', () => {
     dropPane.mockReset().mockResolvedValue(undefined);
     dropCrossWindow.mockReset().mockResolvedValue(false);
     copyDrag.mockReset().mockResolvedValue(undefined);
-    hitPane.mockReset().mockReturnValue(null);
     renderRegionPng.mockReset().mockResolvedValue(new Blob(['region'], { type: 'image/png' }));
     captureSubstrate = vi.fn().mockResolvedValue(null);
     mount = document.createElement('div');
@@ -103,7 +100,7 @@ describe('selection long-press drag-out', () => {
   it.each([false, true])('lifts an existing selection and keeps canvas coordinates (Tauri=%s)', async (tauri) => {
     vi.useFakeTimers();
     vi.mocked(isTauri).mockReturnValue(tauri);
-    let finishNative!: (result: 'dropped') => void;
+    let finishNative!: (result: 'dropped' | 'dropped-webpane') => void;
     nativeDrag.mockImplementation(() => new Promise((resolve) => { finishNative = resolve; }));
     await render();
     const original = useInkStore.getState().strokesByTarget[targetId][0];
@@ -115,13 +112,20 @@ describe('selection long-press drag-out', () => {
     await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); });
     expect(mount.querySelector('.ink-selection')?.getAttribute('data-lifted')).toBe('true');
     expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
-    expect(mount.querySelector('[role="toolbar"]')).toBeNull();
+    const toolbar = mount.querySelector('[role="toolbar"]');
+    expect(toolbar?.classList.contains('is-transforming')).toBe(true);
+    expect(toolbar?.getAttribute('aria-hidden')).toBe('true');
     expect(renderCopyPng).toHaveBeenCalledWith(selection(), expect.objectContaining({ layers: expect.any(Array) }));
 
     expect(releaseCapture).toHaveBeenCalledWith(1);
     expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob), stagedId: 'stage-1', pointerType: 'mouse',
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }));
-    await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    await act(async () => { finishNative(tauri ? 'dropped-webpane' : 'dropped'); await Promise.resolve(); });
+    expect(mount.querySelector('output')?.textContent).toBe(tauri ? '已发送选区图片到内置浏览器' : '');
+    if (!tauri) {
+      expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
+      act(() => { vi.advanceTimersByTime(160); });
+    }
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
     expect(useInkStore.getState().strokesByTarget[targetId][0]).toEqual(original);
   });
@@ -193,6 +197,10 @@ describe('selection long-press drag-out', () => {
     expect(mount.querySelector('.ink-lift-ghost') !== null).toBe(!tauri);
 
     await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    if (!tauri) {
+      expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
+      act(() => { vi.advanceTimersByTime(160); });
+    }
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
   });
 
@@ -216,7 +224,9 @@ describe('selection long-press drag-out', () => {
   it('keeps pen capture for the pointer preview and routes the final point to an embedded pane', async () => {
     vi.useFakeTimers();
     vi.mocked(isTauri).mockReturnValue(true);
-    hitPane.mockReturnValue({ label: 'pane-1', localX: 14, localY: 19 });
+    let finishPreview!: (point: { screenX: number; screenY: number }) => void;
+    endPointer.mockImplementation(() => new Promise((resolve) => { finishPreview = resolve; }));
+    dropCrossWindow.mockResolvedValue(true);
     const canvas = await render();
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
     const releaseCapture = vi.fn();
@@ -230,15 +240,17 @@ describe('selection long-press drag-out', () => {
     act(() => pointer(canvas, 'pointermove', 28, 29, 'pen'));
     expect(movePointer).toHaveBeenCalledWith(expect.objectContaining({ clientX: 28, clientY: 29 }));
     act(() => pointer(canvas, 'pointerup', 40, 45, 'pen'));
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-    expect(endPointer).toHaveBeenCalledOnce();
-    expect(dropPane).toHaveBeenCalledWith({ label: 'pane-1', stagedId: 'stage-1', localX: 14, localY: 19 });
+    expect(endPointer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ clientX: 40, clientY: 45 }));
     expect(dropCrossWindow).not.toHaveBeenCalled();
+    await act(async () => finishPreview({ screenX: 80, screenY: 90 }));
+    expect(dropCrossWindow).toHaveBeenCalledExactlyOnceWith({ stagedId: 'stage-1', screenX: 80, screenY: 90 });
+    expect(dropPane).not.toHaveBeenCalled();
     expect(copyDrag).not.toHaveBeenCalled();
+    expect(mount.querySelector('output')?.textContent).toBe('已发送选区图片到内置浏览器');
   });
 
   it.each([
-    { name: 'sends a cross-window pen drop', clientX: -8, dropped: true, copied: false, status: '已发送选区图片到内置浏览器' },
+    { name: 'sends a pen drop to a detached pane', clientX: -8, dropped: true, copied: false, status: '已发送选区图片到内置浏览器' },
     { name: 'copies an outside drop after a cross-window miss', clientX: -8, dropped: false, copied: true, status: '已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴' },
     { name: 'silently cancels an inside drop after a cross-window miss', clientX: 30, dropped: false, copied: false, status: '' },
   ])('$name', async ({ clientX, dropped, copied, status }) => {
@@ -261,6 +273,24 @@ describe('selection long-press drag-out', () => {
     if (copied) expect(copyDrag).toHaveBeenCalledExactlyOnceWith('stage-1');
     else expect(copyDrag).not.toHaveBeenCalled();
     expect(mount.querySelector('output')?.textContent).toBe(status);
+  });
+
+  it('stages the pen PNG on release if staging before preview failed', async () => {
+    vi.useFakeTimers();
+    vi.mocked(isTauri).mockReturnValue(true);
+    stageNative.mockResolvedValueOnce(null);
+    dropCrossWindow.mockResolvedValue(true);
+    const canvas = await render();
+    const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
+    Object.assign(interior, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+    act(() => pointer(interior, 'pointerdown', 15, 15, 'pen'));
+    await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); await Promise.resolve(); });
+
+    await act(async () => pointer(canvas, 'pointerup', 40, 45, 'pen'));
+
+    expect(beginPointer).toHaveBeenCalledWith(expect.objectContaining({ stagedId: undefined }));
+    expect(stageNative).toHaveBeenCalledTimes(2);
+    expect(dropCrossWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stagedId: 'stage-1' }));
   });
 
   it('ends a pen preview on Escape without routing a drop', async () => {
