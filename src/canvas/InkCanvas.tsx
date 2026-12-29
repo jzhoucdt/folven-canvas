@@ -96,6 +96,19 @@ function zeroDomCanvas(canvas: HTMLCanvasElement | null | undefined): void {
   canvas.height = 0;
 }
 
+function ensureOverlayCanvasSize(canvas: HTMLCanvasElement | null | undefined, width: number, height: number): void {
+  if (!canvas || width <= 0 || height <= 0) return;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  canvas.getContext('2d')?.resetTransform?.();
+}
+
+function shrinkIdleOverlayCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  if (canvas.width !== 1) canvas.width = 1;
+  if (canvas.height !== 1) canvas.height = 1;
+}
+
 export { LARGE_SELECTION_PROXY_THRESHOLD } from './selectionProxy';
 type SelectionProxy = NonNullable<ReturnType<typeof rasterizeSelectionProxy>> & {
   key: string;
@@ -497,6 +510,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const overlayVisible = useRef(false);
   const activeCanvas = useRef<HTMLCanvasElement>(null);
   const selectionCanvas = useRef<HTMLCanvasElement>(null);
+  const overlayBackingSizeRef = useRef({ width: 1, height: 1 });
   const selectionProxy = useRef<SelectionProxy | null>(null);
   const nib = useRef<HTMLDivElement>(null);
   const nibLocate = useRef(createNibLocateState());
@@ -972,6 +986,31 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const backingWidth = roundBackingSize(viewport.width * viewport.dpr);
   const backingHeight = roundBackingSize(viewport.height * viewport.dpr);
   const measureViewport = finiteViewport === undefined;
+  const restoreOverlayCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    const { width, height } = overlayBackingSizeRef.current;
+    ensureOverlayCanvasSize(canvas, width, height);
+  }, []);
+  overlayBackingSizeRef.current = { width: backingWidth, height: backingHeight };
+  useLayoutEffect(() => {
+    if (offscreen) {
+      zeroDomCanvas(liveCanvas.current);
+      zeroDomCanvas(activeCanvas.current);
+      zeroDomCanvas(selectionCanvas.current);
+      return;
+    }
+    if (!gesture.current && !paintedFeedback.current) {
+      shrinkIdleOverlayCanvas(liveCanvas.current);
+      shrinkIdleOverlayCanvas(activeCanvas.current);
+    }
+  }, [offscreen]);
+  useLayoutEffect(() => {
+    if (offscreen) {
+      zeroDomCanvas(selectionCanvas.current);
+      return;
+    }
+    if (hasSelection) restoreOverlayCanvas(selectionCanvas.current);
+    else shrinkIdleOverlayCanvas(selectionCanvas.current);
+  }, [hasSelection, offscreen, restoreOverlayCanvas]);
   useLayoutEffect(() => {
     onFiniteCanvasCountChange?.(finiteCanvasCount);
   }, [finiteCanvasCount, onFiniteCanvasCountChange]);
@@ -1350,8 +1389,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const canvas = liveCanvas.current;
     const current = gesture.current;
     if (canvas && live.length) {
-      if (canvas.width !== backingWidth) canvas.width = backingWidth;
-      if (canvas.height !== backingHeight) canvas.height = backingHeight;
+      restoreOverlayCanvas(canvas);
     }
     if (canvas && live.length === 1 && !live[0].shape) {
       const stroke = live[0];
@@ -1368,9 +1406,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         (layerOpacity.get(layer) ?? 1) * authorOpacity(stroke), final, previewLegacyWithV2)) return noStrokes;
     }
     liveLayer.clear(canvas);
-    if (!live.length) zeroDomCanvas(canvas);
+    if (!live.length) shrinkIdleOverlayCanvas(canvas);
     return live;
-  }, [authorOpacity, backingWidth, backingHeight, darkPaper, index, layerOpacity, layerOrder, layers, liveLayer, previewLegacyWithV2, resolveLayer, viewport.dpr, visibleLayers]);
+  }, [authorOpacity, darkPaper, index, layerOpacity, layerOrder, layers, liveLayer, previewLegacyWithV2, resolveLayer, restoreOverlayCanvas, viewport.dpr, visibleLayers]);
 
   const paintStatic = useCallback((live: readonly Stroke[], maskOnly = false, cameraOverride = liveCamera.current) => {
     if (offscreenRef.current) return;
@@ -1424,6 +1462,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreen) return;
     const ctx = selectionCanvas.current?.getContext('2d');
     if (!ctx) return;
+    restoreOverlayCanvas(ctx.canvas);
     const { x, y, zoom: z } = liveCamera.current;
     const { width, height, dpr } = viewport;
     const worldVisible: BBox = {
@@ -1487,7 +1526,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (shape && peek) clearMaskShapePeek(shape);
       }
     }
-  }, [camera.x, camera.y, zoom, viewport, selectedGeometry, selectedStrokeBounds, draftedStrokes, transform, rebuildLockedScaleStrokes, darkPaper, layerOpacity, authorOpacity, offscreen, resolveLayer, fade, geometryZoom, previewLegacyWithV2]);
+  }, [camera.x, camera.y, zoom, viewport, selectedGeometry, selectedStrokeBounds, draftedStrokes, transform, rebuildLockedScaleStrokes, darkPaper, layerOpacity, authorOpacity, offscreen, resolveLayer, fade, geometryZoom, previewLegacyWithV2, restoreOverlayCanvas]);
   useLayoutEffect(paintSelection, [paintSelection]);
   useLayoutEffect(() => {
     if (!fade || offscreen) return;
@@ -1537,14 +1576,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const active = foreground || showShape || current?.kind === 'draw';
     if (!active) {
       paintedFeedback.current = false;
-      zeroDomCanvas(canvas);
+      shrinkIdleOverlayCanvas(canvas);
       paintLaserTrails(null, laserTrails.current, now, 1);
       return;
     }
-    if (canvas) {
-      if (canvas.width !== backingWidth) canvas.width = backingWidth;
-      if (canvas.height !== backingHeight) canvas.height = backingHeight;
-    }
+    restoreOverlayCanvas(canvas);
     const ctx = canvas?.getContext('2d') ?? null;
     if (!canvas || !ctx) {
       paintLaserTrails(null, laserTrails.current, now, 1);
@@ -1608,7 +1644,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [authorVisible, authorOpacity, backingWidth, backingHeight, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, resolveLayer, tool, viewport.dpr, viewport.width]);
+  }, [authorVisible, authorOpacity, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, resolveLayer, restoreOverlayCanvas, tool, viewport.dpr, viewport.width]);
 
   const liveStrokes = useCallback((): Stroke[] => {
     const current = gesture.current;
@@ -2557,11 +2593,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const client = { x: event.clientX, y: event.clientY };
       gesture.current = { kind: 'pan', startClient: client, lastClient: client, startOrigin: liveCamera.current };
     } else if (isSelect(activeTool)) {
+      restoreOverlayCanvas(activeCanvas.current);
       beginSelection(at, e.pointerId, activeTool === 'select-rect', false, { x: e.clientX, y: e.clientY });
     } else if (activeTool === 'note') {
       e.preventDefault();
       makeNote(at);
     } else if (activeTool === 'laser') {
+      restoreOverlayCanvas(activeCanvas.current);
       const trail = { config: { ...state.laserConfig }, points: [] };
       const laserGesture: Extract<Gesture, { kind: 'laser' }> = { kind: 'laser', trail, lastPublishedAt: -Infinity };
       gesture.current = laserGesture;
@@ -2570,6 +2608,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     } else if (activeTool === 'shape') {
       const layerId = state.getCreationLayer(targetId, 'tool:shape');
       if (!layerId) return;
+      restoreOverlayCanvas(activeCanvas.current);
       const config = { ...state.shapeConfig };
       const now = Date.now();
       const authorUserId = state.workspaceSettings.accountId;
@@ -2588,6 +2627,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     } else if (brushKinds.has(activeTool)) {
       const layerId = state.getCreationLayer(targetId, autoLayerIdForBrush(selectedBrush.kind));
       if (!layerId) return;
+      restoreOverlayCanvas(liveCanvas.current);
+      restoreOverlayCanvas(activeCanvas.current);
 
       // Auto-dismiss any unaccepted auto-suggested math bubble when starting a new stroke
       const answer = mathAnswerRef.current;
@@ -3903,7 +3944,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           hidePalmRejectionHint();
         }}>×</button>
     </LiquidSurface>}
-    {hasSelection && <canvas ref={selectionCanvas} className="ink-static-canvas ink-selected-strokes" style={finiteCanvasStyle} {...canvasProps} />}
+    {hasSelection && <canvas ref={selectionCanvas} className="ink-static-canvas ink-selected-strokes" style={finiteCanvasStyle} aria-hidden="true" />}
     {focus?.bbox && <div key={focus.nonce} className="ink-search-focus" aria-hidden="true" style={{
       left: camera.x + focus.bbox.minX * zoom - 3, top: camera.y + focus.bbox.minY * zoom - 3,
       width: (focus.bbox.maxX - focus.bbox.minX) * zoom + 6, height: (focus.bbox.maxY - focus.bbox.minY) * zoom + 6,
