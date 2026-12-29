@@ -63,6 +63,7 @@ import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
 import { createSyncClient, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { formatCanvasError } from './sync/formatCanvasError';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
 import { createSyncDisplay, SyncDisplayContext } from './sync/syncDisplay';
@@ -556,7 +557,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
         if (!isCurrent()) return syncUnavailableMessage;
         conflictBlocked = conflictOps.length > 0;
-        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 条操作存在 409 冲突，已阻断推送`);
+        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 项更改与云端版本冲突，已暂停上传`);
         // 手动重试沿用 v0.2.3 语义：用户主动触发时清除冲突标记后重推；自动退避路径保持阻断。
         if (manual && conflictBlocked) {
           await inkDb.transaction('rw', inkDb.syncOps, async () => {
@@ -646,7 +647,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         if (problem instanceof Error && (problem.name === 'SyncAbortError' || controller.signal.aborted)) {
           reason = '同步已取消';
         } else {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
         }
         if (reason) {
           const conflictOps = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict)
@@ -713,7 +714,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       } catch (problem) {
         if (!isCurrent()) return reason ?? syncUnavailableMessage;
         if (reason === undefined) {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
           reportProgress({ stage: 'failed' }, reason);
         }
       }

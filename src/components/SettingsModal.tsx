@@ -1,6 +1,6 @@
 import { liveQuery } from 'dexie';
-import { Check, Cpu, Database, Info, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { Check, ChevronRight, LogIn, LogOut, Moon, PenLine, RotateCcw, Sun, X } from 'lucide-react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { allowsSingleKeyShortcuts } from '../canvas/canvasInteraction';
 import { PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperBackground, resolvePaperLineColor, resolvePaperTone } from '../canvas/paperRenderer';
 import { clearTileCaches, getTileCacheStats } from '../canvas/tileCache';
@@ -21,6 +21,7 @@ import { flushLibrary, refreshLibrary } from '../store/library';
 import type { ExternalDriveWorkspace } from './ExternalDriveModal';
 import { resolveMathAutoMode } from '../store/libraryState';
 import { resolveBoardPaper, useInkStore } from '../store/useInkStore';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, type SyncConfig } from '../sync/syncClient';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
 import { abortAccountWorkspaceSync, countPendingAccountSyncOps, listWorkspaceSnapshots, restoreWorkspaceSnapshot, saveWorkspaceSnapshot, type WorkspaceSnapshot } from '../sync/workspaceSync';
@@ -43,6 +44,7 @@ import { LifeosAccountLink } from './SuiteControls';
 import { McpTokensSection } from './McpTokensSection';
 import { requestAccountLogout } from './LogoutConfirmModals';
 import { requestOfflineDetachWizard } from './OfflineDetachWizardModal';
+import { GROUP_LABELS, GROUP_ORDER, getVisibleSettingsSections, resolveInitialSettingsSection, type SettingsInitialTab, type SettingsSectionId } from './settingsSections';
 import './settingsModal.css';
 
 const accents = [
@@ -114,6 +116,22 @@ function Select<T extends string>({ value, options, change, label, disabled }: {
 
 function Feedback({ children }: { children: ReactNode }) {
   return <p className="settings-feedback" role="status">{children}</p>;
+}
+
+function AdvancedDisclosure({ summary, children }: { summary: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
+  return <div className="settings-advanced-disclosure">
+    <button type="button" className="apple-row settings-advanced-trigger" aria-expanded={open} aria-controls={contentId}
+      onClick={() => setOpen((value) => !value)}>
+      <span className="settings-advanced-heading">
+        <span className="apple-row-title">高级设置</span>
+        <span className="apple-row-desc">{summary}</span>
+      </span>
+      <ChevronRight className="settings-advanced-chevron" size={15} strokeWidth={1.8} aria-hidden="true" />
+    </button>
+    <div id={contentId} hidden={!open} className="settings-advanced-body">{open && children}</div>
+  </div>;
 }
 
 function PressureCurve({ gamma }: { gamma: number }) {
@@ -347,22 +365,24 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         checked={allowsSingleKeyShortcuts(settings)} change={(singleKeyShortcutsEnabled) => setSettings({ singleKeyShortcutsEnabled })} />
     </Section>
     <Section title="压感曲线">
-      <Row label="压感预设" desc="γ 小于 1 更轻柔，大于 1 需要更大力度">
+      <Row label="压感预设" desc="轻柔更容易画出粗线，硬朗需要更用力">
         <LiquidSegmented compact ariaLabel="压感预设" value={stylus.pressureGamma} onChange={(pressureGamma) => setStylus({ pressureGamma })}
-          options={[{ value: 0.7, label: '0.7', title: '轻柔' }, { value: 1, label: '1.0', title: '线性' }, { value: 1.5, label: '1.5', title: '硬朗' }]} />
+          options={[{ value: 0.7, label: '轻柔' }, { value: 1, label: '标准' }, { value: 1.5, label: '硬朗' }]} />
       </Row>
-      <div className="apple-row settings-pressure-row"><PressureCurve gamma={stylus.pressureGamma} /></div>
-      <Slider label="压感 γ" min={0.4} max={2.2} step={0.05} value={stylus.pressureGamma}
-        formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
+      <AdvancedDisclosure summary="压感响应曲线微调">
+        <div className="apple-row settings-pressure-row"><PressureCurve gamma={stylus.pressureGamma} /></div>
+        <Slider label="压感灵敏度曲线" min={0.4} max={2.2} step={0.05} value={stylus.pressureGamma}
+          formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
+      </AdvancedDisclosure>
     </Section>
     <Section title="笔迹与防误触">
       <Row label="手写笔状态">
         <span className="settings-stylus-status" role="status">{stylusStatusLabel(stylusHardware.platform, penSeen,
           stylusHardware.tabletHardwareDetected, stylusHardware.wintabInstalled)}</span>
       </Row>
-      <Slider label="笔迹平滑（One-Euro）" min={0} max={100} value={Math.round(stylus.smoothing * 100)}
+      <Slider label="笔迹防抖平滑" min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
-      <Toggle label="防误触（手掌拒绝）" desc="书写时忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
+      <Toggle label="书写防误触" desc="书写时自动忽略手掌与手指触摸" checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
       <Toggle label="允许鼠标和触摸书写" checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
       <Toggle label="停顿时规整图形" desc="画完后按住不动，自动识别直线、圆、矩形等" checked={stylus.holdToSnapEnabled}
         change={(holdToSnapEnabled) => setStylus({ holdToSnapEnabled })} />
@@ -416,13 +436,18 @@ function PerformanceSettings() {
   </Row>;
   return <div className="settings-groups">
     <Section title="缓存">
-      {card('画布瓦片缓存（内存）', tile, () => { clearTileCaches(); setTile(getTileCacheStats()); setFeedback('已清理画布瓦片缓存'); })}
-      {card('PDF 缩略图缓存（IndexedDB）', thumb, () => {
+      {card('画布显示缓存', tile, () => { clearTileCaches(); setTile(getTileCacheStats()); setFeedback('已清理画布显示缓存'); })}
+      {card('PDF 缩略图缓存', thumb, () => {
         void inkDb.thumbnails.clear().then(() => setFeedback('已清理 PDF 缩略图缓存'), () => setFeedback('无法清理缩略图缓存'));
       })}
-      {card('全文索引缓存（IndexedDB）', fts, () => {
-        void clearPdfTextFtsCache().then(() => setFeedback('已清理全文索引缓存'), () => setFeedback('无法清理全文索引缓存'));
+      {card('全文搜索索引缓存', fts, () => {
+        void clearPdfTextFtsCache().then(() => setFeedback('已清理全文搜索索引缓存'), () => setFeedback('无法清理全文搜索索引缓存'));
       })}
+      <AdvancedDisclosure summary="缓存存储位置与重建说明">
+        <p className="apple-row apple-row-desc">
+          画布显示缓存保存在运行内存中，用于加速缩放与翻页。PDF 缩略图与全文搜索索引保存在本机存储空间中，需要时会自动重建。清理缓存不会删除你的文档与笔记。
+        </p>
+      </AdvancedDisclosure>
       {feedback && <Feedback>{feedback}</Feedback>}
     </Section>
     <Section title="渲染" desc="并行渲染越多，页面管理越快出图，但会占用更多 CPU 与内存。">
@@ -451,7 +476,7 @@ function SnapshotSettings({ config }: { config: SyncConfig }) {
     if (!id || busy) return;
     setBusy(true);
     setFeedback('');
-    void work(id).catch((error: unknown) => setFeedback(error instanceof Error ? error.message : '快照操作失败'))
+    void work(id).catch((error: unknown) => setFeedback(formatCanvasError(error, '快照操作失败，请稍后重试')))
       .finally(() => setBusy(false));
   }
 
@@ -566,7 +591,7 @@ function AccountServerSwitchDialog({ target, onClose, onBackupExport, onCloudAut
       onClose();
       onCloudAuth?.(nextUrl);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '暂时无法切换服务器，请重试。');
+      setError(formatCanvasError(reason, '暂时无法切换服务器，请重试。'));
       setWorking(false);
     }
   }
@@ -598,8 +623,8 @@ function AccountServerSwitchDialog({ target, onClose, onBackupExport, onCloudAut
   </Dialog>;
 }
 
-function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace, onServerSwitch }: Pick<
-  SettingsModalProps, 'onSync' | 'syncStatus' | 'onCloudAuth' | 'externalDriveWorkspace'> & { onServerSwitch(target: ServerSwitch): void }) {
+function SyncSettings({ syncStatus, onCloudAuth, onServerSwitch }: Pick<
+  SettingsModalProps, 'syncStatus' | 'onCloudAuth'> & { onServerSwitch(target: ServerSwitch): void }) {
   const display = useSyncDisplay();
   syncStatus ??= display.status;
   const settings = useInkStore((state) => state.workspaceSettings);
@@ -616,7 +641,6 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
   const connection = { serverUrl: serverUrlLocked ? settings.serverUrl : (draft?.serverUrl ?? settings.serverUrl),
     authToken: draft?.authToken ?? settings.authToken };
   const dirty = mode === 'self-hosted' && (connection.serverUrl !== settings.serverUrl || connection.authToken !== settings.authToken);
-  const failed = syncStatus?.startsWith('同步失败') || syncStatus?.startsWith('登录已过期');
   function requestServerSwitch(nextMode: Exclude<SyncMode, 'local'>, nextUrl: string): boolean {
     if (!settings.authToken.trim() || (nextMode === mode && syncEndpoint(nextUrl) === syncEndpoint(serverUrl))) return false;
     onServerSwitch({ session: settings, mode: nextMode, serverUrl: nextUrl });
@@ -627,7 +651,7 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
     const nextUrl = connection.serverUrl.trim();
     try { if (!serverUrlLocked && nextUrl) normalizeSyncUrl(nextUrl); }
     catch (reason) {
-      setConnectionError(reason instanceof Error ? reason.message : '同步服务器地址无效');
+      setConnectionError(formatCanvasError(reason, '同步服务器地址无效'));
       return false;
     }
     if (requestServerSwitch(mode, nextUrl)) return false;
@@ -648,14 +672,6 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
   const editConnection = (patch: Partial<NonNullable<typeof draft>>) => {
     setDraft({ serverUrl: connection.serverUrl, authToken: connection.authToken, ...patch });
     setConnectionError('');
-  };
-  const persistPreference = (patch: { inkos_default_sync_mode?: 'cloud' | 'local'; inkos_startup_behavior?: 'restore_last' | 'always_bookshelf' }) => {
-    change({ ...(patch.inkos_default_sync_mode && { defaultSyncMode: patch.inkos_default_sync_mode }),
-      ...(patch.inkos_startup_behavior && { startupBehavior: patch.inkos_startup_behavior }) });
-    if (settings.syncEnabled && serverUrl && settings.authToken && navigator.onLine !== false) {
-      void createSyncClient({ serverUrl, authToken: settings.authToken, accountId: settings.accountId })
-        .patchPreferences(patch).catch((reason: unknown) => setConnectionError(reason instanceof Error ? reason.message : '偏好已保存在本机，账号同步暂不可用'));
-    }
   };
   function chooseMode(next: SyncMode) {
     if (next === 'local' && (settings.syncEnabled || Boolean(settings.authToken))) {
@@ -693,9 +709,9 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
     <Section title="云同步与服务器" desc="选择适合你的存储方式，随时可以切换。">
       <div className="settings-sync-modes" role="radiogroup" aria-label="云同步与服务器">
         {([
-          ['local', '仅本机离线', '数据保存在这台设备，随时导出 .inkos 备份或 PDF。'],
+          ['local', '仅本机离线', '数据保存在这台设备，随时导出本地备份包或 PDF。'],
           ['cloud', '官方云同步 (Folven Cloud)', '使用织野账号 · Folven ID 连接官方云端。'],
-          ['self-hosted', '自托管服务器 (Self-Hosted)', '连接自己的服务器，支持密码、PAT 与 OIDC。'],
+          ['self-hosted', '自托管服务器', '连接自己的同步服务器，支持账号密码、访问令牌与企业单点登录。'],
         ] as const).map(([value, label, description]) => <button key={value} type="button" role="radio" aria-checked={mode === value}
           className="settings-sync-mode" onClick={() => chooseMode(value)}>
           <span className="settings-sync-mode-radio" aria-hidden="true" /><span><strong>{label}</strong><small>{description}</small></span>
@@ -717,11 +733,13 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
       </label>}
       {mode === 'cloud' && <p className="apple-row apple-row-desc">使用织野账号 · Folven ID 登录官方云端。</p>}
       {mode === 'self-hosted' && settings.accountId && settings.authToken && <p className="apple-row apple-row-desc" role="status">已登录服务器账号。当前登录会话由账号登录管理。</p>}
-      {mode === 'self-hosted' && !settings.accountId && <label className="apple-row settings-field-row">
-        <span className="apple-row-title">个人访问令牌 (PAT，可选)</span>
-        <input className="ink-glass-input" type="password" autoComplete="off" value={connection.authToken}
-          onChange={(event) => editConnection({ authToken: event.currentTarget.value })} />
-      </label>}
+      {mode === 'self-hosted' && !settings.accountId && <AdvancedDisclosure summary="使用访问令牌连接">
+        <label className="apple-row settings-field-row">
+          <span className="apple-row-title">个人访问令牌（可选）</span>
+          <input className="ink-glass-input" type="password" autoComplete="off" value={connection.authToken}
+            onChange={(event) => editConnection({ authToken: event.currentTarget.value })} />
+        </label>
+      </AdvancedDisclosure>}
       <div className="apple-row settings-actions">
         {dirty && <LiquidPillButton size="sm" onClick={saveConnection}>保存连接设置</LiquidPillButton>}
         {onCloudAuth && <LiquidPillButton size="sm" variant="prominent" onClick={connect}><LogIn size={14} />{mode === 'self-hosted' ? '登录 / 注册服务器账号' : '登录织野账号 · Folven ID'}</LiquidPillButton>}
@@ -731,25 +749,40 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
       </div>
       {connectionError && <p className="settings-feedback text-red-600 dark:text-red-400" role="alert">{connectionError}</p>}
     </Section>}
+  </div>;
+}
+
+function StorageBackupsSettings({ onSync, syncStatus }: Pick<SettingsModalProps, 'onSync' | 'syncStatus'>) {
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const change = useInkStore((state) => state.setWorkspaceSettings);
+  const [preferenceError, setPreferenceError] = useState('');
+  const serverUrl = settings.serverUrl.trim();
+  const persistPreference = (patch: { inkos_default_sync_mode?: 'cloud' | 'local'; inkos_startup_behavior?: 'restore_last' | 'always_bookshelf' }) => {
+    setPreferenceError('');
+    change({ ...(patch.inkos_default_sync_mode && { defaultSyncMode: patch.inkos_default_sync_mode }),
+      ...(patch.inkos_startup_behavior && { startupBehavior: patch.inkos_startup_behavior }) });
+    if (settings.syncEnabled && serverUrl && settings.authToken && navigator.onLine !== false) {
+      void createSyncClient({ serverUrl, authToken: settings.authToken, accountId: settings.accountId })
+        .patchPreferences(patch).catch((reason: unknown) => setPreferenceError(formatCanvasError(reason, '偏好已保存在本机，账号同步暂不可用')));
+    }
+  };
+  return <div className="settings-groups">
     <Section title="存储偏好">
-      <Row label="新文档默认同步策略" desc={mode === 'local' ? '开启云同步后生效' : undefined}
-        className={mode === 'local' ? 'settings-row-deferred' : undefined}>
+      <Row label="新文档默认同步策略" desc={!settings.syncEnabled ? '开启云同步后生效' : undefined}
+        className={!settings.syncEnabled ? 'settings-row-deferred' : undefined}>
         <LiquidSegmented<'cloud' | 'local'> compact className="settings-cloud-choice" ariaLabel="新文档默认同步策略" value={settings.defaultSyncMode ?? 'local'}
           onChange={(inkos_default_sync_mode) => persistPreference({ inkos_default_sync_mode })}
-          options={[{ value: 'cloud', label: '默认自动上传到云端' }, { value: 'local', label: '默认仅保存在本机，按需手动上云' }]} />
+          options={[{ value: 'cloud', label: '默认自动上传到云端' }, { value: 'local', label: '默认仅保存在本机，按需手动上传' }]} />
       </Row>
       <Row label="启动时打开">
         <LiquidSegmented<'restore_last' | 'always_bookshelf'> compact className="settings-cloud-choice" ariaLabel="启动时打开" value={settings.startupBehavior ?? 'restore_last'}
           onChange={(inkos_startup_behavior) => persistPreference({ inkos_startup_behavior })}
           options={[{ value: 'restore_last', label: '恢复上次打开的位置' }, { value: 'always_bookshelf', label: '始终打开书架' }]} />
       </Row>
+      {preferenceError && <p className="settings-feedback text-red-600 dark:text-red-400" role="alert">{preferenceError}</p>}
     </Section>
     <CloudStorageManager />
-    {mode !== 'local' && settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim()) &&
-      <McpTokensSection serverUrl={settings.serverUrl} authToken={settings.authToken} accountId={settings.accountId} />}
-    <ExternalDriveSettingsSection {...externalDriveWorkspace} />
-    {mode !== 'local' && settings.syncEnabled && <Section title="同步状态" aside={<span className={`flex items-center gap-1.5 text-[11px] ${failed ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--ink-text-muted)]'}`} role="status">
-      <span className={`h-1.5 w-1.5 rounded-full ${failed ? 'bg-amber-500' : syncStatus?.startsWith('上次同步') ? 'bg-emerald-500' : 'bg-[var(--ink-text-muted)]'}`} />{syncStatus || '尚未同步'}</span>}>
+    {settings.syncEnabled && <Section title="同步状态" aside={<span className="apple-row-desc" role="status">{syncStatus || '尚未同步'}</span>}>
       <Slider label="自动快照间隔" min={0} max={120} step={5} value={settings.snapshotInterval}
         formatted={settings.snapshotInterval ? `${settings.snapshotInterval} 分钟` : '关闭'} change={(snapshotInterval) => change({ snapshotInterval })} />
       <div className="apple-row settings-actions">
@@ -758,19 +791,29 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
         <span className="apple-row-desc">每 20 秒及恢复联网时自动同步</span>
       </div>
     </Section>}
-    <Section title="桌面常驻">
-      <Toggle label={<>
-        <span>关闭窗口时最小化到系统托盘</span>
-        {runtimeAdapter.platform !== 'tauri' && <span aria-hidden="true"
-          className="ml-1.5 inline-block rounded-[7px] border border-[var(--ink-border)] bg-[var(--ink-subtle)] px-1.5 text-[10px] text-[var(--ink-text-muted)]">桌面端专属</span>}
-      </>} desc="保持后台静默同步，可随时从托盘图标一键唤醒或完全退出"
-        checked={settings.minimizeToTray !== false} change={(minimizeToTray) => {
-          change({ minimizeToTray });
-          void runtimeAdapter.setMinimizeToTray(minimizeToTray).catch(() => undefined);
-        }} />
-    </Section>
     {settings.syncEnabled && serverUrl && <SnapshotSettings config={{ serverUrl, authToken: settings.authToken || undefined, accountId: settings.accountId }} />}
   </div>;
+}
+
+function IntegrationsSettings({ externalDriveWorkspace }: Pick<SettingsModalProps, 'externalDriveWorkspace'>) {
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const connected = settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim());
+  return <div className="settings-groups">
+    {connected && <McpTokensSection serverUrl={settings.serverUrl} authToken={settings.authToken} accountId={settings.accountId} />}
+    <ExternalDriveSettingsSection {...externalDriveWorkspace} />
+  </div>;
+}
+
+function DesktopBehaviorSettings() {
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const change = useInkStore((state) => state.setWorkspaceSettings);
+  return <div className="settings-groups"><Section title="桌面行为">
+    <Toggle label="关闭窗口时最小化到系统托盘" desc="保持后台静默同步，可随时从托盘图标一键唤醒或完全退出"
+      checked={settings.minimizeToTray !== false} change={(minimizeToTray) => {
+        change({ minimizeToTray });
+        void runtimeAdapter.setMinimizeToTray(minimizeToTray).catch(() => undefined);
+      }} />
+  </Section></div>;
 }
 
 function OcrSettings() {
@@ -786,41 +829,43 @@ function OcrSettings() {
     return () => { active = false; };
   }, []);
   return <div className="settings-groups">
-    <Section title="手写识别（OCR）" desc="完全本地：桌面端调用 Tauri 侧车，Web 端可指向自托管 OCR 服务。识别结果进入全文搜索。">
-      <Row label="识别引擎">
-        <Select label="识别引擎" value={settings.ocrProvider} change={(ocrProvider) => change({ ocrProvider })}
-          options={[{ value: 'disabled', label: '关闭' }, { value: 'rapidocr', label: 'RapidOCR' }, { value: 'pix2text', label: 'Pix2Text（含公式）' }]} />
+    <Section title="手写识别" desc="桌面端可在本机识别，网页端使用识别服务。识别结果会加入全文搜索。">
+      <Row label="识别模式">
+        <Select label="识别模式" value={settings.ocrProvider} change={(ocrProvider) => change({ ocrProvider })}
+          options={[{ value: 'disabled', label: '关闭' }, { value: 'rapidocr', label: '纯文字识别' }, { value: 'pix2text', label: '文字与公式识别' }]} />
       </Row>
-      <label className="apple-row settings-field-row">
-        <span className="apple-row-title">OCR 后端地址（Web，可选）</span>
-        <input className="ink-glass-input font-mono-tabular" type="url" inputMode="url" placeholder="http://localhost:8000/api/ocr"
-          disabled={settings.ocrProvider === 'disabled'} value={settings.ocrBackendUrl ?? ''}
-          onChange={(event) => change({ ocrBackendUrl: event.currentTarget.value })} />
-      </label>
+      <AdvancedDisclosure summary="自定义网页端识别服务地址">
+        <label className="apple-row settings-field-row">
+          <span className="apple-row-title">自定义网页端识别服务地址</span>
+          <input className="ink-glass-input font-mono-tabular" type="url" inputMode="url" placeholder="http://localhost:8000/api/ocr"
+            disabled={settings.ocrProvider === 'disabled'} value={settings.ocrBackendUrl ?? ''}
+            onChange={(event) => change({ ocrBackendUrl: event.currentTarget.value })} />
+        </label>
+      </AdvancedDisclosure>
     </Section>
-    <Section title="Math Notes">
-      <Row label="手写求值模式" desc="Apple Math Notes 体验：静默建议只在算出答案时轻柔提示，落笔即隐；纯笔记不自动触发；总是提示会显示无法求值的识别结果。">
-        <LiquidSegmented<MathAutoMode> compact ariaLabel="手写求值模式" value={resolveMathAutoMode(settings)} options={[
+    <Section title="手写公式求值">
+      <Row label="自动求值提示" desc="静默建议仅在算出答案时提示，继续书写即隐藏。纯笔记模式不自动求值。总是提示也会显示无法求值的识别结果。">
+        <LiquidSegmented<MathAutoMode> compact ariaLabel="自动求值提示" value={resolveMathAutoMode(settings)} options={[
           { value: 'silent-suggest', label: '静默建议' },
           { value: 'off', label: '纯笔记' },
           { value: 'always', label: '总是提示' },
         ]} onChange={(mathAutoMode) => change({ mathAutoMode, mathAutoEval: mathAutoMode !== 'off' })} />
       </Row>
-      <Row label="默认结果显示格式" desc="卡西欧 S⇔D 切换。选择精确格式时，无需化简的整数除法会优先显示小数。">
+      <Row label="默认结果显示格式" desc="选择精确格式时，无需化简的整数除法仍会优先显示小数。">
         <LiquidSegmented<MathResultFormat> compact ariaLabel="默认结果显示格式" value={settings.mathResultFormat ?? 'exact'} options={[
-          { value: 'exact', label: '精确分数 / 解析式 (S)' },
-          { value: 'decimal', label: '小数近似 (D)' },
+          { value: 'exact', label: '精确分数 / 解析式' },
+          { value: 'decimal', label: '小数近似' },
         ]} onChange={(mathResultFormat) => change({ mathResultFormat })} />
       </Row>
     </Section>
-    <Section title="个人笔迹学习" desc="Math Notes 回填答案时优先贴合你的真实笔迹与书写风格。">
+    <Section title="个人笔迹学习" desc="回填计算答案时优先贴合你的真实笔迹与书写风格。">
       <PersonalGlyphSettings autoLearn={settings.autoLearnHandwriting ?? true}
         onAutoLearnChange={(autoLearnHandwriting) => change({ autoLearnHandwriting })} />
     </Section>
-    <Section title="自定义手写字体" desc="上传 TrueType 字体，用于 Markdown 笔记与 Math Notes 结果。">
+    <Section title="自定义手写字体" desc="上传字体文件（TTF 格式），用于笔记与手写公式结果显示。">
       <div className="apple-row settings-actions">
         <LiquidPillButton size="sm" disabled={loading} onClick={() => fontInput.current?.click()}>
-          {loading ? '正在载入…' : '选择 .ttf 字体'}
+          {loading ? '正在载入…' : '选择字体文件'}
         </LiquidPillButton>
         <input ref={fontInput} type="file" accept=".ttf,font/ttf" disabled={loading} hidden onChange={(event) => {
           const file = event.currentTarget.files?.[0];
@@ -850,7 +895,7 @@ const shortcuts = [
   [['Space', '拖动'], '平移画布'], [['Ctrl', '滚轮'], '缩放画布或文档'],
   [['Ctrl', 'Z'], '撤销'], [['Ctrl', 'Shift', 'Z'], '重做（也可用 Ctrl + Y）'],
   [['Ctrl', 'C'], '复制选中内容'], [['Ctrl', 'V'], '粘贴内容'], [['Ctrl', 'D'], '复制选区'],
-  [['Delete'], '删除选中内容'], [['T'], '添加 Markdown 笔记'], [['='], 'Math Notes 求值'],
+  [['Delete'], '删除选中内容'], [['T'], '添加 Markdown 笔记'], [['='], '手写公式求值'],
 ] as const;
 
 function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' | 'updater'>) {
@@ -905,7 +950,7 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
 }
 
 interface SettingsModalProps {
-  initialTab?: number | 'appearance' | 'input' | 'performance' | 'cloud' | 'sync' | 'ocr' | 'about';
+  initialTab?: SettingsInitialTab;
   onClose(): void;
   onCloudAuth?(serverUrl?: string): void;
   onBackupExport?(): void;
@@ -918,15 +963,6 @@ interface SettingsModalProps {
   externalDriveWorkspace?: ExternalDriveWorkspace;
 }
 
-const tabs = [
-  { label: '外观', sub: '主题、强调色与纸张', icon: Palette, color: '#0A0A0A' },
-  { label: '触控笔与输入', sub: '压感、侧键与防误触', icon: PenLine, color: '#5856D6' },
-  { label: '性能与缓存', sub: '瓦片与缩略图缓存', icon: Cpu, color: '#34C759' },
-  { label: '云同步与服务器', sub: '本机离线、官方云与自托管连接', icon: Database, color: '#0A0A0A' },
-  { label: 'OCR 与 Math Notes', sub: '离线识别与公式求值', icon: ScanText, color: '#FF9500' },
-  { label: '关于与许可证', sub: 'AGPL-3.0 与开源致谢', icon: Info, color: '#8E8E93' },
-];
-
 const MOBILE_SETTINGS_QUERY = '(max-width: 39.999rem)';
 
 function readIsMobileSettings(): boolean {
@@ -935,6 +971,8 @@ function readIsMobileSettings(): boolean {
 
 export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
   initialTab, externalDriveWorkspace }: SettingsModalProps) {
+  const isDesktop = runtimeAdapter.platform === 'tauri';
+  const visibleSections = useMemo(() => getVisibleSettingsSections({ isDesktop }), [isDesktop]);
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
   useEffect(() => {
@@ -944,18 +982,18 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
     const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
     return subscribeMediaQuery(mql, onChange);
   }, []);
-  const [selected, setSelected] = useState(() => typeof initialTab === 'number' ? Math.max(0, Math.min(tabs.length - 1, initialTab))
-    : initialTab ? ({ appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]) : 0);
+  const [selectedId, setSelectedId] = useState<SettingsSectionId>(() => resolveInitialSettingsSection(initialTab, visibleSections));
   useEffect(() => {
     if (initialTab === undefined) return;
-    setSelected(typeof initialTab === 'number' ? Math.max(0, Math.min(tabs.length - 1, initialTab))
-      : { appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]);
-  }, [initialTab]);
+    setSelectedId(resolveInitialSettingsSection(initialTab, visibleSections));
+  }, [initialTab, visibleSections]);
+  const activeSection = visibleSections.find((section) => section.id === selectedId) ?? visibleSections[0];
+  const activeIndex = visibleSections.findIndex((section) => section.id === activeSection.id);
   const tabId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const nav = useRef<HTMLElement>(null);
   const railLens = useRef<ReturnType<typeof mountSpringLens>>(null);
-  const buttons = useRef<Array<HTMLButtonElement | null>>([]);
+  const buttons = useRef<Record<string, HTMLButtonElement | null>>({});
   useEffect(() => {
     if (!nav.current) return;
     const lens = mountSpringLens(nav.current, {
@@ -964,9 +1002,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       axis: isMobile ? 'x' : 'y',
       trackPointer: !isMobile,
       onDragSelect: (item) => {
-        const index = buttons.current.indexOf(item as HTMLButtonElement);
-        if (index >= 0) {
-          setSelected(index);
+        const nextId = (item as HTMLElement).dataset.sectionId as SettingsSectionId | undefined;
+        if (nextId) {
+          setSelectedId(nextId);
           item.focus();
         }
       },
@@ -983,16 +1021,23 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
     if (isMobile) {
-      buttons.current[selected]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      buttons.current[activeSection.id]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     }
     railLens.current?.sync(true);
-  }, [selected, isMobile]);
-  const contents = [
-    <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />, <PerformanceSettings />,
-    <SyncSettings onSync={onSync} syncStatus={syncStatus} onCloudAuth={onCloudAuth} externalDriveWorkspace={externalDriveWorkspace}
-      onServerSwitch={setServerSwitch} />,
-    <OcrSettings />, <AboutSettings onAbout={onAbout} updater={updater} />,
-  ];
+  }, [activeSection.id, isMobile]);
+  function renderSection(id: SettingsSectionId): ReactNode {
+    switch (id) {
+      case 'sync': return <SyncSettings syncStatus={syncStatus} onCloudAuth={onCloudAuth} onServerSwitch={setServerSwitch} />;
+      case 'storage': return <StorageBackupsSettings onSync={onSync} syncStatus={syncStatus} />;
+      case 'integrations': return <IntegrationsSettings externalDriveWorkspace={externalDriveWorkspace} />;
+      case 'appearance': return <AppearanceSettings />;
+      case 'input': return <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />;
+      case 'ocr': return <OcrSettings />;
+      case 'performance': return <PerformanceSettings />;
+      case 'desktop': return <DesktopBehaviorSettings />;
+      case 'about': return <AboutSettings onAbout={onAbout} updater={updater} />;
+    }
+  }
   return <><Dialog title="设置" onClose={onClose} className="ink-settings-dialog" headless twoMaterial>
     <div className="settings-window">
       <aside className="settings-rail">
@@ -1005,24 +1050,35 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
         </div>
         <nav ref={nav} className="settings-rail-nav" role="tablist" aria-label="设置分类"
           aria-orientation={isMobile ? 'horizontal' : 'vertical'} onKeyDown={(event) => {
-          const change = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-          if (!change && event.key !== 'Home' && event.key !== 'End') return;
+          const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+          if (!step && event.key !== 'Home' && event.key !== 'End') return;
           event.preventDefault();
-          const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (selected + (change ?? 0) + tabs.length) % tabs.length;
-          setSelected(next);
-          buttons.current[next]?.focus();
+          const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? visibleSections.length - 1
+            : (activeIndex + (step ?? 0) + visibleSections.length) % visibleSections.length;
+          const nextSection = visibleSections[nextIndex];
+          if (!nextSection) return;
+          setSelectedId(nextSection.id);
+          buttons.current[nextSection.id]?.focus();
         }}>
           <span className="lg-sel-lens lg-sel-lens-prominent" aria-hidden="true">
             <span className="lg-refract-backdrop" data-refract-bucket="lens" />
           </span>
-          {tabs.map(({ label, icon: Icon, color }, index) => <button key={label} ref={(button) => { buttons.current[index] = button; }}
-            type="button" role="tab" id={`${tabId}-tab-${index}`} aria-controls={`${tabId}-panel`}
-            aria-label={index === 3 ? '云同步与服务器' : undefined}
-            aria-selected={selected === index} tabIndex={selected === index ? 0 : -1} onClick={() => setSelected(index)}
-            className="settings-tab-btn">
-            <span className="settings-tab-icon" style={{ '--settings-tab-color': color } as CSSProperties} aria-hidden="true"><Icon size={13} strokeWidth={1.8} /></span>
-            <span>{label}</span>
-          </button>)}
+          {GROUP_ORDER.map((group) => {
+            const groupSections = visibleSections.filter((section) => section.group === group);
+            if (!groupSections.length) return null;
+            return <Fragment key={group}>
+              <div className="settings-rail-group-label" role="presentation" data-settings-group={group}>{GROUP_LABELS[group]}</div>
+              {groupSections.map(({ id, label, icon: Icon, color }) => {
+                const isSelected = activeSection.id === id;
+                return <button key={id} ref={(button) => { buttons.current[id] = button; }} type="button" role="tab"
+                  id={`${tabId}-tab-${id}`} data-section-id={id} aria-controls={`${tabId}-panel`} aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1} onClick={() => setSelectedId(id)} className="settings-tab-btn">
+                  <span className="settings-tab-icon" style={{ '--settings-tab-color': color } as CSSProperties} aria-hidden="true"><Icon size={13} strokeWidth={1.8} /></span>
+                  <span>{label}</span>
+                </button>;
+              })}
+            </Fragment>;
+          })}
         </nav>
         {!isMobile && <footer className="settings-rail-version font-mono-tabular">
           <span className="inline-flex items-center gap-1 whitespace-nowrap">素幅 <BetaBadge /></span> v{APP_VERSION} · AGPL-3.0
@@ -1031,16 +1087,16 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       <div className="settings-content">
         <header className="settings-header">
           <div>
-            <h2>{tabs[selected].label}</h2>
-            <p className="apple-row-desc">{tabs[selected].sub}</p>
+            <h2>{activeSection.label}</h2>
+            <p className="apple-row-desc">{activeSection.sub}</p>
           </div>
           {!isMobile && <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className="ink-dialog-close-btn">
             <X size={15} strokeWidth={1.75} />
           </button>}
         </header>
         <div className="ink-settings-panel" role="tabpanel" ref={panel} tabIndex={0}
-          id={`${tabId}-panel`} aria-labelledby={`${tabId}-tab-${selected}`}>
-          {contents[selected]}
+          id={`${tabId}-panel`} aria-labelledby={`${tabId}-tab-${activeSection.id}`}>
+          {renderSection(activeSection.id)}
         </div>
       </div>
     </div>
