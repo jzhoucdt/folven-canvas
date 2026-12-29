@@ -4,9 +4,12 @@ import type { AliyunCaptchaConfig } from '../auth/useAliyunCaptcha';
 import type { SuiteExtensionConfig } from '../config/suiteConfig';
 import { isTauriLocalOrigin, remoteHttpServerUrl } from '../config/tauriOrigin';
 import { revokeAccountSession } from '../db/accountSessionGuard';
+import { isLanguagePreference, normalizeLanguageHint, useI18nStore, type LanguagePreference } from '../i18n';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { useInkStore } from '../store/useInkStore';
+import { authenticatedAccountId } from './accountOwnerScope';
 import { isMissingSyncEndpoint, isTransientAuthResponse, normalizeSyncUrl, SyncHttpError, type AuthSession } from './syncClient';
+import { isHtmlPayload, parseApiJsonResponse, validateIdConfigResponse } from './networkGuard';
 
 export interface SuiteProfile {
   accountId?: string;
@@ -18,6 +21,8 @@ export interface SuiteProfile {
   lightAccentColor?: string;
   darkAccentColor?: string;
   themeMode?: 'light' | 'dark' | 'system';
+  language?: LanguagePreference;
+  languageUpdatedAt?: number | null;
 }
 
 function safeAvatar(value: unknown, base?: string): string | undefined {
@@ -57,9 +62,16 @@ export function parseSuiteProfile(value: unknown, base?: string): SuiteProfile |
   const data = fields(outer.data);
   const user = fields(data.user ?? outer.user);
   const record = { ...outer, ...data, ...user, ...fields(user.profile), ...fields(data.profile ?? outer.profile) };
+  const prefs = { ...fields(record.preferences), ...fields(record.prefs_json), ...fields(user.preferences), ...fields(user.prefs_json) };
   const string = (entry: unknown) => typeof entry === 'string' ? entry.trim() || undefined : undefined;
   const color = (entry: unknown) => typeof entry === 'string' && /^#[0-9a-f]{6}$/i.test(entry) ? entry : undefined;
   const themeMode = record.themeMode;
+  const rawLanguage = record.language ?? prefs.language;
+  const language = isLanguagePreference(rawLanguage) ? rawLanguage : normalizeLanguageHint(rawLanguage);
+  const rawLangUpdatedAt = record.languageUpdatedAt ?? record.language_updated_at ?? prefs.languageUpdatedAt ?? prefs.language_updated_at;
+  const parsedLangUpdatedAt = typeof rawLangUpdatedAt === 'number' ? rawLangUpdatedAt
+    : typeof rawLangUpdatedAt === 'string' ? Date.parse(rawLangUpdatedAt) : NaN;
+  const languageUpdatedAt = Number.isFinite(new Date(parsedLangUpdatedAt).getTime()) ? parsedLangUpdatedAt : null;
   const avatar = [record.avatarUrl, record.avatar_url, record.avatar].find((value) => value !== undefined);
   const avatarUrl = safeAvatar(string(avatar), base);
   const removeAvatar = avatar === null || (typeof avatar === 'string' && !avatar.trim());
@@ -74,6 +86,7 @@ export function parseSuiteProfile(value: unknown, base?: string): SuiteProfile |
     ...(avatarUrl || removeAvatar ? { avatarUrl } : {}), accentColor: color(record.accentColor),
     lightAccentColor: color(record.lightAccentColor), darkAccentColor: color(record.darkAccentColor),
     themeMode: themeMode === 'light' || themeMode === 'dark' || themeMode === 'system' ? themeMode : undefined,
+    ...(language ? { language, languageUpdatedAt } : {}),
   };
 }
 
@@ -101,13 +114,17 @@ export async function fetchSuiteProfile(config: SuiteExtensionConfig, options: {
   const response = await fetch(url, { credentials: options.token ? 'omit' : 'include', signal: options.signal, redirect: 'error', cache: 'no-store',
     headers: options.token ? { Authorization: `Bearer ${options.token}` } : undefined });
   if (!response.ok) {
-    const body = fields(await response.json().catch(() => undefined));
+    const errorText = await response.clone().text().catch(() => '');
+    if ([407, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(response.status) || isHtmlPayload(errorText, response.headers.get('content-type'))) {
+      await parseApiJsonResponse(response, url.href);
+    }
+    const body = fields(await response.clone().json().catch(() => undefined));
     const nested = fields(body.detail ?? body.error);
     const detail = configString(body.detail, nested.detail, body.message);
     const code = configString(body.code, nested.code);
     throw new SyncHttpError(response.status, [code, detail].filter(Boolean).join(' · ') || undefined);
   }
-  return parseSuiteProfile(await response.json(), serverUrl);
+  return parseSuiteProfile(await parseApiJsonResponse<unknown>(response, url.href), serverUrl);
 }
 
 export function isAccountAvatar(url: string, config: SuiteExtensionConfig, serverUrl: string): boolean {
@@ -173,6 +190,20 @@ function publish(profile: SuiteProfile | undefined): void {
   for (const listener of listeners) listener();
 }
 
+function applyProfileLanguage(profile: SuiteProfile): void {
+  if (!profile.language) return;
+  const settings = useInkStore.getState().workspaceSettings;
+  if (!settings.syncEnabled || !sameSession(settings.authToken, settings.serverUrl, settings.accountId)) return;
+  const scope = authenticatedAccountId(settings);
+  if (!scope || (profile.accountId && profile.accountId !== settings.accountId)) return;
+  const i18n = useI18nStore.getState();
+  // PersonalApp owns the active scope. Late profile responses cannot switch it.
+  i18n.acceptCloudLanguage(scope, {
+    preference: profile.language,
+    updatedAt: profile.languageUpdatedAt ?? null,
+  });
+}
+
 function applyProfileTheme(config: SuiteExtensionConfig, profile: SuiteProfile): void {
   if (!config.sso?.themeSyncEnabled) return;
   const { themeMode, accentColor, lightAccentColor, darkAccentColor } = profile;
@@ -209,6 +240,7 @@ export function applyVerifiedAccount(account: { accountId: string }, token: stri
 export function clearActiveSuiteProfile(): void {
   resetRefresh();
   activeSession = undefined;
+  useI18nStore.getState().selectScope(null);
   publish(undefined);
 }
 
@@ -229,7 +261,10 @@ export function refreshActiveSuiteProfile(config: SuiteExtensionConfig, token?: 
     ? JSON.stringify([config.sso!.endpoint, config.sso!.profilePath, config.cloud?.defaultServerUrl])
     : JSON.stringify(['lifeos-me', serverUrl, accountId]);
   if (lastAttempt && lastAttempt.source !== source) resetRefresh();
-  if (activeProfile) applyProfileTheme(config, activeProfile);
+  if (activeProfile) {
+    applyProfileTheme(config, activeProfile);
+    applyProfileLanguage(activeProfile);
+  }
   if (currentRequest) return currentRequest.promise;
   const startedAt = Date.now();
   if (lastAttempt && startedAt - lastAttempt.startedAt < profileCooldownMs) return Promise.resolve();
@@ -247,7 +282,10 @@ export function refreshActiveSuiteProfile(config: SuiteExtensionConfig, token?: 
     const { avatarUrl, ...details } = profile;
     remoteProfile = details;
     publish(mergeProfiles(activeProfile, profile, { accountId: verifiedId }));
-    if (activeProfile) applyProfileTheme(config, activeProfile);
+    if (activeProfile) {
+      applyProfileTheme(config, activeProfile);
+      applyProfileLanguage(activeProfile);
+    }
   }).catch((error: unknown) => {
     if (!controller.signal.aborted && !(error instanceof Error && transientLifeosErrors.has(error))) revokeAccountSession(error, { authToken: token, accountId });
   }).finally(() => {
@@ -407,8 +445,12 @@ async function lifeosIdRequest<T>(
     redirect: 'error',
     cache: 'no-store',
   });
-  const value: unknown = await response.json().catch(() => undefined);
   if (!response.ok) {
+    const errorText = await response.clone().text().catch(() => '');
+    if ([407, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(response.status) || isHtmlPayload(errorText, response.headers.get('content-type'))) {
+      await parseApiJsonResponse(response, url.href);
+    }
+    const value: unknown = await response.clone().json().catch(() => undefined);
     const record = fields(value);
     const nested = fields(record.detail ?? record.error);
     const code = configString(record.code, nested.code);
@@ -418,7 +460,7 @@ async function lifeosIdRequest<T>(
     else if (options.token && !options.signal?.aborted) revokeAccountSession(error, { authToken: options.token });
     throw error;
   }
-  return value as T;
+  return parseApiJsonResponse<T>(response, url.href);
 }
 
 function normalizeLifeosIdConfig(value: unknown): LifeosIdConfig {
@@ -449,7 +491,7 @@ export async function fetchInkAuthCaptchaConfig(serverUrl: string, signal?: Abor
 export async function fetchLifeosIdConfig(serverUrl: string, signal?: AbortSignal): Promise<LifeosIdConfig> {
   let value: unknown;
   try {
-    value = await lifeosIdRequest<unknown>(serverUrl, 'api/id/config', { signal });
+    value = validateIdConfigResponse(await lifeosIdRequest<unknown>(serverUrl, 'api/id/config', { signal }));
   } catch (error) {
     if (signal?.aborted || !isMissingSyncEndpoint(error)) throw error;
   }

@@ -50,8 +50,9 @@ def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def safe_cursor(run, last_safe_cursor: int, head: int) -> int:
+def safe_cursor(run, last_safe_cursor: int, head: int, *, compacted_floor: int = 0) -> int:
     """All owners share one sequence. Only visit its unverified suffix."""
+    last_safe_cursor = max(last_safe_cursor, min(compacted_floor, head))
     if last_safe_cursor >= head:
         return head
     rows = run(
@@ -84,7 +85,7 @@ def record_snapshot_operations(run, document: str, count: int) -> int:
     return row["ops_since_snapshot"]
 
 
-def acquire_snapshot_lease(run, document: str, *, min_ops=0, ttl_seconds=300) -> str | None:
+def acquire_snapshot_lease(run, document: str, *, min_ops=0, ttl_seconds=300, override_backoff=False) -> str | None:
     token = uuid4().hex
     now = now_ms()
     run(
@@ -92,10 +93,11 @@ def acquire_snapshot_lease(run, document: str, *, min_ops=0, ttl_seconds=300) ->
            VALUES (?, 'personal', ?) ON CONFLICT (doc_id, ops_namespace) DO NOTHING""",
         (document, now),
     )
+    override_clause = " OR locked_by = 'hole-backoff'" if override_backoff else ""
     result = run(
-        """UPDATE snapshot_triggers SET locked_by = ?, locked_until = ?, updated_at = ?
+        f"""UPDATE snapshot_triggers SET locked_by = ?, locked_until = ?, updated_at = ?
            WHERE doc_id = ? AND ops_namespace = 'personal' AND ops_since_snapshot >= ?
-             AND (locked_by IS NULL OR locked_until <= ?)""",
+             AND (locked_by IS NULL OR locked_until <= ?{override_clause})""",
         (token, now + ttl_seconds * 1000, now, document, min_ops, now),
     )
     return token if result.rowcount else None

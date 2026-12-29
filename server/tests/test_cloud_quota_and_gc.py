@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
+import json
 import re
 import time
 from types import SimpleNamespace
@@ -37,7 +38,7 @@ MATH = {"latex": "1+1"}
 
 
 class ObjectStorage(LocalDiskStorage):
-    backend = "fixture-object-storage"
+    backend = "oss"
 
     def presign_upload(self, key, size, content_type, content_md5=None, forbid_overwrite=True, ttl=900):
         assert forbid_overwrite
@@ -312,6 +313,60 @@ def test_reupload_owned_content_when_over_quota(cloud):
     assert response.status_code == 200
     assert response.json()["stored"] is False
     assert summary(cloud)["inkos_used_bytes"] == len(data)
+
+
+@pytest.mark.parametrize("kind", ["raw", "upload-url", "presign-upload", "chunked"])
+def test_reupload_missing_local_blob_to_primary_when_over_quota(cloud, kind):
+    data = b"missing local content"
+    sha256 = digest(data)
+    url = blob_url(sha256)
+    key = blob_key(sha256)
+    size = len(data)
+    cloud.db.put_blob_owner(ALICE_ID, sha256, size=size + 1, key=f"legacy/{sha256}")
+    with cloud.db.transaction(write=True) as run:
+        run("UPDATE blobs SET unreferenced_since = 123 WHERE sha256 = ?", (sha256,))
+    cloud.update(dailyos_used_bytes=QUOTA)
+
+    if kind == "raw":
+        assert upload(cloud, data, stored=False) == sha256
+    elif kind == "chunked":
+        response = upload_request(cloud, kind, data, size)
+        assert response.status_code == 200 and response.json()["status"] == "uploading"
+        session = f"{UPLOADS}/{response.json()['uploadId']}"
+        assert cloud.client.post(session + "/complete", headers=ALICE).status_code == 409
+        chunk = cloud.client.put(session + "/chunks/0", headers=ALICE, content=data)
+        assert chunk.status_code == 200 and chunk.json()["uploadedChunks"] == [0]
+        completed = cloud.client.post(session + "/complete", headers=ALICE)
+        assert completed.status_code == 200 and completed.json()["status"] == "completed"
+    else:
+        request = {"size": size, "content_md5": base64.b64encode(hashlib.md5(data).digest()).decode()}
+        if kind == "upload-url":
+            sign_url = "/api/blobs/upload-url"
+            request["sha256"] = sha256
+        else:
+            sign_url = f"{url}/presign-upload"
+        response = cloud.client.post(sign_url, headers=ALICE, json=request)
+        assert response.status_code == 200, response.text
+        plan = response.json()
+        assert plan["direct"] is True and plan["already_exists"] is False
+        cloud.storage.put_bytes(plan["url"], data)
+        completed = cloud.client.post(f"{url}/commit", headers=ALICE, json={
+            "size": size, "session_id": plan["session_id"],
+        })
+        assert completed.status_code == 200 and completed.json()["status"] == "ok"
+
+    metadata = blob_row(cloud, sha256)
+    assert (metadata["storage_backend"], metadata["storage_key"]) == ("oss", key)
+    assert metadata["size"] == size and metadata["unreferenced_since"] is None
+    assert cloud.storage.get_bytes(key) == data
+    assert not (cloud.app.state.blob_dir / sha256).exists()
+    head = cloud.client.head(url, headers=ALICE)
+    assert head.status_code == 200 and head.headers["content-length"] == str(size)
+    get = cloud.client.get(url, headers=ALICE)
+    assert get.status_code == 200 and get.content == data
+    check = cloud.client.post("/api/blobs/check", headers=ALICE, json={"hashes": [sha256]})
+    assert check.status_code == 200 and check.json() == {"present": [sha256], "missing": []}
+    assert summary(cloud)["inkos_used_bytes"] == size
 
 
 @pytest.mark.parametrize(("role", "quota"), [("owner", None), ("owner", 1), ("user", None)])
@@ -672,9 +727,7 @@ def test_deletion_uses_indexed_cursors_without_history_reconciliation(cloud, mon
             assert cloud.db.purge_inkos(ALICE_ID, now=now)["deleted_workspaces"] == 1
 
     assert any("SEARCH operations" in plan for plan in plans), plans
-    if action != "account":
-        for index in ("operations_purge_document", "operations_purge_workspace", "operations_purge_entity"):
-            assert any(index in plan for plan in plans), plans
+    # Retention no longer relies on the write-amplifying JSON-expression indexes.
     assert row(cloud.db, "SELECT 1 FROM retired_operation_cursors WHERE cursor = ?", (chosen,))
     assert row(cloud.db, "SELECT 1 FROM operations WHERE cursor = ?", (chosen,)) is None
     assert row(cloud.db, "SELECT COUNT(*) AS count FROM operations WHERE cursor >= 1000")["count"] == 1000
@@ -821,6 +874,46 @@ def test_preferences_persist_merge_validate_and_stay_per_account(cloud):
     assert client.get(path, headers=BOB).json() == {}
     assert client.patch(path, headers=ALICE, json={"inkos_startup_behavior": "invalid"}).status_code == 422
     assert client.get(path, headers=ALICE).json() == {**initial, **patch}
+
+
+def test_language_preferences_keep_the_newest_revision(cloud):
+    client = cloud.client
+    path = "/api/preferences"
+    recent = {"language": "en-US", "language_updated_at": "2026-06-02T10:00:00Z"}
+    stale = {"language": "zh-CN", "language_updated_at": "2026-06-01T10:00:00Z"}
+    assert client.patch(path, headers=ALICE, json=recent).json() == recent
+    assert client.patch(path, headers=ALICE, json=stale).json() == recent
+    assert client.patch(path, headers=ALICE, json={"language": "system"}).status_code == 422
+    assert client.get(path, headers=ALICE).json() == recent
+    assert client.get(path, headers=BOB).json() == {}
+
+
+def test_folven_language_preferences_use_the_configured_identity_gateway(cloud):
+    client = cloud.client
+    path = "/api/preferences/language"
+    revision = {"language": "en-US", "language_updated_at": "2026-06-02T10:00:00Z"}
+    assert client.get(path, headers=ALICE).status_code == 404
+
+    def upstream(request):
+        assert str(request.url) == "https://identity.example.test/api/v1/preferences"
+        if request.headers["Authorization"] == BOB["Authorization"]:
+            return httpx.Response(401)
+        assert request.headers["Authorization"] == ALICE["Authorization"]
+        if request.method == "PATCH":
+            assert json.loads(request.content) == {"prefs_json": revision}
+        return httpx.Response(200, json={"prefs_json": {**revision, "theme": "dark"}})
+
+    gateway = httpx.AsyncClient(base_url="https://identity.example.test", transport=httpx.MockTransport(upstream))
+    cloud.app.state.lifeos_id_client = gateway
+    try:
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=BOB).status_code == 404
+        assert client.get(path, headers=ALICE).json() == revision
+        assert client.patch(path, headers=ALICE, json=revision).json() == revision
+        assert client.patch(path, headers=ALICE, json={"language": "system"}).status_code == 422
+        assert client.get("/api/preferences", headers=ALICE).json() == {}
+    finally:
+        client.portal.call(gateway.aclose)
 
 
 def test_internal_usage_deduplicates_owner_aliases_and_requires_token(cloud):

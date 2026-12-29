@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 import gzip
 import hashlib
 import json
@@ -186,23 +187,13 @@ class CloudStorageDatabaseMixin:
                    storage_backend TEXT NOT NULL, storage_key TEXT NOT NULL,
                    PRIMARY KEY (storage_backend, storage_key)
                )""")
-        document = self._operation_field("documentId")
-        workspace = self._operation_field("workspaceId")
-        collection = self._operation_field("collection")
-        entity = self._operation_field("entityId")
-        run(f"""CREATE INDEX IF NOT EXISTS operations_purge_document
-                ON operations(owner, ({document}), cursor) WHERE {_PERSONAL_OPERATIONS}""")
-        run(f"""CREATE INDEX IF NOT EXISTS operations_purge_workspace
-                ON operations(owner, ({workspace}), cursor)
-                WHERE {_PERSONAL_OPERATIONS} AND {workspace} IS NOT NULL""")
-        run(f"""CREATE INDEX IF NOT EXISTS operations_purge_entity
-                ON operations(owner, ({collection}), ({entity}), cursor)
-                WHERE {_PERSONAL_OPERATIONS} AND {collection} IN {_WORKSPACE_KINDS}""")
-        head = f"(COALESCE(ops_namespace, 'personal')), (COALESCE(namespace_id, owner)), ({collection}), ({entity})"
-        timestamp = self._operation_timestamp()
-        run(f"CREATE INDEX IF NOT EXISTS operations_retire_head ON operations({head}, cursor)")
-        run(f"""CREATE INDEX IF NOT EXISTS operations_retire_winner
-                ON operations({head}, ({timestamp}) DESC, op_id DESC, cursor)""")
+        # These JSON-expression indexes impose a full-table write cost on every
+        # operation insert. Retire SQLite copies on startup; PostgreSQL drops
+        # them online via DROP INDEX CONCURRENTLY during maintenance.
+        if not self.postgres:
+            for index_name in ("operations_purge_document", "operations_purge_workspace", "operations_purge_entity",
+                               "operations_retire_head", "operations_retire_winner"):
+                run(f"DROP INDEX IF EXISTS {index_name}")
         run("CREATE INDEX IF NOT EXISTS entity_heads_latest_cursor ON entity_heads(latest_cursor)")
         run("CREATE INDEX IF NOT EXISTS entity_heads_winner_cursor ON entity_heads(winner_cursor)")
         trash_date = self._trash_metadata_timestamp()
@@ -558,7 +549,12 @@ class CloudStorageDatabaseMixin:
         with self.transaction(write=True) as run:
             self._cloud_lock(run, "owner-media", owner)
             row = run("SELECT prefs_json FROM user_preferences WHERE owner = ?", (owner,)).fetchone()
-            preferences = {**(json.loads(row["prefs_json"]) if row else {}), **patch}
+            preferences = json.loads(row["prefs_json"]) if row else {}
+            incoming = patch.get("language_updated_at")
+            stored = preferences.get("language_updated_at")
+            if incoming and stored and datetime.fromisoformat(incoming) <= datetime.fromisoformat(stored):
+                patch = {key: value for key, value in patch.items() if key not in ("language", "language_updated_at")}
+            preferences.update(patch)
             run("""INSERT INTO user_preferences (owner, prefs_json, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT (owner) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at""",
                 (owner, json.dumps(preferences), int(time.time())))
@@ -600,6 +596,7 @@ class CloudStorageDatabaseMixin:
                         UNION SELECT namespace, namespace_id, collection, entity_id FROM entity_heads
                         WHERE winner_cursor IN ({cursors})""", (*args, *args)).fetchall()
         run(f"""INSERT INTO retired_operation_cursors (cursor) {cursors} ON CONFLICT (cursor) DO NOTHING""", args)
+        run(f"DELETE FROM private_canvas_operations WHERE cursor IN ({cursors})", args)
         # A legacy workspace may have no blob projection. Recover references only
         # from the exact rows already being removed, without replaying its history.
         delete = f"DELETE FROM operations AS o WHERE {predicate}"
@@ -616,17 +613,26 @@ class CloudStorageDatabaseMixin:
         collection = self._operation_field("collection")
         entity = self._operation_field("entityId")
         timestamp = self._operation_timestamp()
-        history = f"""FROM operations WHERE COALESCE(ops_namespace, 'personal') = ? AND COALESCE(namespace_id, owner) = ?
-                      AND {collection} = ? AND {entity} = ?"""
+        personal_history = f"""FROM operations WHERE owner = ? AND COALESCE(ops_namespace, 'personal') = 'personal'
+                               AND COALESCE(namespace_id, owner) = ? AND {collection} = ? AND {entity} = ?"""
+        shared_history = f"""FROM operations WHERE ops_namespace = 'shared' AND namespace_id = ?
+                              AND {collection} = ? AND {entity} = ?"""
         head_key = "namespace = ? AND namespace_id = ? AND collection = ? AND entity_id = ?"
         for head in heads:
+            # namespace_id is the storage owner for personal entity heads and the
+            # workspace owner for shared heads. Constrain reconciliation to that
+            # owner so operations_owner_cursor serves the bounded lookup.
             key = (head["namespace"], head["namespace_id"], head["collection"], head["entity_id"])
-            latest = run(f"SELECT cursor {history} ORDER BY cursor DESC LIMIT 1", key).fetchone()
+            history = shared_history if head["namespace"] == "shared" else personal_history
+            history_key = ((head["namespace_id"], head["collection"], head["entity_id"])
+                           if head["namespace"] == "shared" else
+                           (head["namespace_id"], head["namespace_id"], head["collection"], head["entity_id"]))
+            latest = run(f"SELECT cursor {history} ORDER BY cursor DESC LIMIT 1", history_key).fetchone()
             if latest is None:
                 run(f"DELETE FROM entity_heads WHERE {head_key}", key)
                 continue
             winner = run(f"""SELECT cursor, {timestamp} AS timestamp, op_id {history}
-                             ORDER BY {timestamp} DESC, op_id DESC, cursor LIMIT 1""", key).fetchone()
+                             ORDER BY {timestamp} DESC, op_id DESC, cursor LIMIT 1""", history_key).fetchone()
             run(f"""UPDATE entity_heads SET latest_cursor = ?, winner_cursor = ?, timestamp = ?, op_id = ?
                     WHERE {head_key}""", (latest["cursor"], winner["cursor"], winner["timestamp"], winner["op_id"], *key))
         return refs
@@ -848,7 +854,7 @@ class CloudStorageDatabaseMixin:
                 self._purge_acl(run, owner_ids, owner_args, now)
                 for table in ("metadata", "workspace_blobs", "workspace_shares", "workspace_share_policies",
                               "workspace_private_canvas", "account_session_state",
-                              "user_preferences", "blob_uploads", "blob_owners"):
+                              "user_preferences", "owner_compaction_watermarks", "blob_uploads", "blob_owners"):
                     run(f"DELETE FROM {table} WHERE owner IN ({owner_ids})", (owner_args,))
                 for table, column in (("sessions", "account_id"), ("mcp_sessions", "user_id"),
                                       ("group_members", "user_id"), ("user_identities", "local_user_id"),

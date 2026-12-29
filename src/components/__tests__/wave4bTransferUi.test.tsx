@@ -124,6 +124,25 @@ describe('Wave 4B transfer UI', () => {
     expect(queue()!.textContent).not.toContain('Failed to fetch');
   });
 
+  it('sanitizes 503 HTML maintenance pages and captive-portal errors in the transfer queue', async () => {
+    setTransfers(
+      transfer('maintenance', {
+        status: 'error',
+        error: '503 Service Unavailable <!doctype html><html><body>nginx maintenance</body></html>',
+      }),
+      transfer('portal', {
+        status: 'error',
+        error: 'captive_portal: redirect mode is set to error',
+      }),
+    );
+    await render(<TransferStatusPill />);
+    await act(() => pill().click());
+    const text = queue()!.textContent ?? '';
+    expect(text).toContain('服务器短暂维护中，笔记已安全留在本地，稍后将自动重试');
+    expect(text).toContain('当前网络需要网页认证（如校园网或酒店 Wi-Fi），笔记已安全留在本地');
+    expect(text).not.toMatch(/<!doctype|<html|<body|nginx|captive_portal/i);
+  });
+
   it('prioritizes uploads and distinguishes background cache from direct downloads', async () => {
     const range = transfer('cache', { channel: 'range', direction: 'download', backgroundCache: true });
     setTransfers(transfer('upload'), range);
@@ -352,19 +371,25 @@ describe('Wave 4B transfer UI', () => {
   });
 
   it('persists the desktop tray switch', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(runtimeAdapter, 'platform');
+    Object.defineProperty(runtimeAdapter, 'platform', { configurable: true, value: 'tauri' });
     const setMinimizeToTray = vi.spyOn(runtimeAdapter, 'setMinimizeToTray');
-    await render(<SettingsModal onClose={noop} />);
-    await act(() => button('云同步与服务器').click());
-    expect(mount.textContent).not.toContain('在线同账号设备');
+    try {
+      await render(<SettingsModal onClose={noop} />);
+      await act(() => button('桌面行为').click());
+      expect(mount.textContent).not.toContain('在线同账号设备');
 
-    const labeledSwitch = (name: string) => [...mount.querySelectorAll<HTMLInputElement>('input[role="switch"]')]
-      .find((input) => [...input.labels ?? []].some((label) => label.textContent?.trim().startsWith(name)))!;
-    const tray = labeledSwitch('关闭窗口时最小化到系统托盘');
-    expect(tray.checked).toBe(true);
-    expect(mount.textContent).toContain('桌面端专属');
-    await act(() => tray.click());
-    expect(useInkStore.getState().workspaceSettings).toMatchObject({ minimizeToTray: false });
-    expect(setMinimizeToTray).toHaveBeenCalledWith(false);
+      const labeledSwitch = (name: string) => [...mount.querySelectorAll<HTMLInputElement>('input[role="switch"]')]
+        .find((input) => [...input.labels ?? []].some((label) => label.textContent?.trim().startsWith(name)))!;
+      const tray = labeledSwitch('关闭窗口时最小化到系统托盘');
+      expect(tray.checked).toBe(true);
+      await act(() => tray.click());
+      expect(useInkStore.getState().workspaceSettings).toMatchObject({ minimizeToTray: false });
+      expect(setMinimizeToTray).toHaveBeenCalledWith(false);
+    } finally {
+      if (originalPlatform) Object.defineProperty(runtimeAdapter, 'platform', originalPlatform);
+      else delete (runtimeAdapter as { platform?: string }).platform;
+    }
   });
 
   it('omits the duplicate paper settings trigger from the board top bar', async () => {

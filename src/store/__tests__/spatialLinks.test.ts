@@ -4,9 +4,10 @@ import type { CanvasImage, DocRefCard, InkDocument, MarkdownNote, PdfClipCard, S
 import { defaultReadingState } from '../libraryState';
 import {
   clipLinkId, computeSelectionAnchorBBox, createClipSpatialLink, createDocRefSpatialLink, formatSpatialAnchorLabel, getDocRefBacklinks,
-  getEffectiveSpatialLinks, getSpatialLinksForTarget, layoutSpatialBadges, linksForTarget, reconcileSpatialLinksAfterTargetEdit, resolveSpatialLinkJump,
+  getEffectiveSpatialLinks, getSpatialLinksForTarget, hasSpatialLinkReferences, layoutSpatialBadges, linksForTarget,
+  reconcileSpatialLinksAfterTargetEdit, resolveSpatialLinkJump,
 } from '../spatialLinks';
-import { invalidateAnchorPreviewCache, renderSpatialAnchorPreview } from '../spatialLinkPreview';
+import { getSpatialLinkPreviewCacheBytes, invalidateAnchorPreviewCache, MAX_PREVIEW_CACHE_BYTES, renderSpatialAnchorPreview } from '../spatialLinkPreview';
 import { promoteLegacyDocumentScratchpads, resolveStudyWorkspace, switchLayoutPreset } from '../workspaceModel';
 
 const root: InkDocument = {
@@ -102,6 +103,86 @@ describe('spatial links', () => {
     expect(movedResult.updated[0].to.bbox.minX).toBe(-100);
   });
 
+  it('indexes 5,075 strokes once for 100 clip links and skips all reconciliation for unrelated appends', () => {
+    const readStrokeId = vi.fn((id: string) => id);
+    const strokes = Array.from({ length: 5075 }, (_, index) => ({
+      ...stroke,
+      get id() { return readStrokeId(`stroke-${index}`); },
+    }));
+    const clips = Array.from({ length: 100 }, (_, index) => ({ ...clip, id: `clip-${index}` }));
+    const readAnchor = vi.fn((anchor: SpatialAnchor) => anchor);
+    const links = clips.map((card, index) => {
+      const link = createClipSpatialLink(root.id, card, root.id);
+      const anchor = { ...link.to, elementIds: [card.id, `stroke-${index}`] };
+      return { ...link, get to() { return readAnchor(anchor); } };
+    });
+    const collections = { clipsByTarget: { [targetId]: clips }, strokesByTarget: { [targetId]: strokes } };
+    expect(reconcileSpatialLinksAfterTargetEdit(links, targetId, collections).updated).toHaveLength(100);
+    expect(readStrokeId).toHaveBeenCalledTimes(5075);
+
+    expect(linksForTarget(links, targetId)).toEqual(links);
+    readAnchor.mockClear();
+    readStrokeId.mockClear();
+    const appendedIds = new Set(['new-stroke']);
+    const iterations = 2000;
+    let checked = 0;
+    const started = performance.now();
+    for (let index = 0; index < iterations; index++) {
+      if (!hasSpatialLinkReferences(links, targetId, appendedIds)) checked++;
+    }
+    const averageMs = (performance.now() - started) / iterations;
+    expect(checked).toBe(iterations);
+    expect(averageMs).toBeLessThan(1);
+    expect(reconcileSpatialLinksAfterTargetEdit(links, targetId, collections, appendedIds).nextLinks).toBe(links);
+    expect(readAnchor).not.toHaveBeenCalled();
+    expect(readStrokeId).not.toHaveBeenCalled();
+
+    const movedClips = [{ ...clips[0], x: -100 }, ...clips.slice(1, -1)];
+    const changedIds = new Set([clips[0].id, clips[99].id]);
+    const result = reconcileSpatialLinksAfterTargetEdit(links, targetId, {
+      ...collections, clipsByTarget: { [targetId]: movedClips },
+    }, changedIds);
+    expect(result.updated).toHaveLength(1);
+    expect(result.updated[0].to.bbox.minX).toBe(-100);
+    expect(result.deletedIds).toEqual([links[99].id]);
+    expect(result.nextLinks[1]).toBe(links[1]);
+  });
+
+  it('matches managed clip and document-reference IDs even when their anchors lack element IDs', () => {
+    const clipLink = createClipSpatialLink(root.id, clip, root.id);
+    delete clipLink.to.elementIds;
+    const card: DocRefCard = {
+      id: 'ref', targetId, docId: child.id, titleSnapshot: child.title, x: 10, y: 20, width: 160, height: 96,
+      createdAt: 1, updatedAt: 1,
+    };
+    const docLink = createDocRefSpatialLink(root.id, card);
+    delete docLink.from.elementIds;
+    const links = [clipLink, docLink];
+    const collections = { docRefsByTarget: { [targetId]: [{ ...card, docId: 'new-document' }] } };
+    const result = reconcileSpatialLinksAfterTargetEdit(links, targetId, collections, new Set([clip.id, card.id]));
+    expect(result.deletedIds).toEqual([clipLink.id]);
+    expect(result.updated).toMatchObject([{ id: docLink.id, to: { docId: 'new-document', targetId: 'doc:new-document' } }]);
+    expect(reconcileSpatialLinksAfterTargetEdit(result.nextLinks, targetId, { docRefsByTarget: {} }, new Set([card.id])).deletedIds)
+      .toEqual([docLink.id]);
+  });
+
+  it('moves and deletes clip links without accessing the target strokes', () => {
+    const clipLink = createClipSpatialLink(root.id, clip, root.id);
+    const getStrokes = vi.fn(() => [stroke]);
+    const collections = {
+      strokesByTarget: { get [targetId]() { return getStrokes(); } },
+      clipsByTarget: { [targetId]: [{ ...clip, x: -100 }] },
+    };
+    const changedIds = new Set([clip.id]);
+    const moved = reconcileSpatialLinksAfterTargetEdit([clipLink], targetId, collections, changedIds);
+    expect(moved.updated[0].to.bbox.minX).toBe(-100);
+    const deleted = reconcileSpatialLinksAfterTargetEdit(moved.nextLinks, targetId, {
+      ...collections, clipsByTarget: { [targetId]: [] },
+    }, changedIds);
+    expect(deleted.deletedIds).toEqual([clipLink.id]);
+    expect(getStrokes).not.toHaveBeenCalled();
+  });
+
   it('routes across panes and labels virtual pages by display order', () => {
     const virtualDoc = { ...child, virtualPages: [{ id: 100, afterPage: 1, paper: 'blank' as const }] };
     const docs = [root, virtualDoc];
@@ -172,5 +253,48 @@ describe('spatial anchor previews', () => {
     await second;
     for (let index = 0; index < 40; index++) await renderSpatialAnchorPreview(anchor, { ...options, padding: 5 + index });
     expect(renderSpatialAnchorPreview(anchor, options)).not.toBe(second);
+  });
+
+  it('evicts least recently used raster previews until cached PNG bytes fit the 24 MiB limit', async () => {
+    vi.stubGlobal('CanvasRenderingContext2D', function () {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    const payload = btoa('x'.repeat(1536 * 1024));
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(`data:image/png;base64,${payload}`);
+    const frame = document.createElement('section');
+    Object.assign(frame.dataset, { pdfDocId: root.id, pdfPageId: '2', pdfPageWidth: '200', pdfPageHeight: '300' });
+    const raster = document.createElement('canvas');
+    raster.className = 'pdf-page-raster';
+    raster.width = 400;
+    raster.height = 600;
+    frame.append(raster);
+    document.body.append(frame);
+    const firstOptions = { documents: [root], padding: 4 };
+    const first = renderSpatialAnchorPreview(anchor, firstOptions);
+    await first;
+    for (let index = 0; index < 30; index++) {
+      await renderSpatialAnchorPreview(anchor, { documents: [root], padding: 10 + index });
+    }
+    expect(getSpatialLinkPreviewCacheBytes()).toBeLessThanOrEqual(MAX_PREVIEW_CACHE_BYTES);
+    expect(renderSpatialAnchorPreview(anchor, firstOptions)).not.toBe(first);
+    invalidateAnchorPreviewCache();
+    expect(getSpatialLinkPreviewCacheBytes()).toBe(0);
+  });
+
+  it('revokes blob URLs when cache entries are invalidated', async () => {
+    vi.stubGlobal('CanvasRenderingContext2D', function () {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('blob:preview');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const frame = document.createElement('section');
+    Object.assign(frame.dataset, { pdfDocId: root.id, pdfPageId: '2', pdfPageWidth: '200', pdfPageHeight: '300' });
+    const raster = document.createElement('canvas');
+    raster.className = 'pdf-page-raster';
+    raster.width = 400;
+    raster.height = 600;
+    frame.append(raster);
+    document.body.append(frame);
+    await renderSpatialAnchorPreview(anchor, { documents: [root] });
+    invalidateAnchorPreviewCache(anchor.targetId);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
   });
 });

@@ -6,12 +6,21 @@ from pathlib import Path
 
 from .base import (
     DEFAULT_PART_SIZE, MediaStorage, ObjectMeta, PresignedDownload, PresignedMultipartUpload,
-    PresignedPart, PresignedUpload, backup_key, blob_key, snapshot_key, storage_prefix, thumbnail_key,
-    validate_content_md5,
+    PresignedPart, PresignedUpload, backup_key, blob_key, converted_pdf_key, share_bundle_chunk_key,
+    share_bundle_manifest_key, snapshot_key, storage_prefix, thumbnail_key, validate_content_md5,
 )
 from .dual_write import DualWriteStorage
 from .local_disk import LocalDiskStorage
 from .s3_storage import S3CompatibleStorage
+
+
+def primary_storage(storage: MediaStorage | None) -> MediaStorage | None:
+    return storage.primary if isinstance(storage, DualWriteStorage) else storage
+
+
+def is_remote_storage(storage: MediaStorage | None) -> bool:
+    primary = primary_storage(storage)
+    return primary is not None and primary.backend != "local"
 
 
 def create_storage(
@@ -19,18 +28,26 @@ def create_storage(
 ) -> MediaStorage:
     """A custom factory takes no arguments and reads its own environment configuration."""
     backend = os.getenv("INKOS_MEDIA_STORAGE_BACKEND", "local").strip().lower()
+    factory = os.getenv("INKOS_MEDIA_STORAGE_FACTORY")
+    legacy_backend = os.getenv("INKOS_BLOB_BACKEND", "").strip().lower()
     root = blob_dir or os.getenv("INKOS_BLOB_DIR") or Path(__file__).resolve().parents[2] / ".data" / "blobs"
     local = LocalDiskStorage(root, snapshot_dir or os.getenv("INKOS_SNAPSHOT_DIR"))
     if backend == "local":
-        return local
-    factory = os.getenv("INKOS_MEDIA_STORAGE_FACTORY")
-    if backend == "custom" or (backend == "dual" and factory):
+        if factory:
+            backend = "custom"
+        elif legacy_backend not in {"", "local"}:
+            raise ValueError("Non-local INKOS_BLOB_BACKEND requires INKOS_MEDIA_STORAGE_BACKEND or INKOS_MEDIA_STORAGE_FACTORY")
+        else:
+            return local
+    if backend in {"custom", "oss"} or (backend == "dual" and factory):
         module, separator, name = (factory or "").partition(":")
         if not separator or not module or not name:
             raise ValueError("INKOS_MEDIA_STORAGE_FACTORY must be module.path:callable")
         storage = getattr(import_module(module), name)()
         if not isinstance(storage, MediaStorage):
             raise TypeError("Custom factory must return a MediaStorage")
+        if not storage.backend or storage.backend == "local":
+            raise ValueError("Custom factory must return non-local media storage")
     elif backend in {"s3", "dual"}:
         storage = S3CompatibleStorage(
             os.getenv("INKOS_S3_ENDPOINT", ""),
@@ -48,6 +65,7 @@ def create_storage(
 __all__ = [
     "DEFAULT_PART_SIZE", "DualWriteStorage", "LocalDiskStorage", "MediaStorage", "ObjectMeta",
     "PresignedDownload", "PresignedMultipartUpload", "PresignedPart", "PresignedUpload",
-    "S3CompatibleStorage", "backup_key", "blob_key", "create_storage", "snapshot_key",
-    "storage_prefix", "thumbnail_key", "validate_content_md5",
+    "S3CompatibleStorage", "backup_key", "blob_key", "converted_pdf_key", "create_storage",
+    "is_remote_storage", "primary_storage", "share_bundle_chunk_key", "share_bundle_manifest_key",
+    "snapshot_key", "storage_prefix", "thumbnail_key", "validate_content_md5",
 ]

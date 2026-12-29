@@ -4,7 +4,7 @@ import { useCollabStore } from '../../store/collabStore';
 import type { Stroke } from '../../types/ink';
 import { evaluateHandwrittenMath, evaluateMathWithBackend } from '../handwrittenMath';
 import { createLocalOcrProvider, getWorkspaceMathEvalEndpoints, getWorkspaceOcrBackend, ocrStrokeWidth,
-  renderCluster, resetLocalOcrProviderState } from '../localOcr';
+  ocrInkColor, renderCluster, resetLocalOcrProviderState } from '../localOcr';
 
 const settings = { serverUrl: '', authToken: '' };
 
@@ -16,6 +16,7 @@ function stubOcrCanvas() {
   const context = {
     fillRect: vi.fn(), setTransform: vi.fn(), translate: vi.fn(), beginPath: vi.fn(),
     arc: vi.fn(), fill: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), lineWidth: 0,
+    fillStyle: '', strokeStyle: '', imageSmoothingEnabled: false,
   };
   let width = 0;
   let height = 0;
@@ -172,16 +173,16 @@ describe('shared-room formula services', () => {
 
 describe('local OCR stroke rendering', () => {
   it.each([
-    [1.5, 180, 5.76],
-    [12, 40, 4],
-    [3, 40, 3],
-  ])('normalizes a %d px brush on %d px tall ink to %d px', (size, height, expectedWidth) => {
-    expect(ocrStrokeWidth(size, height)).toBeCloseTo(expectedWidth);
+    [1.5, 1, 1.85],
+    [12, 1, 5.5],
+    [3, 1, 3],
+  ])('normalizes a %d px brush at scale %d to %d px', (size, scale, expectedWidth) => {
+    expect(ocrStrokeWidth(size, scale)).toBeCloseTo(expectedWidth);
   });
 
   it.each([
-    [1.5, 180, 5.76],
-    [12, 40, 4],
+    [1.5, 180, 3.3],
+    [12, 40, 5.5],
   ])('renders a low-pressure %d px stylus stroke at the normalized width', (size, height, expectedWidth) => {
     const { context } = stubOcrCanvas();
     const path2D = vi.fn(class {});
@@ -195,7 +196,8 @@ describe('local OCR stroke rendering', () => {
     };
 
     expect(renderCluster([ink])).toBe('dGVzdA==');
-    expect(context.lineWidth).toBeCloseTo(expectedWidth);
+    const scale = context.setTransform.mock.calls[0][0] as number;
+    expect(context.lineWidth * scale).toBeCloseTo(expectedWidth);
     expect(context.lineTo).toHaveBeenLastCalledWith(end.x, end.y);
     expect(context.stroke).toHaveBeenCalledOnce();
     expect(path2D).not.toHaveBeenCalled();
@@ -268,13 +270,34 @@ describe('local OCR endpoint', () => {
     expect(JSON.parse(String(request.body))).toEqual({
       clusterId: 'math', engine: 'pix2text', imageBase64: 'dGVzdA==', ...(mode ? { mode } : {}),
     });
-    expect((canvas as typeof canvas & { maxHeight: number }).maxHeight).toBeGreaterThanOrEqual(96 + 48);
+    expect((canvas as typeof canvas & { maxHeight: number }).maxHeight).toBeGreaterThanOrEqual(44);
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
-    expect(context).toMatchObject({ fillStyle: '#000000', strokeStyle: '#000000', imageSmoothingEnabled: true });
-    expect(context.arc).toHaveBeenCalledWith(dot.x, dot.y, 1.25, 0, 2 * Math.PI);
+    expect(context).toMatchObject({ fillStyle: '#963', strokeStyle: '#963', imageSmoothingEnabled: true });
+    const scale = context.setTransform.mock.calls[0][0] as number;
+    expect(context.arc).toHaveBeenCalledWith(dot.x, dot.y, ocrStrokeWidth(stroke.brush.size, scale) / scale / 2, 0, 2 * Math.PI);
     expect(context.lineTo).toHaveBeenCalledWith(48, 20);
     expect(context.stroke).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a 600 px stroke crisp with compact padding and preserves readable ink colors', () => {
+    const { canvas, context } = stubOcrCanvas();
+    const tall: Stroke = { ...stroke, brush: { ...stroke.brush, size: 2, color: '#dc2626' },
+      bbox: { minX: 10, maxX: 40, minY: 0, maxY: 600 },
+      points: [dot, { ...dot, x: 30, y: 300 }, { ...dot, x: 40, y: 600 }] };
+
+    expect(renderCluster([tall])).toBe('dGVzdA==');
+    const scale = context.setTransform.mock.calls[0][0] as number;
+    const pixelWidth = context.lineWidth * scale;
+    expect(pixelWidth).toBeLessThanOrEqual(5.5);
+    expect(pixelWidth).toBeCloseTo(4.4);
+    expect(context.lineWidth).toBeCloseTo(2);
+    expect(context.strokeStyle).toBe('#dc2626');
+    expect(canvas.maxWidth).toBe(Math.ceil(30 * scale) + 44);
+    expect(canvas.maxHeight).toBe(Math.ceil(600 * scale) + 44);
+    expect(ocrInkColor('#2563eb')).toBe('#2563eb');
+    expect(ocrInkColor('#f8fafc')).not.toBe('#f8fafc');
+    expect(ocrInkColor('#ffffff')).not.toBe('#ffffff');
   });
 });
 

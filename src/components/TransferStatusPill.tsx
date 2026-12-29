@@ -3,12 +3,14 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import { useCollabStore } from '../store/collabStore';
 import { formatTransferBytes, formatTransferSpeed, transferDisplayName, useTransferStore, type PdfOpenError, type TransferItem } from '../store/transferStore';
 import { useInkStore } from '../store/useInkStore';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { formatSyncStage, type SyncProgressState } from '../sync/syncProgress';
 import { useSyncDisplay } from '../sync/syncDisplay';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { SyncPanel } from './SyncPanel';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import { classifyNetworkError, formatNetworkError } from '../sync/networkGuard';
 import './transferStatusPill.css';
 
 interface TransferStatusPillProps {
@@ -34,10 +36,12 @@ function channelLabel(item: TransferItem): string {
 }
 
 function readableTransferError(error?: string): string {
-  if (error && /failed to fetch|network(?: error| failure)?|load failed|offline/i.test(error)) {
+  if (error && /failed to fetch/i.test(error)) return '网络连接中断，请检查网络后重试';
+  if (error && classifyNetworkError(error)) return formatNetworkError(error);
+  if (error && /network(?: error| failure)?|load failed|offline/i.test(error)) {
     return '网络连接中断，请检查网络后重试';
   }
-  return error || '传输失败';
+  return formatCanvasError(error, '传输失败');
 }
 
 const roomSourceVisibleMs = 5000;
@@ -107,6 +111,8 @@ function SyncButton({ onSync }: { onSync?: () => void }) {
 }
 
 function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?: PdfOpenError | null }) {
+  const [pendingAction, setPendingAction] = useState<'local-only' | 'retry'>();
+  const [actionError, setActionError] = useState<{ item: TransferItem; message: string }>();
   const percent = transferPercent(item);
   const unreadable = pdfOpenError && item.direction === 'download' && item.status === 'done'
     && (item.documentId === pdfOpenError.documentId || (item.sha256 && item.sha256 === pdfOpenError.sha256));
@@ -116,6 +122,21 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
   const name = transferDisplayName(item.name);
   const canRetry = !item.terminal || (item.errorCode === 'QUOTA_EXCEEDED' && Boolean(item.retry));
   const makeLocalOnly = item.terminal ? item.makeLocalOnly : undefined;
+
+  async function runRowAction(kind: 'local-only' | 'retry', action: TransferItem['retry'], fallback: string) {
+    if (!action || pendingAction) return;
+    setPendingAction(kind);
+    setActionError(undefined);
+    try {
+      await action();
+    } catch (error) {
+      const current = useTransferStore.getState().items[item.id];
+      if (current?.status === 'error') setActionError({ item: current, message: formatCanvasError(error, fallback) });
+    } finally {
+      setPendingAction(undefined);
+    }
+  }
+
   return <li className="transfer-queue-row" data-transfer-channel={item.channel} data-transfer-row-status={unreadable ? 'error' : item.status}>
     <div className="transfer-queue-row-heading">
       <Direction className="transfer-queue-direction" size={13} strokeWidth={1.5} aria-hidden="true" />
@@ -140,12 +161,16 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
         <span className="transfer-queue-error-message">{readableTransferError(item.error)}</span>
         {(makeLocalOnly || canRetry) && <div className="transfer-queue-error-actions">
           {makeLocalOnly && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm"
-            className="transfer-queue-action" onClick={() => { void Promise.resolve().then(makeLocalOnly).catch(() => undefined); }}>
-            改为仅本地
+            className="transfer-queue-action" disabled={Boolean(pendingAction)}
+            onClick={() => { void runRowAction('local-only', makeLocalOnly, '切换为仅本地失败，请重试'); }}>
+            {pendingAction === 'local-only' ? '处理中…' : '改为仅本地'}
           </LiquidPillButton>}
           {canRetry && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
-            disabled={!item.retry} onClick={() => { void Promise.resolve(item.retry?.()).catch(() => undefined); }}>重试</LiquidPillButton>}
+            disabled={!item.retry || Boolean(pendingAction)} onClick={() => { void runRowAction('retry', item.retry, '重试失败，请稍后再试'); }}>
+            {pendingAction === 'retry' ? '重试中…' : '重试'}
+          </LiquidPillButton>}
         </div>}
+        {actionError?.item === item && <p className="transfer-queue-action-error" role="alert">{actionError.message}</p>}
       </div>}
     </>}
   </li>;

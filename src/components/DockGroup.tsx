@@ -1,6 +1,6 @@
 import { ArrowUpRight, Columns2, Ellipsis, File, FilePlus2, FileText, Film, Globe, Image, NotebookPen, PenLine, Plus, Presentation, Rows2, X } from 'lucide-react';
 import {
-  memo, useEffect, useId, useLayoutEffect, useRef, useState,
+  memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
   type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,6 +11,7 @@ import {
   openDockResource, splitDockGroup,
 } from '../store/library';
 import { DEFAULT_GLOBAL_CANVAS_TITLE, type WorkspaceDropZone } from '../store/workspaceModel';
+import { isNativeSelectionDragActive, subscribeNativeSelectionDrag } from '../canvas/selectionNativeDrag';
 import type { WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
@@ -53,10 +54,14 @@ const dropLabels: Record<WorkspaceDropZone, string> = {
 };
 
 function paneDropZone(event: DragEvent<HTMLElement>): WorkspaceDropZone {
-  const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+  const stage = event.currentTarget.querySelector<HTMLElement>('.pdf-scroll-stage');
+  const stageRect = stage?.getBoundingClientRect();
+  const { left, top, width, height } = stageRect && stageRect.width > 0 && stageRect.height > 0
+    ? stageRect
+    : event.currentTarget.getBoundingClientRect();
   if (width <= 0 || height <= 0) return 'center';
-  const x = (event.clientX - left) / width;
-  const y = (event.clientY - top) / height;
+  const x = Math.max(0, Math.min(1, (event.clientX - left) / width));
+  const y = Math.max(0, Math.min(1, (event.clientY - top) / height));
   const edge = Math.min(x, 1 - x, y, 1 - y);
   if (edge >= 0.25) return 'center';
   if (edge === x) return 'left';
@@ -215,16 +220,38 @@ export const DockGroup = memo(function DockGroup({
     };
   }, [tabMenu]);
 
-  function clearPreview() {
+  const clearPreview = useCallback(() => {
     setPreview(null);
     setInsertion(null);
-  }
+  }, []);
 
   useEffect(() => {
     if (preview === null && insertion === null) return;
-    window.addEventListener('dragend', clearPreview);
-    return () => window.removeEventListener('dragend', clearPreview);
-  }, [insertion, preview]);
+    function onEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') clearPreview();
+    }
+    function onDocDragLeave(event: globalThis.DragEvent) {
+      if (event.relatedTarget === null) clearPreview();
+    }
+    window.addEventListener('drop', clearPreview, true);
+    window.addEventListener('dragend', clearPreview, true);
+    window.addEventListener('pointerup', clearPreview, true);
+    window.addEventListener('pointerdown', clearPreview, true);
+    window.addEventListener('blur', clearPreview);
+    window.addEventListener('keydown', onEscape, true);
+    document.addEventListener('dragleave', onDocDragLeave);
+    return () => {
+      window.removeEventListener('drop', clearPreview, true);
+      window.removeEventListener('dragend', clearPreview, true);
+      window.removeEventListener('pointerup', clearPreview, true);
+      window.removeEventListener('pointerdown', clearPreview, true);
+      window.removeEventListener('blur', clearPreview);
+      window.removeEventListener('keydown', onEscape, true);
+      document.removeEventListener('dragleave', onDocDragLeave);
+    };
+  }, [clearPreview, insertion, preview]);
+
+  useEffect(() => subscribeNativeSelectionDrag(() => clearPreview()), [clearPreview]);
 
   useLayoutEffect(() => {
     const active = tabList.current?.querySelector('[aria-selected="true"]');
@@ -254,6 +281,7 @@ export const DockGroup = memo(function DockGroup({
   }
 
   function readDrag(event: DragEvent<HTMLElement>) {
+    if (isNativeSelectionDragActive()) return null;
     const transfer = event.dataTransfer;
     const tab = readTabDrag(transfer, workspaceId);
     const resourceId = readWorkspaceResourceDrag(transfer, workspaceId);
@@ -262,6 +290,7 @@ export const DockGroup = memo(function DockGroup({
   }
 
   function dragOver(event: DragEvent<HTMLElement>, overTabs: boolean) {
+    if (isNativeSelectionDragActive()) return;
     const drag = readDrag(event);
     if (!drag) return;
     event.preventDefault();
@@ -283,6 +312,7 @@ export const DockGroup = memo(function DockGroup({
   }
 
   function dropFolder(event: DragEvent<HTMLElement>) {
+    if (isNativeSelectionDragActive()) return;
     if (browseOnly || !onImportFolders || !hasWorkspaceFileDrag(event.dataTransfer)) return;
     const captured = captureFolderDrop(event.dataTransfer);
     if (!captured.hasFolders) return;
@@ -293,6 +323,7 @@ export const DockGroup = memo(function DockGroup({
   }
 
   function drop(event: DragEvent<HTMLElement>, overTabs: boolean) {
+    if (isNativeSelectionDragActive()) return;
     clearPreview();
     const drag = readDrag(event);
     if (!drag) return;

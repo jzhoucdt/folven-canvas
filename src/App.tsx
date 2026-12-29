@@ -9,6 +9,7 @@ import { ErrorRecoveryCard, formatErrorDetails, ModalErrorBoundary, SharedViewEr
 import { JoinCollabModal } from './components/JoinCollabModal';
 import { LogoutConfirmModals, SessionRevokedGate } from './components/LogoutConfirmModals';
 import { OfflineDetachWizardHost, requestOfflineDetachWizard } from './components/OfflineDetachWizardModal';
+import { OcrProgressPill } from './components/OcrProgressPill';
 import { ExitSyncGuardModal } from './components/ExitSyncGuardModal';
 import { CloudAccessNoticeBanner } from './components/CloudAccessNoticeBanner';
 import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } from './components/PdfImportDialog';
@@ -26,6 +27,8 @@ import { WindowControls, WindowDragRegion } from './components/WindowControls';
 import { WorkspaceExpandOverlay } from './components/WorkspaceExpandOverlay';
 import { bindWorkspaceSidebarShortcut, hasWorkspaceFileDrag } from './components/WorkspaceExplorer';
 import { suiteConfig, useAppTheme } from './config/suiteConfig';
+import { t as translate, useI18n, useI18nStore } from './i18n';
+import { folvenIdLanguageClient, startLanguageSync } from './i18n/languageSync';
 import { allowsSingleKeyShortcuts, boardTarget, CanvasInteractionProvider, isEditing, isShortcutBlocked, useCanvasInteraction } from './canvas/canvasInteraction';
 import { installGlobalWheelRouter } from './canvas/wheelRouter';
 import { inkDb, personalInkDb } from './db/inkDb';
@@ -64,6 +67,7 @@ import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
 import { createSyncClient, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { formatCanvasError } from './sync/formatCanvasError';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
 import { createSyncDisplay, SyncDisplayContext } from './sync/syncDisplay';
@@ -94,7 +98,7 @@ const SettingsModal = lazy(() => import('./components/SettingsModal').then(({ Se
 const CloudAuthModal = lazy(() => import('./components/CloudAuthModal').then(({ CloudAuthModal }) => ({ default: CloudAuthModal })));
 const SharedWorkspaceView = lazy(() => import('./components/SharedWorkspaceView').then(({ SharedWorkspaceView }) => ({ default: SharedWorkspaceView })));
 const cloud = suiteConfig.cloud?.enabled ? suiteConfig.cloud : undefined;
-const syncUnavailableMessage = '请先连接云同步';
+const syncUnavailableMessage = () => translate('app.connectSyncFirst');
 
 type SyncConnection = Pick<SyncConfig, 'serverUrl' | 'authToken'>;
 
@@ -159,17 +163,15 @@ function BoardCoverSubscription({ board }: { board: InkDocument }) {
   }, []);
   useEffect(() => {
     dirty.current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let idle: number | undefined;
     let cancelCapture: (() => void) | undefined;
-    const schedule = () => {
-      timer = setTimeout(() => {
-        dirty.current = false;
-        cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
-      }, 5000);
+    const captureWhenWritable = () => {
+      cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
     };
-    if ('requestIdleCallback' in window) idle = window.requestIdleCallback(schedule);
-    else schedule();
+    const timer = setTimeout(() => {
+      if ('requestIdleCallback' in window) idle = window.requestIdleCallback(captureWhenWritable, { timeout: 1000 });
+      else captureWhenWritable();
+    }, 5000);
     return () => {
       clearTimeout(timer);
       cancelCapture?.();
@@ -262,6 +264,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   startupError: { message: string; details: string } | null;
   onRetryStartup(): void;
 }) {
+  const { t } = useI18n();
   const doc = useInkStore((state) => state.documents.find(({ id }) => id === state.activeTabId) ?? null);
   const libraryReady = useInkStore((state) => state.libraryReady);
   const [mobileReader, showDesktop] = useMobileReader();
@@ -278,8 +281,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const error = useInkStore((state) => state.persistenceError);
   const { setActiveTarget, status, fitCanvas, getActiveTarget, getCanvasCamera, getCanvasCenter, zoomCanvas, getSelection,
     notify, revealSearchResult } = useCanvasInteraction();
-  const pageTitle = !libraryReady ? null : doc ? doc.title : getLibraryFilterTitle(filter, folders);
-  useDocumentTitle(pageTitle);
+  const pageTitle = !libraryReady ? null : doc ? doc.title : getLibraryFilterTitle(filter, folders, t);
+  useDocumentTitle(pageTitle, t('app.title'));
   useEffect(() => {
     if (status) announceLiveMessage(status, 'polite');
   }, [status]);
@@ -502,7 +505,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   }, [exportRequest, waitingForContent, mobileReader]);
 
   const runSync = useCallback((manual = true): Promise<string | undefined> => {
-    if (!mounted.current) return Promise.resolve(syncUnavailableMessage);
+    if (!mounted.current) return Promise.resolve(syncUnavailableMessage());
     if (!manual && syncAttempts.current >= 8) return Promise.resolve(undefined);
     const config = useInkStore.getState().workspaceSettings;
     if (!config.syncEnabled || !config.serverUrl.trim() || (cloud && !config.authToken)) {
@@ -510,7 +513,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         syncDisplay.setSyncStatus('请输入同步服务器地址');
         syncDisplay.setSyncProgress(undefined);
       }
-      return Promise.resolve(syncUnavailableMessage);
+      return Promise.resolve(syncUnavailableMessage());
     }
     const isCurrent = () => {
       const active = useInkStore.getState().workspaceSettings;
@@ -522,7 +525,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         syncDisplay.setSyncStatus(`正在同步 · 复用中 · 已耗时 ${Math.floor((Date.now() - inFlight.startedAt) / 1000)} 秒`);
         return inFlight.promise;
       }
-      return inFlight.promise.then(() => isCurrent() ? runSync(manual) : syncUnavailableMessage);
+      return inFlight.promise.then(() => isCurrent() ? runSync(manual) : syncUnavailableMessage());
     }
     if (manual) { syncAttempts.current = 0; syncHalted.current = false; autoScheduler.current?.resetHalt(); }
     syncChanged.current = false;
@@ -556,19 +559,19 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       };
       try {
         const queued = await inkDb.syncOps.count();
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         if (queued > 20_000 && !hasForeignAccountCache()) {
           await compactPendingSyncOps();
-          if (!isCurrent()) return syncUnavailableMessage;
+          if (!isCurrent()) return syncUnavailableMessage();
         }
         await Promise.all([state.flushPersistence(), flushLibrary()]);
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         if (controller.signal.aborted) throw controller.signal.reason;
         const conflictOps = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict)
           : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         conflictBlocked = conflictOps.length > 0;
-        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 条操作存在 409 冲突，已阻断推送`);
+        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 项更改与云端版本冲突，已暂停上传`);
         // 手动重试沿用 v0.2.3 语义：用户主动触发时清除冲突标记后重推；自动退避路径保持阻断。
         if (manual && conflictBlocked) {
           await inkDb.transaction('rw', inkDb.syncOps, async () => {
@@ -578,11 +581,11 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
               await inkDb.syncOps.put(operation);
             }
           });
-          if (!isCurrent()) return syncUnavailableMessage;
+          if (!isCurrent()) return syncUnavailableMessage();
           conflictBlocked = false;
         }
         if (conflictBlocked) reportProgress(progress);
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         let accountId: string | undefined;
         if (config.authToken) {
           const checked = checkedSession.current;
@@ -591,23 +594,23 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           } else {
             try {
               const account = await createSyncClient(config).getMe();
-              if (!isCurrent()) return syncUnavailableMessage;
+              if (!isCurrent()) return syncUnavailableMessage();
               accountId = typeof account.accountId === 'string' ? account.accountId.trim() : undefined;
               if (!accountId) throw new Error('服务器未返回有效账号');
-              if (!isCurrent()) return syncUnavailableMessage;
+              if (!isCurrent()) return syncUnavailableMessage();
               if (accountId !== config.accountId) state.setWorkspaceSettings({ accountId });
               applyVerifiedAccount({ ...account, accountId }, config.authToken);
             } catch (problem) {
               if (!(problem instanceof SyncHttpError) || ![404, 405].includes(problem.status)) throw problem;
               accountId = config.accountId;
             }
-            if (!isCurrent()) return syncUnavailableMessage;
+            if (!isCurrent()) return syncUnavailableMessage();
             checkedSession.current = { serverUrl: config.serverUrl, authToken: config.authToken, accountId };
           }
         }
         const documentIds = hasForeignAccountCache() ? new Set((await readQueue()).map(({ documentId }) => documentId))
           : await inkDb.syncOps.orderBy('documentId').uniqueKeys();
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         for (const documentId of documentIds) {
           if (typeof documentId !== 'string') continue;
           const document = useInkStore.getState().documents.find(({ id }) => id === documentId);
@@ -617,7 +620,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           syncing.add(documentId);
         }
         const { syncWorkspace } = await import('./sync/workspaceSync');
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         if (syncing.size) useInkStore.setState(({ documents }) => ({ documents: documents.map((item) => syncing.has(item.id)
           ? { ...item, syncState: 'syncing', syncError: undefined } : item) }));
         const syncConfig = { serverUrl: config.serverUrl, authToken: config.authToken, accountId,
@@ -648,17 +651,17 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           reportProgress(event);
           syncDisplay.setSyncStatus(`正在同步 · ${formatSyncStage(event)} · 已耗时 ${elapsedSeconds()} 秒`);
         } });
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         syncChanged.current ||= result.changed || syncing.size > 0;
       } catch (problem) {
-        if (!isCurrent()) return syncUnavailableMessage;
+        if (!isCurrent()) return syncUnavailableMessage();
         emitWorkspaceDiagnostic(useInkStore.getState().activeTabId, 'failed', 0, problem);
         currentStage = controller.signal.aborted ? 'aborted' : currentStage;
         if (!controller.signal.aborted && problem instanceof Error && 'stage' in problem) currentStage = String(problem.stage);
         if (problem instanceof Error && (problem.name === 'SyncAbortError' || controller.signal.aborted)) {
           reason = '同步已取消';
         } else {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
         }
         if (reason) {
           const conflictOps = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict)
@@ -696,15 +699,15 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       try {
         if (!reason) {
           await Promise.all([state.flushPersistence(), flushLibrary()]);
-          if (!isCurrent()) return syncUnavailableMessage;
+          if (!isCurrent()) return syncUnavailableMessage();
           if (syncChanged.current) await refreshLibrary();
         }
-        if (!isCurrent()) return reason ?? syncUnavailableMessage;
+        if (!isCurrent()) return reason ?? syncUnavailableMessage();
         const pendingIds = hasForeignAccountCache() ? (await readQueue()).map(({ documentId }) => documentId)
           : await inkDb.syncOps.orderBy('documentId').uniqueKeys();
         const pending = new Set(pendingIds
           .filter((documentId): documentId is string => typeof documentId === 'string'));
-        if (!isCurrent()) return reason ?? syncUnavailableMessage;
+        if (!isCurrent()) return reason ?? syncUnavailableMessage();
         await Promise.all([...syncing].filter((id) => {
           const current = useInkStore.getState().documents.find((document) => document.id === id);
           return !current || !['local-only', 'cloud-only', 'pinned-offline'].includes(current.syncState);
@@ -712,20 +715,20 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           syncState: reason ? 'error' : pending.has(id) ? 'unsynced' : 'synced',
           syncError: reason,
         }, false)));
-        if (!isCurrent()) return reason ?? syncUnavailableMessage;
+        if (!isCurrent()) return reason ?? syncUnavailableMessage();
         if (!reason && conflictBlocked) {
           const remainingConflicts = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict).length
             : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count().catch(() => undefined);
-          if (!isCurrent()) return syncUnavailableMessage;
+          if (!isCurrent()) return syncUnavailableMessage();
           if (remainingConflicts !== undefined) conflictBlocked = remainingConflicts > 0;
         }
         remaining = hasForeignAccountCache() ? (await readQueue()).length : await inkDb.syncOps.count();
-        if (!isCurrent()) return reason ?? syncUnavailableMessage;
+        if (!isCurrent()) return reason ?? syncUnavailableMessage();
         syncChanged.current ||= remaining > 0;
       } catch (problem) {
-        if (!isCurrent()) return reason ?? syncUnavailableMessage;
+        if (!isCurrent()) return reason ?? syncUnavailableMessage();
         if (reason === undefined) {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
           reportProgress({ stage: 'failed' }, reason);
         }
       }
@@ -751,7 +754,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           void inkDb.kv.delete(pendingExitKey).catch(() => undefined);
         }
       }
-      return reason ?? (isCurrent() ? undefined : syncUnavailableMessage);
+      return reason ?? (isCurrent() ? undefined : syncUnavailableMessage());
     })().finally(() => {
       window.clearInterval(syncTimer);
       syncRequest.current = null;
@@ -838,7 +841,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     const checkConfiguration = () => {
       const current = useInkStore.getState().workspaceSettings;
       if (!current.syncEnabled || !current.serverUrl.trim() || (cloud && !current.authToken)
-        || initial.serverUrl !== current.serverUrl || initial.authToken !== current.authToken) throw new Error(syncUnavailableMessage);
+        || initial.serverUrl !== current.serverUrl || initial.authToken !== current.authToken) throw new Error(syncUnavailableMessage());
     };
     const result = await waitForShareSync(async (deadline) => {
       checkConfiguration();
@@ -1199,7 +1202,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const clipAvailable = workspace?.resources.some(isDocumentResource) ?? false;
   const exitGuard = runtimeAdapter.platform === 'tauri' && <ExitSyncGuardModal {...desktopExit} push={pushOnExit} />;
 
-  const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label="云端登录" onClose={closeCloudAuth}>
+  const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={closeCloudAuth}>
     <Suspense fallback={null}>
       <CloudAuthModal serverUrl={switchLoginServer} onClose={closeCloudAuth} onSuccess={() => {
         const { serverUrl, authToken, accountId } = useInkStore.getState().workspaceSettings;
@@ -1239,17 +1242,17 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         <WindowDragRegion />
         <WindowControls className="ink-launch-window-controls" />
         <LiquidSurface tier="lens" bucket="lg-refract-orb" className="ink-launch-crest"><InkMark size={38} /></LiquidSurface>
-        <h1 className="ink-launch-title">{failed ? '工作区下载未完成' : '正在载入工作区'}</h1>
+        <h1 className="ink-launch-title">{failed ? t('app.workspaceDownloadFailed') : t('app.workspaceDownloadLoading')}</h1>
         <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-launch-stage" role={failed ? 'alert' : 'status'}>
           <span className={`ink-loading-dot ${failed ? 'is-amber' : 'is-pulsing'}`} aria-hidden="true" />
-          {failed ? '请检查网络和同步设置后重试' : '正在读取文档、页框和墨迹…'}
+          {failed ? t('app.workspaceDownloadRetry') : t('app.workspaceDownloadReading')}
         </LiquidSurface>
         <div className="flex items-center gap-2">
-          <LiquidPillButton variant="subtle" onClick={showLibrary}>返回书架</LiquidPillButton>
+          <LiquidPillButton variant="subtle" onClick={showLibrary}>{t('app.returnToLibrary')}</LiquidPillButton>
           {failed && <LiquidPillButton variant="prominent" onClick={() => {
             if (!settings.syncEnabled || !settings.serverUrl.trim() || (cloud && !settings.authToken)) showCloudAuth();
             else void pullOpenWorkspace(settings, docId ?? null);
-          }}>重试</LiquidPillButton>}
+          }}>{t('app.retry')}</LiquidPillButton>}
         </div>
       </main>
       {loginDialog}
@@ -1330,14 +1333,14 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         <LiquidSurface tier="lens" bucket="lg-refract-orb" className="ink-launch-crest">
           <InkMark size={38} />
         </LiquidSurface>
-        <h1 className="ink-launch-title">素幅 · Folven Canvas</h1>
+        <h1 className="ink-launch-title">{t('app.title')}</h1>
         {startupError ? (
           <ErrorRecoveryCard
             variant="startup"
-            title="本地工作区加载失败"
-            description="无法读取本地书架与文档数据，您的本地文件不会被清除。请检查浏览器存储权限或磁盘空间后重试。"
+            title={t('app.startupFailed')}
+            description={t('app.startupFailedDescription')}
             details={startupError.details}
-            primaryAction={{ label: '重试加载', onClick: onRetryStartup }}
+            primaryAction={{ label: t('app.retryStartup'), onClick: onRetryStartup }}
             showCopyButton
           />
         ) : (
@@ -1345,8 +1348,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
             <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-launch-stage" role="status">
               <span className={`ink-loading-dot${databaseUpgradeBlocked ? ' is-amber' : ' is-pulsing'}`} aria-hidden="true" />
               <div>
-                {databaseUpgradeBlocked ? '正在等待其他素幅标签页关闭以完成本地库升级…' : '正在载入书架与本地工作区…'}
-                {databaseUpgradeBlocked && <p>关闭其他已打开的素幅标签页后，这里会自动继续。</p>}
+                {databaseUpgradeBlocked ? t('app.waitingForDatabase') : t('app.loadingLibrary')}
+                {databaseUpgradeBlocked && <p>{t('app.closeOtherTabs')}</p>}
               </div>
             </LiquidSurface>
             <span className="ink-launch-progress-track" aria-hidden="true"><span className="ink-launch-progress-fill" /></span>
@@ -1429,9 +1432,9 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       </div>
     </Dialog>}
     {loginDialog}
-    {!shouldShowCloudAuth && modal === 'settings' && <ModalErrorBoundary label="设置窗口" onClose={() => { setModal(null); setSettingsTab(undefined); }}>
+    {!shouldShowCloudAuth && modal === 'settings' && <ModalErrorBoundary label={t('app.settingsWindow')} onClose={() => { setModal(null); setSettingsTab(undefined); }}>
       <Suspense fallback={
-        <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">正在加载设置…</LiquidSurface>
+        <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">{t('app.loadingSettings')}</LiquidSurface>
       }>
         <SettingsModal initialTab={settingsTab} onClose={() => { setModal(null); setSettingsTab(undefined); }} onSync={() => void runSync()} onAbout={() => setModal('about')}
           onBackupExport={openBackupExport}
@@ -1447,19 +1450,19 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     {modal === 'about' && <AboutModal onClose={() => setModal(null)} updater={updater} />}
     {modal === 'command' && <CommandPalette activePdf={activeReader?.kind === 'pdf' ? activeReader : undefined} onClose={() => setModal(null)}
       onFilter={navigateLibrary} onJump={jumpToSearchResult} onInsertDocRef={insertDocRef} actions={[
-      { label: '新建工作区', keywords: 'new board 白板 canvas', run: () => void addBoard().catch(() => notify('无法新建工作区')) },
-      { label: '打开 PDF / DOCX / .inkos', keywords: 'open import', run: open },
-      { label: '书架', keywords: 'library home', run: showLibrary },
-      { label: '加入协作 / 打开链接', keywords: 'join collab link share 协作 房间 打开链接 inkos', run: onJoinCollab },
-      ...(doc ? [{ label: '新建块文档', keywords: 'new blockdoc notion', run: newBlockDocument }] : []),
-      ...(doc ? [{ label: '导出', keywords: 'export', run: exportActive }] : []),
-      { label: '设置', keywords: 'settings', run: () => setModal('settings') },
-      { label: '切换禅模式', keywords: 'zen', run: () => useInkStore.getState().toggleZenMode() },
+      { label: t('app.newWorkspace'), keywords: 'new board 白板 canvas', run: () => void addBoard().catch(() => notify(translate('app.newWorkspaceFailed'))) },
+      { label: t('app.openSources'), keywords: 'open import', run: open },
+      { label: t('app.library'), keywords: 'library home', run: showLibrary },
+      { label: t('app.joinOrOpenLink'), keywords: 'join collab link share 协作 房间 打开链接 inkos', run: onJoinCollab },
+      ...(doc ? [{ label: t('topbar.newBlockDoc'), keywords: 'new blockdoc notion', run: newBlockDocument }] : []),
+      ...(doc ? [{ label: t('topbar.export'), keywords: 'export', run: exportActive }] : []),
+      { label: t('settings.title'), keywords: 'settings', run: () => setModal('settings') },
+      { label: t('app.toggleZen'), keywords: 'zen', run: () => useInkStore.getState().toggleZenMode() },
     ]} />}
     {docRefSource && <DocRefDestinationDialog source={docRefSource} onClose={() => setDocRefSource(null)} />}
-    {exportRequest && <ModalErrorBoundary label="导出工具" onClose={() => setExportRequest(null)}>
+    {exportRequest && <ModalErrorBoundary label={t('app.exportTools')} onClose={() => setExportRequest(null)}>
       <Suspense fallback={
-        <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">正在加载导出工具…</LiquidSurface>
+        <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">{t('app.loadingExport')}</LiquidSurface>
       }>
         <ExportModal {...exportRequest} documents={exportRequest.allWorkspaces
           ? documents.filter((document) => isTopLevelWorkspace(document) && document.trashedAt === null)
@@ -1484,13 +1487,15 @@ export function App({ pathname = typeof window === 'undefined' ? '' : window.loc
     <LiveAnnouncer />
     {content}
     <WorkspaceExpandOverlay />
+    <OcrProgressPill />
   </>;
 }
 
 function PublicShare({ token }: { token: string }) {
+  const { t } = useI18n();
   useAppTheme();
   return <SharedViewErrorBoundary resetKey={token}>
-    <Suspense fallback={<p role="status">正在载入协作房间…</p>}>
+    <Suspense fallback={<p role="status">{t('app.loadingCollab')}</p>}>
       <SharedWorkspaceView token={token}
         onOpenWorkspace={(workspaceId) => window.location.assign(routeToPathname({ kind: 'workspace', workspaceId }))} />
       <IdbQuotaToast />
@@ -1499,13 +1504,15 @@ function PublicShare({ token }: { token: string }) {
 }
 
 function IdbQuotaToast() {
+  const { t } = useI18n();
   const message = useIdbQuotaNotice((state) => state.message);
   return message ? <LiquidSurface tier="control" className="ink-workspace-status" role="status">
-    <span>{message}</span><LiquidPillButton size="sm" onClick={useIdbQuotaNotice.getState().dismiss}>关闭</LiquidPillButton>
+    <span>{message}</span><LiquidPillButton size="sm" onClick={useIdbQuotaNotice.getState().dismiss}>{t('app.close')}</LiquidPillButton>
   </LiquidSurface> : null;
 }
 
 function AccountSessionBoundary({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   useAppTheme();
   const guard = useSyncExternalStore(subscribeAccountGuard, getAccountGuardState, getAccountGuardState);
   const [started, setStarted] = useState(() => !accountSessionGuardNeedsRestore());
@@ -1520,7 +1527,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
       await abortAccountWorkspaceSync();
     });
     void restoreAccountSessionGuard().catch(() => {
-      if (active) setProblem('无法清除本机账号缓存，请重试。');
+      if (active) setProblem(translate('app.clearCacheError'));
     }).finally(() => { if (active) setStarted(true); });
     return () => { active = false; unsubscribe(); stopErrors(); unregisterSync(); };
   }, []);
@@ -1544,7 +1551,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
 
   const showLogin = () => {
     void restoreAccountSessionGuard().then(() => { setProblem(''); setLogin(true); })
-      .catch(() => setProblem('无法清除本机账号缓存，请重试。'));
+      .catch(() => setProblem(translate('app.clearCacheError')));
   };
   const [revokedServerUrl, setRevokedServerUrl] = useState<string>('');
   useEffect(() => {
@@ -1563,7 +1570,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
   const useLocalMode = () => {
     setLogin(false);
     setProblem('');
-    void exitRevokedGateToLocal().catch(() => setProblem('无法切换回本机模式，请重试。'));
+    void exitRevokedGateToLocal().catch(() => setProblem(translate('app.localModeError')));
   };
   const quitApp = runtimeAdapter.platform === 'tauri'
     ? () => { void desktopExit.exit().catch(() => undefined); }
@@ -1571,7 +1578,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
   if (guard === 'revoked' || problem) return <>
     <SessionRevokedGate onLogin={showLogin} onUseLocal={useLocalMode} onQuit={quitApp} />
     {problem && <p className="ink-workspace-status" role="alert">{problem}</p>}
-    {started && login && !problem && <ModalErrorBoundary label="云端登录" onClose={() => setLogin(false)}>
+    {started && login && !problem && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={() => setLogin(false)}>
       <Suspense fallback={null}>
         <CloudAuthModal serverUrl={revokedServerUrl || undefined} onClose={() => setLogin(false)} onSuccess={() => { setLogin(false); finishAccountLogin(); }} />
       </Suspense>
@@ -1580,7 +1587,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
   if (!started || guard === 'signing-out') return <main className="ink-launch-overlay folven-window-drag-host">
     <WindowDragRegion />
     <WindowControls className="ink-launch-window-controls" />
-    <span role="status">{guard === 'signing-out' ? '正在退出账号…' : '正在载入本机工作区…'}</span>
+    <span role="status">{guard === 'signing-out' ? t('app.signingOut') : t('app.loadingWorkspace')}</span>
   </main>;
   return children;
 }
@@ -1597,12 +1604,28 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
   switchLoginServer?: string;
   setSwitchLoginServer(serverUrl?: string): void;
 }) {
+  const { t } = useI18n();
   const navigation = useAppNavigation(initialPathname);
   const [joinOpen, setJoinOpen] = useState(false);
+  const serverUrl = useInkStore((state) => state.workspaceSettings.serverUrl);
   const authToken = useInkStore((state) => state.workspaceSettings.authToken);
   const account = useInkStore((state) => authenticatedAccountId(state.workspaceSettings));
+  const accountId = useInkStore((state) => state.workspaceSettings.accountId);
+  const syncMode = useInkStore((state) => state.workspaceSettings.syncMode);
   const syncEnabled = useInkStore((state) => state.workspaceSettings.syncEnabled);
   useSuiteProfile(suiteConfig, syncEnabled ? authToken || undefined : undefined);
+  useEffect(() => {
+    const trimmedServer = serverUrl.trim();
+    const trimmedToken = authToken.trim();
+    if (!syncEnabled || !trimmedServer || !trimmedToken || !account) {
+      useI18nStore.getState().selectScope(null);
+      return;
+    }
+    const config = { serverUrl: trimmedServer, authToken: trimmedToken };
+    const client = createSyncClient(config, { notifyQuota: false, reportAuthErrors: false });
+    const usesFolvenId = syncMode === 'cloud' || accountId?.startsWith('dailyos:');
+    return startLanguageSync(usesFolvenId ? folvenIdLanguageClient(client, client.folvenIdLanguage) : client, account);
+  }, [syncEnabled, syncMode, serverUrl, authToken, account, accountId]);
   useEffect(installGlobalWheelRouter, []);
   useEffect(subscribeMainPopoutLifecycle, []);
   useEffect(subscribeMultiWindowPersistence, []);
@@ -1673,7 +1696,7 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
         const imported = await restoreWorkspacePackage(backup, { syncIntent });
         if (isCurrentBackupImport(request)) openTab(imported.id);
       } catch (error) {
-        if (isCurrentBackupImport(request)) setImportError(`无法导入 ${file.name} · ${error instanceof Error ? error.message : String(error)}`);
+        if (isCurrentBackupImport(request)) setImportError(translate('app.importFailed', { name: file.name, reason: error instanceof Error ? error.message : String(error) }));
       }
     }
   }, []);
@@ -1698,7 +1721,7 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
       if (!options && source.sourceType === 'pptx' && activeDoc && isTopLevelWorkspace(activeDoc)) await addResourceToWorkspace(activeDoc.id, source);
       else await addSource(source.kind, source.title, source.blob, undefined, source.sourceType, source.originalSourceSha256, options);
     })().catch((error: unknown) => {
-      const message = `无法导入 ${file.name} · ${error instanceof Error ? error.message : String(error)}`;
+      const message = translate('app.importFailed', { name: file.name, reason: error instanceof Error ? error.message : String(error) });
       if (/\.pptx?$/i.test(file.name) && !useInkStore.getState().activeTabId) setPptxToast({ kind: 'error', message });
       else setImportError(message);
     });
@@ -1708,11 +1731,11 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
     setBackupImport(null);
     if (activeBackupImport) void importBackups(activeBackupImport, syncIntent);
   };
-  const collaborationTabs = <div className="ink-collab-tabs" role="tablist" aria-label="协作标签页">
+  const collaborationTabs = <div className="ink-collab-tabs" role="tablist" aria-label={t('app.collabTabsAria')}>
     {navigation.tabs.map((tab) => <div key={tab.id} className={`ink-collab-tab${navigation.activeShare?.id === tab.id ? ' is-active' : ''}`}>
       <button type="button" role="tab" aria-selected={navigation.activeShare?.id === tab.id}
-        onClick={() => { void navigation.navigate({ kind: 'share', token: tab.token }, { serverUrl: tab.serverUrl }); }}>协作 · {tab.token}</button>
-      <button type="button" aria-label={`关闭协作 ${tab.token}`} onClick={() => { void navigation.closeShare(tab.id); }}><X size={13} /></button>
+        onClick={() => { void navigation.navigate({ kind: 'share', token: tab.token }, { serverUrl: tab.serverUrl }); }}>{t('app.collabTab', { token: tab.token })}</button>
+      <button type="button" aria-label={t('app.closeCollab', { token: tab.token })} onClick={() => { void navigation.closeShare(tab.id); }}><X size={13} /></button>
     </div>)}
   </div>;
   return <CanvasInteractionProvider onOpenPdf={importFile}>
@@ -1720,16 +1743,16 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
       <LiquidSurface tier="control" className="ink-collab-shell-bar folven-window-drag-host">
         <WindowDragRegion />
         <WindowControls className="ink-collab-window-controls" />
-        <LiquidPillButton size="sm" onClick={() => navigation.navigateLibrary({ kind: 'all' })}>书架</LiquidPillButton>
+        <LiquidPillButton size="sm" onClick={() => navigation.navigateLibrary({ kind: 'all' })}>{t('app.library')}</LiquidPillButton>
         {navigation.localTabs.map((tab) => <LiquidPillButton size="sm" key={tab.id}
           onClick={() => { void navigation.navigate({ kind: 'workspace', workspaceId: tab.id }); }}>{tab.title}</LiquidPillButton>)}
         {collaborationTabs}
-        <LiquidPillButton size="sm" onClick={() => setJoinOpen(true)}>加入协作</LiquidPillButton>
+        <LiquidPillButton size="sm" onClick={() => setJoinOpen(true)}>{t('app.joinCollab')}</LiquidPillButton>
       </LiquidSurface>
       <div className="ink-collab-shell-content">
         {navigation.activeShare && <SharedViewErrorBoundary resetKey={navigation.activeShare.id}
           onClose={() => { void navigation.closeShare(navigation.activeShare!.id); }}>
-          <Suspense fallback={<p role="status">正在载入协作房间…</p>}>
+          <Suspense fallback={<p role="status">{t('app.loadingCollab')}</p>}>
             <SharedWorkspaceView key={navigation.activeShare.id} token={navigation.activeShare.token} serverUrl={navigation.activeShare.serverUrl} embedded
               onOpenWorkspace={(workspaceId) => { void navigation.navigate({ kind: 'workspace', workspaceId }); }} />
           </Suspense>
@@ -1741,16 +1764,16 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
       switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer}
       startupError={startupError} onRetryStartup={retryStartup} />}
     {joinOpen && <JoinCollabModal onClose={() => setJoinOpen(false)} onJoin={navigation.join} />}
-    {activeBackupImport && <Dialog title="导入 .inkos 备份" className="ink-compact-dialog" onClose={() => setBackupImport(null)}
-      subtitle={<div className="truncate">{activeBackupImport.files.length === 1 ? activeBackupImport.files[0].name : `${activeBackupImport.files.length} 份备份`}</div>}>
+    {activeBackupImport && <Dialog title={t('app.backupImport.title')} className="ink-compact-dialog" onClose={() => setBackupImport(null)}
+      subtitle={<div className="truncate">{activeBackupImport.files.length === 1 ? activeBackupImport.files[0].name : t('app.backupImport.count', { count: activeBackupImport.files.length })}</div>}>
       <div className="flex flex-wrap justify-end gap-2 p-5">
-        <LiquidPillButton variant="ghost" onClick={() => setBackupImport(null)}>取消</LiquidPillButton>
-        <LiquidPillButton onClick={() => chooseBackupSync('local')}>仅留本机</LiquidPillButton>
-        <LiquidPillButton variant="prominent" autoFocus onClick={() => chooseBackupSync('cloud')}>同步到当前账号</LiquidPillButton>
+        <LiquidPillButton variant="ghost" onClick={() => setBackupImport(null)}>{t('app.cancel')}</LiquidPillButton>
+        <LiquidPillButton onClick={() => chooseBackupSync('local')}>{t('app.backupImport.localOnly')}</LiquidPillButton>
+        <LiquidPillButton variant="prominent" autoFocus onClick={() => chooseBackupSync('cloud')}>{t('app.backupImport.syncToAccount')}</LiquidPillButton>
       </div>
     </Dialog>}
     {navigation.issue && <LiquidSurface tier="control" className="ink-workspace-status" role="alert">
-      <span>{navigation.issue}</span><LiquidPillButton size="sm" onClick={navigation.dismissIssue}>关闭</LiquidPillButton>
+      <span>{navigation.issue}</span><LiquidPillButton size="sm" onClick={navigation.dismissIssue}>{t('app.close')}</LiquidPillButton>
     </LiquidSurface>}
     {importError && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="alert">
       <button type="button" onClick={() => setImportError('')}>

@@ -1,11 +1,15 @@
 //! Desktop study panes are child webviews. Remote content never receives IPC
-//! privileges. Only the owning application webview can address a pane.
+//! privileges. Application webviews address their own panes, and selection
+//! drops can target the visible pane under the cursor.
+use crate::{net_policy, platform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tauri::{
@@ -13,7 +17,7 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     LogicalPosition, LogicalSize, Manager, State, Webview, WebviewUrl,
 };
-use url::{Host, Url};
+use url::Url;
 
 const FULLSCREEN_LOCK: &str = r#"
 (() => {
@@ -52,55 +56,25 @@ const FULLSCREEN_LOCK: &str = r#"
 })();
 "#;
 
-fn private_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || [a, b, c] == [192, 0, 0]
-        || (a == 198 && (18..=19).contains(&b))
-}
-
-fn allowed(url: &Url) -> bool {
-    if !matches!(url.scheme(), "https" | "http")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return false;
-    }
-    match url.host() {
-        Some(Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
-            host.contains('.')
-                && !host.ends_with(".localhost")
-                && !host.ends_with(".local")
-                && !host.ends_with(".internal")
-                && !host.ends_with(".home.arpa")
-        }
-        Some(Host::Ipv4(ip)) => !private_ipv4(ip),
-        Some(Host::Ipv6(ip)) => {
-            (ip.segments()[0] & 0xe000) == 0x2000 && ip.segments()[..2] != [0x2001, 0xdb8]
-        }
-        None => false,
-    }
-}
-
 fn validate_url(raw: &str) -> Result<Url, String> {
-    if raw.contains('\\') || raw.chars().any(char::is_control) {
+    if net_policy::has_control_or_backslash(raw) {
         return Err("Invalid characters in web pane address".into());
     }
     Url::parse(raw)
         .ok()
-        .filter(allowed)
+        .filter(net_policy::is_public_http_url)
         .ok_or_else(|| "Expected a public HTTP(S) URL".into())
 }
 
-fn redirect_popup(url: Url, navigate: impl FnOnce(Url)) -> NewWindowResponse<tauri::Wry> {
-    if allowed(&url) {
+fn redirect_popup(
+    closing: &AtomicBool,
+    url: Url,
+    navigate: impl FnOnce(Url),
+) -> NewWindowResponse<tauri::Wry> {
+    if closing.load(Ordering::SeqCst) {
+        return NewWindowResponse::Deny;
+    }
+    if net_policy::is_public_http_url(&url) {
         navigate(url);
     }
     NewWindowResponse::Deny
@@ -230,6 +204,15 @@ struct Pane {
     bounds: Bounds,
     profile_id: String,
     page: Arc<Mutex<PageState>>,
+    closing: Arc<AtomicBool>,
+    #[cfg(windows)]
+    history_tokens: Arc<Mutex<Option<HistoryTokens>>>,
+}
+
+#[cfg(windows)]
+struct HistoryTokens {
+    history: i64,
+    source: i64,
 }
 
 #[derive(Default)]
@@ -295,32 +278,41 @@ impl WebPaneRegistry {
             bounds,
             profile_id,
             page: Arc::default(),
+            closing: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            history_tokens: Arc::default(),
         };
         panes.insert(key, pane.clone());
         Ok(pane)
     }
 
-    fn take_window(&self, label: &str) -> Vec<(PaneKey, Pane)> {
-        let mut panes = self.panes.lock().unwrap();
-        let keys: Vec<PaneKey> = panes
-            .keys()
-            .filter(|(owner, _)| owner == label)
-            .cloned()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| panes.remove(&key).map(|pane| (key, pane)))
-            .collect()
+    fn take_window(&self, label: &str) -> Vec<Pane> {
+        self.take_panes(|(owner, _), _| owner == label)
     }
 
     fn take_profile(&self, target_profile: Option<&str>) -> Vec<Pane> {
-        let mut panes = self.panes.lock().unwrap();
-        let keys: Vec<PaneKey> = panes
+        self.take_panes(|_, pane| target_profile.is_none_or(|id| pane.profile_id == id))
+    }
+
+    fn take_panes(&self, matches: impl Fn(&PaneKey, &Pane) -> bool) -> Vec<Pane> {
+        self.panes
+            .lock()
+            .unwrap()
+            .extract_if(|key, pane| matches(key, pane))
+            .map(|(_, pane)| {
+                pane.closing.store(true, Ordering::SeqCst);
+                pane
+            })
+            .collect()
+    }
+
+    fn drop_candidates(&self) -> Vec<(String, Pane)> {
+        self.panes
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|(_, pane)| target_profile.is_none_or(|id| pane.profile_id == id))
-            .map(|(key, _)| key.clone())
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| panes.remove(&key))
+            .filter(|(_, pane)| !pane.bounds.hidden() && !pane.closing.load(Ordering::SeqCst))
+            .map(|((owner, _), pane)| (owner.clone(), pane.clone()))
             .collect()
     }
 
@@ -333,15 +325,26 @@ impl WebPaneRegistry {
             .ok_or_else(|| "Web pane is closed".into())
     }
 
-    fn remove(&self, key: &PaneKey) {
-        self.panes.lock().unwrap().remove(key);
-    }
-
-    pub(crate) fn remove_window(&self, label: &str) {
+    fn get_for_owner_and_label(&self, owner: &str, label: &str) -> Result<Pane, String> {
         self.panes
             .lock()
             .unwrap()
-            .retain(|(owner, _), _| owner != label);
+            .iter()
+            .find(|((pane_owner, pane_id), pane)| {
+                pane_owner == owner && (pane.label == label || pane_id == label)
+            })
+            .map(|(_, pane)| pane.clone())
+            .ok_or_else(|| "Web pane is closed".into())
+    }
+
+    fn remove(&self, key: &PaneKey) {
+        if let Some(pane) = self.panes.lock().unwrap().remove(key) {
+            pane.closing.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn remove_window(&self, label: &str) {
+        self.take_window(label);
     }
 }
 
@@ -368,6 +371,238 @@ fn child(owner: &Webview, pane: &Pane) -> Result<Webview, String> {
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result<String, String> {
+    if png_base64.is_empty()
+        || !png_base64
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        || base64::Engine::decode(&base64::engine::general_purpose::STANDARD, png_base64).is_err()
+        || !local_x.is_finite()
+        || !local_y.is_finite()
+        || local_x < 0.0
+        || local_y < 0.0
+    {
+        return Err("Invalid PNG drop data".into());
+    }
+    let encoded = serde_json::to_string(png_base64).map_err(message)?;
+    let x = local_x.to_string();
+    let y = local_y.to_string();
+    Ok(format!(
+        r#"(() => {{
+  const base64 = {encoded};
+  const x = {x}, y = {y};
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  const file = new File([bytes], 'folven-selection.png', {{ type: 'image/png' }});
+  const makeTransfer = () => {{
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    return transfer;
+  }};
+  const hit = document.elementFromPoint(x, y) || document.activeElement || document.body;
+  const fileInputFor = element => {{
+    if (element?.matches?.('input[type="file"]')) return element;
+    const label = element?.closest?.('label');
+    if (!label) return null;
+    if (label.control?.matches?.('input[type="file"]')) return label.control;
+    return label.querySelector('input[type="file"]');
+  }};
+  const input = fileInputFor(hit);
+  if (input) {{
+    input.files = makeTransfer().files;
+    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return;
+  }}
+  const dropDt = makeTransfer();
+  hit.dispatchEvent(new DragEvent('dragenter', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
+  hit.dispatchEvent(new DragEvent('dragover', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
+  const dropEvent = new DragEvent('drop', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }});
+  hit.dispatchEvent(dropEvent);
+  if (dropEvent.defaultPrevented) return;
+  const editable = element => element?.matches?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
+  const visible = element => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
+  let target = hit.closest?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
+  if (!editable(target) && editable(document.activeElement)) target = document.activeElement;
+  if (!editable(target)) target = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')).find(visible) || null;
+  if (!target) return;
+  target.focus({{ preventScroll: true }});
+  const pasteDt = makeTransfer();
+  const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
+  if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
+  target.dispatchEvent(pasteEvent);
+}})()"#
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn drop_png_into_web_pane(
+    webview: Webview,
+    registry: State<'_, WebPaneRegistry>,
+    label: String,
+    staged_id: String,
+    local_x: f64,
+    local_y: f64,
+) -> Result<(), String> {
+    if !local_x.is_finite() || !local_y.is_finite() || local_x < 0.0 || local_y < 0.0 {
+        return Err("Invalid web pane drop coordinates".into());
+    }
+    let _guard = registry.lifecycle.lock().await;
+    let pane = registry.get_for_owner_and_label(webview.window().label(), &label)?;
+    if pane.bounds.hidden() || pane.closing.load(Ordering::SeqCst) {
+        return Err("Web pane is not visible".into());
+    }
+    let view = child(&webview, &pane)?;
+    inject_staged_png(&view, &staged_id, (local_x, local_y)).await
+}
+
+async fn inject_staged_png(
+    view: &Webview,
+    staged_id: &str,
+    (local_x, local_y): (f64, f64),
+) -> Result<(), String> {
+    let (path, png_bytes) = crate::native_drag::get_staged_file(staged_id)
+        .ok_or_else(|| "Staged selection is unavailable".to_owned())?;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
+    let script = build_drop_png_script(&encoded, local_x, local_y)?;
+    #[cfg(windows)]
+    {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::native_drag::copy_png_and_file_to_clipboard(&path, &png_bytes)
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    view.eval(&script).map_err(message)
+}
+
+fn physical_to_pane_position(
+    (cursor_x, cursor_y): (f64, f64),
+    (left, top, right, bottom): (f64, f64, f64, f64),
+    scale: f64,
+) -> Option<(f64, f64)> {
+    if ![cursor_x, cursor_y, left, top, right, bottom, scale]
+        .into_iter()
+        .all(f64::is_finite)
+        || scale <= 0.0
+        || !(left..right).contains(&cursor_x)
+        || !(top..bottom).contains(&cursor_y)
+    {
+        return None;
+    }
+    Some(((cursor_x - left) / scale, (cursor_y - top) / scale))
+}
+
+fn web_pane_at_cursor(
+    webview: &Webview,
+    registry: &WebPaneRegistry,
+    screen: Option<(f64, f64)>,
+) -> Option<(tauri::Window, Webview, (f64, f64))> {
+    let screen = screen.filter(|(x, y)| x.is_finite() && y.is_finite());
+    #[cfg(windows)]
+    let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
+    #[cfg(windows)]
+    let (cursor, hit_root) = {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT},
+        };
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            let (x, y) = screen?;
+            point = POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            };
+        }
+        // The frontend dismisses the drag preview before requesting a drop.
+        // A different root here means the pane is covered by another window.
+        let hit = unsafe { WindowFromPoint(point) };
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let root = if root.0.is_null() { hit } else { root };
+        ((f64::from(point.x), f64::from(point.y)), root)
+    };
+    #[cfg(not(windows))]
+    let screen = screen?;
+
+    registry
+        .drop_candidates()
+        .into_iter()
+        .filter_map(|(owner_label, pane)| {
+            let owner = webview.app_handle().get_window(&owner_label)?;
+            if !owner.is_visible().ok()? || owner.is_minimized().ok()? {
+                return None;
+            }
+            let scale = owner.scale_factor().ok()?;
+            #[cfg(windows)]
+            let origin = {
+                use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
+                let hwnd = owner.hwnd().ok()?;
+                if !hit_root.0.is_null() && hit_root != hwnd {
+                    return None;
+                }
+                let mut point = POINT::default();
+                if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+                    return None;
+                }
+                (f64::from(point.x), f64::from(point.y))
+            };
+            #[cfg(not(windows))]
+            let (cursor, origin) = {
+                let position = owner.inner_position().ok()?;
+                (
+                    (screen.0 * scale, screen.1 * scale),
+                    (f64::from(position.x), f64::from(position.y)),
+                )
+            };
+            let bounds = pane.bounds;
+            let left = origin.0 + bounds.x * scale;
+            let top = origin.1 + bounds.y * scale;
+            let rect = (
+                left,
+                top,
+                left + bounds.width * scale,
+                top + bounds.height * scale,
+            );
+            let local = physical_to_pane_position(cursor, rect, scale)?;
+            let view = child(webview, &pane).ok()?;
+            Some((owner, view, local))
+        })
+        .max_by_key(|(owner, _, _)| owner.is_focused().unwrap_or(false))
+}
+
+#[tauri::command]
+pub(crate) async fn drop_png_into_any_web_pane_at_cursor(
+    webview: Webview,
+    registry: State<'_, WebPaneRegistry>,
+    staged_id: String,
+    screen_x: Option<f64>,
+    screen_y: Option<f64>,
+) -> Result<bool, String> {
+    if webview.label() != webview.window().label() {
+        return Err("Invalid web pane owner".into());
+    }
+    let _guard = registry.lifecycle.lock().await;
+    let Some((owner, view, local)) =
+        web_pane_at_cursor(&webview, &registry, screen_x.zip(screen_y))
+    else {
+        return Ok(false);
+    };
+    if owner.label() != webview.window().label() {
+        let _ = owner.set_focus();
+    }
+    inject_staged_png(&view, &staged_id, local).await?;
+    Ok(true)
+}
+
+async fn teardown_pane(view: &Webview, pane: &Pane) -> Result<(), String> {
+    pane.closing.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    history::unwatch(view, pane).await;
+    view.close().map_err(message)
 }
 
 fn navigate(view: &Webview, pane: &Pane, url: Url) -> Result<(), String> {
@@ -398,11 +633,16 @@ pub(crate) async fn web_pane_open(
     let pane = registry.insert(key.clone(), bounds, profile)?;
     let owner = webview.clone();
     let popup_pane = pane.clone();
+    let navigation_closing = Arc::clone(&pane.closing);
+    let page_pane = pane.clone();
     let builder = WebviewBuilder::new(pane.label.clone(), WebviewUrl::External(url))
+        .disable_drag_drop_handler()
         .data_directory(data_dir)
-        .on_navigation(allowed)
+        .on_navigation(move |url| {
+            !navigation_closing.load(Ordering::SeqCst) && net_policy::is_public_http_url(url)
+        })
         .on_new_window(move |url, _| {
-            redirect_popup(url, |destination| {
+            redirect_popup(&popup_pane.closing, url, |destination| {
                 if let Ok(view) = child(&owner, &popup_pane) {
                     let _ = navigate(&view, &popup_pane, destination);
                 }
@@ -410,19 +650,22 @@ pub(crate) async fn web_pane_open(
         })
         .initialization_script_for_all_frames(FULLSCREEN_LOCK)
         .on_page_load(move |view, payload| {
+            if page_pane.closing.load(Ordering::SeqCst) {
+                return;
+            }
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 #[cfg(not(windows))]
-                if allowed(payload.url()) {
+                if net_policy::is_public_http_url(payload.url()) {
                     let _ = on_navigation.send(NavigationState {
                         url: payload.url().to_string(),
                     });
                 }
-                let pending = pane.page.lock().unwrap().finish(payload.url());
+                let pending = page_pane.page.lock().unwrap().finish(payload.url());
                 if let Some(anchor) = pending {
                     let _ = view.eval(anchor.script());
                 }
             } else {
-                pane.page.lock().unwrap().loaded = false;
+                page_pane.page.lock().unwrap().loaded = false;
             }
         });
     let view = webview
@@ -433,8 +676,8 @@ pub(crate) async fn web_pane_open(
             message(error)
         })?;
     #[cfg(windows)]
-    if let Err(error) = history::watch(&view, on_navigation).await {
-        let _ = view.close();
+    if let Err(error) = history::watch(&view, &pane, on_navigation).await {
+        let _ = teardown_pane(&view, &pane).await;
         registry.remove(&key);
         return Err(error);
     }
@@ -482,7 +725,9 @@ pub(crate) async fn web_pane_open_external(
 ) -> Result<(), String> {
     let pane = registry.get(&pane_key(&webview, pane_id)?)?;
     let current = child(&webview, &pane)?.url().map_err(message)?;
-    tauri::async_runtime::spawn_blocking(move || open_current_url(&current, open_system_browser))
+    tauri::async_runtime::spawn_blocking(move || {
+        open_current_url(&current, platform::open_system_url)
+    })
         .await
         .map_err(message)?
 }
@@ -491,42 +736,10 @@ fn open_current_url(
     current: &Url,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !allowed(current) {
+    if !net_policy::is_public_http_url(current) {
         return Err("Expected a public HTTP(S) URL".into());
     }
     open(current.as_str())
-}
-
-#[cfg(windows)]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    use windows::{
-        core::{w, HSTRING},
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    };
-
-    let address = HSTRING::from(url);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
-    if result.0 as isize <= 32 {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "/usr/bin/open"
-    } else {
-        "xdg-open"
-    };
-    let status = std::process::Command::new(opener)
-        .arg(url)
-        .status()
-        .map_err(message)?;
-    if !status.success() {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -543,17 +756,66 @@ pub(crate) async fn web_pane_set_bounds(
     let view = child(&webview, &pane)?;
     if bounds.hidden() {
         view.hide().map_err(message)?;
+        parking::suspend_webview(&view);
     } else {
         view.set_position(bounds.position()).map_err(message)?;
         view.set_size(bounds.size()).map_err(message)?;
         if pane.bounds.hidden() {
             view.show().map_err(message)?;
+            parking::resume_webview(&view);
         }
     }
     if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
         entry.bounds = bounds;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod parking {
+    use super::*;
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+    };
+    use windows_core::Interface;
+
+    pub(super) fn suspend_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let handler = TrySuspendCompletedHandler::create(Box::new(|status, suspended| {
+                let _ = (status, suspended);
+                Ok(())
+            }));
+            let _ = core.TrySuspend(&handler);
+        });
+        let _ = result;
+    }
+
+    pub(super) fn resume_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let _ = core.Resume();
+        });
+        let _ = result;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod parking {
+    use super::Webview;
+
+    pub(super) fn suspend_webview(_view: &Webview) {}
+    pub(super) fn resume_webview(_view: &Webview) {}
 }
 
 #[tauri::command]
@@ -566,7 +828,7 @@ pub(crate) async fn web_pane_close(
     let _guard = registry.lifecycle.lock().await;
     if let Ok(pane) = registry.get(&key) {
         if let Ok(view) = child(&webview, &pane) {
-            view.close().map_err(message)?;
+            teardown_pane(&view, &pane).await?;
         }
         registry.remove(&key);
     }
@@ -580,9 +842,9 @@ pub(crate) async fn web_pane_close_all(
 ) -> Result<(), String> {
     let _guard = registry.lifecycle.lock().await;
     let removed = registry.take_window(webview.label());
-    for (_, pane) in removed {
+    for pane in removed {
         if let Ok(view) = child(&webview, &pane) {
-            let _ = view.close();
+            let _ = teardown_pane(&view, &pane).await;
         }
     }
     Ok(())
@@ -595,15 +857,13 @@ pub(crate) async fn web_pane_clear_profile(
     profile_scope: Option<String>,
 ) -> Result<(), String> {
     let root = web_panes_root(&webview)?;
-    let target = profile_scope
-        .as_deref()
-        .map(|raw| profile_id(Some(raw)));
+    let target = profile_scope.as_deref().map(|raw| profile_id(Some(raw)));
     let _guard = registry.lifecycle.lock().await;
     let panes = registry.take_profile(target.as_deref());
     for pane in panes {
         if let Some(view) = webview.app_handle().get_webview(&pane.label) {
             let _ = view.clear_all_browsing_data();
-            let _ = view.close();
+            let _ = teardown_pane(&view, &pane).await;
         }
     }
     let dir = match target {
@@ -741,35 +1001,74 @@ mod history {
 
     pub(super) async fn watch(
         view: &Webview,
+        pane: &Pane,
         channel: Channel<NavigationState>,
     ) -> Result<(), String> {
+        let closing = Arc::clone(&pane.closing);
+        let tokens = Arc::clone(&pane.history_tokens);
         with_core(view, move |core| {
+            if closing.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             let history = channel.clone();
             let source = channel.clone();
-            let mut token = 0;
+            let history_closing = Arc::clone(&closing);
+            let source_closing = Arc::clone(&closing);
+            let mut registered = HistoryTokens {
+                history: 0,
+                source: 0,
+            };
             unsafe {
                 core.add_HistoryChanged(
                     &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                        if history_closing.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         if let Some(sender) = sender {
                             publish(&sender, &history)?;
                         }
                         Ok(())
                     })),
-                    &mut token,
+                    &mut registered.history,
                 )?;
-                core.add_SourceChanged(
+                if let Err(error) = core.add_SourceChanged(
                     &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                        if source_closing.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         if let Some(sender) = sender {
                             publish(&sender, &source)?;
                         }
                         Ok(())
                     })),
-                    &mut token,
-                )?;
+                    &mut registered.source,
+                ) {
+                    let _ = core.remove_HistoryChanged(registered.history);
+                    return Err(error);
+                }
+            }
+            *tokens.lock().unwrap() = Some(registered);
+            if closing.load(Ordering::SeqCst) {
+                return Ok(());
             }
             publish(&core, &channel)
         })
         .await
+    }
+
+    pub(super) async fn unwatch(view: &Webview, pane: &Pane) {
+        let tokens = Arc::clone(&pane.history_tokens);
+        let _ = with_core(view, move |core| {
+            let registered = tokens.lock().unwrap().take();
+            if let Some(registered) = registered {
+                unsafe {
+                    let _ = core.remove_HistoryChanged(registered.history);
+                    let _ = core.remove_SourceChanged(registered.source);
+                }
+            }
+            Ok(())
+        })
+        .await;
     }
 
     pub(super) async fn step(view: &Webview, back: bool) -> Result<(), String> {
@@ -954,13 +1253,15 @@ mod tests {
 
     #[test]
     fn popup_requests_never_create_windows_and_only_forward_public_pages() {
+        let closing = AtomicBool::new(false);
         for address in [
             "https://example.org/lesson?part=2#notes",
             "http://example.org/",
         ] {
             let url = Url::parse(address).unwrap();
             let mut redirected = None;
-            let response = redirect_popup(url.clone(), |target| redirected = Some(target));
+            let response =
+                redirect_popup(&closing, url.clone(), |target| redirected = Some(target));
             assert!(matches!(response, NewWindowResponse::Deny));
             assert_eq!(redirected, Some(url));
         }
@@ -978,11 +1279,28 @@ mod tests {
             "https://[::1]/",
             "https://192.168.0.1/",
         ] {
-            let response = redirect_popup(Url::parse(address).unwrap(), |_| {
+            let response = redirect_popup(&closing, Url::parse(address).unwrap(), |_| {
                 panic!("unexpected navigation to {address}")
             });
             assert!(matches!(response, NewWindowResponse::Deny));
         }
+    }
+
+    #[test]
+    fn closing_pane_denies_even_public_popups() {
+        let registry = WebPaneRegistry::default();
+        let key = ("main".to_owned(), "a".to_owned());
+        let pane = registry
+            .insert(key.clone(), bounds(), profile_id(None))
+            .unwrap();
+        let callback_flag = Arc::clone(&pane.closing);
+        assert!(!callback_flag.load(Ordering::SeqCst));
+        registry.remove(&key);
+        let url = validate_url("https://example.org/lesson").unwrap();
+        let response = redirect_popup(&callback_flag, url, |_| {
+            panic!("closing pane received popup navigation");
+        });
+        assert!(matches!(response, NewWindowResponse::Deny));
     }
 
     #[test]
@@ -1031,9 +1349,15 @@ mod tests {
         let registry = WebPaneRegistry::default();
         let first = ("main".to_owned(), "a".to_owned());
         let other = ("popout-b".to_owned(), "a".to_owned());
-        let pane = registry.insert(first.clone(), bounds(), profile_id(None)).unwrap();
-        assert!(registry.insert(first.clone(), bounds(), profile_id(None)).is_err());
-        let second = registry.insert(other.clone(), bounds(), profile_id(None)).unwrap();
+        let pane = registry
+            .insert(first.clone(), bounds(), profile_id(None))
+            .unwrap();
+        assert!(registry
+            .insert(first.clone(), bounds(), profile_id(None))
+            .is_err());
+        let second = registry
+            .insert(other.clone(), bounds(), profile_id(None))
+            .unwrap();
         assert_ne!(pane.label, second.label);
         assert_eq!(registry.get(&first).unwrap().bounds, bounds());
         registry.remove_window("popout-b");
@@ -1042,6 +1366,157 @@ mod tests {
         registry.remove(&first);
         registry.remove(&first);
         assert!(registry.get(&first).is_err());
+    }
+
+    #[test]
+    fn drop_lookup_accepts_pane_id_or_full_label_only_for_the_owner() {
+        let registry = WebPaneRegistry::default();
+        let pane = registry
+            .insert(
+                ("main".to_owned(), "image-pane".to_owned()),
+                bounds(),
+                profile_id(None),
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .get_for_owner_and_label("main", "image-pane")
+                .unwrap()
+                .label,
+            pane.label
+        );
+        assert_eq!(
+            registry
+                .get_for_owner_and_label("main", &pane.label)
+                .unwrap()
+                .label,
+            pane.label
+        );
+        assert!(registry
+            .get_for_owner_and_label("popout-other", "image-pane")
+            .is_err());
+        assert!(registry
+            .get_for_owner_and_label("popout-other", &pane.label)
+            .is_err());
+    }
+
+    #[test]
+    fn removing_a_window_marks_all_its_panes_closing() {
+        let registry = WebPaneRegistry::default();
+        let insert = |owner: &str, id: &str| {
+            registry
+                .insert(
+                    (owner.to_owned(), id.to_owned()),
+                    bounds(),
+                    profile_id(None),
+                )
+                .unwrap()
+        };
+        let first = insert("popout-a", "first");
+        let second = insert("popout-a", "second");
+        let other = insert("popout-b", "first");
+        registry.remove_window("popout-a");
+        assert!(first.closing.load(Ordering::SeqCst));
+        assert!(second.closing.load(Ordering::SeqCst));
+        assert!(!other.closing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn drop_candidates_only_include_visible_open_panes_across_windows() {
+        let registry = WebPaneRegistry::default();
+        let insert = |owner: &str, id: &str, bounds| {
+            registry
+                .insert((owner.to_owned(), id.to_owned()), bounds, profile_id(None))
+                .unwrap()
+        };
+        let main = insert("main", "visible", bounds());
+        let popout = insert("popout-a", "visible", bounds());
+        let closing = insert("popout-a", "closing", bounds());
+        closing.closing.store(true, Ordering::SeqCst);
+        insert(
+            "popout-a",
+            "zero-width",
+            Bounds {
+                width: 0.,
+                ..bounds()
+            },
+        );
+        insert(
+            "popout-b",
+            "zero-height",
+            Bounds {
+                height: 0.,
+                ..bounds()
+            },
+        );
+        let mut candidates: Vec<_> = registry
+            .drop_candidates()
+            .into_iter()
+            .map(|(owner, pane)| (owner, pane.label))
+            .collect();
+        candidates.sort_unstable();
+        assert_eq!(
+            candidates,
+            [
+                ("main".into(), main.label),
+                ("popout-a".into(), popout.label)
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_physical_drops_on_mixed_dpi_monitors_to_local_css_pixels() {
+        let primary_landscape = (150., 300., 1350., 1050.);
+        assert_eq!(
+            physical_to_pane_position((210., 330.), primary_landscape, 1.5),
+            Some((40., 20.))
+        );
+        let left_portrait = (-1200., -500., -700., 500.);
+        assert_eq!(
+            physical_to_pane_position((-1100., -375.), left_portrait, 1.25),
+            Some((80., 100.))
+        );
+        let right_landscape = (2400., 125., 3400., 625.);
+        assert_eq!(
+            physical_to_pane_position((2425., 175.), right_landscape, 1.25),
+            Some((20., 40.))
+        );
+        assert_eq!(
+            physical_to_pane_position((-1200., -500.), left_portrait, 1.25),
+            Some((0., 0.))
+        );
+        for point in [(-1201., 0.), (-700., 0.), (-1100., 500.), (-1100., -501.)] {
+            assert_eq!(physical_to_pane_position(point, left_portrait, 1.25), None);
+        }
+        assert_eq!(
+            physical_to_pane_position((210., 330.), primary_landscape, 0.),
+            None
+        );
+    }
+
+    #[test]
+    fn drop_script_dispatches_file_input_drop_and_guarded_paste_fallback() {
+        let script = build_drop_png_script("aGVsbG8=", 12.5, 20.0).unwrap();
+        assert!(script.contains("new File([bytes], 'folven-selection.png'"));
+        assert!(script.contains("input[type=\"file\"]"));
+        assert!(script.contains("input.files = makeTransfer().files"));
+        assert!(script.contains("dispatchEvent(new Event('input'"));
+        assert!(script.contains("dispatchEvent(new Event('change'"));
+        let enter = script.find("'dragenter'").unwrap();
+        let over = script.find("'dragover'").unwrap();
+        let drop = script.find("'drop'").unwrap();
+        assert!(enter < over && over < drop);
+        assert!(script.contains("if (dropEvent.defaultPrevented) return;"));
+        assert!(script.contains("new ClipboardEvent('paste'"));
+        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
+        assert!(script.contains("const x = 12.5, y = 20"));
+    }
+
+    #[test]
+    fn drop_script_rejects_invalid_base64_and_coordinates() {
+        assert!(build_drop_png_script("abc;alert(1)", 0.0, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", f64::NAN, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", 0.0, -1.0).is_err());
     }
 
     #[test]

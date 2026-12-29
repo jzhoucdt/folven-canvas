@@ -1,12 +1,49 @@
 import RBush from 'rbush';
 import type { BBox, SnappedShape, Stroke, StrokePoint } from '../types/ink';
+import { COMPACT_BBOX_STRIDE, CompactStrokeStore } from './compactStrokeStore';
 import { activeRulerSnap, smoothPoints } from './pressure';
 import { pointInShapeFill, shapeStrokePaths } from './shapeStroke';
 
 type Point = Pick<StrokePoint, 'x' | 'y'>;
 
-interface IndexedStroke extends BBox {
-  stroke: Stroke;
+/**
+ * RBush subclass indexing 1-based integer stroke handles directly against a flat Float32Array
+ * of [minX, minY, maxX, maxY] tuples. Eliminates per-stroke wrapper object allocations.
+ *
+ * Note: Handles MUST be 1-based (>= 1) because RBush skips falsy items (`if (item)`).
+ */
+class HandleRBush extends RBush<number> {
+  bboxes: Float32Array;
+
+  constructor(bboxes: Float32Array) {
+    super();
+    this.bboxes = bboxes;
+  }
+
+  override toBBox = (handle: number): BBox => {
+    const base = (handle - 1) * COMPACT_BBOX_STRIDE;
+    const bboxes = this.bboxes;
+    return {
+      minX: bboxes[base],
+      minY: bboxes[base + 1],
+      maxX: bboxes[base + 2],
+      maxY: bboxes[base + 3],
+    };
+  };
+
+  override compareMinX = (a: number, b: number): number =>
+    this.bboxes[(a - 1) * COMPACT_BBOX_STRIDE] - this.bboxes[(b - 1) * COMPACT_BBOX_STRIDE];
+
+  override compareMinY = (a: number, b: number): number =>
+    this.bboxes[(a - 1) * COMPACT_BBOX_STRIDE + 1] - this.bboxes[(b - 1) * COMPACT_BBOX_STRIDE + 1];
+}
+
+function growBBoxes(source: Float32Array, minSlots: number): Float32Array {
+  let nextSlots = Math.max(32, source.length / COMPACT_BBOX_STRIDE);
+  while (nextSlots < minSlots) nextSlots *= 2;
+  const next = new Float32Array(nextSlots * COMPACT_BBOX_STRIDE);
+  next.set(source);
+  return next;
 }
 
 interface EraserSegment extends BBox {
@@ -84,52 +121,228 @@ function squaredDistanceToSegment(point: Point, start: Point, end: Point): numbe
 
 /** Indexes stroke bounds for coarse visibility queries and centerlines for precise eraser hits. */
 export class StrokeSpatialIndex {
-  private readonly tree = new RBush<IndexedStroke>();
-  private readonly items = new Map<string, IndexedStroke>();
+  private bboxes: Float32Array = new Float32Array(32 * COMPACT_BBOX_STRIDE);
+  private readonly tree: HandleRBush;
+  private readonly idToHandle = new Map<string, number>();
+  private strokes: (Stroke | undefined)[] = [];
+  private readonly freeHandles: number[] = [];
+  private slotCount = 0;
+  private activeCount = 0;
+  private compactStore: CompactStrokeStore | null = null;
+  private readonly boundsFor: (stroke: Stroke) => BBox;
+  private readonly usesDefaultBounds: boolean;
+  private _maskCount = 0;
 
-  constructor(strokes: readonly Stroke[] = []) {
-    this.load(strokes);
+  constructor(strokes: readonly Stroke[] | CompactStrokeStore = [], boundsFor?: (stroke: Stroke) => BBox) {
+    this.usesDefaultBounds = boundsFor === undefined;
+    this.boundsFor = boundsFor ?? ((stroke) => stroke.bbox);
+    this.tree = new HandleRBush(this.bboxes);
+    if (strokes instanceof CompactStrokeStore) this.loadCompact(strokes);
+    else this.load(strokes);
+  }
+
+  get maskCount(): number {
+    return this._maskCount;
+  }
+
+  get size(): number {
+    return this.compactStore ? this.compactStore.size : this.activeCount;
+  }
+
+  getHandle(id: string): number | undefined {
+    return this.compactStore ? this.compactStore.getHandle(id) : this.idToHandle.get(id);
+  }
+
+  getId(handle: number): string | undefined {
+    if (this.compactStore) return this.compactStore.getId(handle);
+    return this.strokes[handle - 1]?.id;
+  }
+
+  activeHandles(): readonly number[] {
+    if (this.compactStore) return this.compactStore.activeHandles();
+    const handles: number[] = [];
+    for (let slot = 0; slot < this.slotCount; slot++) {
+      if (this.strokes[slot] !== undefined) handles.push(slot + 1);
+    }
+    return handles;
+  }
+
+  loadCompact(store: CompactStrokeStore): void {
+    this.tree.clear();
+    this.idToHandle.clear();
+    this.strokes.length = 0;
+    this.freeHandles.length = 0;
+    this.slotCount = 0;
+    this.activeCount = 0;
+    this._maskCount = 0;
+    this.compactStore = store;
+    const handles = store.activeHandles();
+    if (this.usesDefaultBounds) {
+      this.bboxes = store.bboxes;
+      this.tree.bboxes = store.bboxes;
+    } else {
+      this.bboxes = new Float32Array(Math.max(32, store.capacity) * COMPACT_BBOX_STRIDE);
+      this.tree.bboxes = this.bboxes;
+      for (const handle of handles) {
+        const stroke = store.materialize(handle);
+        if (!stroke) continue;
+        const box = this.boundsFor(stroke);
+        const base = (handle - 1) * COMPACT_BBOX_STRIDE;
+        this.bboxes[base] = box.minX;
+        this.bboxes[base + 1] = box.minY;
+        this.bboxes[base + 2] = box.maxX;
+        this.bboxes[base + 3] = box.maxY;
+      }
+    }
+    for (const handle of handles) {
+      if (store.materialize(handle)?.shape?.maskReveal) this._maskCount += 1;
+    }
+    if (handles.length > 0) this.tree.load(handles.slice());
   }
 
   /** Adds a stroke or updates the indexed geometry for an existing ID. */
   insert(stroke: Stroke): void {
+    if (this.compactStore) {
+      const existing = this.compactStore.getHandle(stroke.id);
+      if (existing !== undefined) {
+        if (this.compactStore.materialize(existing)?.shape?.maskReveal) this._maskCount -= 1;
+        this.tree.remove(existing);
+      }
+      const handle = this.compactStore.append(stroke);
+      if (stroke.shape?.maskReveal) this._maskCount += 1;
+      if (this.usesDefaultBounds) {
+        this.bboxes = this.compactStore.bboxes;
+        this.tree.bboxes = this.bboxes;
+      } else {
+        if (handle * COMPACT_BBOX_STRIDE > this.bboxes.length) {
+          this.bboxes = growBBoxes(this.bboxes, handle);
+          this.tree.bboxes = this.bboxes;
+        }
+        const box = this.boundsFor(stroke);
+        const base = (handle - 1) * COMPACT_BBOX_STRIDE;
+        this.bboxes[base] = box.minX;
+        this.bboxes[base + 1] = box.minY;
+        this.bboxes[base + 2] = box.maxX;
+        this.bboxes[base + 3] = box.maxY;
+      }
+      this.tree.insert(handle);
+      return;
+    }
+
     this.remove(stroke.id);
-    const item = { ...stroke.bbox, stroke };
-    this.items.set(stroke.id, item);
-    this.tree.insert(item);
+    const handle = this.allocateHandle();
+    const base = (handle - 1) * COMPACT_BBOX_STRIDE;
+    const box = this.boundsFor(stroke);
+    this.bboxes[base] = box.minX;
+    this.bboxes[base + 1] = box.minY;
+    this.bboxes[base + 2] = box.maxX;
+    this.bboxes[base + 3] = box.maxY;
+    this.strokes[handle - 1] = stroke;
+    this.idToHandle.set(stroke.id, handle);
+    this.activeCount += 1;
+    if (stroke.shape?.maskReveal) this._maskCount += 1;
+    this.tree.insert(handle);
   }
 
   /** Bulk-adds strokes, replacing any existing entries with the same IDs. */
   load(strokes: readonly Stroke[]): void {
+    this.compactStore = null;
     this.tree.clear();
-    this.items.clear();
-    const entries = new Map<string, IndexedStroke>();
-    for (const stroke of strokes) {
-      entries.set(stroke.id, { ...stroke.bbox, stroke });
+    this.idToHandle.clear();
+    this.strokes.length = 0;
+    this.freeHandles.length = 0;
+    this.slotCount = 0;
+    this.activeCount = 0;
+    this._maskCount = 0;
+    const deduped = new Map<string, Stroke>();
+    for (const stroke of strokes) deduped.set(stroke.id, stroke);
+    const count = deduped.size;
+    if (count * COMPACT_BBOX_STRIDE > this.bboxes.length) {
+      this.bboxes = new Float32Array(Math.max(32, count) * COMPACT_BBOX_STRIDE);
+      this.tree.bboxes = this.bboxes;
     }
-    for (const [id, item] of entries) this.items.set(id, item);
-    this.tree.load([...entries.values()]);
+    const handles = new Array<number>(count);
+    let slot = 0;
+    for (const [id, stroke] of deduped) {
+      const handle = slot + 1;
+      const base = slot * COMPACT_BBOX_STRIDE;
+      const box = this.boundsFor(stroke);
+      this.bboxes[base] = box.minX;
+      this.bboxes[base + 1] = box.minY;
+      this.bboxes[base + 2] = box.maxX;
+      this.bboxes[base + 3] = box.maxY;
+      this.strokes[slot] = stroke;
+      this.idToHandle.set(id, handle);
+      handles[slot] = handle;
+      if (stroke.shape?.maskReveal) this._maskCount += 1;
+      slot += 1;
+    }
+    this.slotCount = count;
+    this.activeCount = count;
+    this.tree.load(handles);
   }
 
   remove(id: string): void {
-    const item = this.items.get(id);
-    if (item) {
-      this.tree.remove(item);
-      this.items.delete(id);
+    if (this.compactStore) {
+      const handle = this.compactStore.getHandle(id);
+      if (handle !== undefined) {
+        const stroke = this.compactStore.materialize(handle);
+        this.tree.remove(handle);
+        this.compactStore.remove(handle);
+        if (stroke?.shape?.maskReveal) this._maskCount -= 1;
+      }
+      return;
+    }
+    const handle = this.idToHandle.get(id);
+    if (handle !== undefined) {
+      const stroke = this.strokes[handle - 1];
+      this.tree.remove(handle);
+      this.idToHandle.delete(id);
+      this.strokes[handle - 1] = undefined;
+      this.freeHandles.push(handle);
+      this.activeCount -= 1;
+      if (stroke?.shape?.maskReveal) this._maskCount -= 1;
     }
   }
 
   get(id: string): Stroke | undefined {
-    return this.items.get(id)?.stroke;
+    if (this.compactStore) return this.compactStore.getStrokeById(id);
+    const handle = this.idToHandle.get(id);
+    return handle === undefined ? undefined : this.strokes[handle - 1];
+  }
+
+  getBounds(id: string): BBox | undefined {
+    const handle = this.getHandle(id);
+    if (handle === undefined) return undefined;
+    const base = (handle - 1) * COMPACT_BBOX_STRIDE;
+    return {
+      minX: this.bboxes[base], minY: this.bboxes[base + 1],
+      maxX: this.bboxes[base + 2], maxY: this.bboxes[base + 3],
+    };
   }
 
   clear(): void {
     this.tree.clear();
-    this.items.clear();
+    this.idToHandle.clear();
+    this.strokes.length = 0;
+    this.freeHandles.length = 0;
+    this.slotCount = 0;
+    this.activeCount = 0;
+    this.compactStore = null;
+    this._maskCount = 0;
+  }
+
+  queryHandles(bbox: BBox): number[] {
+    return this.tree.search(bbox);
   }
 
   queryViewport(bbox: BBox): Stroke[] {
-    return this.tree.search(bbox).map(({ stroke }) => stroke);
+    const result: Stroke[] = [];
+    for (const handle of this.tree.search(bbox)) {
+      const stroke = this.compactStore ? this.compactStore.materialize(handle) : this.strokes[handle - 1];
+      if (stroke) result.push(stroke);
+    }
+    return result;
   }
 
   /** Finds strokes whose centerline intersects a circle in canvas coordinates. */
@@ -145,6 +358,18 @@ export class StrokeSpatialIndex {
         squaredDistanceToSegment(point, start, path[index + 1] ?? start) <= radiusSquared,
       ));
     });
+  }
+
+  private allocateHandle(): number {
+    const recycled = this.freeHandles.pop();
+    if (recycled !== undefined) return recycled;
+    const slot = this.slotCount;
+    if ((slot + 1) * COMPACT_BBOX_STRIDE > this.bboxes.length) {
+      this.bboxes = growBBoxes(this.bboxes, slot + 1);
+      this.tree.bboxes = this.bboxes;
+    }
+    this.slotCount = slot + 1;
+    return slot + 1;
   }
 }
 

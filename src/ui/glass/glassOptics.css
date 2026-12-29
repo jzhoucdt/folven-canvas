@@ -213,7 +213,6 @@ html.dark .lg-lens::after,
   z-index: -1;
   opacity: 0;
   transition: opacity 140ms ease;
-  will-change: opacity;
 }
 .ink-dialog.lg-modal > .lg-refract-backdrop,
 .settings-rail > .lg-refract-backdrop {
@@ -249,6 +248,7 @@ html[data-optical-tier="full"] .lg-refract-backdrop[data-refract-bucket="droplet
 html[data-optical-tier="full"] .lg-switch:is(:active, .is-liquid-open, :has(> .lg-switch-input.is-liquid-open)) .lg-refract-backdrop[data-refract-bucket="droplet"],
 html[data-optical-tier="full"] .lg-glass-slider.is-liquid-open .lg-refract-backdrop[data-refract-bucket="droplet"] {
   opacity: 1;
+  will-change: opacity;
 }
 html[data-optical-tier="full"] .lg-refract-backdrop[data-refract-bucket="pill-sm"] {
   --lg-refract-image: url(#lg-refract-pill-sm);
@@ -368,9 +368,9 @@ html[data-ink-lock="writing"] .lg-lens::after {
   border-radius: var(--r-pill);
   -webkit-backdrop-filter: blur(6px) saturate(145%);
   backdrop-filter: blur(6px) saturate(145%);
-  will-change: transform, width, height;
   transition: background 150ms ease, box-shadow 170ms ease, opacity 150ms ease;
 }
+.lg-sel-lens.is-liquid-open { will-change: transform, width, height; }
 
 /* Variant A: Library Sidebar Colorless Crisp Tahoe Pill (NO cyan glow!) */
 .lg-sel-lens-nav {
@@ -490,9 +490,9 @@ html.dark .lg-sel-lens-tab.is-liquid-open,
     0 0.5px 1px rgba(0, 0, 0, 0.05);
   pointer-events: none;
   z-index: 1;
-  will-change: transform, width, height;
   transition: background 140ms ease, box-shadow 160ms ease;
 }
+.lg-segmented-lens.is-liquid-open { will-change: transform, width, height; }
 html.dark .lg-segmented-lens,
 [data-glass-tone="dark"] .lg-segmented-lens {
   box-shadow:

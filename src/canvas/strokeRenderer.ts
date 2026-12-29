@@ -1,12 +1,20 @@
 import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure } from '../engine/pressure';
 import type { SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
+import { decimatePointsForZoom } from '../engine/lod';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
+import { strokeGeometryCache } from './strokeGeometryCache';
 
-const paths = new WeakMap<Stroke | PreparedStrokeGeometry, Path2D>();
-const preparedByStroke = new WeakMap<Stroke, PreparedStrokeGeometry>();
 const darkSurfaceColors = new Map<string, string>();
+
+export function getCachedStrokeGeometry(stroke: Stroke, previewLegacyWithV2 = false): PreparedStrokeGeometry | undefined {
+  return strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2);
+}
+
+export function setCachedStrokeGeometry(stroke: Stroke, geometry: PreparedStrokeGeometry, previewLegacyWithV2 = false): void {
+  strokeGeometryCache.setGeometry(stroke, 1, geometry, previewLegacyWithV2);
+}
 
 function arrow(path: StrokePath, start: Point, end: Point, size: number): void {
   const direction = Math.atan2(end.y - start.y, end.x - start.x);
@@ -81,6 +89,39 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
   if (!points.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
+    if (geometry.outlineSubpathsFlat || (geometry.outlineMode === 'polyline' && geometry.outlineFlat)) {
+      const rings = geometry.outlineSubpathsFlat ?? (geometry.outlineFlat ? [geometry.outlineFlat] : []);
+      for (let r = 0; r < rings.length; r++) {
+        const ring = rings[r];
+        if (ring.length < 2) continue;
+        path.moveTo(ring[0], ring[1]);
+        for (let idx = 2; idx < ring.length; idx += 2) path.lineTo(ring[idx], ring[idx + 1]);
+        path.closePath();
+      }
+      return;
+    }
+    if (geometry.outlineSubpaths || geometry.outlineMode === 'polyline') {
+      for (const ring of geometry.outlineSubpaths ?? (geometry.outline ? [geometry.outline] : [])) {
+        if (!ring.length) continue;
+        path.moveTo(ring[0][0], ring[0][1]);
+        for (let index = 1; index < ring.length; index++) path.lineTo(ring[index][0], ring[index][1]);
+        path.closePath();
+      }
+      return;
+    }
+    const flatPolygon = geometry.outlineFlat;
+    if (flatPolygon && flatPolygon.length >= 2) {
+      const lastOffset = flatPolygon.length - 2;
+      path.moveTo((flatPolygon[0] + flatPolygon[lastOffset]) / 2, (flatPolygon[1] + flatPolygon[lastOffset + 1]) / 2);
+      for (let offset = 0; offset < flatPolygon.length; offset += 2) {
+        const x = flatPolygon[offset];
+        const y = flatPolygon[offset + 1];
+        const nextOffset = offset + 2 < flatPolygon.length ? offset + 2 : 0;
+        path.quadraticCurveTo(x, y, (x + flatPolygon[nextOffset]) / 2, (y + flatPolygon[nextOffset + 1]) / 2);
+      }
+      path.closePath();
+      return;
+    }
     const polygon = geometry.outline;
     if (!polygon?.length) return;
     const previous = polygon[polygon.length - 1];
@@ -201,6 +242,8 @@ export function drawStroke(
   layerOpacity = 1,
   dimmed = false,
   opaqueComposite = false,
+  previewLegacyWithV2 = false,
+  compactGeometryAfterPathCache = false,
 ): void {
   const { brush, snappedShape, shape } = stroke;
   if (!shape && !stroke.points.length) return;
@@ -210,18 +253,31 @@ export function drawStroke(
   const style = strokeStyle(stroke);
   ctx.globalAlpha = opaqueComposite ? 1 : style.opacity * layerOpacity * (dimmed ? .34 : 1);
   if (!opaqueComposite && brush.kind === 'highlighter' && !shape) ctx.globalCompositeOperation = isDarkSurface ? 'screen' : 'multiply';
-  const cacheKey = geometry ?? stroke;
-  let path = cache ? paths.get(cacheKey) : undefined;
+  let path = cache
+    ? (geometry ? strokeGeometryCache.getCustomGeometryPath(geometry) : strokeGeometryCache.getPath(stroke, 1, previewLegacyWithV2))
+    : undefined;
   const pencilGrain = !opaqueComposite && brush.kind === 'pencil' && !snappedShape && !shape;
-  let prepared = geometry ?? (cache ? preparedByStroke.get(stroke) : undefined);
+  let prepared = geometry ?? (cache ? strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2) : undefined);
   if (!prepared && (!path || pencilGrain)) {
-    prepared = prepareStrokeGeometry(stroke, 1);
-    if (cache) preparedByStroke.set(stroke, prepared);
+    const rawPrepared = prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 });
+    prepared = cache ? strokeGeometryCache.setGeometry(stroke, 1, rawPrepared, previewLegacyWithV2) : rawPrepared;
   }
   if (!path) {
     path = new Path2D();
     traceStroke(path, stroke, prepared);
-    if (cache) paths.set(cacheKey, path);
+    if (cache) {
+      if (geometry) {
+        strokeGeometryCache.setCustomGeometryPath(stroke, geometry, path);
+        if (compactGeometryAfterPathCache) {
+          geometry.outlineSubpaths = undefined;
+          geometry.outlineSubpathsFlat = undefined;
+          geometry.outline = undefined;
+          geometry.outlineFlat = undefined;
+        }
+      } else {
+        strokeGeometryCache.setPath(stroke, path, 1, previewLegacyWithV2, prepared, compactGeometryAfterPathCache);
+      }
+    }
   }
   if (shape) {
     const paint = shapePaint(shape, layerOpacity, dimmed, isDarkSurface);
@@ -259,7 +315,7 @@ export function drawStroke(
       ctx.lineWidth = layer.width;
       ctx.stroke(path);
     }
-  } else if (style.fill) ctx.fill(path);
+  } else if (style.fill) ctx.fill(path, 'nonzero');
   else {
     ctx.lineWidth = brush.size;
     ctx.lineCap = ctx.lineJoin = 'round';
@@ -271,4 +327,75 @@ export function drawStroke(
     tracePencilGrain(stroke, prepared?.points ?? stroke.points, (x, y, size) => ctx.fillRect(x, y, size, size));
   }
   ctx.restore();
+}
+
+export interface OverviewStrokeBatch {
+  add(stroke: Stroke, layerOpacity?: number): boolean;
+  flush(): void;
+}
+
+/** Coalesces compatible centerline strokes into a single Canvas stroke at overview zooms. */
+export function createOverviewStrokeBatch(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  zoom: number,
+  darkPaper = false,
+): OverviewStrokeBatch {
+  let key = '';
+  let color = '';
+  let alpha = 1;
+  let width = 1;
+  let hasPath = false;
+  const flush = () => {
+    if (!hasPath) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = width;
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+    hasPath = false;
+    key = '';
+  };
+  return {
+    flush,
+    add(stroke, layerOpacity = 1) {
+      const { brush, points } = stroke;
+      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon') {
+        flush();
+        return false;
+      }
+      const style = strokeStyle(stroke);
+      const nextColor = adaptStrokeColorForSurface(brush.color, darkPaper, brush.kind);
+      const nextAlpha = style.opacity * layerOpacity;
+      const screenWidth = Math.max(.25, Math.round(brush.size * zoom * 4) / 4);
+      const nextWidth = screenWidth / zoom;
+      const nextKey = `${nextColor}|${nextAlpha}|${screenWidth}`;
+      if (hasPath && key !== nextKey) flush();
+      if (!hasPath) {
+        key = nextKey;
+        color = nextColor;
+        alpha = nextAlpha;
+        width = nextWidth;
+        ctx.beginPath();
+        hasPath = true;
+      }
+      const span = Math.hypot(stroke.bbox.maxX - stroke.bbox.minX, stroke.bbox.maxY - stroke.bbox.minY) * zoom;
+      if (span < 2) {
+        ctx.moveTo(points[0].x, points[0].y);
+        const last = points[points.length - 1];
+        if (last !== points[0]) ctx.lineTo(last.x, last.y);
+        else ctx.lineTo(last.x + .001, last.y);
+      } else {
+        const samples = decimatePointsForZoom(points, zoom);
+        const first = samples[0];
+        if (first) {
+          ctx.moveTo(first.x, first.y);
+          for (let index = 1; index < samples.length; index++) ctx.lineTo(samples[index].x, samples[index].y);
+          if (samples.length === 1) ctx.lineTo(first.x + .001, first.y);
+        }
+      }
+      return true;
+    },
+  };
 }

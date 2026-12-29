@@ -504,10 +504,13 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
   font-weight: 600;
 }
 
-.pdf-raster-host, .pdf-page-status, .pdf-clip-overlay { position: absolute; top: 0; }
-.pdf-raster-host { pointer-events: none; }
+.pdf-raster-substrate, .pdf-page-status, .pdf-clip-overlay { position: absolute; top: 0; }
+.pdf-raster-substrate { pointer-events: none; }
+.pdf-raster-host, .pdf-raster-detail-host { position: absolute; inset: 0; }
 .pdf-raster-host > canvas { display: block; width: 100%; height: 100%; }
-.pdf-page-frame[data-zero-margin] .pdf-raster-host > canvas { border-radius: 10px; }
+.pdf-raster-detail-host { overflow: hidden; }
+.pdf-page-raster-detail { position: absolute; display: block; }
+.pdf-page-frame[data-zero-margin] :is(.pdf-raster-host > canvas, .pdf-raster-detail-host) { border-radius: 10px; }
 .pdf-ink-lazy-placeholder { position: absolute; inset: 0; touch-action: none; }
 .pdf-grid-paper {
   position: absolute;
