@@ -360,8 +360,9 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     };
     window.addEventListener('blur', flushReading);
     window.addEventListener('pagehide', flushReading);
-    const observer = new ResizeObserver(scheduleUpdate);
-    observer.observe(element);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(scheduleUpdate);
+    if (observer) observer.observe(element);
+    else window.addEventListener('resize', scheduleUpdate);
     function wheel(event: WheelEvent) {
       if (event.defaultPrevented) return;
       cancelMotion();
@@ -385,7 +386,8 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
       element.removeEventListener('wheel', wheel);
       element.removeEventListener('pointerdown', cancelOnInput, true);
       element.removeEventListener('touchstart', cancelOnInput, true);
-      observer.disconnect();
+      if (observer) observer.disconnect();
+      else window.removeEventListener('resize', scheduleUpdate);
       cancelAnimationFrame(pendingFrame.current);
       pendingFrame.current = 0;
     };
