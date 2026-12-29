@@ -75,7 +75,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
   if (!canvas || !context) throw new Error('Missing raster canvas');
   clearTimeout(idle);
   idle = undefined;
-  const target = worker ?? new Worker(new URL('./pdfium.worker.ts', import.meta.url), { type: 'module' });
+  const target = worker ?? new Worker(new URL('./pdfium.worker.ts', import.meta.url));
   worker = target;
   const alreadyLoaded = loaded === blob;
   const requestSourceId = alreadyLoaded ? sourceId : ++sourceId;
