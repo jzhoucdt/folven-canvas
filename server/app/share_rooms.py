@@ -1869,10 +1869,10 @@ def register_share_routes(
     app: FastAPI, db: Database, owner, *, resolve_ws_owner, blob_response: Callable, operation_model,
     hub=None, sync_service=None, egress_governor=None,
 ) -> ShareService:
-    from .share_bundle import ShareBundleStore, build_share_chunk_response, negotiate_share_encoding
+    from .share_bundle import SHARE_CHUNK_VARY, ShareBundleStore, build_share_chunk_response, negotiate_share_encoding
 
     service = app.state.share_service = ShareService(db, hub, sync_service)
-    bundles = ShareBundleStore(service)
+    bundles = app.state.share_bundle_store = ShareBundleStore(service, getattr(app.state, "media_storage", None))
     governor = egress_governor if egress_governor is not None else getattr(app.state, "egress_governor", None)
 
     def _share_egress_key(request: Request) -> str:
@@ -1893,7 +1893,7 @@ def register_share_routes(
             path = request.url.path
             public = path.startswith(("/api/share/", "/s/"))
             with_share_header = SHARE_TOKEN_HEADER in request.headers and (
-                path.startswith(("/api/blobs/", "/api/compute/"))
+                path.startswith(("/api/blobs/", "/api/thumbnails/", "/api/compute/"))
                 or path in {"/api/ocr", "/api/math/eval", "/api/internal/edge-auth"}
             )
             if not (public or with_share_header):
@@ -2061,6 +2061,7 @@ def register_share_routes(
     @app.get("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
     def share_bundle_chunk(
         token: str, sha256: str, request: Request, encoding: Literal["identity", "gzip", "zstd"] | None = None,
+        presign: bool = False,
     ):
         share = service.authorize_share(request, token=token)
         if governor is not None:
@@ -2070,6 +2071,19 @@ def register_share_routes(
             key = None
         viewer = request.state.share_viewer
         selected = negotiate_share_encoding(",".join(request.headers.getlist("accept-encoding")), encoding)
+        if presign and request.method == "GET" and "range" not in request.headers:
+            signed = bundles.presign_chunk(share, sha256, selected, viewer, ttl=share_signed_url_ttl_seconds())
+            if signed is not None:
+                return JSONResponse(
+                    {
+                        "direct": True,
+                        "url": signed.url,
+                        "expires_at": signed.expires_at,
+                        "supports_range": signed.supports_range,
+                        "encoding": selected,
+                    },
+                    headers={"Vary": SHARE_CHUNK_VARY, "Cache-Control": "private, no-store"},
+                )
         compressed_gzip = selected == "gzip"
         data = (bundles.chunk_gzip(share, sha256, viewer) if compressed_gzip
                 else bundles.chunk(share, sha256, viewer))
