@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { inkDb } from '../db/inkDb';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import type { CanvasImage, PdfClipCard } from '../types/ink';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { useCollabStore, getGuestShareAuthHeaders } from '../store/collabStore';
@@ -110,9 +111,29 @@ function cachedUrl(hash: string): string | undefined {
   return entry.url;
 }
 
+function totalObjectUrlBytes(): number {
+  let total = 0;
+  for (const entry of objectUrls.values()) total += entry.bytes;
+  return total;
+}
+
+function evictUnreferencedObjectUrls(targetReductionBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
+  if (targetReductionBytes <= 0) return 0;
+  const candidates = [...objectUrls.entries()]
+    .filter(([, entry]) => entry.references === 0)
+    .sort(([, left], [, right]) => left.touchedAt - right.touchedAt);
+  let freed = 0;
+  for (const [hash, entry] of candidates) {
+    if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+    URL.revokeObjectURL(entry.url);
+    objectUrls.delete(hash);
+    freed += entry.bytes;
+  }
+  return freed;
+}
+
 function evictObjectUrls(): void {
-  const totalBytes = () => [...objectUrls.values()].reduce((sum, entry) => sum + entry.bytes, 0);
-  while (objectUrls.size > maxCachedUrls || totalBytes() > maxCachedBytes) {
+  while (objectUrls.size > maxCachedUrls || totalObjectUrlBytes() > maxCachedBytes) {
     const candidate = [...objectUrls.entries()]
       .filter(([, entry]) => entry.references === 0)
       .sort(([, left], [, right]) => left.touchedAt - right.touchedAt)[0];
@@ -121,6 +142,14 @@ function evictObjectUrls(): void {
     objectUrls.delete(candidate[0]);
   }
 }
+
+canvasMemoryGovernor.register({
+  id: 'clip-blob-urls',
+  tier: 1,
+  getBytes: () => totalObjectUrlBytes(),
+  evict: (targetReductionBytes, _pressure, deadlineMs) =>
+    evictUnreferencedObjectUrls(targetReductionBytes, deadlineMs),
+});
 
 function acquireObjectUrl(hash: string, blob: Blob): { url: string; release: () => void } {
   let entry = objectUrls.get(hash);

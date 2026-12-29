@@ -1,9 +1,13 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import type { PdfiumRequest } from './pdfium.worker';
 
 type DrawParams = Parameters<PDFPageProxy['render']>[0];
+const PDFIUM_WASM_ESTIMATED_BYTES = 48 * 1024 * 1024;
 let worker: Worker | undefined;
 let loaded: Blob | undefined;
+let loadedBytes = 0;
+let inFlight = 0;
 let sequence = 0;
 let sourceId = 0;
 let idle: ReturnType<typeof setTimeout> | undefined;
@@ -12,9 +16,29 @@ let queue = Promise.resolve();
 export function closePdfium(blob: Blob) {
   if (loaded !== blob) return;
   clearTimeout(idle);
+  idle = undefined;
   worker?.postMessage({ close: true });
   worker = loaded = undefined;
+  loadedBytes = 0;
 }
+
+function closeIdlePdfium(): number {
+  if (!worker || inFlight > 0) return 0;
+  const freed = PDFIUM_WASM_ESTIMATED_BYTES + loadedBytes;
+  clearTimeout(idle);
+  idle = undefined;
+  worker.postMessage({ close: true });
+  worker = loaded = undefined;
+  loadedBytes = 0;
+  return freed;
+}
+
+canvasMemoryGovernor.register({
+  id: 'pdfium-worker',
+  tier: 2,
+  getBytes: () => (worker ? PDFIUM_WASM_ESTIMATED_BYTES + loadedBytes : 0),
+  evict: () => closeIdlePdfium(),
+});
 
 function deviceMatrix({ transform, viewport }: DrawParams): number[] {
   if (!transform) return viewport.transform;
@@ -38,6 +62,8 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
     sourceId: loaded === blob ? sourceId : ++sourceId, blob: loaded === blob ? undefined : blob,
   };
   loaded = blob;
+  loadedBytes = blob.size;
+  inFlight++;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let cancel: () => void;
   try {
@@ -62,6 +88,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
     worker = loaded = undefined;
     throw error;
   } finally {
+    inFlight--;
     clearTimeout(timeout);
     signal.removeEventListener('abort', cancel!);
     target.onmessage = target.onerror = target.onmessageerror = null;
