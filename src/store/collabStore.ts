@@ -223,10 +223,13 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     if (followingClientId) setFollowingClientId(followingClientId);
   },
   startPresentation: () => {
+    const { mode, permission, presentationMode, presenterClientId, selfClientId, participants } = get();
+    const isOwner = mode === 'owner' || participants.some((peer) => peer.clientId === selfClientId && peer.role === 'owner');
+    if (!isOwner && permission !== 'edit') return;
+    if (presentationMode && presenterClientId && presenterClientId !== selfClientId && !isOwner) return;
     captureLiveViewport();
     currentClient?.sendPresentationState(true);
-    const self = get().selfClientId;
-    set({ presentationMode: true, presenterClientId: self, presentationDetached: false });
+    set({ presentationMode: true, presenterClientId: selfClientId, presentationDetached: false });
   },
   stopPresentation: () => {
     currentClient?.sendPresentationState(false);

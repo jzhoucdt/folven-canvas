@@ -20,6 +20,7 @@ import { stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFinger
 import { multiWindowSync } from './multiWindowSync';
 import { assemblePdf, cachedPdfLength } from './pdfChunkCache';
 import { cancelBlobUploadsForDocuments, uploadBlobSmart } from './smartBlobUpload';
+import { runWorkerPool } from './uploadPool';
 import { verifyPreCloudMergeSafetySnapshot } from './localSafetySnapshot';
 import {
   isRemoteSessionState, isSessionStateOperation, persistRemoteSessionState, processRemoteSessionHandoff, REMOTE_SESSION_KV_KEY,
@@ -440,8 +441,39 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
   });
 }
 
+const MAX_CONCURRENT_BLOB_UPLOADS = 4;
+const BLOB_CHECK_BATCH_SIZE = 250;
 let activeBlobUploads = 0;
 const blobUploadWaiters: Array<() => void> = [];
+
+async function withBlobUploadSlot<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  if (activeBlobUploads < MAX_CONCURRENT_BLOB_UPLOADS) {
+    activeBlobUploads++;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const index = blobUploadWaiters.indexOf(grant);
+        if (index >= 0) blobUploadWaiters.splice(index, 1);
+        reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+      };
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      blobUploadWaiters.push(grant);
+      if (signal?.aborted) onAbort();
+    });
+  }
+  try {
+    return await run();
+  } finally {
+    const next = blobUploadWaiters.shift();
+    if (next) next();
+    else activeBlobUploads--;
+  }
+}
 
 type NamedBlobOwner = BlobUploadOwner & { name?: string };
 
@@ -565,61 +597,81 @@ export async function uploadDocumentBlobs(config: SyncConfig, client: Client, do
     for (const hash of local) for (const owner of batches.get(hash) ?? []) add(sources, hash, owner);
   }
   const hashes = [...sources.keys()];
-  for (let start = 0; start < hashes.length; start += 250) {
-    const { missing } = await client.checkBlobs(hashes.slice(start, start + 250), signal);
-    for (const hash of missing) {
+  for (let start = 0; start < hashes.length; start += BLOB_CHECK_BATCH_SIZE) {
+    signal?.throwIfAborted();
+    const { missing } = await client.checkBlobs(hashes.slice(start, start + BLOB_CHECK_BATCH_SIZE), signal);
+    await runWorkerPool(missing, MAX_CONCURRENT_BLOB_UPLOADS, signal, async (hash, _index, workerSignal) => {
       // Periodic sync, live rooms and snapshots share the limit before loading a Blob.
-      if (activeBlobUploads < 2) activeBlobUploads++;
-      else await new Promise<void>((resolve) => blobUploadWaiters.push(resolve));
-      try {
+      await withBlobUploadSlot(workerSignal, async () => {
         for (const owner of sources.get(hash) ?? []) {
-          signal?.throwIfAborted();
+          workerSignal.throwIfAborted();
           if (await isBlobUploadBlocked(owner)) continue;
           const source = await inkDb.blobs.get(hash);
           if (!source && optionalCoverHashes.has(hash)) continue;
           if (!source || !source.blob || source.blob.size <= 0) throw new BlobUploadError([{ sha256: hash,
             workspaceId: owner.workspaceId, documentId: owner.documentId,
             reason: source ? 'Local blob is missing or empty.' : 'Required local blob is missing.' }], { retryable: false });
-          await uploadRequiredBlob(config, hash, source.blob, owner, signal);
+          await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal);
           break;
         }
         // A blocked owner is removed from the same sync batch by stillPushable, so its blob stays deferred with the queued operation.
-      } finally {
-        const next = blobUploadWaiters.shift();
-        if (next) next();
-        else activeBlobUploads--;
-      }
-    }
+      });
+    });
   }
 }
 
-async function uploadEntityImageBlobs(config: SyncConfig, client: Client, operations: readonly SyncOperation[], signal?: AbortSignal): Promise<void> {
+export async function uploadEntityImageBlobs(config: SyncConfig, client: Client, operations: readonly SyncOperation[], signal?: AbortSignal): Promise<void> {
   const imageOperations = operations.filter((operation) =>
     (operation.collection === 'clips' || operation.collection === 'images') && operation.action === 'put' && isRecord(operation.value));
   const hashes = entityImageBlobHashes(imageOperations.map(({ value }) => value as { imageSha256?: string; imageBlobHash?: string }));
   if (!hashes.length) return;
-  const { missing } = await client.checkBlobs(hashes, signal);
-  for (const hash of missing) {
-    signal?.throwIfAborted();
-    const source = await inkDb.blobs.get(hash);
-    const operation = imageOperations.find(({ value }) => {
-      const entity = value as Record<string, unknown>;
-      return entity.imageSha256 === hash || entity.imageBlobHash === hash;
-    });
-    if (!operation) throw new BlobUploadError([{ sha256: hash, reason: 'Queued image operation has no owner.' }], { retryable: false });
-    const document = await inkDb.documents.get(operation.documentId);
-    const owner: BlobUploadOwner = {
-      workspaceId: document?.parentWorkspaceId ?? document?.id ?? operation.documentId,
-      documentId: operation.documentId,
-    };
-    if (await isBlobUploadBlocked(owner)) throw new BlobUploadError([{ sha256: hash,
-      workspaceId: owner.workspaceId, documentId: owner.documentId,
-      reason: 'Image owner became blocked before its required blob could be uploaded.' }], { retryable: true });
-    if (!source?.blob || source.blob.size <= 0) throw new BlobUploadError([{ sha256: hash,
-      workspaceId: owner.workspaceId, documentId: owner.documentId,
-      reason: source ? 'Local blob is empty.' : 'Required local blob is missing.' }], { retryable: false });
-    await uploadRequiredBlob(config, hash, source.blob, owner, signal);
+  const operationByHash = new Map<string, SyncOperation>();
+  for (const operation of imageOperations) {
+    const entity = operation.value as Record<string, unknown>;
+    if (typeof entity.imageSha256 === 'string' && !operationByHash.has(entity.imageSha256)) {
+      operationByHash.set(entity.imageSha256, operation);
+    }
+    if (typeof entity.imageBlobHash === 'string' && !operationByHash.has(entity.imageBlobHash)) {
+      operationByHash.set(entity.imageBlobHash, operation);
+    }
   }
+  const missingHashes: string[] = [];
+  for (let start = 0; start < hashes.length; start += BLOB_CHECK_BATCH_SIZE) {
+    signal?.throwIfAborted();
+    const { missing } = await client.checkBlobs(hashes.slice(start, start + BLOB_CHECK_BATCH_SIZE), signal);
+    missingHashes.push(...missing);
+  }
+  if (!missingHashes.length) return;
+  const docIds = [...new Set(
+    missingHashes
+      .map((hash) => operationByHash.get(hash)?.documentId)
+      .filter((id): id is string => typeof id === 'string'),
+  )];
+  const documentsById = new Map<string, InkDocument | undefined>();
+  if (docIds.length) {
+    const documents = await inkDb.documents.bulkGet(docIds);
+    for (let index = 0; index < docIds.length; index++) documentsById.set(docIds[index], documents[index]);
+  }
+  await runWorkerPool(missingHashes, MAX_CONCURRENT_BLOB_UPLOADS, signal, async (hash, _index, workerSignal) => {
+    await withBlobUploadSlot(workerSignal, async () => {
+      workerSignal.throwIfAborted();
+      const operation = operationByHash.get(hash);
+      if (!operation) throw new BlobUploadError([{ sha256: hash, reason: 'Queued image operation has no owner.' }], { retryable: false });
+      const document = documentsById.get(operation.documentId);
+      const owner: BlobUploadOwner = {
+        workspaceId: document?.parentWorkspaceId ?? document?.id ?? operation.documentId,
+        documentId: operation.documentId,
+      };
+      if (await isBlobUploadBlocked(owner)) throw new BlobUploadError([{ sha256: hash,
+        workspaceId: owner.workspaceId, documentId: owner.documentId,
+        reason: 'Image owner became blocked before its required blob could be uploaded.' }], { retryable: true });
+      const source = await inkDb.blobs.get(hash);
+      if (!source?.blob || source.blob.size <= 0) throw new BlobUploadError([{ sha256: hash,
+        workspaceId: owner.workspaceId, documentId: owner.documentId,
+        reason: source ? 'Local blob is empty.' : 'Required local blob is missing.' }], { retryable: false });
+      await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal);
+    });
+  });
 }
 
 type ProgressListener = (progress: BlobDownloadProgress) => void;
@@ -1002,8 +1054,12 @@ async function pushLocalChanges(config: SyncConfig, client: Client, scope: strin
       if (error instanceof SyncHttpError && error.status === 409) {
         const conflict = error.conflict ?? { code: 'conflict', opId: batch[0]?.newest.opId,
           collection: batch[0]?.newest.collection };
+        const conflictOpId = error.conflict?.opId?.trim();
+        const matchedGroup = conflictOpId
+          ? batch.find(({ newest, ids }) => newest.opId === conflictOpId || ids.includes(conflictOpId))
+          : undefined;
         await inkDb.transaction('rw', inkDb.syncOps, async () => {
-          const opIds = batch.flatMap(({ ids }) => ids);
+          const opIds = matchedGroup ? matchedGroup.ids : batch.flatMap(({ ids }) => ids);
           if (!opIds.length) return;
           const queuedRows = await inkDb.syncOps.bulkGet(opIds);
           const now = Date.now();
