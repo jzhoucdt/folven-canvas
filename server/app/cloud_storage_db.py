@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 import gzip
 import hashlib
 import json
@@ -548,7 +549,12 @@ class CloudStorageDatabaseMixin:
         with self.transaction(write=True) as run:
             self._cloud_lock(run, "owner-media", owner)
             row = run("SELECT prefs_json FROM user_preferences WHERE owner = ?", (owner,)).fetchone()
-            preferences = {**(json.loads(row["prefs_json"]) if row else {}), **patch}
+            preferences = json.loads(row["prefs_json"]) if row else {}
+            incoming = patch.get("language_updated_at")
+            stored = preferences.get("language_updated_at")
+            if incoming and stored and datetime.fromisoformat(incoming) <= datetime.fromisoformat(stored):
+                patch = {key: value for key, value in patch.items() if key not in ("language", "language_updated_at")}
+            preferences.update(patch)
             run("""INSERT INTO user_preferences (owner, prefs_json, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT (owner) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at""",
                 (owner, json.dumps(preferences), int(time.time())))
