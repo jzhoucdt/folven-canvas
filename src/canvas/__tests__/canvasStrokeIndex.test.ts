@@ -65,6 +65,38 @@ it('finds handwriting by raw centerline and by preceding position in the same la
   expect(canvas.queryHandwritten(first.bbox)).toContain(snapped);
 });
 
+it('refreshes same-position OCR references without rebuilding either index or order', () => {
+  const first = makeStroke('first');
+  const second = makeStroke('second');
+  const canvas = new CanvasStrokeIndex();
+  canvas.setSource([first, second]);
+  const handle = canvas.index.getHandle(first.id);
+  const load = vi.spyOn(canvas.index, 'load');
+  const insert = vi.spyOn(canvas.index, 'insert');
+  const remove = vi.spyOn(canvas.index, 'remove');
+  const clearOrder = vi.spyOn(canvas['compactOrder'], 'clearAll');
+  const clearHandwriting = vi.spyOn(canvas['handwrittenPositions'], 'clear');
+
+  const updated: Stroke = { ...first, cluster_id: 'ocr:first', updatedAt: 42, transcription: {
+    clusterId: 'ocr:first', text: 'first', source: 'local-ocr', updatedAt: 42, bbox: first.bbox,
+  } };
+  vi.mocked(getIncrementalStrokeChanges).mockReturnValueOnce({ changed: true, recorded: true, removed: [first], inserted: [updated] });
+  canvas.setSource([updated, second]);
+  expect(canvas.getCommitted(first.id)).toBe(updated);
+  expect(canvas.index.get(first.id)).toBe(updated);
+  expect(canvas.queryHandwritten(first.bbox)).toContain(updated);
+  expect([...canvas.precedingHandwritten(second, 1)]).toEqual([updated]);
+  expect(canvas.index.getHandle(first.id)).toBe(handle);
+  for (const spy of [load, insert, remove, clearOrder, clearHandwriting]) expect(spy).not.toHaveBeenCalled();
+
+  const moved = { ...updated, bbox: { minX: 29, minY: 29, maxX: 31, maxY: 31 } };
+  vi.mocked(getIncrementalStrokeChanges).mockReturnValueOnce({ changed: true, recorded: true, removed: [updated], inserted: [moved] });
+  canvas.setSource([moved, second]);
+  expect(insert).toHaveBeenCalledWith(moved);
+  expect(canvas.index.queryViewport(moved.bbox)).toEqual([moved]);
+  vi.restoreAllMocks();
+});
+
 it('keeps a remote replacement of an erased original and rolls back another preview on cancel', () => {
   const first = makeStroke('first');
   const second = makeStroke('second');

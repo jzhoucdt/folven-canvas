@@ -140,10 +140,14 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.matches('.ink-workspace, .ink-canvas')) return new DOMRect(0, 0, viewportWidth, viewportHeight);
     if (this.matches('.rpw-stage')) {
-      const { left, right, top, bottom, width, height } = this.style;
+      const { left, right, top, bottom, width, height, transform } = this.style;
       const w = Number.parseFloat(width), h = Number.parseFloat(height);
-      return new DOMRect(left ? Number.parseFloat(left) : viewportWidth - Number.parseFloat(right || '0') - w,
-        top ? Number.parseFloat(top) : viewportHeight - Number.parseFloat(bottom || '0') - h, w, h);
+      const translate = transform.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/);
+      const tx = translate ? Number.parseFloat(translate[1]) : 0;
+      const ty = translate ? Number.parseFloat(translate[2]) : 0;
+      return new DOMRect(
+        (left ? Number.parseFloat(left) : viewportWidth - Number.parseFloat(right || '0') - w) + tx,
+        (top ? Number.parseFloat(top) : viewportHeight - Number.parseFloat(bottom || '0') - h) + ty, w, h);
     }
     return measure.call(this);
   });

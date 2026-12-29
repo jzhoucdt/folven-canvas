@@ -343,17 +343,239 @@ export function polygonBoxIntersectionArea(polygon: readonly Point[], { minX, mi
   return Math.abs(twiceArea) / 2;
 }
 
-export function intersectsPolygon(path: readonly Point[], polygon: Point[], closed = false): boolean {
-  if (path.some((p) => pointInPolygon(p, polygon))) return true;
-  if (closed && polygon.some((p) => pointInPolygon(p, path))) return true;
+export interface PreparedPolygon {
+  readonly polygon: readonly Point[];
+  readonly bounds: BBox;
+  readonly isAxisAlignedRect: boolean;
+  readonly edgeMinX: Float64Array;
+  readonly edgeMaxX: Float64Array;
+  readonly edgeMinY: Float64Array;
+  readonly edgeMaxY: Float64Array;
+}
+
+export interface IntersectsPolygonOptions {
+  readonly polygonBounds?: BBox;
+  readonly pathBounds?: BBox;
+  readonly isAxisAlignedRect?: boolean;
+  readonly prepared?: PreparedPolygon;
+}
+
+function isAxisAlignedRectangle(polygon: readonly Point[], bounds: BBox): boolean {
+  if (polygon.length !== 4 || !(bounds.maxX > bounds.minX && bounds.maxY > bounds.minY)) return false;
+  const { minX, minY, maxX, maxY } = bounds;
+  for (let i = 0; i < 4; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) & 3];
+    if ((a.x !== minX && a.x !== maxX) || (a.y !== minY && a.y !== maxY)) return false;
+    const sameX = a.x === b.x;
+    const sameY = a.y === b.y;
+    if (sameX === sameY) return false;
+  }
+  return polygon[0].x !== polygon[2].x && polygon[0].y !== polygon[2].y;
+}
+
+export function preparePolygon(polygon: readonly Point[], region?: BBox, isRect?: boolean): PreparedPolygon {
+  const bounds = region ?? computePointsBBox(polygon);
+  const isAxisAlignedRect = isRect !== undefined
+    ? isRect && polygon.length === 4 && bounds.maxX > bounds.minX && bounds.maxY > bounds.minY
+    : isAxisAlignedRectangle(polygon, bounds);
+  const count = polygon.length;
+  const edgeMinX = new Float64Array(count);
+  const edgeMaxX = new Float64Array(count);
+  const edgeMinY = new Float64Array(count);
+  const edgeMaxY = new Float64Array(count);
+  for (let j = 0; j < count; j++) {
+    const c = polygon[j];
+    const d = polygon[(j + 1) % count];
+    edgeMinX[j] = Math.min(c.x, d.x);
+    edgeMaxX[j] = Math.max(c.x, d.x);
+    edgeMinY[j] = Math.min(c.y, d.y);
+    edgeMaxY[j] = Math.max(c.y, d.y);
+  }
+  return { polygon, bounds, isAxisAlignedRect, edgeMinX, edgeMaxX, edgeMinY, edgeMaxY };
+}
+
+function segmentIntersectsRect(ax: number, ay: number, bx: number, by: number,
+  minX: number, minY: number, maxX: number, maxY: number): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  if (dx === 0) {
+    if (ax < minX || ax > maxX) return false;
+  } else {
+    const invDx = 1 / dx;
+    let tNear = (minX - ax) * invDx;
+    let tFar = (maxX - ax) * invDx;
+    if (tNear > tFar) { const tmp = tNear; tNear = tFar; tFar = tmp; }
+    if (tNear > t0) t0 = tNear;
+    if (tFar < t1) t1 = tFar;
+    if (t0 > t1) return false;
+  }
+  if (dy === 0) {
+    if (ay < minY || ay > maxY) return false;
+  } else {
+    const invDy = 1 / dy;
+    let tNear = (minY - ay) * invDy;
+    let tFar = (maxY - ay) * invDy;
+    if (tNear > tFar) { const tmp = tNear; tNear = tFar; tFar = tmp; }
+    if (tNear > t0) t0 = tNear;
+    if (tFar < t1) t1 = tFar;
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+
+function intersectsAxisAlignedRect(path: readonly Point[], polygon: readonly Point[],
+  pathMinX: number, pathMinY: number, pathMaxX: number, pathMaxY: number,
+  rect: BBox, closed: boolean): boolean {
+  const { minX, minY, maxX, maxY } = rect;
+  if (path.length === 1 && !closed) return pointInPolygon(path[0], polygon);
+  // Fast-accept when the entire path lies strictly inside the rectangle.
+  if (pathMinX > minX && pathMaxX < maxX && pathMinY > minY && pathMaxY < maxY) return true;
+  for (let i = 0; i < path.length; i++) {
+    const p = path[i];
+    if (p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY) return true;
+  }
+  const segmentCount = closed ? path.length : path.length - 1;
+  for (let i = 0; i < segmentCount; i++) {
+    const a = path[i];
+    const b = path[i + 1] ?? path[0];
+    if ((a.x < minX && b.x < minX) || (a.x > maxX && b.x > maxX) ||
+      (a.y < minY && b.y < minY) || (a.y > maxY && b.y > maxY)) continue;
+    if (segmentIntersectsRect(a.x, a.y, b.x, b.y, minX, minY, maxX, maxY)) return true;
+  }
+  return closed && pointInPolygon(polygon[0], path);
+}
+
+export function intersectsPolygon(path: readonly Point[], polygon: readonly Point[], closed = false,
+  options?: IntersectsPolygonOptions): boolean {
+  if (path.length === 0 || polygon.length === 0) return false;
+
+  let pathMinX = path[0].x;
+  let pathMinY = path[0].y;
+  let pathMaxX = pathMinX;
+  let pathMaxY = pathMinY;
+  if (options?.pathBounds) {
+    pathMinX = options.pathBounds.minX;
+    pathMinY = options.pathBounds.minY;
+    pathMaxX = options.pathBounds.maxX;
+    pathMaxY = options.pathBounds.maxY;
+  } else {
+    for (let i = 1; i < path.length; i++) {
+      const { x, y } = path[i];
+      if (x < pathMinX) pathMinX = x;
+      if (x > pathMaxX) pathMaxX = x;
+      if (y < pathMinY) pathMinY = y;
+      if (y > pathMaxY) pathMaxY = y;
+    }
+  }
+
+  const prepared = options?.prepared;
+  const polyBounds = prepared?.bounds ?? options?.polygonBounds ?? computePointsBBox(polygon);
+  const polyMinX = polyBounds.minX;
+  const polyMinY = polyBounds.minY;
+  const polyMaxX = polyBounds.maxX;
+  const polyMaxY = polyBounds.maxY;
+
+  // Bounding-box fast-reject for disjoint path and polygon.
+  if (pathMaxX < polyMinX || pathMinX > polyMaxX || pathMaxY < polyMinY || pathMinY > polyMaxY) return false;
+
+  const isRect = prepared
+    ? prepared.isAxisAlignedRect
+    : options?.isAxisAlignedRect !== undefined
+      ? options.isAxisAlignedRect && polygon.length === 4 && polyMaxX > polyMinX && polyMaxY > polyMinY
+      : isAxisAlignedRectangle(polygon, polyBounds);
+
+  if (isRect) {
+    return intersectsAxisAlignedRect(path, polygon, pathMinX, pathMinY, pathMaxX, pathMaxY, polyBounds, closed);
+  }
+
+  // Check if any polygon edge AABB overlaps pathBox. If none overlap, pathBox does not cross
+  // any polygon edge (and polygon cannot lie inside pathBox), so all points in path share the
+  // exact same point-in-polygon parity as path[0] with zero heap allocations.
+  const polyLen = polygon.length;
+  let firstOverlap = -1;
+  if (prepared) {
+    const { edgeMinX, edgeMaxX, edgeMinY, edgeMaxY } = prepared;
+    for (let j = 0; j < polyLen; j++) {
+      if (edgeMaxX[j] >= pathMinX && edgeMinX[j] <= pathMaxX && edgeMaxY[j] >= pathMinY && edgeMinY[j] <= pathMaxY) {
+        firstOverlap = j;
+        break;
+      }
+    }
+  } else {
+    for (let j = 0; j < polyLen; j++) {
+      const c = polygon[j];
+      const d = polygon[(j + 1) % polyLen];
+      if (Math.max(c.x, d.x) >= pathMinX && Math.min(c.x, d.x) <= pathMaxX &&
+        Math.max(c.y, d.y) >= pathMinY && Math.min(c.y, d.y) <= pathMaxY) {
+        firstOverlap = j;
+        break;
+      }
+    }
+  }
+
+  if (firstOverlap === -1) {
+    return pointInPolygon(path[0], polygon);
+  }
+
+  for (let i = 0; i < path.length; i++) {
+    const p = path[i];
+    if (p.x >= polyMinX && p.x <= polyMaxX && p.y >= polyMinY && p.y <= polyMaxY && pointInPolygon(p, polygon)) {
+      return true;
+    }
+  }
+  if (closed) {
+    for (let j = 0; j < polyLen; j++) {
+      const p = polygon[j];
+      if (p.x >= pathMinX && p.x <= pathMaxX && p.y >= pathMinY && p.y <= pathMaxY && pointInPolygon(p, path)) {
+        return true;
+      }
+    }
+  }
+
+  const overlappingEdges: number[] = [firstOverlap];
+  if (prepared) {
+    const { edgeMinX, edgeMaxX, edgeMinY, edgeMaxY } = prepared;
+    for (let j = firstOverlap + 1; j < polyLen; j++) {
+      if (edgeMaxX[j] >= pathMinX && edgeMinX[j] <= pathMaxX && edgeMaxY[j] >= pathMinY && edgeMinY[j] <= pathMaxY) {
+        overlappingEdges.push(j);
+      }
+    }
+  } else {
+    for (let j = firstOverlap + 1; j < polyLen; j++) {
+      const c = polygon[j];
+      const d = polygon[(j + 1) % polyLen];
+      if (Math.max(c.x, d.x) >= pathMinX && Math.min(c.x, d.x) <= pathMaxX &&
+        Math.max(c.y, d.y) >= pathMinY && Math.min(c.y, d.y) <= pathMaxY) {
+        overlappingEdges.push(j);
+      }
+    }
+  }
+
   const side = (a: Point, b: Point, p: Point) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-  return path.some((a, i) => {
-    const b = path[i + 1] ?? (closed ? path[0] : undefined);
-    return b && polygon.some((c, j) => {
-      const d = polygon[(j + 1) % polygon.length];
-      return side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0 &&
-        Math.max(Math.min(a.x, b.x), Math.min(c.x, d.x)) <= Math.min(Math.max(a.x, b.x), Math.max(c.x, d.x)) &&
-        Math.max(Math.min(a.y, b.y), Math.min(c.y, d.y)) <= Math.min(Math.max(a.y, b.y), Math.max(c.y, d.y));
-    });
-  });
+  const segmentCount = closed ? path.length : path.length - 1;
+  for (let i = 0; i < segmentCount; i++) {
+    const a = path[i];
+    const b = path[i + 1] ?? path[0];
+    const abMinX = Math.min(a.x, b.x);
+    const abMaxX = Math.max(a.x, b.x);
+    const abMinY = Math.min(a.y, b.y);
+    const abMaxY = Math.max(a.y, b.y);
+    if (abMaxX < polyMinX || abMinX > polyMaxX || abMaxY < polyMinY || abMinY > polyMaxY) continue;
+    for (let k = 0; k < overlappingEdges.length; k++) {
+      const j = overlappingEdges[k];
+      const c = polygon[j];
+      const d = polygon[(j + 1) % polyLen];
+      const cdMinX = prepared ? prepared.edgeMinX[j] : Math.min(c.x, d.x);
+      const cdMaxX = prepared ? prepared.edgeMaxX[j] : Math.max(c.x, d.x);
+      if (abMaxX < cdMinX || abMinX > cdMaxX) continue;
+      const cdMinY = prepared ? prepared.edgeMinY[j] : Math.min(c.y, d.y);
+      const cdMaxY = prepared ? prepared.edgeMaxY[j] : Math.max(c.y, d.y);
+      if (abMaxY < cdMinY || abMinY > cdMaxY) continue;
+      if (side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0) return true;
+    }
+  }
+  return false;
 }

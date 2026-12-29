@@ -32,13 +32,13 @@ interface ShareConfig {
   permission: SharePermission;
   allowMathOcr: boolean;
   expiresAt: number | null;
+  allow_fork_export?: boolean;
+  protect_owner_layer?: boolean;
 }
 
 interface ShareState extends ShareConfig {
   workspaceId: string;
   activeCount: number;
-  allow_fork_export?: boolean;
-  protect_owner_layer?: boolean;
 }
 
 export interface ShareSummary extends ShareState {
@@ -155,6 +155,46 @@ function ownerPath(shareId: string) {
   return `/api/shares/${encodeURIComponent(shareId)}`;
 }
 
+async function parseCollabHttpError(response: Response): Promise<CollabHttpError> {
+  const value = response.headers.get('Retry-After');
+  const seconds = value && (/^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000));
+  let code = response.headers.get('X-InkOS-Error-Code') || undefined;
+  let detail: string | undefined;
+  let actionUrl: string | undefined;
+  let actionLabel: string | undefined;
+  try {
+    const parsed = await response.json() as { code?: unknown; detail?: unknown; message?: unknown; action_url?: unknown; action_label?: unknown; actionUrl?: unknown; actionLabel?: unknown };
+    if (typeof parsed?.code === 'string' && parsed.code.trim()) code = parsed.code.trim();
+    actionUrl = typeof parsed.action_url === 'string' ? parsed.action_url : typeof parsed.actionUrl === 'string' ? parsed.actionUrl : undefined;
+    actionLabel = typeof parsed.action_label === 'string' ? parsed.action_label : typeof parsed.actionLabel === 'string' ? parsed.actionLabel : undefined;
+    if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+      detail = parsed.detail.trim();
+    } else if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+      detail = parsed.message.trim();
+    } else if (parsed?.detail && typeof parsed.detail === 'object') {
+      const nested = parsed.detail as { code?: unknown; detail?: unknown; message?: unknown; action_url?: unknown; action_label?: unknown; actionUrl?: unknown; actionLabel?: unknown };
+      if (!code && typeof nested.code === 'string' && nested.code.trim()) code = nested.code.trim();
+      if (typeof nested.detail === 'string' && nested.detail.trim()) detail = nested.detail.trim();
+      else if (typeof nested.message === 'string' && nested.message.trim()) detail = nested.message.trim();
+      if (typeof nested.action_url === 'string') actionUrl = nested.action_url;
+      else if (typeof nested.actionUrl === 'string') actionUrl = nested.actionUrl;
+      if (typeof nested.action_label === 'string') actionLabel = nested.action_label;
+      else if (typeof nested.actionLabel === 'string') actionLabel = nested.actionLabel;
+    }
+  } catch {
+    // Non-JSON error bodies still preserve HTTP status and Retry-After.
+  }
+  return new CollabHttpError(
+    response.status,
+    typeof seconds === 'number' && Number.isFinite(seconds) ? Math.max(0, seconds) : null,
+    detail || `分享请求失败（${response.status}）`,
+    code,
+    detail,
+    actionUrl,
+    actionLabel,
+  );
+}
+
 async function request<T>(config: OwnerAuth, path: string, init: RequestInit = {}, body?: unknown,
   timeoutMs?: number): Promise<T> {
   const headers = new Headers(init.headers);
@@ -166,45 +206,7 @@ async function request<T>(config: OwnerAuth, path: string, init: RequestInit = {
       credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', ...init, headers, signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!response.ok) {
-      const value = response.headers.get('Retry-After');
-      const seconds = value && (/^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000));
-      let code = response.headers.get('X-InkOS-Error-Code') || undefined;
-      let detail: string | undefined;
-      let actionUrl: string | undefined;
-      let actionLabel: string | undefined;
-      try {
-        const parsed = await response.json() as { code?: unknown; detail?: unknown; message?: unknown; action_url?: unknown; action_label?: unknown; actionUrl?: unknown; actionLabel?: unknown };
-        if (typeof parsed?.code === 'string' && parsed.code.trim()) code = parsed.code.trim();
-        actionUrl = typeof parsed.action_url === 'string' ? parsed.action_url : typeof parsed.actionUrl === 'string' ? parsed.actionUrl : undefined;
-        actionLabel = typeof parsed.action_label === 'string' ? parsed.action_label : typeof parsed.actionLabel === 'string' ? parsed.actionLabel : undefined;
-        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
-          detail = parsed.detail.trim();
-        } else if (typeof parsed?.message === 'string' && parsed.message.trim()) {
-          detail = parsed.message.trim();
-        } else if (parsed?.detail && typeof parsed.detail === 'object') {
-          const nested = parsed.detail as { code?: unknown; detail?: unknown; message?: unknown; action_url?: unknown; action_label?: unknown; actionUrl?: unknown; actionLabel?: unknown };
-          if (!code && typeof nested.code === 'string' && nested.code.trim()) code = nested.code.trim();
-          if (typeof nested.detail === 'string' && nested.detail.trim()) detail = nested.detail.trim();
-          else if (typeof nested.message === 'string' && nested.message.trim()) detail = nested.message.trim();
-          if (typeof nested.action_url === 'string') actionUrl = nested.action_url;
-          else if (typeof nested.actionUrl === 'string') actionUrl = nested.actionUrl;
-          if (typeof nested.action_label === 'string') actionLabel = nested.action_label;
-          else if (typeof nested.actionLabel === 'string') actionLabel = nested.actionLabel;
-        }
-      } catch {
-        // Non-JSON error bodies still preserve HTTP status and Retry-After.
-      }
-      throw new CollabHttpError(
-        response.status,
-        typeof seconds === 'number' && Number.isFinite(seconds) ? Math.max(0, seconds) : null,
-        detail || `分享请求失败（${response.status}）`,
-        code,
-        detail,
-        actionUrl,
-        actionLabel,
-      );
-    }
+    if (!response.ok) throw await parseCollabHttpError(response);
     if (response.status === 204) return undefined as T;
     return response.json() as Promise<T>;
   }, timeoutMs);
@@ -232,32 +234,56 @@ export function revokeWorkspaceShare(config: OwnerAuth, shareId: string) {
   return request<{ ok: true; id: string }>(config, ownerPath(shareId), { method: 'DELETE' });
 }
 
-export function fetchShareInfo(serverUrl: string, token: string, signal?: AbortSignal, options?: { prepareBundle?: boolean }) {
+export function fetchShareInfo(serverUrl: string, token: string, signal?: AbortSignal, options?: { prepareBundle?: boolean; authToken?: string }) {
   const query = options?.prepareBundle ? '?prepareBundle=true' : '';
-  return request<ShareInfo>({ serverUrl }, `${sharePath(token)}/info${query}`, { signal, credentials: 'omit' });
+  return request<ShareInfo>({ serverUrl, authToken: options?.authToken }, `${sharePath(token)}/info${query}`, { signal, credentials: 'omit' });
 }
 
-export function unlockShare(serverUrl: string, token: string, password: string, signal?: AbortSignal) {
+export function unlockShare(serverUrl: string, token: string, password: string, signal?: AbortSignal, authToken?: string) {
   return request<{ sessionToken: string; expiresAt: number }>(
-    { serverUrl }, `${sharePath(token)}/unlock`, { method: 'POST', signal, credentials: 'omit' }, { password },
+    { serverUrl, authToken }, `${sharePath(token)}/unlock`, { method: 'POST', signal, credentials: 'omit' }, { password },
   );
 }
 
-export function fetchShareBootstrap(serverUrl: string, token: string, sessionToken?: string, signal?: AbortSignal) {
-  return request<ShareBootstrap>({ serverUrl }, `${sharePath(token)}/bootstrap`, {
+export function fetchShareBootstrap(serverUrl: string, token: string, sessionToken?: string, signal?: AbortSignal, authToken?: string) {
+  return request<ShareBootstrap>({ serverUrl, authToken }, `${sharePath(token)}/bootstrap`, {
     credentials: 'omit', signal, headers: sessionToken ? { 'X-InkOS-Share-Session': sessionToken } : undefined,
   }, undefined, SHARE_BOOTSTRAP_TIMEOUT_MS);
 }
 
+export function submitShareOp(
+  serverUrl: string,
+  token: string,
+  op: SyncOperation,
+  options?: { sessionToken?: string; clientId?: string; nickname?: string; signal?: AbortSignal },
+) {
+  return request<{ ok: true; opId: string; cursor: number }>(
+    { serverUrl },
+    `${sharePath(token)}/ops`,
+    {
+      method: 'POST',
+      credentials: 'omit',
+      signal: options?.signal,
+      headers: options?.sessionToken ? { 'X-InkOS-Share-Session': options.sessionToken } : undefined,
+    },
+    {
+      op,
+      ...(options?.clientId ? { clientId: options.clientId } : {}),
+      ...(options?.nickname ? { nickname: options.nickname } : {}),
+    },
+  );
+}
+
 export function fetchShareSkeleton(serverUrl: string, token: string, sessionToken?: string, signal?: AbortSignal,
-  onProgress?: (progress: ShareSkeletonProgress) => void) {
+  onProgress?: (progress: ShareSkeletonProgress) => void, authToken?: string) {
   const headers = new Headers();
   if (sessionToken) headers.set('X-InkOS-Share-Session', sessionToken);
+  if (authToken?.trim()) headers.set('Authorization', `Bearer ${authToken.trim()}`);
   return withRequestTimeout(signal, async (requestSignal) => {
     const response = await fetch(`${normalizeSyncUrl(serverUrl)}${sharePath(token)}/skeleton`, {
       headers, signal: requestSignal, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
     });
-    if (!response.ok) throw new CollabHttpError(response.status);
+    if (!response.ok) throw await parseCollabHttpError(response);
     const totalBytes = Number(response.headers.get('Content-Length')) || 0;
     const reader = response.body?.getReader();
     if (!reader) {
@@ -304,7 +330,7 @@ export interface CursorEvent extends LiveIdentity {
 }
 
 export interface StrokeLiveEvent extends LiveIdentity {
-  type: 'stroke-live'; strokeId: string; targetId: CanvasTargetId; phase: 'start' | 'move' | 'end' | 'cancel';
+  type: 'stroke-live'; strokeId: string; targetId: CanvasTargetId; layerId?: string; phase: 'start' | 'move' | 'end' | 'cancel';
   tool: string; strokeColor: string; size: number; opacity: number; points: CollabPoint[];
 }
 
@@ -344,6 +370,7 @@ export interface CollabEvents {
   laser: LaserEvent;
   op: { type: 'op'; clientId: string; op: RemoteOperation };
   'op-ack': { type: 'op-ack'; opId: string; cursor: number };
+  'resync-required': { type: 'resync-required'; cursor: number; reason?: string };
   'send-ready': { type: 'send-ready' };
   viewport: RemoteViewportEvent;
   viewport_request: { type: 'viewport_request'; clientId: string; targetClientId?: string };
@@ -358,8 +385,8 @@ export interface CollabEvents {
 }
 
 type LiveInput<T> = Omit<T, keyof LiveIdentity | 'type'>;
-export type RoomOptions = OwnerAuth & { nickname: string; clientId?: string; color?: string; avatarUrl?: string } & (
-  { mode: 'owner'; shareId: string } | { mode: 'guest'; token: string; sessionToken?: string; cursor?: number }
+export type RoomOptions = OwnerAuth & { nickname: string; clientId?: string; color?: string; avatarUrl?: string; cursor?: number } & (
+  { mode: 'owner'; shareId: string } | { mode: 'guest'; token: string; sessionToken?: string }
 );
 
 const heartbeatMs = 25_000;
@@ -370,7 +397,7 @@ const sendRetryMs = 75;
 const frameEncoder = new TextEncoder();
 const maxPointsPerFrame = 512;
 const clientEvents = new Set([
-  'welcome', 'presence', 'cursor', 'stroke-live', 'laser', 'op', 'op-ack', 'viewport',
+  'welcome', 'presence', 'cursor', 'stroke-live', 'laser', 'op', 'op-ack', 'resync-required', 'viewport',
   'viewport_request', 'spotlight', 'follow_state', 'presentation_state',
   'room-config', 'room-closed', 'error',
 ]);
@@ -378,6 +405,14 @@ const terminalCodes: Record<number, string> = { 4401: 'unauthorized', 4402: 'pay
   4404: 'unavailable', 4410: 'revoked', 4426: 'upgrade-required' };
 
 export type RoomOperationSendResult = 'sent' | 'blocked' | 'too-large';
+export type AdaptiveLiveKind = 'cursor' | 'stroke-live' | 'laser';
+
+export function adaptiveLiveIntervalMs(participantCount: number, kind: AdaptiveLiveKind): number {
+  if (participantCount <= 4) return 33;
+  if (participantCount <= 8) return kind === 'cursor' ? 66 : 50;
+  if (participantCount <= 16) return kind === 'cursor' ? 100 : 66;
+  return kind === 'cursor' ? 150 : 80;
+}
 
 export class CollabRoomClient {
   private socket?: WebSocket;
@@ -394,20 +429,29 @@ export class CollabRoomClient {
   private readonly inFlightOps = new Set<string>();
   private readonly cursorClock = { last: -Infinity, timer: undefined as ReturnType<typeof setTimeout> | undefined };
   private readonly viewportClock = { last: -Infinity, timer: undefined as ReturnType<typeof setTimeout> | undefined };
+  private readonly laserClock = { last: -Infinity, timer: undefined as ReturnType<typeof setTimeout> | undefined };
   private latestViewport?: LiveInput<RemoteViewportEvent>;
+  private pendingLaser?: LiveInput<LaserEvent>;
+  private participantCount = 1;
   private following = false;
   private readonly strokeMoves = new Map<string, LiveInput<StrokeLiveEvent>>();
   private strokeTimer?: ReturnType<typeof setTimeout>;
   private identity: Omit<LiveIdentity, 'ts'>;
-  private bootstrapCursor: number;
+  private bootstrapCursor: number | undefined;
 
   constructor(private readonly options: RoomOptions) {
     this.identity = { clientId: options.clientId ?? '', nickname: options.nickname, color: options.color ?? '' };
-    this.bootstrapCursor = options.mode === 'guest' ? options.cursor ?? 0 : 0;
+    this.bootstrapCursor = options.cursor !== undefined && Number.isSafeInteger(options.cursor) && options.cursor >= 0
+      ? options.cursor
+      : options.mode === 'guest' ? 0 : undefined;
   }
 
   setCursor(cursor: number): void {
-    if (this.options.mode === 'guest' && Number.isSafeInteger(cursor) && cursor >= 0) this.bootstrapCursor = cursor;
+    if (Number.isSafeInteger(cursor) && cursor >= 0) this.bootstrapCursor = cursor;
+  }
+
+  getClientId(): string {
+    return this.identity.clientId;
   }
 
   on<K extends keyof CollabEvents>(type: K, listener: (event: CollabEvents[K]) => void): () => void {
@@ -454,13 +498,15 @@ export class CollabRoomClient {
   private resetSocketState() {
     this.joined = false;
     this.following = false;
+    this.participantCount = 1;
     this.latestViewport = undefined;
+    this.pendingLaser = undefined;
     clearInterval(this.heartbeat);
     clearTimeout(this.sendRetryTimer);
     this.sendRetryTimer = undefined;
     this.waitingForPong = false;
     this.inFlightOps.clear();
-    for (const clock of [this.cursorClock, this.viewportClock]) {
+    for (const clock of [this.cursorClock, this.viewportClock, this.laserClock]) {
       clearTimeout(clock.timer);
       clock.timer = undefined;
       clock.last = -Infinity;
@@ -484,11 +530,11 @@ export class CollabRoomClient {
       if (this.identity.color) url.searchParams.set('color', this.identity.color);
       const avatarUrl = sanitizeAvatarUrl(options.avatarUrl);
       if (avatarUrl) url.searchParams.set('avatarUrl', avatarUrl);
-      if (options.mode === 'guest') {
+      if (this.bootstrapCursor !== undefined && Number.isSafeInteger(this.bootstrapCursor) && this.bootstrapCursor >= 0) {
         url.searchParams.set('cursor', String(this.bootstrapCursor));
-        if (options.sessionToken) url.searchParams.set('session', options.sessionToken);
       }
-      if (options.mode === 'owner' && options.authToken?.trim()) url.searchParams.set('token', options.authToken.trim());
+      if (options.mode === 'guest' && options.sessionToken) url.searchParams.set('session', options.sessionToken);
+      if (options.authToken?.trim()) url.searchParams.set('token', options.authToken.trim());
       this.socket = socket = new WebSocket(url);
     } catch {
       this.stopped = true;
@@ -530,8 +576,12 @@ export class CollabRoomClient {
     if (event.type === 'welcome') {
       this.identity = { clientId: event.clientId, nickname: event.nickname, color: event.color };
       this.compactStrokes = event.strokeCodec === 'd1';
+      this.participantCount = Math.max(1, event.participants?.length ?? 1);
       this.reconnectAttempts = 0;
       this.joined = true;
+    }
+    if (event.type === 'presence') {
+      this.participantCount = Math.max(1, event.participants?.length ?? 1);
     }
     if (event.type === 'op') {
       if (!event.op || this.sentOps.has(event.op.opId) || event.clientId === this.identity.clientId) return;
@@ -581,7 +631,7 @@ export class CollabRoomClient {
   }
 
   sendCursor(event: LiveInput<CursorEvent>): void {
-    this.throttle(this.cursorClock, 33, () => this.sendLive('cursor', event));
+    this.throttle(this.cursorClock, adaptiveLiveIntervalMs(this.participantCount, 'cursor'), () => this.sendLive('cursor', event));
   }
 
   rememberViewport(event: LiveInput<RemoteViewportEvent>): void {
@@ -633,11 +683,16 @@ export class CollabRoomClient {
     if (!this.joined) return;
     if (event.phase === 'move') {
       const queued = this.strokeMoves.get(event.strokeId);
-      this.strokeMoves.set(event.strokeId, { ...event, points: [...(queued?.points ?? []), ...event.points] });
+      const layerId = event.layerId ?? queued?.layerId;
+      this.strokeMoves.set(event.strokeId, {
+        ...event,
+        ...(layerId !== undefined ? { layerId } : {}),
+        points: [...(queued?.points ?? []), ...event.points],
+      });
       this.strokeTimer ??= setTimeout(() => {
         this.strokeTimer = undefined;
         for (const id of this.strokeMoves.keys()) this.flushStroke(id);
-      }, 33);
+      }, adaptiveLiveIntervalMs(this.participantCount, 'stroke-live'));
       return;
     }
     if (event.phase === 'end') this.flushStroke(event.strokeId);
@@ -646,7 +701,17 @@ export class CollabRoomClient {
   }
 
   sendLaser(event: LiveInput<LaserEvent>): void {
-    this.sendLive('laser', { ...event, points: event.points.slice(-maxPointsPerFrame) });
+    if (!this.joined) return;
+    const queued = this.pendingLaser;
+    const points = queued && queued.targetId === event.targetId
+      ? [...queued.points, ...event.points].slice(-maxPointsPerFrame)
+      : event.points.slice(-maxPointsPerFrame);
+    this.pendingLaser = { ...event, points };
+    this.throttle(this.laserClock, adaptiveLiveIntervalMs(this.participantCount, 'laser'), () => {
+      const pending = this.pendingLaser;
+      this.pendingLaser = undefined;
+      if (pending) this.sendLive('laser', pending);
+    });
   }
 
   private retrySending(): void {

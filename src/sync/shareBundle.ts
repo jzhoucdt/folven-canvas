@@ -124,11 +124,12 @@ async function fetchChunkArrayBuffer(
 type BundlePart = { snapshot: ShareBootstrap } | { operations: RemoteOperation[] };
 
 async function* readBundleParts(serverUrl: string, token: string, sessionToken: string | undefined,
-  signal: AbortSignal | undefined): AsyncGenerator<BundlePart, ShareBundleResult> {
+  signal: AbortSignal | undefined, authToken?: string): AsyncGenerator<BundlePart, ShareBundleResult> {
   try {
     const base = `${normalizeSyncUrl(serverUrl)}/api/share/${encodeURIComponent(token)}/bundle`;
     const headers = new Headers({ 'X-InkOS-Share-Token': token });
     if (sessionToken) headers.set('X-InkOS-Share-Session', sessionToken);
+    if (authToken?.trim()) headers.set('Authorization', `Bearer ${authToken.trim()}`);
     const manifest = await withRequestTimeout(signal, async (requestSignal) => {
       const response = await fetch(`${base}?encoding=gzip`, {
         headers, signal: requestSignal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
@@ -210,7 +211,7 @@ async function* readBundleParts(serverUrl: string, token: string, sessionToken: 
     return { cursor: manifest.cursor, source: 'bundle' };
   } catch {
     if (signal?.aborted) throw getAbortReason(signal);
-    const snapshot = await fetchShareBootstrap(serverUrl, token, sessionToken, signal);
+    const snapshot = await fetchShareBootstrap(serverUrl, token, sessionToken, signal, authToken);
     if (signal?.aborted) throw getAbortReason(signal);
     const cursor = snapshot.cursor;
     yield { snapshot };
@@ -266,10 +267,11 @@ function skeletonBootstrap(skeleton: ShareSkeleton): ShareBootstrap {
 }
 
 async function readSkeletonChunk(serverUrl: string, token: string, sessionToken: string | undefined,
-  hash: string, encoding: string, signal?: AbortSignal): Promise<Uint8Array> {
+  hash: string, encoding: string, signal?: AbortSignal, authToken?: string): Promise<Uint8Array> {
   return withRequestTimeout(signal, async (requestSignal) => {
     const headers = new Headers({ 'X-InkOS-Share-Token': token });
     if (sessionToken) headers.set('X-InkOS-Share-Session', sessionToken);
+    if (authToken?.trim()) headers.set('Authorization', `Bearer ${authToken.trim()}`);
     const url = `${normalizeSyncUrl(serverUrl)}/api/share/${encodeURIComponent(token)}/bundle/chunk/${hash}?encoding=${encoding}`;
     const bytes = new Uint8Array(await fetchChunkArrayBuffer(url, headers, requestSignal, 'Share chunk request failed'));
     if (await sha256Bytes(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer) !== hash) {
@@ -319,14 +321,14 @@ function parseOperationChunks(text: string, cursorState: { value: number }, maxC
 }
 
 export async function fetchShareSkeletonBundle(serverUrl: string, token: string, sessionToken: string | undefined,
-  signal: AbortSignal | undefined, callbacks: ShareSkeletonCallbacks): Promise<ShareBundleResult & { skeleton: boolean }> {
+  signal: AbortSignal | undefined, callbacks: ShareSkeletonCallbacks, authToken?: string): Promise<ShareBundleResult & { skeleton: boolean }> {
   let skeleton: ShareSkeleton;
   try {
-    skeleton = await fetchShareSkeleton(serverUrl, token, sessionToken, signal, callbacks.onStage1Progress);
+    skeleton = await fetchShareSkeleton(serverUrl, token, sessionToken, signal, callbacks.onStage1Progress, authToken);
   } catch (error) {
     if (signal?.aborted) throw getAbortReason(signal);
     if (!(error instanceof Error) || !('status' in error) || (error as { status: number }).status !== 404) throw error;
-    const result = await fetchShareBundle(serverUrl, token, sessionToken, signal, callbacks);
+    const result = await fetchShareBundle(serverUrl, token, sessionToken, signal, callbacks, authToken);
     return { ...result, skeleton: false };
   }
 
@@ -362,7 +364,7 @@ export async function fetchShareSkeletonBundle(serverUrl: string, token: string,
     const parts: Uint8Array[] = [];
     for (const hash of hashes) {
       if (!sha256Pattern.test(hash)) throw new Error('Invalid share chunk hash');
-      const bytes = await readSkeletonChunk(serverUrl, token, sessionToken, hash, bundle.encoding, signal);
+      const bytes = await readSkeletonChunk(serverUrl, token, sessionToken, hash, bundle.encoding, signal, authToken);
       loadedBytes += bytes.byteLength;
       parts.push(bytes);
       report();
@@ -419,7 +421,7 @@ export async function fetchShareSkeletonBundle(serverUrl: string, token: string,
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pendingOperationText = '';
   for (const hash of bundle.opChunks) {
-    const bytes = await readSkeletonChunk(serverUrl, token, sessionToken, hash, bundle.encoding, signal);
+    const bytes = await readSkeletonChunk(serverUrl, token, sessionToken, hash, bundle.encoding, signal, authToken);
     loadedBytes += bytes.byteLength;
     pendingOperationText += decoder.decode(bytes, { stream: true });
     const lines = pendingOperationText.split('\n');
@@ -437,11 +439,11 @@ export async function fetchShareSkeletonBundle(serverUrl: string, token: string,
 }
 
 export async function fetchShareBundle(serverUrl: string, token: string, sessionToken: string | undefined,
-  signal: AbortSignal | undefined, callbacks: ShareBundleCallbacks): Promise<ShareBundleResult> {
+  signal: AbortSignal | undefined, callbacks: ShareBundleCallbacks, authToken?: string): Promise<ShareBundleResult> {
   const metrics: ShareBundleMetrics = { t0: performance.now() };
   latestMetrics = metrics;
   // Keep application callbacks outside the network fallback so local write errors propagate.
-  const parts = readBundleParts(serverUrl, token, sessionToken, signal);
+  const parts = readBundleParts(serverUrl, token, sessionToken, signal, authToken);
   for (let next = await parts.next(); ; next = await parts.next()) {
     if (signal?.aborted) throw getAbortReason(signal);
     if (next.done) return next.value;

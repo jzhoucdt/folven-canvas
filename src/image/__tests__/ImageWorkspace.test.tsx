@@ -67,12 +67,16 @@ describe('image resource', () => {
     fireEvent.wheel(surface, { clientX: 500, clientY: 240, deltaY: -120 });
     expect(parseFloat(plane.style.width)).toBeGreaterThan(960);
     fireEvent.click(screen.getByLabelText('原始大小 (100%)'));
-    expect(plane.style.width).toBe('4000px');
+    await waitFor(() => expect(plane.style.width).toBe('4000px'));
     fireEvent.click(screen.getByLabelText('缩小'));
-    expect(plane.style.width).toBe('3200px');
+    await waitFor(() => expect(plane.style.width).toBe('3200px'));
     fireEvent.click(screen.getByLabelText('放大'));
-    expect(plane.style.width).toBe('4000px');
+    await waitFor(() => expect(plane.style.width).toBe('4000px'));
     fireEvent.click(screen.getByLabelText('适应窗口'));
+    await waitFor(() => {
+      expect(plane.style.width).toBe('960px');
+      expect(plane.style.transform).toBe('translate(20px, 10px)');
+    });
     drag(image);
     expect(plane.style.transform).toBe('translate(260px, 130px)');
     unmount();
@@ -105,7 +109,7 @@ describe('image resource', () => {
       kind: 'image-region', resourceId: resource.id, bbox: { minX: 0.25, minY: 0.25, maxX: 0.5, maxY: 0.5 },
     } });
     await act(async () => { expect(await openResourceAnchor(workspaceId, link.to)).toBe(true); });
-    expect(plane.style.width).toBe('3040px');
+    await waitFor(() => expect(plane.style.width).toBe('3040px'));
     const rect = container.querySelector('.image-region.is-pulsing')!;
     expect(rect.getAttribute('width')).toBe('760');
     expect(rect.getAttribute('height')).toBe('380');

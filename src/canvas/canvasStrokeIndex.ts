@@ -1,16 +1,110 @@
 import { handwrittenStrokeBounds, isHandwritten, isHandwrittenStrokeInBounds } from '../engine/handwrittenMath';
 import { StrokeSpatialIndex } from '../engine/spatialIndex';
 import { getIncrementalStrokeChanges, type ErasePreviewChange } from '../store/useInkStore';
+import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { BBox, CanvasTargetId, LayerId, Stroke } from '../types/ink';
 import { strokeDisplayBounds } from './geometry';
 
 type Replacements = ReadonlyMap<Stroke, readonly Stroke[]>;
 
+/** Lightweight ReadonlyMap<string, number> backed by committed stroke positions plus sparse erase-fragment overrides. */
+class CompactStrokeOrder implements ReadonlyMap<string, number> {
+  private readonly committedIndex: StrokeSpatialIndex;
+  private committedPositions: Int32Array = new Int32Array(0);
+  private readonly fragmentOrder = new Map<string, number>();
+
+  constructor(index: StrokeSpatialIndex) {
+    this.committedIndex = index;
+  }
+
+  get size(): number {
+    return this.committedIndex.size + this.fragmentOrder.size;
+  }
+
+  has(id: string): boolean {
+    if (this.fragmentOrder.has(id)) return true;
+    const handle = this.committedIndex.getHandle(id);
+    if (handle === undefined) return false;
+    const pos = this.committedPositions[handle - 1];
+    return pos !== undefined && pos >= 0;
+  }
+
+  get(id: string): number | undefined {
+    const fragmentPos = this.fragmentOrder.get(id);
+    if (fragmentPos !== undefined) return fragmentPos;
+    const handle = this.committedIndex.getHandle(id);
+    if (handle === undefined) return undefined;
+    const pos = this.committedPositions[handle - 1];
+    return pos !== undefined && pos >= 0 ? pos : undefined;
+  }
+
+  setCommitted(id: string, position: number): void {
+    this.fragmentOrder.delete(id);
+    const handle = this.committedIndex.getHandle(id);
+    if (handle === undefined) return;
+    const slot = handle - 1;
+    if (slot >= this.committedPositions.length) {
+      let nextLen = Math.max(64, this.committedPositions.length);
+      while (nextLen <= slot) nextLen *= 2;
+      const next = new Int32Array(nextLen);
+      next.fill(-1);
+      next.set(this.committedPositions);
+      this.committedPositions = next;
+    }
+    this.committedPositions[slot] = position;
+  }
+
+  setFragment(id: string, position: number): void {
+    this.fragmentOrder.set(id, position);
+  }
+
+  deleteFragment(id: string): void {
+    this.fragmentOrder.delete(id);
+  }
+
+  clearCommitted(): void {
+    this.committedPositions.fill(-1);
+  }
+
+  clearAll(): void {
+    this.committedPositions.fill(-1);
+    this.fragmentOrder.clear();
+  }
+
+  forEach(callbackfn: (value: number, key: string, map: ReadonlyMap<string, number>) => void, thisArg?: unknown): void {
+    for (const [k, v] of this.entries()) callbackfn.call(thisArg, v, k, this);
+  }
+
+  *entries(): MapIterator<[string, number]> {
+    for (const handle of this.committedIndex.activeHandles()) {
+      const pos = this.committedPositions[handle - 1];
+      const id = this.committedIndex.getId(handle);
+      if (id !== undefined && pos !== undefined && pos >= 0 && !this.fragmentOrder.has(id)) {
+        yield [id, pos];
+      }
+    }
+    yield* this.fragmentOrder.entries();
+  }
+
+  *keys(): MapIterator<string> {
+    for (const [k] of this.entries()) yield k;
+  }
+
+  *values(): MapIterator<number> {
+    for (const [, v] of this.entries()) yield v;
+  }
+
+  [Symbol.iterator](): MapIterator<[string, number]> {
+    return this.entries();
+  }
+}
+
 /** Keeps the committed ordering while an eraser substitutes individual strokes in the render index. */
 export class CanvasStrokeIndex {
   private previewLegacyWithV2 = false;
   readonly index = new StrokeSpatialIndex([], (stroke) => strokeDisplayBounds(stroke, this.previewLegacyWithV2));
-  readonly order = new Map<string, number>();
+  readonly order: ReadonlyMap<string, number>;
+  private readonly compactOrder: CompactStrokeOrder;
   private source?: readonly Stroke[];
   private readonly replacements = new Map<Stroke, readonly Stroke[]>();
   private readonly handwrittenBoundsOverrides = new StrokeSpatialIndex([], handwrittenStrokeBounds);
@@ -18,22 +112,49 @@ export class CanvasStrokeIndex {
   private tallestHandwrittenStroke: Stroke | undefined;
   maxHandwrittenHeight = 0;
 
+  constructor() {
+    this.compactOrder = new CompactStrokeOrder(this.index);
+    this.order = this.compactOrder;
+  }
+
+  get maskCount(): number {
+    return this.index.maskCount;
+  }
+
   setSource(strokes: readonly Stroke[], preview?: Replacements, previewLegacyWithV2 = false): void {
     const previous = this.source;
     const previewChanged = previewLegacyWithV2 !== this.previewLegacyWithV2;
     if (previous === strokes && !previewChanged) return;
     this.previewLegacyWithV2 = previewLegacyWithV2;
 
+    const change = previous && !previewChanged ? getIncrementalStrokeChanges(previous, strokes) : undefined;
+    if (previous && !previewChanged && !this.replacements.size && !preview?.size && change?.removed.length &&
+      change.removed.length === change.inserted.length && previous.length === strokes.length &&
+      change.removed.every((before, i) => {
+        const position = this.order.get(before.id);
+        const after = change.inserted[i];
+        return position !== undefined && previous[position] === before && strokes[position] === after &&
+          isStrokeMetadataOnlyUpdate(before, after);
+      }) && (change.recorded || previous.every((stroke, i) => stroke.id === strokes[i].id))) {
+      change.removed.forEach((before, i) => {
+        const after = change.inserted[i];
+        this.index.replaceStrokeReference(before, after);
+        this.handwrittenBoundsOverrides.replaceStrokeReference(before, after);
+        if (this.tallestHandwrittenStroke === before) this.tallestHandwrittenStroke = after;
+      });
+      this.source = strokes;
+      return;
+    }
+
     for (const [original, fragments] of this.replacements) {
       for (const fragment of fragments) {
         this.index.remove(fragment.id);
-        this.order.delete(fragment.id);
+        this.compactOrder.deleteFragment(fragment.id);
       }
       this.index.insert(original);
     }
     this.replacements.clear();
 
-    const change = previous && getIncrementalStrokeChanges(previous, strokes);
     if (previewChanged || !change || !change.changed) {
       this.index.load(strokes);
       this.handwrittenBoundsOverrides.clear();
@@ -60,7 +181,7 @@ export class CanvasStrokeIndex {
       change.inserted.every((stroke, i) => strokes[previous.length + i] === stroke)) {
       change.inserted.forEach((stroke, i) => this.appendOrder(stroke, previous.length + i));
     } else {
-      this.order.clear();
+      this.compactOrder.clearAll();
       this.handwrittenPositions.clear();
       strokes.forEach((stroke, i) => this.appendOrder(stroke, i));
     }
@@ -87,7 +208,7 @@ export class CanvasStrokeIndex {
       if (previous === current || (!previous && current[0] === original)) continue;
       for (const stroke of change.removed) {
         this.index.remove(stroke.id);
-        if (stroke !== original) this.order.delete(stroke.id);
+        if (stroke !== original) this.compactOrder.deleteFragment(stroke.id);
         removed.push(stroke);
       }
       for (const stroke of change.inserted) {
@@ -139,7 +260,7 @@ export class CanvasStrokeIndex {
   }
 
   private appendOrder(stroke: Stroke, position: number): void {
-    this.order.set(stroke.id, position);
+    this.compactOrder.setCommitted(stroke.id, position);
     if (!isHandwritten(stroke)) return;
     let layers = this.handwrittenPositions.get(stroke.targetId);
     if (!layers) {
@@ -173,6 +294,7 @@ export class CanvasStrokeIndex {
       return;
     }
     this.replacements.set(original, fragments);
-    fragments.forEach((fragment, i) => this.order.set(fragment.id, position + i / fragments.length));
+    this.compactOrder.setFragment(original.id, position);
+    fragments.forEach((fragment, i) => this.compactOrder.setFragment(fragment.id, position + i / fragments.length));
   }
 }

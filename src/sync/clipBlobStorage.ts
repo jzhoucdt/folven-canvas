@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { inkDb } from '../db/inkDb';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import type { CanvasImage, PdfClipCard } from '../types/ink';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { useCollabStore, getGuestShareAuthHeaders } from '../store/collabStore';
@@ -110,9 +111,29 @@ function cachedUrl(hash: string): string | undefined {
   return entry.url;
 }
 
+function totalObjectUrlBytes(): number {
+  let total = 0;
+  for (const entry of objectUrls.values()) total += entry.bytes;
+  return total;
+}
+
+function evictUnreferencedObjectUrls(targetReductionBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
+  if (targetReductionBytes <= 0) return 0;
+  const candidates = [...objectUrls.entries()]
+    .filter(([, entry]) => entry.references === 0)
+    .sort(([, left], [, right]) => left.touchedAt - right.touchedAt);
+  let freed = 0;
+  for (const [hash, entry] of candidates) {
+    if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+    URL.revokeObjectURL(entry.url);
+    objectUrls.delete(hash);
+    freed += entry.bytes;
+  }
+  return freed;
+}
+
 function evictObjectUrls(): void {
-  const totalBytes = () => [...objectUrls.values()].reduce((sum, entry) => sum + entry.bytes, 0);
-  while (objectUrls.size > maxCachedUrls || totalBytes() > maxCachedBytes) {
+  while (objectUrls.size > maxCachedUrls || totalObjectUrlBytes() > maxCachedBytes) {
     const candidate = [...objectUrls.entries()]
       .filter(([, entry]) => entry.references === 0)
       .sort(([, left], [, right]) => left.touchedAt - right.touchedAt)[0];
@@ -121,6 +142,14 @@ function evictObjectUrls(): void {
     objectUrls.delete(candidate[0]);
   }
 }
+
+canvasMemoryGovernor.register({
+  id: 'clip-blob-urls',
+  tier: 1,
+  getBytes: () => totalObjectUrlBytes(),
+  evict: (targetReductionBytes, _pressure, deadlineMs) =>
+    evictUnreferencedObjectUrls(targetReductionBytes, deadlineMs),
+});
 
 function acquireObjectUrl(hash: string, blob: Blob): { url: string; release: () => void } {
   let entry = objectUrls.get(hash);
@@ -289,6 +318,36 @@ export async function resolveEntityImageUrl(entity: ImageEntity): Promise<{ url:
   try {
     const blob = await queueImageBlobLoad(hash, entity);
     return acquireObjectUrl(hash, blob);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the underlying Blob for a dehydrated entity image (by SHA-256 hash) or inline data/blob URL.
+ */
+export async function resolveEntityImageBlob(entity: ImageEntity): Promise<Blob | null> {
+  const imageDataUrl = typeof entity.imageDataUrl === 'string' ? entity.imageDataUrl : '';
+  if (imageDataUrl.startsWith('data:image/')) {
+    const match = inlineImagePattern.exec(imageDataUrl);
+    if (!match) return null;
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return new Blob([bytes], { type: match[1].toLowerCase() });
+  }
+  if (/^blob:/i.test(imageDataUrl)) {
+    try {
+      const response = await fetch(imageDataUrl);
+      if (response.ok) return await response.blob();
+    } catch {
+      return null;
+    }
+  }
+  const hash = getEntityImageSha256(entity);
+  if (!hash || !sha256Pattern.test(hash)) return null;
+  try {
+    return await queueImageBlobLoad(hash, entity);
   } catch {
     return null;
   }
