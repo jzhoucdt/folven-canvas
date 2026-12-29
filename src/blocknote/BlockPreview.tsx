@@ -1,11 +1,16 @@
-import katex from 'katex';
 import { FileText, Film, Image } from 'lucide-react';
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useSyncExternalStore, type ReactNode } from 'react';
+import { isKatexLoaded, loadKatex, renderKatexToString, subscribeKatexLoaded } from '../canvas/katexLoader';
 import { CanvasEmbedBlock } from './CanvasEmbedBlock';
 import { formatTimestamp, type BlockNode, type CanvasEmbed, type MediaRef } from './blockModel';
 
 export const MathPreview = memo(function MathPreview({ text }: { text: string }) {
-  const html = katex.renderToString(text, { displayMode: true, throwOnError: false, trust: false });
+  const katexReady = useSyncExternalStore(subscribeKatexLoaded, isKatexLoaded, isKatexLoaded);
+  const html = katexReady ? renderKatexToString(text, { displayMode: true, throwOnError: false, trust: false }) : null;
+  useEffect(() => {
+    if (!katexReady) void loadKatex().catch(() => undefined);
+  }, [katexReady]);
+  if (html === null) return <div className="block-equation">{text}</div>;
   return <div className="block-equation" dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
