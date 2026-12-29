@@ -95,6 +95,32 @@ function cacheSnapshot(key: string, text: string): void {
   }
 }
 
+async function fetchChunkArrayBuffer(
+  url: string, headers: Headers, signal: AbortSignal, errorPrefix: string,
+): Promise<ArrayBuffer> {
+  const options = { signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' } as const;
+  const request = async (chunkUrl: string) => {
+    const response = await fetch(chunkUrl, { ...options, headers, cache: 'default' });
+    if (!response.ok) throw new Error(`${errorPrefix} (${response.status})`);
+    return response;
+  };
+  const response = await request(`${url}&presign=1`);
+  if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+    return response.arrayBuffer();
+  }
+  const plan = await response.json() as { direct?: boolean; url?: string };
+  if (plan?.direct === true && typeof plan.url === 'string' && /^https?:\/\//i.test(plan.url)) {
+    try {
+      const directResponse = await fetch(plan.url, { ...options, cache: 'no-store' });
+      if (directResponse.ok) return await directResponse.arrayBuffer();
+    } catch (error) {
+      if (signal.aborted) throw error;
+    }
+  }
+  // An unavailable object endpoint can still be read through the authorized share route.
+  return (await request(url)).arrayBuffer();
+}
+
 type BundlePart = { snapshot: ShareBootstrap } | { operations: RemoteOperation[] };
 
 async function* readBundleParts(serverUrl: string, token: string, sessionToken: string | undefined,
@@ -104,16 +130,13 @@ async function* readBundleParts(serverUrl: string, token: string, sessionToken: 
     const headers = new Headers({ 'X-InkOS-Share-Token': token });
     if (sessionToken) headers.set('X-InkOS-Share-Session', sessionToken);
     if (authToken?.trim()) headers.set('Authorization', `Bearer ${authToken.trim()}`);
-    const request = <T>(path: string, cache: RequestCache, read: (response: Response) => Promise<T>, encoding: string, timeoutMs: number) =>
-      withRequestTimeout(signal, async (requestSignal) => {
-        const response = await fetch(`${base}${path}?encoding=${encoding}`, {
-          headers, signal: requestSignal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache,
-        });
-        if (!response.ok) throw new Error(`分享分片请求失败（${response.status}）`);
-        return read(response);
-      }, timeoutMs);
-
-    const manifest = await request('', 'no-store', (response) => response.json() as Promise<ShareBundleManifest>, 'gzip', SHARE_BOOTSTRAP_TIMEOUT_MS);
+    const manifest = await withRequestTimeout(signal, async (requestSignal) => {
+      const response = await fetch(`${base}?encoding=gzip`, {
+        headers, signal: requestSignal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+      });
+      if (!response.ok) throw new Error(`分享分片请求失败（${response.status}）`);
+      return response.json() as Promise<ShareBundleManifest>;
+    }, SHARE_BOOTSTRAP_TIMEOUT_MS);
     const chunkBytes = manifest.chunkBytes ?? SHARE_BUNDLE_CHUNK_BYTES;
     if ((manifest?.encoding !== 'identity' && manifest?.encoding !== 'gzip') ||
         !Number.isSafeInteger(chunkBytes) || chunkBytes <= 0 || typeof manifest.shareId !== 'string' ||
@@ -125,7 +148,9 @@ async function* readBundleParts(serverUrl: string, token: string, sessionToken: 
 
     async function* readChunks(hashes: string[], totalBytes: number, concurrency = 1): AsyncGenerator<string> {
       async function readChunk(hash: string, index: number) {
-        const bytes = await request(`/chunk/${hash}`, 'default', (response) => response.arrayBuffer(), manifest.encoding, 30_000);
+        const bytes = await withRequestTimeout(signal, (requestSignal) =>
+          fetchChunkArrayBuffer(`${base}/chunk/${hash}?encoding=${manifest.encoding}`, headers, requestSignal, '分享分片请求失败'),
+        30_000);
         if (bytes.byteLength !== Math.min(totalBytes - index * chunkBytes, chunkBytes) ||
             await sha256Bytes(bytes) !== hash) throw new Error('分享分片校验失败');
         return bytes;
@@ -248,10 +273,7 @@ async function readSkeletonChunk(serverUrl: string, token: string, sessionToken:
     if (sessionToken) headers.set('X-InkOS-Share-Session', sessionToken);
     if (authToken?.trim()) headers.set('Authorization', `Bearer ${authToken.trim()}`);
     const url = `${normalizeSyncUrl(serverUrl)}/api/share/${encodeURIComponent(token)}/bundle/chunk/${hash}?encoding=${encoding}`;
-    const response = await fetch(url, { headers, signal: requestSignal, credentials: 'omit', redirect: 'error',
-      referrerPolicy: 'no-referrer', cache: 'default' });
-    if (!response.ok) throw new Error(`Share chunk request failed (${response.status})`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = new Uint8Array(await fetchChunkArrayBuffer(url, headers, requestSignal, 'Share chunk request failed'));
     if (await sha256Bytes(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer) !== hash) {
       throw new Error('Share chunk checksum failed');
     }
