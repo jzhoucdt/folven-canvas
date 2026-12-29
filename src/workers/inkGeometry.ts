@@ -5,6 +5,7 @@ import { buildStrokeOutlineV2, shouldUseInkEngineV2, V2_BRUSH_PROFILES } from '.
 import type { V2BuildOptions } from '../engine/v2/types';
 import type { CanvasTargetId, Stroke, StrokePoint } from '../types/ink';
 import type { ClusterStroke } from '../engine/cluster';
+import { isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 
 export interface PreparedCenterlinePart {
   points: StrokePoint[];
@@ -145,7 +146,8 @@ function prepareLowZoomV2Ribbon(stroke: Stroke, zoom: number): PreparedStrokeGeo
 
 export function prepareStrokeGeometry(stroke: Stroke, zoom: number, options?: PrepareStrokeOptions,
   previous?: PreparedStrokeGeometry): PreparedStrokeGeometry {
-  const { points, brush, snappedShape, shape } = stroke;
+  const { brush, snappedShape, shape } = stroke;
+  const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
   if (shape || snappedShape || !points.length) return {};
   if (shouldUseInkEngineV2(stroke, options?.previewLegacyWithV2)) {
     if (zoom < .5) return prepareLowZoomV2Ribbon(stroke, zoom);

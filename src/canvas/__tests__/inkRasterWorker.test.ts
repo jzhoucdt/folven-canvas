@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../strokeRenderer';
 import { InkRasterCache, maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
+import { getCompactPointsBacking, isCompactStrokePoints } from '../../engine/compactStrokeStore';
 
 vi.mock('../strokeRenderer', () => ({
   drawStroke: vi.fn(),
@@ -72,8 +73,9 @@ describe('static ink raster worker', () => {
 
     const ready = client.rasterizeInkTileInWorker(request);
     const worker = TestWorker.current;
-    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: InkRasterRequest }>;
-    expect(message.request).toBe(request);
+    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: unknown }>;
+    expect(message.request).not.toBe(request);
+    expect(message.request.strokes).toEqual([]);
     worker.onmessage?.({ data: { id: message.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(ready).resolves.toBe(TestOffscreenCanvas.bitmap);
     expect(client.getInkRasterWorkerStats()).toEqual({ thread: 'worker', degraded: false, reasons: [] });
@@ -116,6 +118,9 @@ describe('static ink raster worker', () => {
     expect(delta.strokes[0]).not.toHaveProperty('points');
     expect([...delta.points]).toEqual([precisePoint.x, precisePoint.y, .5, 0, 0, precisePoint.timestamp]);
     expect(delta.extended?.get(0)).toEqual(precisePoint);
+    expect(delta.strokes[0]).not.toHaveProperty('transcription');
+    expect(delta.strokes[0]).not.toHaveProperty('dirty');
+    expect(delta.strokes[0]).not.toHaveProperty('createdAt');
   });
 
   it('keeps strokes in the worker cache and reports missing entries after cleanup', () => {
@@ -125,6 +130,9 @@ describe('static ink raster worker', () => {
       darkPaper: false, zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
     const delta = packRasterStrokes([stroke]);
     expect(cache.render({ kind: 'render', id: 1, tile, strokeIds: ['ink'], delta }).kind).toBe('bitmap');
+    const cached = cache as unknown as { strokes: Map<string, { stroke: typeof stroke }> };
+    expect(isCompactStrokePoints(cached.strokes.get('ink')!.stroke.points)).toBe(true);
+    expect(getCompactPointsBacking(cached.strokes.get('ink')!.stroke.points)?.data).toBeInstanceOf(Float32Array);
     cache.remove(['ink']);
     expect(cache.render({ kind: 'render', id: 2, tile, strokeIds: ['ink'] })).toEqual({ id: 2, kind: 'missing', strokeIds: ['ink'] });
   });
@@ -207,6 +215,7 @@ describe('static ink raster worker', () => {
     expect(firstMessage.delta?.strokes).toHaveLength(1);
     worker.onmessage?.({ data: { id: firstMessage.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await first;
+    expect(client.getInkRasterWorkerMemoryBytes().strokeBytes).toBeGreaterThan(0);
 
     const unchanged = client.rasterizeInkTileIncrementally({ tile, strokes: [stroke] })!;
     const unchangedMessage = worker.postMessage.mock.calls[1][0] as Extract<InkRasterMessage, { kind: 'render' }>;
@@ -222,7 +231,8 @@ describe('static ink raster worker', () => {
     await updated;
 
     client.releaseRasterStrokes([changed]);
-    expect(worker.postMessage.mock.calls[3][0]).toEqual({ kind: 'delete', strokeIds: ['ink'] });
+    expect(worker.postMessage.mock.calls[3][0]).toMatchObject({ kind: 'delete', strokeIds: ['ink'] });
+    expect(client.getInkRasterWorkerMemoryBytes()).toEqual({ strokeBytes: 0, geometryBytes: 0 });
   });
 
   it('drops an older bitmap when a newer stroke version is already in flight', async () => {
@@ -273,7 +283,9 @@ describe('static ink raster worker', () => {
     expect(bitmapB.close).not.toHaveBeenCalled();
 
     const revisit = client.rasterizeInkTileIncrementally({ tile, strokes: [paneA[0]] })!;
-    const revisitMsg = worker.postMessage.mock.calls[2][0] as Extract<InkRasterMessage, { kind: 'render' }>;
+    const revisitMsg = worker.postMessage.mock.calls.map(([message]) => message as InkRasterMessage)
+      .filter((message) => 'kind' in message && message.kind === 'render' && message.strokeIds.includes('a-0')).at(-1) as
+        Extract<InkRasterMessage, { kind: 'render' }>;
     expect(revisitMsg.delta?.strokes.map((item) => item.id)).toEqual(['a-0']);
     worker.onmessage?.({ data: { id: revisitMsg.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(revisit).resolves.toBe(TestOffscreenCanvas.bitmap);

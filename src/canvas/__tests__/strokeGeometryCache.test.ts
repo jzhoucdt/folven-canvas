@@ -51,6 +51,7 @@ describe('StrokeGeometryCache', () => {
       vi.stubGlobal('navigator', { deviceMemory });
 
       expect(new StrokeGeometryCache().stats().maxBytes).toBe(maxMiB * 1024 * 1024);
+      expect(new StrokeGeometryCache().idleTargetBytes).toBe(maxMiB / 4 * 1024 * 1024);
       expect(new StrokeGeometryCache(512).stats().maxBytes).toBe(512);
     },
   );
@@ -123,6 +124,49 @@ describe('StrokeGeometryCache', () => {
     unregister();
     cache.evictToBytes(0);
     expect(cache.stats().bytes).toBe(0);
+  });
+
+  it('honors the idle deadline and retains viewport and explicitly pinned paths', () => {
+    const cache = new StrokeGeometryCache();
+    const visible = makeStroke('idle-visible', 0);
+    const pinned = makeStroke('idle-pinned', 100);
+    const offscreen = makeStroke('idle-offscreen', 200);
+    cache.registerViewport((id) => id === visible.id);
+    cache.pinStroke(pinned.id);
+    const visiblePath = {} as Path2D;
+    const pinnedGeometry = prepareStrokeGeometry(pinned, 1);
+    const pinnedPath = {} as Path2D;
+    const offscreenGeometry = prepareStrokeGeometry(offscreen, 1);
+    cache.setPath(visible, visiblePath);
+    cache.setCustomGeometryPath(pinned, pinnedGeometry, pinnedPath);
+    cache.setPath(offscreen, {} as Path2D);
+    cache.setCustomGeometryPath(offscreen, offscreenGeometry, {} as Path2D);
+
+    expect(cache.evictOffViewportToBytes(0, performance.now())).toBe(0);
+    expect(cache.evictOffViewportToBytes(0, Number.POSITIVE_INFINITY)).toBeGreaterThan(0);
+    expect(cache.getPath(visible)).toBe(visiblePath);
+    expect(cache.getCustomGeometryPath(pinnedGeometry)).toBe(pinnedPath);
+    expect(cache.getPath(offscreen)).toBeUndefined();
+    expect(cache.getCustomGeometryPath(offscreenGeometry)).toBeUndefined();
+  });
+
+  it('releases both cached variants and custom paths for evicted workspace strokes', () => {
+    const cache = new StrokeGeometryCache();
+    const leaving = makeStroke('leaving', 0);
+    const visible = makeStroke('staying', 100);
+    cache.registerViewport((id) => id === visible.id);
+    const leavingGeometry = prepareStrokeGeometry(leaving, 1);
+    const visibleGeometry = prepareStrokeGeometry(visible, 1);
+    cache.setPath(leaving, {} as Path2D);
+    cache.setCustomGeometryPath(leaving, leavingGeometry, {} as Path2D);
+    cache.setCustomGeometryPath(visible, visibleGeometry, {} as Path2D);
+
+    cache.deleteStrokes([leaving, visible]);
+
+    expect(cache.getPath(leaving)).toBeUndefined();
+    expect(cache.getCustomGeometryPath(leavingGeometry)).toBeUndefined();
+    expect(cache.getCustomGeometryPath(visibleGeometry)).toBeDefined();
+    expect(cache.stats().pathEntries).toBe(1);
   });
 
   it('keeps a geometry path on its primary variant and evicts ephemeral paths first', () => {

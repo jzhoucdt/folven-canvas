@@ -5,6 +5,7 @@ import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, 
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
 import { multiWindowSync } from '../sync/multiWindowSync';
@@ -1812,7 +1813,7 @@ async function saveWorkspaceCopy(
     }
     for (const link of spatialLinks) operations.push(createSyncOperation('spatialLinks', document.id, link.id, link));
     await Promise.all([
-      inkDb.strokes.bulkAdd(content.strokes), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
+      inkDb.strokes.bulkAdd(content.strokes.map(toPlainStroke)), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
       inkDb.clips.bulkAdd(content.clips), inkDb.docRefs.bulkAdd(content.docRefs ?? []), inkDb.spatialLinks.bulkAdd(spatialLinks),
       inkDb.pageFrames.bulkAdd(content.pageFrames), putCoalescedSyncOps(operations.map((operation) => ({ ...operation, ownerAccountId }))),
     ]);

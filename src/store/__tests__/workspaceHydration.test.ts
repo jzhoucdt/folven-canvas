@@ -2,7 +2,8 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import * as workspaceContent from '../../db/workspaceContent';
-import type { CanvasImage, CanvasTargetId, MarkdownNote, PdfClipCard, SpatialLink, Stroke } from '../../types/ink';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
+import type { CanvasImage, CanvasTargetId, InkTranscription, MarkdownNote, PdfClipCard, SpatialLink, Stroke } from '../../types/ink';
 import { newDocument } from '../library';
 import { BUILT_IN_TOOL_SETS } from '../toolSets';
 import { MAX_HYDRATED_WORKSPACES, useInkStore } from '../useInkStore';
@@ -58,6 +59,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   await state().flushPersistence();
   await inkDb.delete();
@@ -87,6 +89,28 @@ it('loads shelf settings and tool sets with zero target reads while preserving e
   useInkStore.setState(useInkStore.getInitialState(), true);
   await state().hydrateFromDb();
   expect(Object.keys(state().strokesByTarget)).toEqual([]);
+});
+
+it('interns committed brushes and cluster transcriptions across the store', () => {
+  const transcription: InkTranscription = { clusterId: 'cluster-shared', text: 'recognized'.repeat(40), latex: 'x^2',
+    source: 'local-ocr', bbox, updatedAt: 2, strokeCount: 200, strokeHash: 'stroke-hash', geometryHash: 'geometry-hash' };
+  const committed = Array.from({ length: 200 }, (_, index) => ({
+    ...stroke(`cluster-stroke-${index}`),
+    brush: { ...stroke('brush-template').brush },
+    cluster_id: transcription.clusterId,
+    dirty: false,
+    transcription: { ...transcription, bbox: { ...transcription.bbox } },
+  }));
+  for (const item of committed) expect(state().addStroke(item)).toBe(true);
+  const stored = state().strokesByTarget[target].slice(-committed.length);
+
+  expect(stored).toHaveLength(200);
+  expect(stored.every((item) => item.transcription === stored[0].transcription)).toBe(true);
+  expect(stored.every((item) => item.brush === stored[0].brush)).toBe(true);
+  expect(Object.isFrozen(stored[0].transcription)).toBe(true);
+  const strokeMemory = canvasMemoryGovernor.snapshot().subsystems['ink-store-strokes'];
+  expect(strokeMemory).toMatchObject({ tier: 3 });
+  expect(strokeMemory.bytes).toBeGreaterThan(0);
 });
 
 it('loads indexed targets for the root, children and resource references without loading prefix lookalikes', async () => {
@@ -169,7 +193,7 @@ it('rereads a concurrent incremental update without refreshing unopened workspac
 });
 
 it('flushes buffered rows before LRU eviction and restores them from IndexedDB when reopened', async () => {
-  expect(MAX_HYDRATED_WORKSPACES).toBe(2);
+  expect(MAX_HYDRATED_WORKSPACES).toBe(1);
   await state().hydrateWorkspace('room');
   await state().hydrateWorkspace('outside');
   state().addStroke(stroke('stroke', 'workspace-canvas:room:new'));
@@ -184,10 +208,11 @@ it('flushes buffered rows before LRU eviction and restores them from IndexedDB w
   });
   useInkStore.setState({ flushPersistence: flushObserved });
   await state().hydrateWorkspace('third');
+  await state().evictWorkspaceFromMemory('room');
   useInkStore.setState({ flushPersistence: flush });
 
-  expect(flushObserved).toHaveBeenCalledTimes(1);
-  expect(state()).toMatchObject({ hydratedWorkspaceIds: ['outside', 'third'], spatialLinks: [] });
+  expect(flushObserved).toHaveBeenCalledTimes(2);
+  expect(state().hydratedWorkspaceIds).toEqual(['third']);
   for (const items of [state().strokesByTarget, state().notesByTarget, state().imagesByTarget, state().clipsByTarget,
     state().undoByTarget, state().redoByTarget, state().erasePreviewByTarget]) expect(Object.keys(items)).toEqual([]);
   expect(await inkDb.strokes.get('stroke')).toBeDefined();
@@ -197,7 +222,7 @@ it('flushes buffered rows before LRU eviction and restores them from IndexedDB w
   expect(await inkDb.spatialLinks.get('link')).toBeDefined();
 
   await state().hydrateWorkspace('room');
-  expect(state().hydratedWorkspaceIds).toEqual(['third', 'room']);
+  expect(state().hydratedWorkspaceIds).toEqual(['room']);
   expect(state().strokesByTarget['workspace-canvas:room:new'][0].id).toBe('stroke');
   expect(state().notesByTarget[target][0].id).toBe('note');
   expect(state().imagesByTarget[target][0].id).toBe('image');
@@ -214,14 +239,33 @@ it('maintains MRU order and protects active, pinned and explicitly protected wor
   await state().hydrateWorkspace('third');
   expect(state().hydratedWorkspaceIds).toEqual(['room', 'outside', 'third']);
   unpin();
-  expect(state().hydratedWorkspaceIds).toHaveLength(3);
+  await vi.waitFor(() => expect(state().hydratedWorkspaceIds).toEqual(['room', 'outside']));
   await state().hydrateWorkspace('room');
   expect(state().hydratedWorkspaceIds).toEqual(['outside', 'room']);
   state().setActiveWorkspaceId(null);
   await state().hydrateWorkspace('fourth', { protectWorkspaceIds: ['room'] });
   expect(state().hydratedWorkspaceIds).toEqual(['outside', 'room', 'fourth']);
   unpinAgain();
-  await vi.waitFor(() => expect(state().hydratedWorkspaceIds).toEqual(['room', 'fourth']));
+  await vi.waitFor(() => expect(state().hydratedWorkspaceIds).toEqual(['fourth']));
+});
+
+it('gives an inactive workspace a cancelable 30 second eviction grace period', async () => {
+  await state().hydrateWorkspace('room');
+  state().setActiveWorkspaceId('room');
+  vi.useFakeTimers();
+
+  state().setActiveWorkspaceId('outside');
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(state().hydratedWorkspaceIds).toEqual(['room']);
+
+  state().setActiveWorkspaceId('room');
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(state().hydratedWorkspaceIds).toEqual(['room']);
+
+  state().setActiveWorkspaceId('outside');
+  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.waitFor(() => expect(state().hydratedWorkspaceIds).toEqual([]));
+  vi.useRealTimers();
 });
 
 it('aborts eviction after a new request arrives during the flush or an erase session is active', async () => {
@@ -323,7 +367,7 @@ it('drops stale in-flight reads and workspace pins when resetting to the initial
   await stale;
   unpin();
 
-  expect(state().hydratedWorkspaceIds).toEqual(['outside', 'third']);
+  expect(state().hydratedWorkspaceIds).toEqual(['third']);
   expect(state().hydratingWorkspaceIds).toEqual([]);
   expect(state().strokesByTarget[target]).toBeUndefined();
 });
