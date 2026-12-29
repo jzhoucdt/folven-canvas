@@ -18,6 +18,10 @@ export class CanvasStrokeIndex {
   private tallestHandwrittenStroke: Stroke | undefined;
   maxHandwrittenHeight = 0;
 
+  get maskCount(): number {
+    return this.index.maskCount;
+  }
+
   setSource(strokes: readonly Stroke[], preview?: Replacements, previewLegacyWithV2 = false): void {
     const previous = this.source;
     const previewChanged = previewLegacyWithV2 !== this.previewLegacyWithV2;
