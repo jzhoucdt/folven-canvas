@@ -16,8 +16,11 @@ API_VERSION = "1"
 
 # Reuse connections across blocking I/O in the app's thread pool.
 DEFAULT_DB_POOL_SIZE = 8
-# Rooms, session signing, and P2P signaling are local to each process.
+# A shared realtime broker is optional for deployments with multiple workers.
 DEFAULT_UVICORN_WORKERS = 1
+DEFAULT_ROOM_MAX_PARTICIPANTS = 32
+MIN_ROOM_MAX_PARTICIPANTS = 1
+MAX_ROOM_MAX_PARTICIPANTS = 1024
 
 
 def positive_int_env(name: str, default: int) -> int:
@@ -28,6 +31,38 @@ def positive_int_env(name: str, default: int) -> int:
     except ValueError:
         pass
     raise ValueError(f"{name} must be a positive integer")
+
+
+def room_max_participants() -> int:
+    """Return the configured maximum number of concurrent participants per share room."""
+    raw = os.environ.get("INKOS_ROOM_MAX_PARTICIPANTS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_ROOM_MAX_PARTICIPANTS
+        if MIN_ROOM_MAX_PARTICIPANTS <= value <= MAX_ROOM_MAX_PARTICIPANTS:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(
+        f"INKOS_ROOM_MAX_PARTICIPANTS must be an integer between "
+        f"{MIN_ROOM_MAX_PARTICIPANTS} and {MAX_ROOM_MAX_PARTICIPANTS}"
+    )
+
+
+def realtime_redis_url() -> str | None:
+    return os.environ.get("INKOS_REALTIME_REDIS_URL", "").strip() or None
+
+
+def resolve_uvicorn_workers() -> int:
+    workers = positive_int_env("INKOS_UVICORN_WORKERS", DEFAULT_UVICORN_WORKERS)
+    if workers > 1 and not realtime_redis_url():
+        logger.warning(
+            "INKOS_UVICORN_WORKERS=%s is configured without INKOS_REALTIME_REDIS_URL. "
+            "Rooms, password unlock sessions, and P2P signaling are process-local. "
+            "Use one worker or configure the shared broker. Sticky routing must otherwise "
+            "keep related clients and requests on the same worker.",
+            workers,
+        )
+    return workers
 
 
 def baidu_web_stream_proxy_mode() -> str:
