@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { BlockQuoteCard } from '../canvas/BlockQuoteCard';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { boxesOverlap } from '../canvas/objectCulling';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import { addBlockDocument, blockWorkspace, changeBlockDocument } from '../store/blockDocuments';
 import { readCanvasCamera } from '../store/canvasCameraStore';
@@ -18,7 +19,7 @@ import type { BBox, CanvasTargetId, PdfClipCard, SpatialAnchor, WorkspaceResourc
 import { BlockDocWorkspace } from './BlockDocWorkspace';
 import {
   createCanvasEmbedBlock, createQuoteCard, insertBlockAfter, removeQuoteCard, upsertQuoteCard,
-  type BlockBounds, type BlockNode, type CanvasEmbed, type MediaRef,
+  type BlockBounds, type BlockNode, type BlockQuoteCardData, type CanvasEmbed, type MediaRef,
 } from './blockModel';
 import { canvasAnchor, canvasSnapshot, toBounds, useCanvasPreview } from './canvasPreview';
 import { captureMedia, mediaAnchor } from './mediaCapture';
@@ -186,24 +187,135 @@ export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: R
     }} />;
 }
 
-export function BlockQuoteLayer({ targetId, readOnly, paneId, zoom }: {
-  targetId: CanvasTargetId; readOnly: boolean; paneId?: string; zoom: number;
+interface ResolvedQuoteCard {
+  resourceId: string;
+  label: string;
+  card: BlockQuoteCardData;
+  block: BlockNode;
+  bounds: BBox;
+}
+
+const BlockQuoteCardEntry = memo(function BlockQuoteCardEntry({
+  workspaceId, resourceId, label, card, block, readOnly, paneId, getZoom, jumpToAnchor, notify, onDragCardChange,
+}: {
+  workspaceId: string;
+  resourceId: string;
+  label: string;
+  card: BlockQuoteCardData;
+  block: BlockNode;
+  readOnly: boolean;
+  paneId?: string;
+  getZoom: () => number;
+  jumpToAnchor?: (anchor: SpatialAnchor, paneId?: string) => Promise<void>;
+  notify: (message: string) => void;
+  onDragCardChange: (cardId: string, active: boolean) => void;
+}) {
+  const handleMove = useCallback((bounds: BlockBounds) => {
+    void changeBlockDocument(workspaceId, resourceId, (doc) =>
+      upsertQuoteCard(doc, { ...card, bounds })).catch(() => notify('无法保存画布卡片'));
+  }, [workspaceId, resourceId, card, notify]);
+
+  const handleRemove = useCallback(() => {
+    void changeBlockDocument(workspaceId, resourceId, (doc) =>
+      removeQuoteCard(doc, card.id)).catch(() => notify('无法保存画布卡片'));
+  }, [workspaceId, resourceId, card.id, notify]);
+
+  const handleJump = useCallback(() => {
+    void jumpToAnchor?.(sourceAnchor(workspaceId, resourceId, card.blockId), paneId)
+      .catch(() => notify('无法打开源块'));
+  }, [jumpToAnchor, workspaceId, resourceId, card.blockId, paneId, notify]);
+
+  const handleDragActive = useCallback((active: boolean) => {
+    onDragCardChange(card.id, active);
+  }, [card.id, onDragCardChange]);
+
+  return <BlockQuoteCard title={label} card={card} block={block} getZoom={getZoom}
+    onMove={readOnly ? undefined : handleMove}
+    onRemove={readOnly ? undefined : handleRemove}
+    onJump={handleJump}
+    onDragActiveChange={handleDragActive} />;
+});
+
+export const BlockQuoteLayer = memo(function BlockQuoteLayer({ targetId, readOnly, paneId, zoom, worldBounds, includeAll = false, pinnedBounds }: {
+  targetId: CanvasTargetId;
+  readOnly: boolean;
+  paneId?: string;
+  zoom: number;
+  worldBounds?: BBox | null;
+  includeAll?: boolean;
+  pinnedBounds?: BBox;
 }) {
   const context = useSpatialLinkContext();
   const { notify } = useCanvasSurfaceCommands();
-  if (!context) return null;
-  const { workspaceId, resources } = context;
-  return resources.map(({ id, label, blockDoc }) => blockDoc?.quoteCards.map((card) => {
-    if (canvasTarget(resources, card.canvasResourceId, card.targetId) !== targetId) return null;
-    const block = blockDoc.blocks.find((entry) => entry.id === card.blockId);
-    if (!block) return null;
-    const failed = () => notify('无法保存画布卡片');
-    return <BlockQuoteCard key={card.id} title={label} card={card} block={block} zoom={zoom}
-      onMove={readOnly ? undefined : (bounds) => void changeBlockDocument(workspaceId, id, (doc) =>
-        upsertQuoteCard(doc, { ...card, bounds })).catch(failed)}
-      onRemove={readOnly ? undefined : () => void changeBlockDocument(workspaceId, id, (doc) =>
-        removeQuoteCard(doc, card.id)).catch(failed)}
-      onJump={() => void context.jumpToAnchor?.(sourceAnchor(workspaceId, id, card.blockId), paneId)
-        .catch(() => notify('无法打开源块'))} />;
-  }));
-}
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const getZoom = useCallback(() => zoomRef.current, []);
+  const [activeDragIds, setActiveDragIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const handleDragCardChange = useCallback((cardId: string, active: boolean) => {
+    setActiveDragIds((previous) => {
+      if (active ? previous.has(cardId) : !previous.has(cardId)) return previous;
+      const next = new Set(previous);
+      if (active) next.add(cardId);
+      else next.delete(cardId);
+      return next;
+    });
+  }, []);
+
+  const resources = context?.resources;
+  const targetCards = useMemo<ResolvedQuoteCard[]>(() => {
+    if (!resources?.length) return [];
+    const resourceById = new Map<string, WorkspaceResource>();
+    for (const item of resources) resourceById.set(item.id, item);
+    const targetVisible = workspaceTargetFilter({ resources });
+    const resolved: ResolvedQuoteCard[] = [];
+
+    for (const { id, label, blockDoc } of resources) {
+      if (!blockDoc?.quoteCards.length) continue;
+      const blocksById = new Map<string, BlockNode>();
+      for (const entry of blockDoc.blocks) blocksById.set(entry.id, entry);
+
+      for (const card of blockDoc.quoteCards) {
+        const resource = resourceById.get(card.canvasResourceId);
+        const cardTarget = resource?.kind === 'companion' && card.targetId?.startsWith('pdf-scratch-page:')
+          && targetVisible({ targetId: card.targetId })
+          ? card.targetId
+          : resolveCanvasTargetId(resource) ?? undefined;
+        if (cardTarget !== targetId) continue;
+        const block = blocksById.get(card.blockId);
+        if (!block) continue;
+        const effectiveWidth = block.type === 'math' ? Math.max(card.bounds.width, 620) : card.bounds.width;
+        resolved.push({
+          resourceId: id,
+          label,
+          card,
+          block,
+          bounds: {
+            minX: card.bounds.x,
+            minY: card.bounds.y,
+            maxX: card.bounds.x + effectiveWidth,
+            maxY: card.bounds.y + card.bounds.height,
+          },
+        });
+      }
+    }
+    return resolved;
+  }, [resources, targetId]);
+
+  const visibleCards = useMemo(() => {
+    if (includeAll || !worldBounds) return targetCards;
+    return targetCards.filter((entry) =>
+      activeDragIds.has(entry.card.id)
+      || boxesOverlap(entry.bounds, worldBounds)
+      || (pinnedBounds !== undefined && boxesOverlap(entry.bounds, pinnedBounds)));
+  }, [targetCards, includeAll, worldBounds, activeDragIds, pinnedBounds]);
+
+  if (!context || !visibleCards.length) return null;
+  const { workspaceId, jumpToAnchor } = context;
+
+  return visibleCards.map(({ resourceId, label, card, block }) => (
+    <BlockQuoteCardEntry key={card.id} workspaceId={workspaceId} resourceId={resourceId}
+      label={label} card={card} block={block} readOnly={readOnly} paneId={paneId}
+      getZoom={getZoom} jumpToAnchor={jumpToAnchor} notify={notify} onDragCardChange={handleDragCardChange} />
+  ));
+});
