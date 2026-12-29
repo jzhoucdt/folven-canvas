@@ -405,6 +405,19 @@
   margin-inline-start: auto;
 }
 
+.transfer-queue-action-error {
+  flex: 1 1 100%;
+  box-sizing: border-box;
+  margin: 4px 0 0;
+  padding: 5px 8px;
+  border-left: 2px solid var(--danger);
+  border-radius: 8px;
+  background: var(--lg-well-bg);
+  color: var(--ink-text-primary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .transfer-queue-empty {
   border-top: 0.5px solid var(--ink-hairline);
   margin-top: 8px;

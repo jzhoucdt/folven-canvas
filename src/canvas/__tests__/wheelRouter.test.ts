@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { classifyWheelZone, computeWheelZoomScale, createPenWheelRouter, ROUTED_WHEEL_EVENT, type WheelInput } from '../wheelRouter';
+import { classifyWheelZone, computeWheelZoomScale, createPenWheelRouter, getLastPointerState, installGlobalWheelRouter,
+  resolveZoomAnchor, ROUTED_WHEEL_EVENT, type WheelInput } from '../wheelRouter';
 
 describe('wheel zoom scale', () => {
   it('defaults to an approximately 8% zoom-in step between fine and fast', () => {
@@ -24,6 +25,46 @@ describe('wheel zoom scale', () => {
 });
 
 describe('pen wheel routing', () => {
+  it.each([false, true])('reanchors a same-canvas dial event with distinct descendants: %s', (childTarget) => {
+    const canvas = document.createElement('div');
+    canvas.className = 'ink-canvas';
+    canvas.dataset.targetId = 'board:dial';
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 400));
+    const child = canvas.appendChild(document.createElement('span'));
+    const router = createPenWheelRouter(() => childTarget ? child : canvas);
+    router.observePointer({ type: 'pointerenter', pointerType: 'pen', clientX: 250, clientY: 180, timeStamp: 1 });
+    router.observePointer({ type: 'pointermove', pointerType: 'mouse', clientX: 30, clientY: 40, timeStamp: 2 });
+    canvas.addEventListener('wheel', router.route, { capture: true });
+    const native = vi.fn();
+    const routed = vi.fn();
+    canvas.addEventListener('wheel', native);
+    canvas.addEventListener(ROUTED_WHEEL_EVENT, routed);
+    expect(canvas.dispatchEvent(new WheelEvent('wheel', {
+      clientX: 30, clientY: 40, deltaY: -40, bubbles: true, cancelable: true,
+    }))).toBe(false);
+    expect(routed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      detail: expect.objectContaining({ clientX: 250, clientY: 180, deltaY: -40 }),
+    }));
+    expect(native).not.toHaveBeenCalled();
+    expect(canvas.dispatchEvent(new WheelEvent('wheel', { clientX: 251, clientY: 181, cancelable: true }))).toBe(true);
+    expect(native).toHaveBeenCalledOnce();
+    expect(routed).toHaveBeenCalledOnce();
+  });
+
+  it('exposes global pen state and clears hover on leaving the window', () => {
+    const uninstall = installGlobalWheelRouter();
+    try {
+      window.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'pen', clientX: 50, clientY: 60 }));
+      expect(getLastPointerState()?.lastPenHover).toMatchObject({ x: 50, y: 60, isHovering: true });
+      window.dispatchEvent(new PointerEvent('pointerout', { pointerType: 'pen', relatedTarget: document.body }));
+      expect(getLastPointerState()?.lastPenHover?.isHovering).toBe(true);
+      window.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'pen' }));
+      expect(getLastPointerState()?.lastPenHover).toMatchObject({ x: 50, y: 60, isHovering: false });
+    } finally {
+      uninstall();
+    }
+  });
+
   it.each([
     { selector: '.ink-canvas', markup: '<div class="ink-canvas" data-target-id="board:routing"><span></span></div>', zone: 'ink-canvas' },
     { selector: '.rpw-root', markup: '<div class="rpw-root" data-wheel-zone="pen-wheel"><button data-wheel-slot="0"></button></div>', zone: 'pen-wheel' },
@@ -154,5 +195,18 @@ describe('pen wheel routing', () => {
     });
     expect(hitTest).toHaveBeenCalledTimes(2);
     expect(hitTest).toHaveBeenLastCalledWith(252, 262);
+  });
+});
+
+describe('canvas zoom anchor', () => {
+  it('resolves active or recent in-bounds pen, then active mouse, then center', () => {
+    const viewport = { width: 800, height: 600 };
+    const mouse = { x: 400, y: 50, time: 6000, isHovering: true };
+    const pen = { x: 100, y: 150, time: 3000, isHovering: false };
+    expect(resolveZoomAnchor(viewport, { ...pen, isHovering: true }, mouse, 7000)).toMatchObject({ x: 100, y: 150 });
+    expect(resolveZoomAnchor(viewport, pen, mouse, 6000)).toBe(pen);
+    expect(resolveZoomAnchor(viewport, { ...pen, x: -1, isHovering: true }, mouse, 6000)).toBe(mouse);
+    expect(resolveZoomAnchor(viewport, pen, mouse, 6001)).toBe(mouse);
+    expect(resolveZoomAnchor(viewport, pen, { ...mouse, isHovering: false }, 6001)).toEqual({ x: 400, y: 300 });
   });
 });

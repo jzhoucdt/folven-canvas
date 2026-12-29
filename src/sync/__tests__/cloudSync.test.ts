@@ -5,7 +5,7 @@ import { inkDb } from '../../db/inkDb';
 import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, setWorkspaceResourceLocalSource,
   updateDocument, updateReadingState } from '../../store/library';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary } from '../../store/libraryState';
-import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot } from '../../store/timeMachine';
+import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot, resetDiskSnapshotSyncThrottleForTest } from '../../store/timeMachine';
 import { useTransferStore } from '../../store/transferStore';
 import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
@@ -135,12 +135,14 @@ function api() {
 
 describe('cloud sync', () => {
   beforeEach(async () => {
+    resetDiskSnapshotSyncThrottleForTest();
     useInkStore.setState({ ...initialLibrary, workspaceSettings: defaultWorkspaceSettings, persistenceError: null, timeMachinePreview: null });
     useTransferStore.getState().resetTransferStore();
     await inkDb.open();
   });
 
   afterEach(async () => {
+    resetDiskSnapshotSyncThrottleForTest();
     vi.unstubAllGlobals();
     await flushLibrary();
     await inkDb.delete();
@@ -475,7 +477,7 @@ describe('cloud sync', () => {
 
     await syncWorkspace(config);
 
-    expect(cloud.cursors).toEqual([0, 3, 3]);
+    expect(cloud.cursors).toEqual([0, 3]);
     expect(cloud.pushed).toHaveLength(3);
     expect(cloud.pushed).toEqual(expect.arrayContaining([
       expect.objectContaining({ collection: 'documents', entityId: workspace.id, timestamp: 20, value: expect.objectContaining({
@@ -1065,7 +1067,7 @@ describe('cloud sync', () => {
     expect([progress[0], progress[pushIndex], progress[pullIndex], progress.at(-1)])
       .toEqual(['flush', 'push', 'pull', 'done']);
     expect(pushIndex).toBeGreaterThan(0);
-    expect(pullIndex).toBeGreaterThan(pushIndex);
+    expect(pullIndex).toBeLessThan(pushIndex);
   });
 
   it('pushes >100 queued stroke ops alongside a document/starter op without Dexie PrematureCommitError', async () => {

@@ -1,7 +1,8 @@
-import { drawStroke } from '../canvas/strokeRenderer';
+import { createOverviewStrokeBatch, drawStroke } from '../canvas/strokeRenderer';
 import { StrokeSegmentCache } from '../canvas/strokeSegmentCache';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { BBox, Stroke } from '../types/ink';
-import { prepareStrokeGeometry, type PreparedStrokeGeometry } from './inkGeometry';
+import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket, type PreparedStrokeGeometry } from './inkGeometry';
 
 interface TileTransform {
   width: number;
@@ -10,6 +11,8 @@ interface TileTransform {
   translateX: number;
   translateY: number;
   darkPaper: boolean;
+  zoom?: number;
+  previewLegacyWithV2?: boolean;
 }
 
 export interface InkRasterRequest extends TileTransform {
@@ -44,7 +47,8 @@ export type InkRasterResponse = { id: number } & (
   | { kind: 'error' });
 
 const pointStride = 6;
-export const maxCachedRasterStrokes = 4096;
+export const maxCachedRasterStrokes = 16384;
+export const maxCachedRasterGeometry = 2048;
 
 export function trimRasterCache<Value>(
   cache: Map<string, Value>,
@@ -105,20 +109,26 @@ export function packRasterStrokes(changes: readonly Stroke[]): StrokeDelta {
 interface CachedStroke {
   stroke: Stroke;
   zoom?: number;
+  engineV2?: boolean;
   geometry?: PreparedStrokeGeometry;
 }
 
 export class InkRasterCache {
   private readonly strokes = new Map<string, CachedStroke>();
   private readonly segments = new StrokeSegmentCache();
+  private readonly geometryOrder = new Set<string>();
 
   remove(strokeIds: string[]): void {
-    for (const id of strokeIds) this.strokes.delete(id);
+    for (const id of strokeIds) {
+      this.strokes.delete(id);
+      this.geometryOrder.delete(id);
+    }
   }
 
   clear(): void {
     this.strokes.clear();
     this.segments.clear();
+    this.geometryOrder.clear();
   }
 
   private apply({ strokes, points: buffer, extended }: StrokeDelta): void {
@@ -150,16 +160,47 @@ export class InkRasterCache {
     }
     trimRasterCache(this.strokes, new Set(strokeIds));
     if (missing.length) return { id, kind: 'missing', strokeIds: missing };
-    const { bounds, zoom, opacities } = tile;
+    const { bounds, zoom, opacities, previewLegacyWithV2 = false } = tile;
+    const overviewZoom = zoom < .25;
     const strokes = entries.map((entry, index) => {
       const { stroke } = entry;
+      const batchableOverview = overviewZoom && stroke.points.length > 0 && !stroke.shape && !stroke.snappedShape &&
+        stroke.brush.kind !== 'highlighter' && stroke.brush.kind !== 'neon';
+      if (batchableOverview) {
+        entry.geometry = undefined;
+        entry.zoom = undefined;
+        entry.engineV2 = undefined;
+        this.geometryOrder.delete(stroke.id);
+        return { stroke, geometry: undefined, opacity: opacities?.[index] };
+      }
       let geometry = this.segments.get(stroke, zoom, bounds);
       if (!geometry) {
-        if (entry.zoom !== zoom) {
-          entry.geometry = prepareStrokeGeometry(stroke, zoom);
-          entry.zoom = zoom;
+        const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
+        const sharedZoom = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
+        const geometryZoom = sharedZoom === 1 ? 1 : geometryZoomBucket(sharedZoom);
+        if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
+          entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
+          entry.zoom = geometryZoom;
+          entry.engineV2 = engineV2;
+          this.geometryOrder.delete(stroke.id);
+          this.geometryOrder.add(stroke.id);
+          while (this.geometryOrder.size > maxCachedRasterGeometry) {
+            const oldestId = this.geometryOrder.values().next().value;
+            if (oldestId === undefined) break;
+            this.geometryOrder.delete(oldestId);
+            const oldest = this.strokes.get(oldestId);
+            if (oldest) {
+              oldest.geometry = undefined;
+              oldest.zoom = undefined;
+              oldest.engineV2 = undefined;
+            }
+          }
         }
         geometry = entry.geometry;
+      }
+      if (entry.geometry) {
+        this.geometryOrder.delete(stroke.id);
+        this.geometryOrder.add(stroke.id);
       }
       return { stroke, geometry, opacity: opacities?.[index] };
     });
@@ -196,13 +237,21 @@ function acquireScratchCanvas(width: number, height: number): { canvas: Offscree
 }
 
 export function rasterizeInkTile(request: InkRasterRequest, cachePaths = false): ImageBitmap {
-  const { width, height, scale, translateX, translateY, darkPaper, strokes } = request;
+  const { width, height, scale, translateX, translateY, darkPaper, strokes, previewLegacyWithV2 = false } = request;
   const { canvas, ctx } = acquireScratchCanvas(width, height);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect?.(0, 0, width, height);
   ctx.setTransform(scale, 0, 0, scale, translateX, translateY);
+  const zoom = request.zoom;
+  const overview = zoom !== undefined && zoom < .25 ? createOverviewStrokeBatch(ctx, zoom, darkPaper) : undefined;
   for (const { stroke, geometry, opacity = 1 } of strokes) {
-    if (opacity > 0) drawStroke(ctx, stroke, darkPaper, cachePaths, geometry, opacity);
+    if (opacity > 0) {
+      if (overview?.add(stroke, opacity)) continue;
+      const prepared = geometry ?? (previewLegacyWithV2 && stroke.engineVersion === undefined && shouldUseInkEngineV2(stroke, true)
+        ? prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 }) : undefined);
+      drawStroke(ctx, stroke, darkPaper, cachePaths, prepared, opacity, false, false, previewLegacyWithV2, cachePaths);
+    }
   }
+  overview?.flush();
   return canvas.transferToImageBitmap();
 }

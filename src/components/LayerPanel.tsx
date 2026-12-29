@@ -1,12 +1,13 @@
 import { ArrowDown, ArrowUp, Eye, EyeOff, GripVertical, LockKeyhole, LockKeyholeOpen, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { useId, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { autoLayerIdForTool, isWritableLayer, resolveImageLayerId, resolveManualLayer, resolveNoteLayerId, resolveStrokeLayerId } from '../store/layers';
-import { AI_AUTHOR_KEY, authorFilterHelper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
+import { autoLayerIdForTool, isWritableLayer, resolveImageLayerId, resolveManualLayer, resolveNoteLayerId } from '../store/layers';
+import { AI_AUTHOR_KEY, selectDocumentLayers, useInkStore } from '../store/useInkStore';
 import { documentIdForTarget } from '../sync/syncClient';
-import type { CanvasTargetId, InkAuthorship, LayerId, LayerMeta, LayerMode } from '../types/ink';
+import type { CanvasTargetId, LayerId, LayerMeta, LayerMode } from '../types/ink';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { addLayerPanelAuthor, createLayerPanelCounter, type LayerPanelCounts, updateLayerPanelStats } from './layerPanelStats';
 
 const icon = 'h-3.5 w-3.5';
 const rowButton = 'grid h-6 w-6 shrink-0 place-items-center rounded-full text-[var(--ink-text-secondary)] enabled:hover:bg-[var(--lg-well-hover)] enabled:hover:text-[var(--ink-text-primary)] disabled:opacity-30';
@@ -131,40 +132,38 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
   const listId = useId();
 
   const currentLayer = mode === 'auto' ? toolLayer : resolveManualLayer(layers, selected)?.id;
-  const { occupied, authors } = useMemo(() => {
-    const occupied = new Set<LayerId>();
-    const authors = new Map<string, { name: string; count: number }>();
-    const layerById = new Map(layers.map((layer) => [layer.id, layer]));
-    const register = (layerId: LayerId, { authorUserId, authorName }: InkAuthorship, count = 0) => {
-      occupied.add(layerId);
-      if (!authorUserId) return;
-      const layer = layerById.get(layerId);
-      if (layer && (!layer.visible || (layer.visibility === 'private' && layer.ownerUserId !== currentUserId))) return;
-      const author = authors.get(authorUserId);
-      if (author) {
-        author.name = authorName || author.name;
-        author.count += count;
-      } else authors.set(authorUserId, { name: authorName || authorUserId, count });
-    };
-    const visibleWithoutAi = authorFilterHelper([AI_AUTHOR_KEY], layers);
-    let aiCount = 0;
-    for (const list of strokes) {
-      for (const stroke of list) {
-        register(resolveStrokeLayerId(stroke, layers), stroke, 1);
-        if (!visibleWithoutAi(stroke)) aiCount++;
-      }
-    }
-    if (aiCount) authors.set(AI_AUTHOR_KEY, { name: 'AI', count: aiCount });
+  const strokeStats = useRef<ReturnType<typeof updateLayerPanelStats> | undefined>(undefined);
+  const objectCounts = useMemo(() => {
+    const counts: LayerPanelCounts = { occupied: new Set(), authors: new Map() };
+    const register = createLayerPanelCounter(layers, currentUserId);
     for (const list of notes) {
-      for (const note of list) register(resolveNoteLayerId(note, layers), note);
+      for (const note of list) register(counts, resolveNoteLayerId(note, layers), note);
     }
     for (const collection of [images, clips, docRefs, pageFrames]) {
       for (const list of collection) {
-        for (const item of list) register(resolveImageLayerId(item, layers), item);
+        for (const item of list) register(counts, resolveImageLayerId(item, layers), item);
       }
     }
+    return counts;
+  }, [notes, images, clips, docRefs, pageFrames, layers, currentUserId]);
+  const { occupied, authors } = useMemo(() => {
+    const strokeCounts = updateLayerPanelStats(strokeStats.current, strokes, layers, currentUserId);
+    strokeStats.current = strokeCounts;
+    const occupied = new Set<LayerId>();
+    const authors: LayerPanelCounts['authors'] = new Map();
+    const merge = (counts: LayerPanelCounts) => {
+      for (const layer of counts.occupied) occupied.add(layer);
+      for (const [id, author] of counts.authors) addLayerPanelAuthor(authors, id, author.name, author.count);
+    };
+    let aiCount = 0;
+    for (const list of strokeCounts.lists) {
+      merge(list);
+      aiCount += list.aiCount;
+    }
+    if (aiCount) authors.set(AI_AUTHOR_KEY, { name: 'AI', count: aiCount });
+    merge(objectCounts);
     return { occupied, authors };
-  }, [strokes, notes, images, clips, docRefs, pageFrames, layers, currentUserId]);
+  }, [strokes, layers, currentUserId, objectCounts]);
 
   const renderOrder = layers.filter(({ id }) => id !== 'base' || resourceKind === 'pdf' || resourceKind === 'docx').reverse();
   const foldable = new Set(renderOrder.filter((layer) => layer.autoKey && layer.id !== 'base' && layer.id !== currentLayer
@@ -200,7 +199,7 @@ export function LayerPanel({ ownerDocId, resourceKind, targetId }: {
       className="ink-layer-authors mb-2 flex max-h-24 shrink-0 flex-wrap items-center gap-1 overflow-y-auto rounded-[13px] bg-[var(--lg-well-bg)] p-1 text-[11px]">
       <span className="px-1 text-[var(--ink-text-secondary)]">作者筛选</span>
       {[...authors].map(([key, author]) => {
-        const label = author.name;
+        const label = author.name || key;
         const shown = !hiddenAuthorIds.includes(key);
         const Icon = shown ? Eye : EyeOff;
         const highlighted = highlightedAuthorId === key;

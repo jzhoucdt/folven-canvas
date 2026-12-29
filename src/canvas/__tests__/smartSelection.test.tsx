@@ -381,7 +381,7 @@ describe('smart selection in the mounted ink canvas', () => {
       expect(onZoomChange).toHaveBeenLastCalledWith(expect.closeTo(scale, 8));
       act(() => {
         expect(wheel(120)).toBe(false);
-        vi.advanceTimersByTime(16);
+        vi.advanceTimersByTime(140);
       });
       expect(onZoomChange).toHaveBeenLastCalledWith(expect.closeTo(1, 8));
 

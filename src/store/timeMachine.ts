@@ -26,6 +26,7 @@ export const AUTO_SNAPSHOT_MAX_COUNT = 40;
 export const MAX_AUTO_SNAPSHOTS = AUTO_SNAPSHOT_MAX_COUNT;
 export const AUTO_SNAPSHOT_MIN_EDITS = 12;
 export const AUTO_SNAPSHOT_MIN_INTERVAL_MS = 180_000;
+export const DISK_SNAPSHOT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 type TargetEntity = { id: string; targetId: CanvasTargetId };
 const historyTables = (db: InkOSDB = inkDb) => [db.workspaceSnapshots, db.kv];
@@ -365,7 +366,7 @@ export async function captureWorkspaceSnapshot(workspaceId: string, kind: Snapsh
     : await loadWorkspaceSnapshot((outcome as { status: 'duplicate'; snapshot: SnapshotMetadataRow }).snapshot as WorkspaceSnapshotEntry);
   if (db === inkDb) {
     scheduleSnapshotMediaGarbageCollection(db);
-    if (kind !== 'auto') scheduleWorkspaceDiskSnapshotSync(workspaceId);
+    if (kind !== 'auto') scheduleWorkspaceDiskSnapshotSync(workspaceId, true);
   }
   return snapshot;
 }
@@ -400,7 +401,7 @@ export async function deleteWorkspaceSnapshot(snapshotId: string): Promise<void>
     return snapshot && { id: snapshot.id, workspaceId: snapshot.workspaceId, kind: snapshot.kind };
   });
   if (deleted) await collectSnapshotMediaGarbage();
-  if (deleted && deleted.kind !== 'auto') scheduleWorkspaceDiskSnapshotSync(deleted.workspaceId);
+  if (deleted && deleted.kind !== 'auto') scheduleWorkspaceDiskSnapshotSync(deleted.workspaceId, true);
 }
 
 function activeDiskSnapshotConfig(): SyncConfig | undefined {
@@ -409,9 +410,9 @@ function activeDiskSnapshotConfig(): SyncConfig | undefined {
   return { serverUrl, authToken, accountId };
 }
 
-export function scheduleWorkspaceDiskSnapshotSync(workspaceId?: string): void {
+export function scheduleWorkspaceDiskSnapshotSync(workspaceId?: string, force = false): void {
   const config = activeDiskSnapshotConfig();
-  if (config) void syncWorkspaceDiskSnapshots(config, workspaceId);
+  if (config) void syncWorkspaceDiskSnapshots(config, workspaceId, force);
 }
 
 async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Promise<void> {
@@ -503,16 +504,27 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
 }
 
 let diskSnapshotSync = Promise.resolve();
+const lastDiskSnapshotSyncAt = new Map<string, number>();
 
-export function syncWorkspaceDiskSnapshots(config: SyncConfig, workspaceId?: string): Promise<void> {
+export function syncWorkspaceDiskSnapshots(config: SyncConfig, workspaceId?: string, force = false): Promise<void> {
+  const key = `${config.serverUrl.trim()}\n${config.accountId?.trim() || config.authToken?.trim() || ''}`;
+  if (force) lastDiskSnapshotSyncAt.delete(key);
   diskSnapshotSync = diskSnapshotSync.then(async () => {
+    const lastSyncAt = lastDiskSnapshotSyncAt.get(key);
+    if (!force && lastSyncAt !== undefined && Date.now() - lastSyncAt < DISK_SNAPSHOT_SYNC_INTERVAL_MS) return;
     try {
       await syncDiskSnapshots(config, workspaceId);
+      lastDiskSnapshotSyncAt.set(key, Date.now());
     } catch {
       // The local Time Machine remains available with offline or older servers.
     }
   });
   return diskSnapshotSync;
+}
+
+export function resetDiskSnapshotSyncThrottleForTest(): void {
+  lastDiskSnapshotSyncAt.clear();
+  diskSnapshotSync = Promise.resolve();
 }
 
 export async function loadWorkspaceSnapshot(snapshot: WorkspaceSnapshotEntry): Promise<WorkspaceSnapshot> {

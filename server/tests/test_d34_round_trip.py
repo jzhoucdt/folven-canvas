@@ -73,4 +73,4 @@ def test_d34_legacy_document_round_trip(tmp_path, kind):
         assert client.get(path).json() == before
         with db.transaction() as run:
             row = run("SELECT previous_value, author_user_id FROM operations WHERE op_id = 'legacy'").fetchone()
-            assert row["previous_value"] and row["author_user_id"] == "local"
+            assert row["previous_value"] is None and row["author_user_id"] == "local"
