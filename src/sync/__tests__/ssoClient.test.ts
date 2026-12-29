@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import { useInkStore } from '../../store/useInkStore';
-import { applyVerifiedAccount, clearActiveSuiteProfile, fetchLifeosIdConfig, refreshActiveSuiteProfile, useSuiteProfile } from '../ssoClient';
+import { useI18nStore } from '../../i18n';
+import { authenticatedAccountId } from '../accountOwnerScope';
+import { applyVerifiedAccount, clearActiveSuiteProfile, fetchLifeosIdConfig, parseSuiteProfile, refreshActiveSuiteProfile, useSuiteProfile } from '../ssoClient';
 
 const config = { enabled: true, apps: [], sso: { endpoint: '/', profilePath: '/me', themeSyncEnabled: false } };
 const session = { authToken: 'session', accountId: 'reader', serverUrl: 'https://sync.example.com' };
@@ -241,5 +243,60 @@ describe('suite avatar refresh', () => {
     expect(view.result.current).toBeUndefined();
     await act(refresh);
     expect(request).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('SuiteProfile language sync', () => {
+  it('parses language and language_updated_at from top-level, profile, preferences, and prefs_json', () => {
+    const ts = '2026-06-05T10:00:00.000Z';
+    expect(parseSuiteProfile({ language: 'en-US', language_updated_at: ts })).toMatchObject({
+      language: 'en-US',
+      languageUpdatedAt: Date.parse(ts),
+    });
+    expect(parseSuiteProfile({ profile: { language: 'zh', languageUpdatedAt: 1700000000000 } })).toMatchObject({
+      language: 'zh-CN',
+      languageUpdatedAt: 1700000000000,
+    });
+    expect(parseSuiteProfile({ user: { preferences: { language: 'system', language_updated_at: ts } } })).toMatchObject({
+      language: 'system',
+      languageUpdatedAt: Date.parse(ts),
+    });
+    expect(parseSuiteProfile({ prefs_json: { language: 'en-GB', language_updated_at: ts } })).toMatchObject({
+      language: 'en-US',
+      languageUpdatedAt: Date.parse(ts),
+    });
+  });
+
+  it('applies newer remote profile language and preserves newer local language preference', async () => {
+    const scope = authenticatedAccountId(session)!;
+    useInkStore.getState().setWorkspaceSettings({ syncEnabled: true });
+    useI18nStore.getState().selectScope(scope);
+
+    request.mockResolvedValueOnce(Response.json({
+      account_id: 'reader',
+      language: 'en-US',
+      language_updated_at: '2026-06-01T12:00:00.000Z',
+    }));
+    await act(refresh);
+    expect(useI18nStore.getState().preference).toBe('en-US');
+    expect(useI18nStore.getState().scope).toBe(scope);
+
+    // Local change with newer timestamp should not be overwritten by older profile payload
+    const newerLocal = Date.parse('2026-06-02T12:00:00.000Z');
+    vi.mocked(Date.now).mockReturnValue(newerLocal);
+    useI18nStore.getState().setLanguage('zh-CN');
+
+    vi.mocked(Date.now).mockReturnValue(newerLocal + 61_000);
+    request.mockResolvedValueOnce(Response.json({
+      account_id: 'reader',
+      language: 'en-US',
+      language_updated_at: '2026-06-01T12:00:00.000Z',
+    }));
+    await act(refresh);
+    expect(useI18nStore.getState().preference).toBe('zh-CN');
+
+    // Signing out resets i18n scope
+    act(clearActiveSuiteProfile);
+    expect(useI18nStore.getState().scope).toBeNull();
   });
 });

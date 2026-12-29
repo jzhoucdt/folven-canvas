@@ -89,3 +89,20 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run Rust tests
         run: cargo test
+
+  rust-windows:
+    name: Rust Windows (Clippy)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Run Clippy (Windows)
+        run: cargo clippy --all-targets -- -D warnings

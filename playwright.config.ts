@@ -12,6 +12,7 @@ export default defineConfig({
   reporter: process.env.CI ? [['github'], ['list']] : [['list']],
   use: {
     baseURL: 'http://127.0.0.1:4173',
+    locale: 'zh-CN',
     viewport: { width: 1440, height: 900 },
     trace: 'on-first-retry',
     launchOptions: executablePath ? { executablePath } : undefined,

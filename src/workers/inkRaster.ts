@@ -40,6 +40,7 @@ export interface StrokeDelta {
 export type InkRasterMessage =
   | { id: number; request: InkRasterRequest }
   | { kind: 'delete'; strokeIds: string[] }
+  | { kind: 'trim'; maxEntries: number; maxGeometry: number }
   | { kind: 'render'; id: number; tile: InkRasterTile; strokeIds: string[]; delta?: StrokeDelta };
 export type InkRasterResponse = { id: number } & (
   | { kind: 'bitmap'; bitmap: ImageBitmap }
@@ -129,6 +130,34 @@ export class InkRasterCache {
     this.strokes.clear();
     this.segments.clear();
     this.geometryOrder.clear();
+  }
+
+  trim(maxEntries: number, maxGeometry = maxCachedRasterGeometry, protectedIds: ReadonlySet<string> = new Set()): void {
+    const geometryLimit = Math.max(0, Math.floor(maxGeometry));
+    while (this.geometryOrder.size > geometryLimit) {
+      const oldestId = this.geometryOrder.values().next().value;
+      if (oldestId === undefined) break;
+      this.geometryOrder.delete(oldestId);
+      const oldest = this.strokes.get(oldestId);
+      if (oldest) {
+        oldest.geometry = undefined;
+        oldest.zoom = undefined;
+        oldest.engineV2 = undefined;
+      }
+    }
+    const entryLimit = Math.max(0, Math.floor(maxEntries));
+    if (this.strokes.size > entryLimit) {
+      const limit = Math.max(entryLimit, protectedIds.size);
+      for (const id of this.strokes.keys()) {
+        if (this.strokes.size <= limit) break;
+        if (protectedIds.has(id)) continue;
+        this.strokes.delete(id);
+        this.geometryOrder.delete(id);
+      }
+    }
+    if (entryLimit === 0 && protectedIds.size === 0) {
+      this.segments.clear();
+    }
   }
 
   private apply({ strokes, points: buffer, extended }: StrokeDelta): void {
