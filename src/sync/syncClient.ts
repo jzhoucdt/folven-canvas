@@ -1,3 +1,4 @@
+import type { LanguagePreference } from '../i18n/types';
 import type {
   CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, RemoteSessionState,
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
@@ -86,6 +87,8 @@ export function isCloudQuotaError(error: unknown): error is CloudQuotaError {
 export interface AccountPreferences {
   inkos_startup_behavior?: 'restore_last' | 'always_bookshelf';
   inkos_default_sync_mode?: 'cloud' | 'local';
+  language?: LanguagePreference;
+  language_updated_at?: string;
 }
 
 export interface StorageWorkspaceItem {
@@ -1054,19 +1057,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   }
 
   return {
-    getPreferences: async (): Promise<AccountPreferences> => {
-      try { return await json<AccountPreferences>('/api/preferences'); }
+    folvenIdLanguage: {
+      getPreferences: (signal: AbortSignal) => json<unknown>('/api/preferences/language', 'GET', undefined, signal),
+      patchPreferences: (patch: AccountPreferences, signal: AbortSignal) =>
+        json<unknown>('/api/preferences/language', 'PATCH', patch, signal),
+    },
+    getPreferences: async (signal?: AbortSignal): Promise<AccountPreferences> => {
+      try { return await json<AccountPreferences>('/api/preferences', 'GET', undefined, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me');
+        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me', 'GET', undefined, signal);
         return me.preferences ?? {};
       }
     },
-    patchPreferences: async (patch: AccountPreferences): Promise<unknown> => {
-      try { return await json('/api/preferences', 'PATCH', patch); }
+    patchPreferences: async (patch: AccountPreferences, signal?: AbortSignal): Promise<unknown> => {
+      try { return await json('/api/preferences', 'PATCH', patch, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        return json('/api/id/me', 'PATCH', { preferences: patch });
+        return json('/api/id/me', 'PATCH', { preferences: patch }, signal);
       }
     },
     getStorageSummary: () => json<StorageSummary>('/api/storage/summary'),

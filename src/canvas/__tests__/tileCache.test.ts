@@ -369,7 +369,7 @@ describe('static ink tiles', () => {
     expect(drawStroke).toHaveBeenCalledTimes(2);
   });
 
-  it('counts viewport candidates once and excludes hidden, transparent and offscreen strokes', () => {
+  it('counts visible tile candidates once and excludes hidden, transparent and off-tile strokes', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     const cache = new InkTileCache();
     const ctx = makeContext();
@@ -377,8 +377,10 @@ describe('static ink tiles', () => {
     const base = makeStroke();
     const points = base.points.map((point) => ({ ...point, x: point.x - 400 }));
     const shown = { ...base, points, bbox: strokeBounds({ ...base, points }) };
+    const offTilePoints = base.points.map((point) => ({ ...point, x: point.x + 100 }));
+    const outside = { ...base, id: 'outside', points: offTilePoints, bbox: strokeBounds({ ...base, points: offTilePoints }) };
     const strokes = [shown, { ...shown, id: 'hidden' }, { ...shown, id: 'other', layerId: 'other' },
-      { ...shown, id: 'transparent', layerId: 'transparent' }, { ...base, id: 'outside' }];
+      { ...shown, id: 'transparent', layerId: 'transparent' }, outside];
     cache.setContent({ strokes, index: new StrokeSpatialIndex(strokes), order: new Map(),
       layers: new Set(['main', 'transparent']), layerOpacity: new Map([['transparent', 0]]),
       hidden: new Set(['hidden']), darkPaper: false });
@@ -389,7 +391,7 @@ describe('static ink tiles', () => {
     expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual([shown.id]);
   });
 
-  it('inserts only visible tail appends into the viewport RBush and rebuilds after a replacement or pan', () => {
+  it('queries visible tiles directly without viewport RBush allocations across tail appends, replacements, and pans', () => {
     const cache = new InkTileCache();
     const ctx = makeContext() as unknown as CanvasRenderingContext2D;
     const camera = { x: 0, y: 0, zoom: 1 };
@@ -402,44 +404,56 @@ describe('static ink tiles', () => {
     const hidden = new Set<string>();
     const content = { strokes, index, order, layers, hidden, darkPaper: false };
     const paint = () => cache.paint(ctx, camera, 1, -1, vi.fn());
-    cache.setContent(content);
-    paint();
-    expect(query).toHaveBeenCalledOnce();
-    expect(cache.renderStats()).toMatchObject({ indexScanned: 5075, indexHit: 5075 });
-
-    const placedAt = (id: string, y: number) => {
-      const points = base.points.map((point) => ({ ...point, x: point.x - 350, y }));
-      return { ...base, id, points, bbox: strokeBounds({ ...base, points }) };
-    };
-    const visible = placedAt('visible', 300);
-    const outside = placedAt('outside', 900);
-    const appended = [visible, outside];
-    appended.forEach((stroke, i) => { index.insert(stroke); order.set(stroke.id, strokes.length + i); });
-    const next = [...strokes, ...appended];
     const load = vi.spyOn(RBush.prototype, 'load');
     const insert = vi.spyOn(RBush.prototype, 'insert');
     try {
+      cache.setContent(content);
+      paint();
+      expect(query).toHaveBeenCalledTimes(4);
+      expect(load).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+      // base straddles tile (0,0) and tile (1,0), so both tiles scan and hit all 5075 strokes.
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 10150, indexHit: 10150 });
+
+      const placedAt = (id: string, y: number) => {
+        const points = base.points.map((point) => ({ ...point, x: point.x - 350, y }));
+        return { ...base, id, points, bbox: strokeBounds({ ...base, points }) };
+      };
+      const visible = placedAt('visible', 300);
+      const outside = placedAt('outside', 900);
+      const appended = [visible, outside];
+      appended.forEach((stroke, i) => { index.insert(stroke); order.set(stroke.id, strokes.length + i); });
+      const next = [...strokes, ...appended];
+
+      query.mockClear();
+      load.mockClear();
+      insert.mockClear();
       vi.mocked(drawStroke).mockClear();
       cache.setContent({ ...content, strokes: next }, { inserted: appended, removed: [] });
       paint();
+      // Tile (0,0) is updated in-place via appendTileStrokes; unsettled partial fallback queries only the small dirty rect.
       expect(query).toHaveBeenCalledOnce();
       expect(load).not.toHaveBeenCalled();
-      expect(insert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stroke: visible }));
-      expect(cache.renderStats()).toMatchObject({ indexScanned: 5076, indexHit: 5076 });
+      expect(insert).not.toHaveBeenCalled();
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 10152, indexHit: 10152 });
       expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['visible']);
 
       const replacement = placedAt(visible.id, 950);
       index.insert(replacement);
+      query.mockClear();
+      load.mockClear();
       cache.setContent({ ...content, strokes: [...strokes, replacement, outside] }, { inserted: [replacement], removed: [visible] });
       paint();
-      expect(query).toHaveBeenCalledTimes(2);
-      expect(load).toHaveBeenCalledOnce();
-      expect(cache.renderStats()).toMatchObject({ indexScanned: 5075, indexHit: 5075 });
+      expect(query).toHaveBeenCalledTimes(3);
+      expect(load).not.toHaveBeenCalled();
+      expect(cache.renderStats()).toMatchObject({ indexScanned: 10152, indexHit: 10152 });
 
+      query.mockClear();
+      load.mockClear();
       camera.y = -600;
       paint();
-      expect(query).toHaveBeenCalledTimes(3);
-      expect(load).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(load).not.toHaveBeenCalled();
       expect(cache.renderStats()).toMatchObject({ indexScanned: 2, indexHit: 2 });
     } finally {
       load.mockRestore();
@@ -458,7 +472,7 @@ describe('static ink tiles', () => {
 
     cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
 
-    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outline: expect.any(Array) }));
+    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outlineFlat: expect.any(Float32Array) }));
     expect(cache.renderStats()).toMatchObject({ raster: { thread: 'main', degraded: true, reasons: ['worker-unavailable'] } });
     expect(cache.renderStats().drawStrokeCalls).toBeGreaterThan(0);
     expect(ctx.drawImage).toHaveBeenCalled();
@@ -1281,6 +1295,91 @@ describe('static ink tiles', () => {
     } finally {
       now.mockRestore();
       for (const cleanup of cleanups) cleanup();
+    }
+  });
+
+  it('populates full tile bounds without viewport clipping and preserves edge tiles across 20 pan steps', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    ctx.canvas.width = 300;
+    ctx.canvas.height = 300;
+    const inside = makeStrokeAt('inside', 60, 60);
+    const edgeOffViewport = makeStrokeAt('edge-off-viewport', 420, 60);
+    const strokes = [inside, edgeOffViewport];
+    const index = new StrokeSpatialIndex(strokes);
+    const query = vi.spyOn(index, 'queryViewport');
+    const load = vi.spyOn(RBush.prototype, 'load');
+    cache.setContent({
+      strokes, index, order: new Map(strokes.map((stroke, i) => [stroke.id, i])),
+      layers: new Set(['main']), hidden: new Set(), darkPaper: false,
+    });
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      // Full-tile query must include edgeOffViewport even though it lies outside the 300px viewport.
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['inside', 'edge-off-viewport']);
+      expect(ctx.drawImage).toHaveBeenCalledOnce();
+      const warmedBitmap = ctx.drawImage.mock.calls[0][0];
+
+      query.mockClear();
+      load.mockClear();
+      vi.mocked(drawStroke).mockClear();
+
+      // Pan 20 steps across tile (0,0) exposing x = 300..500 without entering a new tile key.
+      for (let step = 1; step <= 20; step++) {
+        ctx.drawImage.mockClear();
+        cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: -step * 10.25, y: 0, zoom: 1 }, 1, 1, vi.fn());
+        expect(ctx.drawImage).toHaveBeenCalledOnce();
+        expect(ctx.drawImage.mock.calls[0][0]).toBe(warmedBitmap);
+        expect(cache.renderStats().drawStrokeCalls).toBe(0);
+      }
+      expect(query).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(drawStroke).not.toHaveBeenCalled();
+    } finally {
+      load.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it('refreshes tile strokes when padding expands on zoom-out and avoids re-querying on zoom-in', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    ctx.canvas.width = 300;
+    ctx.canvas.height = 300;
+    const center = makeStrokeAt('center', 100, 100);
+    const base = makeStroke();
+    const padPoints = [{ ...base.points[0], x: -32, y: 100 }, { ...base.points[1], x: -4, y: 100 }];
+    const rawPadBBox = strokeBounds({ ...base, points: padPoints });
+    const shiftX = -1.5 - rawPadBBox.maxX;
+    const shiftedPadPoints = padPoints.map((point) => ({ ...point, x: point.x + shiftX }));
+    const inExpandedPadding = { ...base, id: 'pad-edge', points: shiftedPadPoints, bbox: strokeBounds({ ...base, points: shiftedPadPoints }) };
+    const strokes = [center, inExpandedPadding];
+    const index = new StrokeSpatialIndex(strokes);
+    const query = vi.spyOn(index, 'queryViewport');
+    cache.setContent({
+      strokes, index, order: new Map(strokes.map((stroke, i) => [stroke.id, i])),
+      layers: new Set(['main']), hidden: new Set(), darkPaper: false,
+    });
+    try {
+      // screenScale = 1 -> level 0, padding = 1 (tileBounds minX = -1). pad-edge maxX = -1.5 < -1.
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['center']);
+
+      // Zoom out within level 0 to screenScale = 0.75 -> padding = 2 (tileBounds minX = -2). pad-edge maxX = -1.5 >= -2.
+      query.mockClear();
+      vi.mocked(drawStroke).mockClear();
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .75 }, 1, .75, vi.fn());
+      expect(query).toHaveBeenCalledOnce();
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual(['center', 'pad-edge']);
+
+      // Zoom back in to screenScale = 1 -> padding = 1 < tile.padding (2), so no re-query is needed.
+      query.mockClear();
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      cache.clear();
     }
   });
 });
