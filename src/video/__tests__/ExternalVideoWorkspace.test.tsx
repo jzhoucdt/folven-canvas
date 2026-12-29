@@ -322,6 +322,7 @@ describe('External video playback', () => {
     const { container, unmount } = show(webdav);
     await advance(0);
     expect(container.querySelector('video')?.src).toBe(`${serverUrl}/stream?ticket=first`);
+    fireEvent.play(container.querySelector('video')!);
     await advance(79_999);
     expect(request).toHaveBeenCalledTimes(1);
     await advance(1);
