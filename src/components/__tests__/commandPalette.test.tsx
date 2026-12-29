@@ -10,6 +10,7 @@ import { flushLibrary, newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import { addResourceToConfig, resolveStudyWorkspace } from '../../store/workspaceModel';
 import { CommandPalette } from '../CommandPalette';
+import { resetWorkspaceOcrProgressForTest, setWorkspaceOcrProgress } from '../../engine/ocrProgress';
 
 const noop = () => undefined;
 
@@ -22,10 +23,34 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  resetWorkspaceOcrProgressForTest();
   vi.restoreAllMocks();
   await flushLibrary();
   await inkDb.delete();
   vi.unstubAllGlobals();
+});
+
+it('shows live OCR indexing hint only for an active multi-cluster run', async () => {
+  document.documentElement.lang = 'zh-CN';
+  useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ocrProvider: 'rapidocr' } });
+  setWorkspaceOcrProgress({ active: true, completed: 1, total: 3, targetId: 'board:test' });
+  render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
+  expect(screen.getByText('后台正在识别手写笔迹 (1/3)，结果将实时更新')).toBeTruthy();
+
+  setWorkspaceOcrProgress({ active: true, completed: 1, total: 1, targetId: 'board:test' });
+  await waitFor(() => expect(screen.queryByText(/后台正在识别手写笔迹/)).toBeNull());
+  setWorkspaceOcrProgress({ active: false, completed: 0, total: 0, targetId: null });
+  await waitFor(() => expect(screen.queryByText(/后台正在识别手写笔迹/)).toBeNull());
+});
+
+it('uses the English live OCR indexing hint when the document locale is English', async () => {
+  document.documentElement.lang = 'en-US';
+  useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ocrProvider: 'rapidocr' } });
+  setWorkspaceOcrProgress({ active: true, completed: 2, total: 4, targetId: 'board:test' });
+  render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
+  expect(screen.getByText('Indexing handwriting in background (2/4); results update live')).toBeTruthy();
+  useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, ocrProvider: 'disabled' } });
+  await waitFor(() => expect(screen.queryByText(/Indexing handwriting in background/)).toBeNull());
 });
 
 it('opens the child PDF from a title search using its dock resource ID', async () => {
