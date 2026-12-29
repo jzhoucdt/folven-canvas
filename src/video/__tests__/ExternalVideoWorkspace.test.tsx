@@ -140,6 +140,10 @@ describe('External video playback', () => {
     expect(request).toHaveBeenCalledTimes(3);
     expect(screen.getByRole('alert').textContent).toContain('视频流加载中断，请点击重试');
     expect(container.querySelector('.video-loading')).toBeNull();
+    const stage = container.querySelector<HTMLElement>('.video-workspace')!;
+    fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+    await advance(1800);
+    expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
     const retry = screen.getByRole('button', { name: '重试' });
     expect(retry).toBeTruthy();
     fireEvent.click(retry);
@@ -272,7 +276,7 @@ describe('External video playback', () => {
     vi.mocked(video.play).mockClear();
     await advance(61_000);
 
-    fireEvent.click(screen.getByRole('button', { name: '播放' }));
+    fireEvent.click(video);
 
     expect(video.play).toHaveBeenCalledOnce();
     expect(video.paused).toBe(false);
@@ -302,7 +306,7 @@ describe('External video playback', () => {
     fireEvent.pause(video);
     await advance(pauseTime);
 
-    fireEvent.click(screen.getByRole('button', { name: '播放' }));
+    fireEvent.click(video);
     await advance(0);
     expect(request).toHaveBeenCalledTimes(2);
     expect(video.play).not.toHaveBeenCalled();
@@ -409,34 +413,37 @@ describe('External video playback', () => {
     expect(request.mock.calls.filter(([input]) => String(input).includes('/stream-ticket/'))).toHaveLength(1);
   });
 
-  it('hides both overlays after 2500ms and reveals them on activity, pause or end', async () => {
+  it('hides the controls and stream badge after 1800ms during playback or pause once buffering clears', async () => {
     vi.useFakeTimers();
     mockAllowedBaidu();
     const { container } = show(baidu);
     await advance(0);
     const stage = container.querySelector<HTMLElement>('.video-workspace')!;
     const video = container.querySelector('video')!;
+    Object.defineProperty(video, 'readyState', { value: HTMLMediaElement.HAVE_FUTURE_DATA });
     expect(stage.querySelector('.video-controls')).toBeTruthy();
     expect(stage.querySelector('.video-source-badge')).toBeTruthy();
     loadVideo(video);
-    await advance(10_000);
+    expect(stage.querySelector('.video-loading[data-visible]')).toBeTruthy();
+    fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+    await advance(1800);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: '播放' }));
-    await advance(2499);
+
+    fireEvent.canPlay(video);
+    await advance(1799);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
     await advance(1);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
-    for (const reveal of [fireEvent.pointerMove, fireEvent.mouseMove, fireEvent.pointerEnter, fireEvent.touchStart, fireEvent.keyDown]) {
-      reveal(stage, { key: 'ArrowRight' });
-      expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
-      await advance(2500);
-      expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
-    }
-    fireEvent.pause(video);
-    await advance(2500);
+
+    fireEvent.click(video);
+    expect(video.paused).toBe(false);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
-    fireEvent.play(video);
-    await advance(2500);
+    await advance(1800);
+    expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
+    fireEvent.click(video);
+    expect(video.paused).toBe(true);
+    expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
+    await advance(1800);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
     fireEvent.ended(video);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
@@ -449,17 +456,19 @@ describe('External video playback', () => {
     await advance(0);
     const stage = container.querySelector<HTMLElement>('.video-workspace')!;
     const video = container.querySelector('video')!;
+    Object.defineProperty(video, 'readyState', { value: HTMLMediaElement.HAVE_FUTURE_DATA });
     loadVideo(video);
-    fireEvent.click(screen.getByRole('button', { name: '播放' }));
+    fireEvent.canPlay(video);
 
     for (const selector of ['.video-controls', '.video-source-badge']) {
       const overlay = stage.querySelector<HTMLElement>(selector)!;
-      fireEvent.pointerEnter(overlay);
+      fireEvent.pointerEnter(overlay, { pointerType: 'mouse' });
       await advance(5000);
       expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
-      fireEvent.pointerLeave(overlay);
+      fireEvent.pointerLeave(overlay, { relatedTarget: video, pointerType: 'mouse' });
     }
 
+    fireEvent.pointerMove(stage, { pointerType: 'mouse' });
     const slider = screen.getByRole('slider', { name: '播放进度' });
     fireEvent.pointerDown(slider);
     fireEvent.change(slider, { target: { value: 20 } });
@@ -467,19 +476,26 @@ describe('External video playback', () => {
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
     expect(video.currentTime).toBe(20);
     fireEvent.pointerUp(window);
-    await advance(2500);
+    await advance(1800);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
 
-    fireEvent.pointerMove(stage);
-    fireEvent.click(screen.getByRole('combobox', { name: '播放速度' }));
+    fireEvent.pointerMove(stage, { pointerType: 'mouse' });
+    const speedTrigger = screen.getByRole('combobox', { name: '播放速度' });
+    fireEvent.pointerDown(speedTrigger, { pointerType: 'mouse' });
+    fireEvent.click(speedTrigger);
     await advance(0);
     expect(screen.getByRole('listbox')).toBeTruthy();
     await advance(5000);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
-    fireEvent.click(screen.getByRole('option', { name: '1.5×' }));
+    const speedOption = screen.getByRole('option', { name: '1.5×' });
+    fireEvent.pointerDown(speedOption, { pointerType: 'mouse' });
+    fireEvent.click(speedOption);
     await advance(0);
     expect(video.playbackRate).toBe(1.5);
-    await advance(2500);
+    expect(document.activeElement).toBe(speedTrigger);
+    await advance(1799);
+    expect(stage.hasAttribute('data-controls-hidden')).toBe(false);
+    await advance(1);
     expect(stage.hasAttribute('data-controls-hidden')).toBe(true);
   });
 });
