@@ -295,6 +295,60 @@ describe('Wave 4B transfer UI', () => {
     expect(onSync).toHaveBeenCalledOnce();
   });
 
+  it('shows queued feedback when manual sync is requested during an active sync', async () => {
+    const onSync = vi.fn(() => new Promise<void>(() => undefined));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(onSync).toHaveBeenCalledOnce();
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    expect(queue()?.querySelector('.transfer-manual-feedback-queued .transfer-sync-spin')).toBeTruthy();
+  });
+
+  it.each([
+    [{ repairedBlobs: 0 }, '已同步 · 云端已是最新'],
+    [{ repairedBlobs: 3 }, '已同步 · 补传 3 个文件'],
+  ])('shows the completed manual sync result %s and clears it after four seconds', async (result, expected) => {
+    vi.useFakeTimers();
+    let finish!: (value: typeof result) => void;
+    const onSync = vi.fn(() => new Promise<typeof result>((resolve) => { finish = resolve; }));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('正在检查云端同步…');
+    expect(queue()?.querySelector('.transfer-manual-feedback-checking .transfer-sync-spin')).toBeTruthy();
+    await act(async () => { finish(result); await Promise.resolve(); });
+    expect(queue()?.textContent).toContain(expected);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(queue()?.textContent).not.toContain(expected);
+  });
+
+  it('shows returned sync errors as inline alerts', async () => {
+    const onSync = vi.fn().mockResolvedValue('服务器连接失败');
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    await act(async () => { await Promise.resolve(); });
+    expect(queue()?.querySelector('[role="alert"]')?.textContent).toContain('服务器连接失败');
+    expect(queue()?.querySelector('.transfer-manual-feedback-error')).toBeTruthy();
+  });
+
+  it('completes standalone prop driven feedback when syncStatus leaves the in-flight state', async () => {
+    const onSync = vi.fn();
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" syncProgress={{
+      stage: 'done', stageLabel: '完成', retries: 0, conflictBlocked: false, aborted: false,
+    }} />);
+    expect(queue()?.textContent).toContain('已同步 · 云端已是最新');
+  });
+
   it('shows sync stage progress and structured failure details in the status popover', async () => {
     await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
     await render(<TransferStatusPill syncStatus="正在同步 · 推送 3/12 批 · 214/880 条 · 已耗时 42 秒"

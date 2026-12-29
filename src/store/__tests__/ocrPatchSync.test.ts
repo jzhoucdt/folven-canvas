@@ -48,6 +48,18 @@ describe('OCR metadata sync patches', () => {
     expect(serialized.length, serialized).toBeLessThan(500);
     expect(serialized).not.toContain('points');
     expect(serialized).not.toContain('compactPoints');
-    expect(operation.value).toMatchObject({ cluster_id: 'ocr:ocr-stroke', dirty: true, transcription: { text: 'x + 2' } });
+    expect(operation.value).toMatchObject({ cluster_id: 'ocr:ocr-stroke', dirty: false, transcription: { text: 'x + 2' } });
+    const state = useInkStore.getState();
+    const savedStrokes = state.strokesByTarget[targetId];
+    const savedTranscription = savedStrokes[0].transcription;
+    expect(savedStrokes[0].dirty).toBe(false);
+    expect(state.saveLocalTranscription(savedStrokes, {
+      clusterId: savedTranscription!.clusterId, text: savedTranscription!.text, latex: savedTranscription!.latex,
+      bbox: savedTranscription!.bbox, updatedAt: savedTranscription!.updatedAt + 10_000,
+      strokeCount: savedTranscription!.strokeCount, strokeHash: savedTranscription!.strokeHash,
+      geometryHash: savedTranscription!.geometryHash, source: savedTranscription!.source,
+    })).toBe(false);
+    expect(useInkStore.getState().strokesByTarget[targetId]).toBe(savedStrokes);
+    expect((await inkDb.syncOps.toArray())).toEqual([operation]);
   });
 });

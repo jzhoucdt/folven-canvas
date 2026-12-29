@@ -4136,6 +4136,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         // Reject a stale cluster as a unit while allowing unrelated clusters to be saved.
         if (indexes.length !== strokes.length) continue;
         const sanitized = sanitizeInkTranscription(transcription);
+        if (strokes.every(({ dirty, cluster_id, transcription: saved }) => dirty === false &&
+          cluster_id === sanitized.clusterId && saved?.clusterId === sanitized.clusterId &&
+          saved.text === sanitized.text && saved.latex === sanitized.latex && saved.source === sanitized.source &&
+          saved.strokeCount === sanitized.strokeCount && saved.strokeHash === sanitized.strokeHash &&
+          saved.geometryHash === sanitized.geometryHash && saved.bbox.minX === sanitized.bbox.minX &&
+          saved.bbox.minY === sanitized.bbox.minY && saved.bbox.maxX === sanitized.bbox.maxX &&
+          saved.bbox.maxY === sanitized.bbox.maxY)) continue;
         for (const index of indexes) accepted.set(index, sanitized);
       }
       if (!accepted.size) return false;
@@ -4144,7 +4151,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       for (const [index, transcription] of accepted) {
         const entity = source[index];
         removed.push({ entity, index });
-        inserted.push({ entity: { ...entity, transcription, cluster_id: transcription.clusterId, updatedAt: transcription.updatedAt }, index });
+        inserted.push({ entity: { ...entity, transcription, cluster_id: transcription.clusterId, dirty: false,
+          updatedAt: transcription.updatedAt }, index });
       }
       set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }]));
       schedulePersistence();

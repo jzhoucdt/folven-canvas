@@ -3,7 +3,7 @@ import RBush from 'rbush';
 import { useOptionalWritingSource } from '../canvas/canvasInteraction';
 import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 import { measureBoundaryOpening } from './cluster';
-import { createLocalOcrProvider, getWorkspaceOcrBackend, isGuestMathAvailable } from './localOcr';
+import { createLocalOcrProvider, getWorkspaceOcrBackend, isGuestMathAvailable, type OcrTranscription } from './localOcr';
 import { useCollabStore } from '../store/collabStore';
 import { getIncrementalStrokeChanges, useInkStore, type LocalTranscriptionUpdate } from '../store/useInkStore';
 import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
@@ -30,6 +30,20 @@ export const MAX_AUTO_OCR_CLUSTER_STROKES = 1000;
 const EMPTY_STROKES: readonly Stroke[] = [];
 const OCR_SLICE_MS = 4;
 const MAX_STEPS_PER_SLICE = 1024;
+const INITIAL_RETRY_DELAY_MS = 60_000;
+const MAX_RETRY_DELAY_MS = 5 * 60_000;
+const ocrCooldowns = new Map<string, { delay: number; retryAt: number }>();
+
+export function resetWorkspaceOcrCooldownsForTest(): void {
+  ocrCooldowns.clear();
+}
+
+function pruneOcrCooldowns(now: number): void {
+  // Keep expired deadlines briefly so a failed retry can still double its previous delay.
+  for (const [key, { retryAt }] of ocrCooldowns) {
+    if (now >= retryAt + MAX_RETRY_DELAY_MS) ocrCooldowns.delete(key);
+  }
+}
 
 function clusterBox(strokes: Stroke[]): BBox {
   return strokes.reduce((box, { bbox }) => ({ minX: Math.min(box.minX, bbox.minX), minY: Math.min(box.minY, bbox.minY),
@@ -235,9 +249,12 @@ function* prepareOcrWork(candidates: readonly Stroke[], clusters: readonly Strok
     const previousId = savedIds.size === 1 ? [...savedIds][0] : undefined;
     const clusterId = previousId && !splitIds.has(previousId) ? previousId : `ocr:${ids[0]}`;
     const stored = findReusableClusterTranscription(group, strokeHash, geometryHash);
-    const bbox = clusterBox(group);
     if (stored) {
-      reusable.push({ strokes: group, transcription: { ...stored, bbox, updatedAt: Date.now(),
+      if (group.every(({ cluster_id, dirty, transcription }) => cluster_id === clusterId && dirty === false &&
+        transcription?.clusterId === clusterId && transcription.strokeCount === ids.length &&
+        transcription.strokeHash === strokeHash && transcription.geometryHash === geometryHash &&
+        transcription.text === stored.text && transcription.latex === stored.latex && transcription.source === stored.source)) continue;
+      reusable.push({ strokes: group, transcription: { ...stored, clusterId, bbox: clusterBox(group), updatedAt: Date.now(),
         strokeCount: ids.length, strokeHash, geometryHash } });
       continue;
     }
@@ -245,7 +262,7 @@ function* prepareOcrWork(candidates: readonly Stroke[], clusters: readonly Strok
       && group.every(({ transcription }) => transcription
         && transcription.strokeCount === ids.length && transcription.strokeHash === strokeHash
         && (transcription.geometryHash === undefined || transcription.geometryHash === geometryHash))) continue;
-    worklist.push({ group, clusterId, strokeCount: ids.length, strokeHash, geometryHash, bbox });
+    worklist.push({ group, clusterId, strokeCount: ids.length, strokeHash, geometryHash, bbox: clusterBox(group) });
   }
   return { reusable, worklist };
 }
@@ -325,6 +342,7 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
       const run = async () => {
         const stopped = () => controller.signal.aborted || Boolean(blocked()) || runToken.current !== token;
         if (stopped()) return;
+        pruneOcrCooldowns(Date.now());
         const currentStrokes = latestStrokes.current;
         const roomHeaders = shareToken ? { 'X-InkOS-Share-Token': shareToken, 'X-InkOS-Share-Session': shareSession } : undefined;
         const guestUnavailable = () => guest && (!roomHeaders || !isGuestMathAvailable(roomHeaders));
@@ -340,13 +358,16 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
         if (!clusters || stopped()) return;
         const work = await slice(prepareOcrWork(plan.candidates, clusters, plan.dirty));
         if (!work || stopped() || guestUnavailable()) return;
-        const { reusable, worklist } = work;
+        const { reusable } = work;
         if (reusable.length && useInkStore.getState().saveLocalTranscriptionsBatch(targetId, reusable)) {
           for (const { strokes } of reusable) for (const { id } of strokes) scan.geometryChanges.delete(id);
         }
+        const now = Date.now();
+        const cooldownKey = (strokeHash: string) => `${targetId}:${strokeHash}`;
+        const worklist = work.worklist.filter(({ strokeHash }) => now >= (ocrCooldowns.get(cooldownKey(strokeHash))?.retryAt ?? 0));
         if (!worklist.length || stopped()) return;
         const provider = createLocalOcrProvider({ engine, backendUrl, authToken, trustedServerUrl, shareHeaders: roomHeaders,
-          ...(guest ? { mode: 'formula' } : {}) });
+          rejectUpstreamFailures: true, ...(guest ? { mode: 'formula' } : {}) });
         setWorkspaceOcrProgress({ active: true, completed: 0, total: worklist.length, targetId });
         let completed = 0;
         for (const { group, clusterId, strokeCount, strokeHash, geometryHash, bbox } of worklist) {
@@ -354,33 +375,29 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
             clearProgress(token);
             return;
           }
+          const key = cooldownKey(strokeHash);
+          let result: OcrTranscription | undefined;
           try {
-            const result = await provider.recognize({ clusterId, strokes: group }, controller.signal);
-            if (stopped()) {
-              clearProgress(token);
-              return;
+            result = await provider.recognize({ clusterId, strokes: group }, controller.signal);
+            ocrCooldowns.delete(key);
+          } catch (error) {
+            if (!stopped() && !(error && typeof error === 'object' && 'name' in error && error.name === 'AbortError')) {
+              const previous = ocrCooldowns.get(key);
+              const delay = previous ? Math.min(previous.delay * 2, MAX_RETRY_DELAY_MS) : INITIAL_RETRY_DELAY_MS;
+              ocrCooldowns.set(key, { delay, retryAt: Date.now() + delay });
+              console.error(error);
             }
-            if (guest && result.provider === 'heuristic') {
-              completed += 1;
-              setWorkspaceOcrProgress({ active: true, completed, total: worklist.length, targetId });
-              continue;
-            }
+          }
+          if (stopped()) {
+            clearProgress(token);
+            return;
+          }
+          if (result && !(guest && result.provider === 'heuristic')) {
             const text = result.text.trim(), latex = result.latex?.trim();
-            if (!text && !latex) {
-              completed += 1;
-              setWorkspaceOcrProgress({ active: true, completed, total: worklist.length, targetId });
-              continue;
-            }
-            if (useInkStore.getState().saveLocalTranscription(group, { clusterId, text, latex, bbox, updatedAt: Date.now(),
+            if ((text || latex) && useInkStore.getState().saveLocalTranscription(group, { clusterId, text, latex, bbox, updatedAt: Date.now(),
               strokeCount, strokeHash, geometryHash, source: 'local-ocr' })) {
               for (const { id } of group) scan.geometryChanges.delete(id);
             }
-          } catch (error) {
-            if (controller.signal.aborted || runToken.current !== token) {
-              clearProgress(token);
-              return;
-            }
-            console.error(error);
           }
           completed += 1;
           if (runToken.current === token && !controller.signal.aborted && !blocked()) {

@@ -520,7 +520,7 @@ export function waitForBlobRetry(attempt: number, signal?: AbortSignal, retryAft
 }
 
 async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob,
-  owner: NamedBlobOwner, signal?: AbortSignal): Promise<void> {
+  owner: NamedBlobOwner, signal?: AbortSignal): Promise<boolean> {
   if (source.size <= 0) throw new BlobUploadError([{ sha256: hash, workspaceId: owner.workspaceId,
     documentId: owner.documentId, reason: 'Local blob is empty.' }], { retryable: false });
   for (let attempt = 1; attempt <= BLOB_UPLOAD_MAX_ATTEMPTS; attempt++) {
@@ -529,14 +529,14 @@ async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob
       const name = owner.name || (typeof File !== 'undefined' && source instanceof File ? source.name : undefined);
       const result = await uploadBlobSmart(config, { ...owner, sha256: hash, blob: source, name, signal });
       if (result.skipped) {
-        if (await isBlobUploadBlocked(owner)) return;
+        if (await isBlobUploadBlocked(owner)) return false;
         throw new Error('Blob upload was skipped while its operation remained queued.');
       }
       const terminal = Object.values(useTransferStore.getState().items).some((item) => item.sha256 === hash && item.terminal &&
         item.workspaceId === owner.workspaceId && item.documentId === owner.documentId && item.resourceId === owner.resourceId);
       if (terminal) throw new BlobUploadError([{ sha256: hash, workspaceId: owner.workspaceId,
         documentId: owner.documentId, reason: 'Server rejected the blob upload.' }], { retryable: false });
-      return;
+      return true;
     } catch (error) {
       if (error instanceof BlobUploadError) throw error;
       signal?.throwIfAborted();
@@ -550,6 +550,7 @@ async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob
       await waitForBlobRetry(attempt, signal, rateLimited ? error.retryAfterMs : undefined, rateLimited);
     }
   }
+  return false;
 }
 
 export async function uploadDocumentBlobs(config: SyncConfig, client: Client, documents: unknown[], signal?: AbortSignal): Promise<void> {
@@ -676,7 +677,7 @@ export async function uploadEntityImageBlobs(config: SyncConfig, client: Client,
   });
 }
 
-async function reconcileMissingCloudBlobs(config: SyncConfig, client: Client, signal: AbortSignal): Promise<void> {
+async function reconcileMissingCloudBlobs(config: SyncConfig, client: Client, signal: AbortSignal): Promise<number> {
   const accountId = authenticatedAccountId(config);
   const documents = await inkDb.documents.toArray();
   const localOnly = localOnlyDocumentIds(documents);
@@ -751,13 +752,14 @@ async function reconcileMissingCloudBlobs(config: SyncConfig, client: Client, si
   }
 
   const candidates = [...ownersByHash.keys()];
-  if (!candidates.length) return;
+  if (!candidates.length) return 0;
   const cached = new Set(await inkDb.blobs.where('sha256').anyOf(candidates).primaryKeys());
   const hashes = candidates.filter((hash) => cached.has(hash));
+  let repairedBlobs = 0;
   for (let start = 0; start < hashes.length; start += BLOB_CHECK_BATCH_SIZE) {
     signal.throwIfAborted();
     const { missing } = await client.checkBlobs(hashes.slice(start, start + BLOB_CHECK_BATCH_SIZE), signal);
-    await runWorkerPool(missing, MAX_CONCURRENT_BLOB_UPLOADS, signal, async (hash, _index, workerSignal) => {
+    await runWorkerPool([...new Set(missing)], MAX_CONCURRENT_BLOB_UPLOADS, signal, async (hash, _index, workerSignal) => {
       await withBlobUploadSlot(workerSignal, async () => {
         workerSignal.throwIfAborted();
         const source = await inkDb.blobs.get(hash);
@@ -765,12 +767,15 @@ async function reconcileMissingCloudBlobs(config: SyncConfig, client: Client, si
         for (const owner of ownersByHash.get(hash) ?? []) {
           workerSignal.throwIfAborted();
           if (await isBlobUploadBlocked(owner)) continue;
-          await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal);
-          break;
+          if (await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal)) {
+            repairedBlobs++;
+            break;
+          }
         }
       });
     });
   }
+  return repairedBlobs;
 }
 
 type ProgressListener = (progress: BlobDownloadProgress) => void;
@@ -2173,8 +2178,14 @@ export async function snapshotIfDue(config: SyncConfig, client: Client, scope: s
   }
 }
 
+interface WorkspaceSyncResult {
+  cursor: number;
+  changed: boolean;
+  repairedBlobs?: number;
+}
+
 let activeSync: { db: InkOSDB; scope: string; token?: string; controller: AbortController;
-  forceBlobReconcile: boolean; promise: Promise<{ cursor: number; changed: boolean }> } | undefined;
+  forceBlobReconcile: boolean; promise: Promise<WorkspaceSyncResult> } | undefined;
 const pullCatchupListeners = new Set<() => void>();
 
 export function isSyncPullCatchingUp(): boolean {
@@ -2293,7 +2304,7 @@ export async function syncWorkspace(
     finishOpenWorkspace?: () => Promise<void>;
     forceBlobReconcile?: boolean;
   } = {},
-): Promise<{ cursor: number; changed: boolean }> {
+): Promise<WorkspaceSyncResult> {
   const generation = accountSessionGeneration();
   const scope = await scopeFor(config);
   const token = config.authToken?.trim();
@@ -2362,9 +2373,10 @@ export async function syncWorkspace(
     const latestState = (await readState(scope))!;
     const shouldReconcileBlobs = options.forceBlobReconcile === true ||
       Date.now() - (latestState.blobReconciledAt ?? 0) >= BLOB_RECONCILE_INTERVAL_MS;
+    let repairedBlobs = 0;
     if (shouldReconcileBlobs) {
       try {
-        await reconcileMissingCloudBlobs(config, client, signal);
+        repairedBlobs = await reconcileMissingCloudBlobs(config, client, signal);
         await inkDb.transaction('rw', inkDb.kv, async () => {
           const next = (await readState(scope))!;
           next.blobReconciledAt = Date.now();
@@ -2396,7 +2408,7 @@ export async function syncWorkspace(
     signal.throwIfAborted();
     await recordLocalSyncOutcome(scope, { ok: true });
     onProgress?.({ stage: pending ? 'pending' : 'done', cursor: result.cursor });
-    return result;
+    return options.forceBlobReconcile || repairedBlobs > 0 ? { ...result, repairedBlobs } : result;
   };
   const lock = globalThis.navigator?.locks;
   let lockTimer: ReturnType<typeof setTimeout> | undefined;
