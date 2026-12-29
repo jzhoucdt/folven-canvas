@@ -158,7 +158,19 @@ function clear(context: CanvasRenderingContext2D, area: BBox) {
   context.clearRect(area.minX, area.minY, area.maxX - area.minX, area.maxY - area.minY);
 }
 
-function expandBoundsWithOutline(bounds: BBox, { outline, outlineSubpaths }: PreparedStrokeGeometry): BBox {
+function expandBoundsWithOutline(bounds: BBox, { outline, outlineFlat, outlineSubpaths, outlineSubpathsFlat }: PreparedStrokeGeometry): BBox {
+  if (outlineSubpathsFlat || outlineFlat) {
+    for (const ring of outlineSubpathsFlat ?? (outlineFlat ? [outlineFlat] : [])) {
+      for (let i = 0; i < ring.length; i += 2) {
+        const x = ring[i], y = ring[i + 1];
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+    return bounds;
+  }
   for (const ring of outlineSubpaths ?? (outline ? [outline] : [])) {
     for (const [x, y] of ring) {
       bounds.minX = Math.min(bounds.minX, x);
