@@ -1,4 +1,4 @@
-import { runtimeAdapter, type RuntimeAdapter } from '../runtime/adapter';
+import { runtimeAdapter, WebRuntimeAdapter, type RuntimeAdapter } from '../runtime/adapter';
 
 export const BLOB_REVOKE_DELAY_MS = 60_000;
 
@@ -87,7 +87,8 @@ export async function downloadBlob(
   const adapter = options.adapter ?? runtimeAdapter;
 
   // Tier 1: Native Android Tauri save/share bridge.
-  if (typeof adapter.saveExportFile === 'function') {
+  // Skip awaiting WebRuntimeAdapter's no-op so desktop web downloads stay synchronous inside the user gesture.
+  if (!(adapter instanceof WebRuntimeAdapter) && typeof adapter.saveExportFile === 'function') {
     try {
       const nativeResult = await adapter.saveExportFile(typedBlob, safeFilename, resolvedMimeType);
       if (nativeResult.status === 'saved') {

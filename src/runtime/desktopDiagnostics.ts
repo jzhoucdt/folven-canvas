@@ -153,7 +153,7 @@ function downloadReport() {
     sync: syncEvents.snapshot(),
   };
   const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
-  const filename = `InkOS-diagnostics-${new Date().toISOString().replaceAll(':', '-')}.json`;
+  const filename = `Folven-Canvas-diagnostics-${new Date().toISOString().replaceAll(':', '-')}.json`;
   void downloadBlob(blob, filename, 'application/json').catch((error) => {
     console.warn('Failed to export diagnostics report', error);
   });
