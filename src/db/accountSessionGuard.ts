@@ -41,6 +41,7 @@ let blocked = false;
 let foreignCache = false;
 let explicitGuestAccount: Session | undefined;
 const listeners = new Set<() => void>();
+const invalidationListeners = new Set<() => void>();
 const disconnectors = new Set<() => void | Promise<void>>();
 const accountResolvers = new Set<() => Session | undefined>();
 const seen = new Set<string>();
@@ -62,6 +63,13 @@ export function accountSessionGeneration() { return generation; }
 export function invalidateAccountWork(): void {
   generation++;
   abortAuthenticatedSyncRequests();
+  for (const listener of [...invalidationListeners]) {
+    try { listener(); } catch { /* A background observer cannot interrupt account invalidation. */ }
+  }
+}
+export function subscribeAccountWorkInvalidation(listener: () => void): () => void {
+  invalidationListeners.add(listener);
+  return () => { invalidationListeners.delete(listener); };
 }
 export function accountCacheBlocked() { return blocked; }
 export function hasForeignAccountCache() { return foreignCache; }
