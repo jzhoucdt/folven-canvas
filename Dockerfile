@@ -12,6 +12,10 @@ COPY mcp/requirements.txt /tmp/mcp-requirements.txt
 COPY mcp/requirements-http.txt /tmp/mcp-http-requirements.txt
 RUN pip install --no-cache-dir -r /tmp/server-requirements.txt \
     -r /tmp/mcp-requirements.txt -r /tmp/mcp-http-requirements.txt
+ARG INKOS_INSTALL_REALTIME_REDIS=false
+RUN if [ "$INKOS_INSTALL_REALTIME_REDIS" = "true" ]; then \
+      pip install --no-cache-dir 'redis>=5,<8'; \
+    fi
 COPY server/ ./server/
 COPY mcp/ ./mcp/
 COPY sidecar/ ./sidecar/
