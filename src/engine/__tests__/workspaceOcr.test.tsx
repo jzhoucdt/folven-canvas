@@ -9,7 +9,6 @@ import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { MarkdownNote, Stroke } from '../../types/ink';
 import * as localOcr from '../localOcr';
-import { evaluateMathNote } from '../mathNotes';
 import { computePointsBBox } from '../spatialIndex';
 import { getWorkspaceOcrProgress, resetWorkspaceOcrProgressForTest, useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
 import { hashClusterGeometry, hashStrokeIds } from '../transcriptionFingerprint';
@@ -27,7 +26,7 @@ function stroke(id: string, coordinates: [number, number][]): Stroke {
   };
 }
 
-describe('workspace OCR math notes', () => {
+describe('workspace OCR indexing', () => {
   let root: Root;
 
   beforeEach(() => {
@@ -124,15 +123,26 @@ describe('workspace OCR math notes', () => {
       notesByTarget: { [targetId]: previousNote ? [previousNote] : [] },
       workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: true },
     }, true);
-    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({
-      recognize: async ({ clusterId }) => ({ clusterId, text, provider: 'web-backend' }),
-    });
+    const stateBefore = useInkStore.getState();
+    const saveLocalTranscription = vi.spyOn(stateBefore, 'saveLocalTranscription');
+    const addNote = vi.spyOn(stateBefore, 'addNote');
+    const updateNote = vi.spyOn(stateBefore, 'updateNote');
+    const recognize = vi.fn<localOcr.OcrProvider['recognize']>(async ({ clusterId }) => ({
+      clusterId, text, provider: 'web-backend',
+    }));
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
 
     await act(() => root.render(<Workspace />));
     await act(() => vi.advanceTimersByTimeAsync(950));
 
     const state = useInkStore.getState();
     const ids = strokes.map(({ id }) => id).sort();
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(saveLocalTranscription).toHaveBeenCalledExactlyOnceWith(strokes, expect.objectContaining({
+      text, source: 'local-ocr', strokeCount: ids.length, strokeHash: hashStrokeIds(ids),
+    }));
+    expect(addNote).not.toHaveBeenCalled();
+    expect(updateNote).not.toHaveBeenCalled();
     const transcriptions = state.strokesByTarget[targetId]?.map(({ transcription }) => transcription) ?? [];
     expect(transcriptions).toEqual(strokes.map(() => expect.objectContaining({ text, source: 'local-ocr', strokeCount: ids.length,
       strokeHash: hashStrokeIds(ids) })));
@@ -143,24 +153,22 @@ describe('workspace OCR math notes', () => {
     return state.notesByTarget[targetId] ?? [];
   }
 
-  it.each(['2 + 3 =', '\\int_{0}^{5} x^{2} dx ＝', '$$2 + 3 =$$', '\\(2 + 3 =\\)'])('indexes %s without creating a duplicate card', async (text) => {
+  it.each([
+    '1=1', '4=4', 'y=4', 'y = sin(x)', 'v_0 = 2 + 3 * 4', '2 + 3 =', '= 2+3',
+    '= diff(x^2, x)', 'solve(2*x + 5 = 13, x)', 'diff(x^2, x)', 'integrate(x, x)',
+    '\\int_{0}^{5} x^{2} dx ＝', '$$2 + 3 =$$', '\\(2 + 3 =\\)',
+  ])('indexes %s without writing any note', async (text) => {
     expect(await recognize(text)).toEqual([]);
   });
 
-  it('uses the handwritten equals even when OCR drops it', async () => {
+  it('indexes the recognized expression when OCR omits the handwritten equals', async () => {
     expect(await recognize('\\int_{0}^{5} x dx', { trailingInk: true })).toEqual([]);
   });
 
-  it('does not replace a previously saved note during a trailing-equals transcription', async () => {
+  it('does not replace a previously saved math note', async () => {
     const previousNote: MarkdownNote = { id: `math:${targetId}:ocr:body`, targetId, layerId: 'ai-notes',
       content: 'Earlier result', x: 0, y: 30, width: 240, height: 112, collapsed: false, createdAt: 0, updatedAt: 0 };
-    expect(await recognize('2 + 3 =', { previousNote })).toEqual([previousNote]);
-  });
-
-  it('creates a plot card for a function', async () => {
-    const notes = await recognize('y = sin(x)');
-    expect(notes).toEqual([expect.objectContaining({ content: 'y = sin(x)', layerId: 'ai-notes', height: 170 })]);
-    expect(evaluateMathNote(notes[0].content)?.plotPoints).toHaveLength(201);
+    expect(await recognize('y = sin(x)', { previousNote })).toEqual([previousNote]);
   });
 
   it('recognizes intact clusters above 120 strokes', async () => {
@@ -364,13 +372,5 @@ describe('workspace OCR math notes', () => {
     expect(recognize).toHaveBeenCalledTimes(expectedCalls);
     expect(recognize.mock.calls.map(([request]) => request.strokes.length)).toEqual(
       change === 'split' ? [expectedGroupSize, expectedGroupSize] : [expectedGroupSize]);
-  });
-
-  it.each(['= 2+3', '= diff(x^2, x)'])('keeps creating a scalar card for %s', async (text) => {
-    expect(await recognize(text)).toEqual([expect.objectContaining({ content: text, layerId: 'ai-notes', height: 112 })]);
-  });
-
-  it.each(['solve(2*x + 5 = 13, x)', 'diff(x^2, x)', 'integrate(x, x)'])('creates a card for the bare command %s', async (text) => {
-    expect(await recognize(text)).toEqual([expect.objectContaining({ content: `= ${text}`, layerId: 'ai-notes', height: 112 })]);
   });
 });
