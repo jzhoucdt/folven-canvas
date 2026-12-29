@@ -2,6 +2,7 @@ import { Check, CloudDownload, HardDrive, LoaderCircle } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { liveQuery } from 'dexie';
 import { auditOfflineDetachReadiness, executeSafeOfflineDetach, type OfflineDetachAudit, type OfflineDetachProgress } from '../services/offlineDetachAudit';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, type SharedWorkspaceItem } from '../sync/syncClient';
 import { useInkStore } from '../store/useInkStore';
 import { suiteConfig } from '../config/suiteConfig';
@@ -88,7 +89,7 @@ export function OfflineDetachWizardModal({ onClose, onComplete, beforeDetach }: 
     const options = { sharedWorkspaces, estimatedWorkspaceBytes };
     const subscription = liveQuery(() => auditOfflineDetachReadiness(options)).subscribe({
       next: setAudit,
-      error: (reason: unknown) => setError(reason instanceof Error ? reason.message : '暂时无法检查本机数据，请重试。'),
+      error: (reason: unknown) => setError(formatCanvasError(reason, '暂时无法检查本机数据，请重试。')),
     });
     return () => subscription.unsubscribe();
   }, [working, auditVersion, remoteInventoryReady, remoteInventoryError, sharedWorkspaces, estimatedWorkspaceBytes]);
@@ -115,7 +116,8 @@ export function OfflineDetachWizardModal({ onClose, onComplete, beforeDetach }: 
       if (!controller.signal.aborted && mounted.current) { onComplete?.(); onClose(); }
     } catch (reason) {
       if (!controller.signal.aborted && mounted.current) {
-        setError(reason instanceof Error ? reason.message : '下载未完成，请检查网络后重试。');
+        const cause = reason instanceof Error ? reason.cause ?? reason : reason;
+        setError(formatCanvasError(cause, '下载未完成，请检查网络后重试。'));
       }
     } finally {
       if (operation.current === controller) operation.current = null;
@@ -158,7 +160,7 @@ export function OfflineDetachWizardModal({ onClose, onComplete, beforeDetach }: 
     </> : <p className="fv-offline-detach-note" role="status"><LoaderCircle size={14} className="fv-offline-detach-spinner" aria-hidden="true" />正在检查本机工作区与附件…</p>}
     <label className="fv-offline-detach-wipe">
       <input type="checkbox" checked={wipe} disabled={working} aria-describedby={wipeHint} onChange={(event) => setWipe(event.target.checked)} />
-      <span>同时清空这台设备上的本地数据<small id={wipeHint}>适合公用电脑。此操作会一并清除本机安全快照（inkDb.kv），云端原件仍保存在服务器上。</small></span>
+      <span>同时清空这台设备上的本地数据<small id={wipeHint}>适合公用电脑。此操作会一并清除本机安全备份，云端原件仍保存在服务器上。</small></span>
     </label>
     {working && <div className="fv-offline-detach-download" role="status">
       <span><CloudDownload size={15} strokeWidth={1.5} aria-hidden="true" />{progress
