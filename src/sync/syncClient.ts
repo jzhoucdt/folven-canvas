@@ -10,7 +10,9 @@ import { getAbortReason, REQUEST_TIMEOUT_MS, UPLOAD_TIMEOUT_MESSAGE, withRequest
 import { emitCloudQuotaNotice, type CloudQuotaDetails } from './cloudQuotaNotice';
 import { normalizeSyncUrl } from './syncConfig';
 import { assertApiResponseOrigin, isHtmlPayload, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { SyncAbortError, SyncHttpError, SyncStallError } from './syncErrors';
 export { normalizeSyncUrl } from './syncConfig';
+export { SyncAbortError, SyncHttpError, SyncStallError };
 
 export const SYNC_IDLE_TIMEOUT_MS = 45_000;
 /** 快照上传是整包 JSON（大文档可达数十 MB 原始体积），15s 默认超时必然误杀。 */
@@ -49,32 +51,6 @@ export interface SyncProgress {
   pageOps?: number;
   cursor?: number;
   reused?: boolean;
-}
-
-export class SyncStallError extends Error {
-  readonly code = 'sync_stalled';
-  constructor(readonly stage: SyncStage, readonly elapsedMs: number, readonly requestId: string) {
-    super(`同步请求停滞（${Math.round(elapsedMs / 1000)} 秒无响应）`);
-    this.name = 'SyncStallError';
-  }
-}
-
-export class SyncAbortError extends Error {
-  readonly code = 'sync_aborted';
-  constructor(readonly stage: SyncStage, readonly requestId?: string) {
-    super('同步已取消');
-    this.name = 'SyncAbortError';
-  }
-}
-
-export class SyncHttpError extends Error {
-  constructor(readonly status: number, readonly detail?: string, readonly validationIssues?: unknown[],
-    readonly conflict?: { code: string; opId?: string; collection?: string }, readonly clientRequestId?: string,
-    readonly window?: SyncCursorWindow, readonly code?: string, readonly actionUrl?: string,
-    readonly actionLabel?: string, readonly retryAfterMs?: number) {
-    super(`同步请求失败 ${status}${detail ? ` (${detail})` : ''}`);
-    this.name = 'SyncHttpError';
-  }
 }
 
 type AuthenticatedSyncErrorListener = (error: SyncHttpError, config: SyncConfig) => void;
