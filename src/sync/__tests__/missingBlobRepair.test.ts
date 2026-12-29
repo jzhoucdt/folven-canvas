@@ -83,8 +83,9 @@ describe('missing cloud blob repair', () => {
     await prepareWorkspace([workspace, child]);
     await cacheBlob(childHash);
 
-    await syncWorkspace(config);
+    const result = await syncWorkspace(config, undefined, { forceBlobReconcile: true });
 
+    expect(result.repairedBlobs).toBe(1);
     expect(await inkDb.syncOps.count()).toBe(0);
     expect(server.checks).toEqual([[childHash]]);
     expect(server.uploads).toEqual([childHash]);

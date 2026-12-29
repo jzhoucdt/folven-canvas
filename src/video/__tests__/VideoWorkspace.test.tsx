@@ -12,6 +12,7 @@ import { useInkStore } from '../../store/useInkStore';
 import { addResourceToConfig, resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { WorkspaceResource } from '../../types/ink';
 import { VideoWorkspace, type VideoNavigation } from '../VideoWorkspace';
+import { getVideoResumeKeys, readVideoResumePosition } from '../videoResumeMemory';
 import videoWorkspaceCss from '../videoWorkspace.css?raw';
 
 const workspaceId = 'video-workspace';
@@ -186,7 +187,19 @@ describe('VideoWorkspace', () => {
     expect(videoWorkspaceCss).toMatch(/\.video-workspace \.video-controls\s*\{[^}]*position:\s*absolute;/s);
   });
 
-  describe('paused controls', () => {
+  it('uses satin overlays with visibility delayed until the hide fade finishes', () => {
+    const bar = videoWorkspaceCss.match(/\.video-workspace \.video-controls\s*\{([^}]+)\}/)?.[1];
+    const badge = videoWorkspaceCss.match(/\.video-source-badge\s*\{([^}]+)\}/)?.[1];
+    for (const overlay of [bar, badge]) {
+      expect(overlay).toContain('background: linear-gradient(180deg,');
+      expect(overlay).toContain('inset 0 1px 0 rgba(255, 255, 255, 0.18)');
+      expect(overlay).not.toContain('backdrop-filter');
+    }
+    expect(videoWorkspaceCss).toMatch(/\.video-workspace \.video-controls, \.video-workspace \.video-source-badge\s*\{[^}]*visibility: visible;[^}]*visibility 0s linear 0s;/);
+    expect(videoWorkspaceCss).toMatch(/\[data-controls-hidden\] \.video-controls,\s*\.video-workspace\[data-controls-hidden\] \.video-source-badge\s*\{[^}]*visibility: hidden;[^}]*visibility 0s linear 200ms;/);
+  });
+
+  describe('auto-hiding controls', () => {
     const idleDelay = 1800;
     const advance = (ms = idleDelay) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
@@ -199,6 +212,71 @@ describe('VideoWorkspace', () => {
     }
 
     beforeEach(() => { vi.useFakeTimers(); });
+
+    it('keeps the A-B loop and saves the resume position on hidden timeupdates', async () => {
+      const { video, isHidden } = showReadyPaused();
+      const resumeKeys = getVideoResumeKeys(workspaceId, resource);
+      seek(video, 5.125);
+      fireEvent.click(screen.getByLabelText('设置 A 点'));
+      seek(video, 15);
+      fireEvent.click(screen.getByLabelText('设置 B 点'));
+      fireEvent.click(screen.getByLabelText('A-B 循环'));
+      await advance(3000);
+      expect(isHidden()).toBe(true);
+
+      seek(video, 12);
+      expect(readVideoResumePosition(resumeKeys, video.duration)).toBe(12);
+      await advance(3000);
+      seek(video, 15.1);
+      expect(isHidden()).toBe(true);
+      expect(video.currentTime).toBe(5.125);
+      expect(readVideoResumePosition(resumeKeys, video.duration)).toBe(5.125);
+    });
+
+    it('defers time and buffer updates during hidden playback and catches up immediately on reveal', async () => {
+      const { video, stage, isHidden } = showReadyPaused();
+      const slider = screen.getByLabelText<HTMLInputElement>('播放进度');
+      seek(video, 5);
+      fireEvent.click(video);
+      await advance();
+      expect(isHidden()).toBe(true);
+      expect(video.paused).toBe(false);
+
+      const readBuffered = vi.fn(() => ({ length: 1, start: () => 400, end: () => 1200 }));
+      Object.defineProperty(video, 'buffered', { configurable: true, get: readBuffered });
+      seek(video, 67.75);
+      fireEvent.progress(video);
+      expect(readBuffered).not.toHaveBeenCalled();
+      expect(slider.value).toBe('5');
+      expect(screen.getByText('00:05 / 1:06:40')).toBeTruthy();
+      expect(stage.querySelectorAll('.video-buffer')).toHaveLength(2);
+
+      fireEvent.pointerMove(video, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(false);
+      expect(slider.value).toBe('67.75');
+      expect(screen.getByText('01:07 / 1:06:40')).toBeTruthy();
+      expect(stage.querySelectorAll('.video-buffer')).toHaveLength(1);
+      const range = stage.querySelector<HTMLElement>('.video-buffer')!;
+      expect(range.style.left).toBe('10%');
+      expect(range.style.width).toBe('20%');
+    });
+
+    it('syncs a completed seek even when the controls stay hidden', async () => {
+      const { video, stage, isHidden } = showReadyPaused();
+      const slider = screen.getByLabelText<HTMLInputElement>('播放进度');
+      await advance();
+      expect(isHidden()).toBe(true);
+      Object.defineProperty(video, 'buffered', {
+        configurable: true, value: { length: 1, start: () => 100, end: () => 200 },
+      });
+      seek(video, 120);
+      expect(slider.value).toBe('0');
+
+      fireEvent.seeked(video);
+      expect(isHidden()).toBe(true);
+      expect(slider.value).toBe('120');
+      expect(stage.querySelectorAll('.video-buffer')).toHaveLength(1);
+    });
 
     it('hides after 1800ms paused and restarts the idle delay when clicking the video to play and pause', async () => {
       const { video, isHidden } = showReadyPaused();
@@ -515,10 +593,10 @@ describe('VideoWorkspace', () => {
     expect(exit).toHaveBeenCalledOnce();
   });
 
-  it('uses Liquid Glass controls, shows disjoint buffered ranges and supports 0.5× to 3.0×', () => {
+  it('uses the satin control bar, shows disjoint buffered ranges and supports 0.5× to 3.0×', () => {
     const { container, video, unmount } = show();
     expect(video.hasAttribute('controls')).toBe(false);
-    expect(container.querySelector('.video-controls.lg-surface')).toBeTruthy();
+    expect(container.querySelector('.video-controls')?.classList.contains('lg-surface')).toBe(false);
     expect(container.querySelectorAll('.video-buffer')).toHaveLength(2);
     fireEvent.click(screen.getByLabelText('播放'));
     expect(video.paused).toBe(false);
