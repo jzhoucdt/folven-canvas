@@ -433,15 +433,39 @@ describe('signed upload', () => {
 });
 
 describe('signed download', () => {
-  it('uses export URLs for complete downloads and strips owner credentials', async () => {
+  it('uses view URLs by default for complete downloads and strips owner credentials', async () => {
     const server = vi.fn().mockResolvedValueOnce(Response.json(download())).mockResolvedValueOnce(new Response(blob));
     vi.stubGlobal('fetch', server);
     expect(await (await createSyncClient(config).downloadBlob(sha256)).text()).toBe('abc');
-    expect(server.mock.calls[0][0]).toBe(`${endpoint}/url?ttl=1800&purpose=export`);
+    expect(server.mock.calls[0][0]).toBe(`${endpoint}/url?ttl=1800&purpose=view`);
     expect(server.mock.calls[0][1].cache).toBe('no-store');
     expect(server.mock.calls[1][0]).toBe(url);
     expect(server.mock.calls[1][1].cache).toBe('default');
     expect(new Headers(server.mock.calls[1][1].headers).has('Authorization')).toBe(false);
+  });
+
+  it('uses a signed view URL for a guest and streams from the API when the signed request fails', async () => {
+    const shareHeaders = { 'X-InkOS-Share-Token': 'guest', 'X-InkOS-Share-Session': 'unlock' };
+    const server = vi.fn().mockResolvedValueOnce(Response.json(download()))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(new Response(blob));
+    vi.stubGlobal('fetch', server);
+    const result = await createSyncClient({ serverUrl: config.serverUrl, shareHeaders }).downloadBlob(sha256);
+    expect(await result.text()).toBe('abc');
+    expect(server.mock.calls.map(([path]) => path)).toEqual([
+      `${endpoint}/url?ttl=1800&purpose=view`, url, `${endpoint}?redirect=false`,
+    ]);
+    expect(new Headers(server.mock.calls[1][1].headers).has('X-InkOS-Share-Token')).toBe(false);
+    expect(new Headers(server.mock.calls[2][1].headers)).toEqual(new Headers(shareHeaders));
+  });
+
+  it('sends explicit export requests and surfaces the guest export denial', async () => {
+    const server = vi.fn().mockResolvedValueOnce(Response.json({ detail: { code: 'FORK_EXPORT_DISABLED' } }, { status: 403 }));
+    vi.stubGlobal('fetch', server);
+    const client = createSyncClient({ serverUrl: config.serverUrl, shareHeaders: { 'X-InkOS-Share-Token': 'guest' } });
+    await expect(client.downloadBlob(sha256, undefined, { purpose: 'export' })).rejects.toMatchObject({
+      status: 403, code: 'FORK_EXPORT_DISABLED',
+    });
+    expect(server.mock.calls.map(([path]) => path)).toEqual([`${endpoint}/url?ttl=1800&purpose=export`]);
   });
 
   it('coalesces concurrent renewals at exactly five minutes and keeps share credentials on the API', async () => {
@@ -473,7 +497,8 @@ describe('signed download', () => {
     const read = createSyncClient(config).createBlobRangeReader(sha256);
     await read(0, 1);
     await read(1, 2);
-    expect(server.mock.calls.map(([path]) => path)).toEqual([`${endpoint}/url?ttl=1800&purpose=pdf_range`, endpoint, endpoint]);
+    const proxy = `${endpoint}?redirect=false`;
+    expect(server.mock.calls.map(([path]) => path)).toEqual([`${endpoint}/url?ttl=1800&purpose=pdf_range`, proxy, proxy]);
     expect(server.mock.calls[2][1].headers.get('Range')).toBe('bytes=1-1');
   });
 
@@ -484,7 +509,7 @@ describe('signed download', () => {
     const read = createSyncClient(config).createBlobRangeReader(sha256);
     expect(await read(0, 1)).toEqual(new Uint8Array([0]));
     expect(await read(1, 2)).toEqual(new Uint8Array([1]));
-    expect(server.mock.calls[2][0]).toBe(endpoint);
+    expect(server.mock.calls[2][0]).toBe(`${endpoint}?redirect=false`);
     expect(server.mock.calls[4][0]).toBe(url);
   });
 });

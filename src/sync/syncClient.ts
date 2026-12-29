@@ -201,7 +201,7 @@ export interface BlobUploadRequest {
   contentType?: string;
 }
 
-export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail';
+export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail' | 'view';
 
 interface BlobDownloadUrl {
   direct: boolean;
@@ -766,8 +766,9 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function requestBlob(sha256: string, init?: RequestInit): Promise<Response> {
     const hash = encodeURIComponent(sha256);
-    const edgePath = `/api/blobs/${hash}`;
     const method = (init?.method ?? 'GET').toUpperCase();
+    const query = method === 'GET' ? '?redirect=false' : '';
+    const edgePath = `/api/blobs/${hash}${query}`;
     const blobInit: RequestInit | undefined = method === 'GET'
       ? { ...init, cache: init?.cache ?? 'default' }
       : init;
@@ -792,7 +793,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       }
     }
     try {
-      const response = await request(`${sharePath}/${hash}`, blobInit, true);
+      const response = await request(`${sharePath}/${hash}${query}`, blobInit, true);
       void edgeResponse?.body?.cancel().catch(() => undefined);
       fallbackBlobs.add(sha256);
       return response;
@@ -908,7 +909,8 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       });
     } catch (error) {
       signal?.throwIfAborted();
-      if (!shareHeaders && error instanceof SyncHttpError && [401, 403].includes(error.status)) throw error;
+      if (error instanceof SyncHttpError && ((purpose === 'export' && error.code === 'FORK_EXPORT_DISABLED')
+        || (!shareHeaders && [401, 403].includes(error.status)))) throw error;
       return null;
     }
   }
@@ -1085,7 +1087,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function downloadBlob(
     sha256: string, onProgress?: (progress: BlobDownloadProgress) => void,
-    { purpose = 'export', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
+    { purpose = 'view', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
   ): Promise<Blob> {
     const signed = await getBlobUrl(sha256, purpose, options.signal);
     if (signed) {
