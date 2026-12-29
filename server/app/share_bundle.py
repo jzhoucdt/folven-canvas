@@ -139,9 +139,9 @@ def build_share_chunk_response(request: Request, digest: str, data: bytes, encod
         request, representation, memory_bytes=data, head_only=request.method == "HEAD",
     )
     response.headers["Vary"] = SHARE_CHUNK_VARY
-    if response.status_code in (200, 206):
+    if response.status_code in (200, 206, 304):
         response.headers["Cache-Control"] = "private, no-store" if private else SHARE_BUNDLE_IMMUTABLE
-        if encoding in ("gzip", "zstd"):
+        if response.status_code in (200, 206) and encoding in ("gzip", "zstd"):
             response.headers["Content-Encoding"] = encoding
         # Preserve this cache policy through the share privacy middleware.
         request.state.share_bundle_immutable = True
