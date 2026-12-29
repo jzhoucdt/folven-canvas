@@ -75,6 +75,9 @@ describe('signed upload', () => {
     expect(put.headers.get('x-amz-meta-sha256')).toBe(sha256);
     expect(put.headers.get('Content-Type')).toBe(blob.type);
     expect(put.headers.has('Authorization')).toBe(false);
+    expect(put.cache).toBe('no-store');
+    expect(presign.cache).toBe('no-store');
+    expect(commit.cache).toBe('no-store');
     expect(JSON.parse(commit.body)).toEqual({ session_id: 'session', size: 3 });
     expect(commit.headers.get('Authorization')).toBe('Bearer owner');
     expect(onProgress).toHaveBeenLastCalledWith(3, 3);
@@ -194,7 +197,9 @@ describe('signed download', () => {
     vi.stubGlobal('fetch', server);
     expect(await (await createSyncClient(config).downloadBlob(sha256)).text()).toBe('abc');
     expect(server.mock.calls[0][0]).toBe(`${endpoint}/url?ttl=1800&purpose=export`);
+    expect(server.mock.calls[0][1].cache).toBe('no-store');
     expect(server.mock.calls[1][0]).toBe(url);
+    expect(server.mock.calls[1][1].cache).toBe('default');
     expect(new Headers(server.mock.calls[1][1].headers).has('Authorization')).toBe(false);
   });
 
@@ -215,6 +220,8 @@ describe('signed download', () => {
     const meta = `${endpoint}/url?ttl=1800&purpose=thumbnail`;
     expect(server.mock.calls.map(([path]) => path)).toEqual([meta, url, url, meta, url + '/new', url + '/new']);
     expect(server.mock.calls[0][1].headers.get('X-InkOS-Share-Token')).toBe('guest');
+    expect(server.mock.calls[0][1].cache).toBe('no-store');
+    expect(server.mock.calls[1][1].cache).toBe('default');
     expect([...new Headers(server.mock.calls[1][1].headers)]).toEqual([['range', 'bytes=0-0']]);
   });
 
