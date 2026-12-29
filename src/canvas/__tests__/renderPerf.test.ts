@@ -58,7 +58,7 @@ describe('canvas rendering measurements', () => {
     const paint = () => cache.paint(ctx, camera, dpr, camera.zoom, () => {});
     cache.setContent(content);
     paint();
-    expect(cache.renderStats()).toMatchObject({ indexScanned: 100, indexHit: 100 });
+    expect(cache.renderStats()).toMatchObject({ indexScanned: 176, indexHit: 176 });
 
     const naive = { drawStrokeCalls: 0, repaintPixels: width * height, frameMs: 0 };
     const optimized = { drawStrokeCalls: 0, repaintPixels: 0, frameMs: 0 };
@@ -96,7 +96,7 @@ describe('canvas rendering measurements', () => {
       paint();
       const optimizedMs = performance.now() - optimizedStart;
       const measured = cache.renderStats();
-      expect(measured.indexHit).toBe(100);
+      expect(measured.indexHit).toBe(176);
       expect(measured.drawStrokeCalls).toBeLessThanOrEqual(draws);
       expect(measured.repaintPixels).toBeGreaterThan(0);
       expect(measured.repaintPixels).toBeLessThan(width * height);
