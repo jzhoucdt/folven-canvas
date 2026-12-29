@@ -4,6 +4,7 @@ import type { PDFDataRangeTransport, PDFDocumentProxy } from 'pdfjs-dist';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
 import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta, ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
@@ -22,7 +23,7 @@ import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { PdfPageFrame, type PageFrame, type PageSize } from './PdfPageFrame';
 import { effectiveMarginPx } from './margin';
 import { PdfRasterPriority } from './pdfRasterPool';
-import { prepareRasterBlob, registerPdfRasterSource } from './pdfRasterBackend';
+import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
 import { createReadingPositionWriter, readingFocusPosition, readingOffsetRatio, restoreReadingScrollTop } from './readingPosition';
 import { pageRenderWindow } from './pageRenderWindow';
 import { listPdfPages, resolveActivePdfPage, VIRTUAL_PDF_PAGE_SIZE, type OrderedPdfPage } from './pdfPageOrder';
@@ -209,8 +210,8 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       task = loadPdf(input instanceof Uint8Array ? input.slice() : input);
       const pdf = await task.promise;
       controller.signal.throwIfAborted();
-      const blob = input instanceof Uint8Array && prepareRasterBlob(input);
-      if (blob) releaseRaster = registerPdfRasterSource(pdf, blob, source?.sha256);
+      const raster = input instanceof Uint8Array ? prepareRasterSource(input) : undefined;
+      if (raster) releaseRaster = registerPdfRasterSource(pdf, raster);
       return { pdf, firstPage: await pdf.getPage(1), transport: input instanceof InkPdfRangeTransport ? input : undefined };
     }
     const fallback = async (error: unknown) => {
@@ -498,7 +499,53 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
   }, []);
 
+  const saveAnchorRef = useRef(saveAnchor);
+  saveAnchorRef.current = saveAnchor;
+  const setZoomRef = useRef(setZoom);
+  setZoomRef.current = setZoom;
+  const zoomFitAnchorIndexRef = useRef<number | null>(null);
+  const scrollMotionRef = useRef<CameraMotionController | null>(null);
+  const zoomMotionRef = useRef<CameraMotionController | null>(null);
+  if (!scrollMotionRef.current) {
+    scrollMotionRef.current = createCameraMotionController({
+      read: () => {
+        const element = pane.current;
+        return { x: element?.scrollLeft ?? 0, y: element?.scrollTop ?? 0, zoom: 1 };
+      },
+      apply: (camera) => {
+        const element = pane.current;
+        if (!element) return { x: 0, y: 0, zoom: 1 };
+        const maxLeft = element.scrollWidth - element.clientWidth;
+        const maxTop = element.scrollHeight - element.clientHeight;
+        element.scrollLeft = maxLeft > 0 ? Math.max(0, Math.min(maxLeft, camera.x)) : Math.max(0, camera.x);
+        element.scrollTop = maxTop > 0 ? Math.max(0, Math.min(maxTop, camera.y)) : Math.max(0, camera.y);
+        return { x: element.scrollLeft, y: element.scrollTop, zoom: 1 };
+      },
+    });
+  }
+  if (!zoomMotionRef.current) {
+    zoomMotionRef.current = createCameraMotionController({
+      read: () => ({ x: 0, y: 0, zoom: currentView.current.zoom }),
+      apply: (camera) => {
+        const nextZoom = clampZoom(camera.zoom);
+        const element = pane.current;
+        if (element && zoomFitAnchorIndexRef.current !== null) {
+          saveAnchorRef.current(undefined, element.clientHeight * 0.5, zoomFitAnchorIndexRef.current);
+        }
+        setZoomRef.current(nextZoom);
+        return { x: 0, y: 0, zoom: nextZoom };
+      },
+    });
+  }
+  useEffect(() => () => {
+    scrollMotionRef.current?.dispose();
+    zoomMotionRef.current?.dispose();
+  }, []);
+
   const interruptNavigation = useCallback(() => {
+    scrollMotionRef.current?.cancel();
+    zoomMotionRef.current?.cancel();
+    zoomFitAnchorIndexRef.current = null;
     pageLock.current = null;
     if (deferredJump.current === null) return;
     clearTimeout(jumpTimer.current);
@@ -737,13 +784,15 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
     window.addEventListener('blur', flushReading);
     window.addEventListener('pagehide', flushReading);
-    const observer = new ResizeObserver(scheduleScrollUpdate);
-    observer.observe(element);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(scheduleScrollUpdate);
+    if (observer) observer.observe(element);
+    else window.addEventListener('resize', scheduleScrollUpdate);
     return () => {
       window.removeEventListener('blur', flushReading);
       window.removeEventListener('pagehide', flushReading);
       flushReading();
-      observer.disconnect();
+      if (observer) observer.disconnect();
+      else window.removeEventListener('resize', scheduleScrollUpdate);
       cancelAnimationFrame(animationFrame.current);
       animationFrame.current = 0;
       clearTimeout(scrollIdleTimer.current);
@@ -784,28 +833,43 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         element.scrollLeft += normalizeWheelDelta(detail.deltaX, detail.deltaMode);
       }
     };
+    const cancelActiveMotion = () => {
+      if (scrollMotionRef.current?.isActive() || zoomMotionRef.current?.isActive()) interruptNavigation();
+    };
     element.addEventListener('wheel', wheel, { passive: false });
     element.addEventListener(ROUTED_WHEEL_EVENT, routedWheel);
+    element.addEventListener('pointerdown', cancelActiveMotion, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelActiveMotion, { capture: true, passive: true });
     return () => {
       element.removeEventListener('wheel', wheel);
       element.removeEventListener(ROUTED_WHEEL_EVENT, routedWheel);
+      element.removeEventListener('pointerdown', cancelActiveMotion, true);
+      element.removeEventListener('touchstart', cancelActiveMotion, true);
     };
   }, [interruptNavigation, saveAnchor, setZoom, wheelZoomSensitivity]);
 
   useEffect(() => {
     registerFit(() => {
       pauseFollowingViewport();
+      interruptNavigation();
       const element = pane.current;
       if (!element) return;
       const current = currentView.current;
       const index = requestedPage.current - 1;
       const frame = current.layout.frames[index];
       if (!frame) return;
-      saveAnchor(undefined, element.clientHeight * 0.5, index);
-      setZoom(clampZoom((element.clientWidth - sideInset * 2) / (frame.width / current.zoom)));
+      const targetZoom = clampZoom((element.clientWidth - sideInset * 2) / (frame.width / current.zoom));
+      zoomFitAnchorIndexRef.current = index;
+      zoomMotionRef.current?.animateTo(
+        { x: 0, y: 0, zoom: targetZoom },
+        {
+          onSettle: () => { zoomFitAnchorIndexRef.current = null; },
+          onCancel: () => { zoomFitAnchorIndexRef.current = null; },
+        },
+      );
     });
     return () => registerFit(null);
-  }, [registerFit, saveAnchor, setZoom]);
+  }, [interruptNavigation, registerFit]);
 
   const measure = useCallback((page: number, size: PageSize) => {
     setMeasured((previous) => {
@@ -984,10 +1048,13 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const frame = currentView.current.layout.frames[page - 1];
     if (!element || !frame) return;
     pauseFollowingViewport();
-    interruptNavigation();
-    element.scrollTop = pageScrollTop(frame, element.clientHeight);
+    const targetTop = pageScrollTop(frame, element.clientHeight);
     activatePage(page);
-  }, [activatePage, interruptNavigation]);
+    scrollMotionRef.current?.animateTo(
+      { x: element.scrollLeft, y: targetTop, zoom: 1 },
+      { immediate: prefersReducedMotion(), onSettle: () => updateScroll(page) },
+    );
+  }, [activatePage, updateScroll]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1006,12 +1073,13 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const page = Math.min(jump.page, currentView.current.layout.frames.length);
     const frame = currentView.current.layout.frames[page - 1];
     if (!frame) return;
-    const reduceMotion = initialJump.current === jump.nonce || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = initialJump.current === jump.nonce || prefersReducedMotion();
     const positionFor = (current: PageFrame) => {
       const view = currentView.current;
       return jump.bbox ? readingFocusPosition(jump.bbox, current, element, view.layout.width, view.margin, view.zoom)
         : { top: pageScrollTop(current, element.clientHeight), left: element.scrollLeft };
     };
+    scrollMotionRef.current?.cancel();
     deferredJump.current = page;
     const moveToPage = () => {
       const currentFrame = currentView.current.layout.frames[page - 1];
@@ -1031,8 +1099,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     else {
       readingWriter.current?.cancel();
       updateScroll(page);
-      element.scrollTo({ ...positionFor(frame), behavior: 'smooth' });
-      jumpTimer.current = setTimeout(moveToPage, 550);
+      const position = positionFor(frame);
+      scrollMotionRef.current?.animateTo(
+        { x: position.left, y: position.top, zoom: 1 },
+        { onSettle: moveToPage },
+      );
     }
   }, [activatePage, jump, source.id, updateScroll]);
 

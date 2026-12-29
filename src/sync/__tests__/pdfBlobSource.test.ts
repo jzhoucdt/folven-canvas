@@ -295,6 +295,64 @@ describe('PDF source waterfall', () => {
     await expect(source.fallbackDownload()).rejects.toThrow('文件校验失败');
     expect(await inkDb.blobs.get(sha256)).toBeUndefined();
   });
+
+  it('streams byte ranges for cloud-only PDFs above threshold and tracks chunk cache for LRU eviction', async () => {
+    const { bytes, sha256, options } = await makePdf(RANGE_STREAM_THRESHOLD + 1);
+    await inkDb.documents.put({
+      id: options.docId,
+      title: options.name,
+      type: 'pdf',
+      sourceSha256: sha256,
+      syncState: 'cloud-only',
+      createdAt: 1,
+      updatedAt: 1,
+    } as never);
+    const rangeHeaders: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        expect(init.cache).toBe('no-store');
+        return new Response(null, {
+          headers: { 'Accept-Ranges': 'bytes', 'Content-Length': String(bytes.length), 'Content-Type': 'application/pdf' },
+        });
+      }
+      if (url.includes('/url?')) {
+        expect(init?.cache).toBe('no-store');
+        return new Response(null, { status: 404 });
+      }
+      expect(init?.cache).toBe('default');
+      const range = new Headers(init?.headers).get('Range');
+      expect(range).toBeTruthy();
+      rangeHeaders.push(range!);
+      const [start, end] = range!.slice(6).split('-').map(Number);
+      return new Response(bytes.slice(start, end + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const source = await openPdfSourceWithWaterfall(config, options);
+    expect(source.mode).toBe('range');
+    if (source.mode !== 'range') throw new Error('Expected range source for cloud-only PDF');
+
+    const chunkEvent = deferred<unknown>();
+    source.rangeTransport.transportReady(chunkEvent.resolve);
+    source.rangeTransport.requestDataRange(0, 1024);
+    expect(await chunkEvent.promise).toEqual({ type: 'range', begin: 0, chunk: bytes.slice(0, 1024) });
+    expect(rangeHeaders).toEqual(['bytes=0-524287']);
+    expect(await inkDb.blobs.get(sha256)).toBeUndefined();
+    expect(await inkDb.blob_chunks.count()).toBe(1);
+
+    const { getOnDemandCacheStats, evictOnDemandCacheLru } = await import('../onDemandCache');
+    const stats = await getOnDemandCacheStats();
+    expect(stats.itemCount).toBe(1);
+    expect(stats.totalBytes).toBe(524288);
+
+    const evicted = await evictOnDemandCacheLru({ maxBytes: 0, ttlDays: 0 });
+    expect(evicted.evictedSha256s).toEqual([sha256]);
+    expect(await inkDb.blob_chunks.count()).toBe(0);
+    expect((await inkDb.documents.get(options.docId))?.onDemandCachedAt).toBeNull();
+  });
 });
 
 describe('PDF source in a share room', () => {
