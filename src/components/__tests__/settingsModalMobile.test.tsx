@@ -101,7 +101,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
     expect(container.querySelector('footer.settings-rail-version')).toBeNull();
 
     scrollIntoView.mockClear();
-    const syncTab = screen.getByRole('tab', { name: '云同步与服务器' });
+    const syncTab = screen.getByRole('tab', { name: '同步与账号' });
     fireEvent.click(syncTab);
     expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
 
@@ -154,7 +154,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
       expect(scrollIntoView.mock.instances.at(-1)).toBe(aboutTab);
 
       scrollIntoView.mockClear();
-      const syncTab = screen.getByRole('tab', { name: '云同步与服务器' });
+      const syncTab = screen.getByRole('tab', { name: '同步与账号' });
       fireEvent.click(syncTab);
       expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
       expect(scrollIntoView.mock.instances.at(-1)).toBe(syncTab);
@@ -175,14 +175,14 @@ describe('SettingsModal mobile vs desktop layout', () => {
 
     const tablist = screen.getByRole('tablist', { name: '设置分类' });
     expect(tablist.getAttribute('aria-orientation')).toBe('vertical');
-    expect(screen.getByRole('tab', { name: '云同步与服务器' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: '同步与账号' }).getAttribute('aria-selected')).toBe('true');
 
     act(() => {
       media.setMatches(true);
     });
 
     expect(tablist.getAttribute('aria-orientation')).toBe('horizontal');
-    expect(screen.getByRole('tab', { name: '云同步与服务器' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: '同步与账号' }).getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector('.settings-rail-head .ink-dialog-close-btn')).not.toBeNull();
     expect(container.querySelector('.settings-header .ink-dialog-close-btn')).toBeNull();
     expect(mountSpringLensMock).toHaveBeenLastCalledWith(
@@ -195,7 +195,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
     });
 
     expect(tablist.getAttribute('aria-orientation')).toBe('vertical');
-    expect(screen.getByRole('tab', { name: '云同步与服务器' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: '同步与账号' }).getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector('.settings-header .ink-dialog-close-btn')).not.toBeNull();
     expect(container.querySelector('.settings-rail-head .ink-dialog-close-btn')).toBeNull();
     expect(mountSpringLensMock).toHaveBeenLastCalledWith(
