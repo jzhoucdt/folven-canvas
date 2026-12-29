@@ -18,6 +18,11 @@ export interface FtsEntry {
 
 export type IndexedFtsEntry = FtsEntry & { terms: string[] };
 
+export function isSearchableFtsQuery(query: string): boolean {
+  const trimmed = query.trim();
+  return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(trimmed) || [...trimmed].length >= 2;
+}
+
 function normalize(text: string): string {
   return text.normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '');
 }

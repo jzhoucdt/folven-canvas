@@ -3,7 +3,10 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { Check, Feather, LayoutGrid, PanelBottom, Pencil, Plus, RotateCcw, Trash2, Undo2, Wrench, type LucideIcon } from 'lucide-react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
-import { normalizeUiScale, selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
+import {
+  DEFAULT_HIGHLIGHTER_QUICK_INKS, DEFAULT_WRITING_QUICK_INKS, normalizeUiScale, quickInkGroupForBrush,
+  sanitizeQuickInkSlots, selectCanRedo, selectCanUndo, useInkStore,
+} from '../store/useInkStore';
 import { DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS, defaultBrushes, type WheelSlotInput } from '../store/toolSets';
 import { resolveMathAutoMode } from '../store/libraryState';
 import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, ToolSet, WheelSlotConfig, WheelToolKind, MathAutoMode } from '../types/ink';
@@ -13,7 +16,7 @@ import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
   MONOCHROME_LENS_RAMP, PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, buildInkLensGradient, normalizeHex, prismAngleForColor,
-  prismColorAtAngle, relativeLuminance, resolveQuickInks, rgbToHex, sameHex, visibleInkOnDark,
+  prismColorAtAngle, relativeLuminance, rgbToHex, sameHex, visibleInkOnDark,
 } from './colorWheelPalette';
 import {
   FloatingPanel, SelectionBadge, ShapeGlyph,
@@ -918,16 +921,20 @@ function OrbitalDetailArc({ item, index, orientation, darkSurface, clipAvailable
 function QuickIsland({ controller, orientation, onExpand }: {
   controller: PenBoxController; orientation: OrbitalOrientation; onExpand(): void;
 }) {
-  const recent = useInkStore((state) => state.recentColors);
+  const storedQuickInkSlots = useInkStore((state) => state.quickInkSlots);
   const { display, colorAvailable } = controller;
+  const group = quickInkGroupForBrush(display.kind);
+  const quickInks = storedQuickInkSlots
+    ? sanitizeQuickInkSlots(storedQuickInkSlots)[group]
+    : (group === 'highlighter' ? DEFAULT_HIGHLIGHTER_QUICK_INKS : DEFAULT_WRITING_QUICK_INKS);
   return <div className="orb-island-content">
     <GlassRibbon shape={ribbons.quick} orientation={orientation} />
-    {resolveQuickInks(recent).map((hex, index) => {
+    {quickInks.map((hex, index) => {
       const chosen = !display.mixedColor && sameHex(display.color, hex);
-      return <button key={hex} type="button" className={`orb-at orb-lens orb-quick${chosen ? ' is-chosen' : ''}`}
-        aria-label={hex} title={hex} aria-pressed={chosen} data-orbital-quick-ink={hex} disabled={!colorAvailable}
+      return <button key={index} type="button" className={`orb-at orb-lens orb-quick${chosen ? ' is-chosen' : ''}`}
+        aria-label={hex} title={hex} aria-pressed={chosen} data-orbital-quick-ink={hex} data-orbital-quick-slot={index} disabled={!colorAvailable}
         style={{ ...position(orbit.quick, 14 + index * 16, orientation), ...pigment(hex) }}
-        onClick={() => controller.applyColor(hex)}><i /></button>;
+        onClick={() => controller.selectQuickInkSlot(index, hex)}><i /></button>;
     })}
     <i className="orb-at orb-divider" style={position(orbit.quick, 56, orientation)} />
     <button type="button" className="orb-at orb-thickness" data-orbital-thickness-trigger="true"
@@ -968,6 +975,12 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     selectionBadgeCount: isEditingSelection ? controller.selectionCount : undefined,
   }), [selectionKindVisible, isEditingSelection, controller.selectionCount]);
   const layout = useOrbitalLayout(root, popover === 'detail', { isWriting, subscribeWriting }, selectionKindVisible);
+  const [positionTransitionReady, setPositionTransitionReady] = useState(false);
+  useLayoutEffect(() => {
+    setPositionTransitionReady(false);
+    const frame = requestAnimationFrame(() => setPositionTransitionReady(true));
+    return () => cancelAnimationFrame(frame);
+  }, [layout.viewportLeft, layout.viewportTop, layout.width, layout.height, layout.left, layout.right, layout.top, layout.bottom]);
   const { left, right, top, bottom, width, height, viewportLeft, viewportTop, safeLeft, safeRight, safeBottom, dockScale, narrow } = layout;
   const safeBounds = {
     left: viewportLeft + safeLeft, right: viewportLeft + Math.max(safeLeft, width - safeRight),
@@ -1291,6 +1304,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     data-ink-pen-ui="wheel" data-wheel-zone="pen-wheel" data-glass-tone={darkSurface ? 'dark' : undefined}
     data-editing-selection={isEditingSelection || undefined} data-mirrored={mirrored}
     data-orientation={orientation} data-positioned={isCustomPositioned ? 'true' : undefined}
+    data-position-transition-ready={positionTransitionReady ? 'true' : undefined}
     data-repositioned={isCustomPositioned ? 'true' : undefined} data-dragging={isDragging ? 'true' : undefined}
     style={{ '--orb-origin': `${spec.originX}px ${spec.originY}px` } as React.CSSProperties}>
     <div ref={stage} className="rpw-stage" data-positioned={isCustomPositioned ? 'true' : undefined}

@@ -1,9 +1,69 @@
 import { describe, expect, it } from 'vitest'
-import { filterPointsWithOneEuro, OneEuroFilter } from '../inkFilter'
+import { filterPointsWithOneEuro, OneEuroFilter, readPointerMotion } from '../inkFilter'
 import { smoothPoints } from '../pressure'
 
 const hook = (exitX: number) => [[0, 0], [5, 0], [10, 0], [15, 0], [exitX, 5], [exitX * 2 - 15, 10]]
   .map(([x, y], index) => ({ x, y, timestamp: index * 8, pressure: index / 6, tiltX: index, tiltY: -index }))
+
+const motion = (clientX: number, clientY: number, timeStamp: number) => Object.freeze({
+  clientX, clientY, timeStamp, type: 'pointermove', buttons: 1, pressure: .5, tiltX: 0, tiltY: 0,
+  shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+})
+
+describe('coalesced pointer motion', () => {
+  it('keeps distinct samples in spatial order through inverted and equal timestamps', () => {
+    const previous = { event: motion(20, 60, 100), timeStamp: 100 }
+    const arc = [motion(21, 59, 92), motion(21.2, 58.8, 92), motion(24, 56, 98), motion(29, 53, 93)]
+    const main = motion(34, 52, 101)
+    const accepted = readPointerMotion(main, [previous.event, ...arc, { ...arc[3], timeStamp: 95 }, main], previous)
+
+    expect(accepted.map(({ event }) => event)).toEqual([...arc, main])
+    expect(accepted.map(({ timeStamp }) => timeStamp)).toEqual([101, 102, 103, 104, 105])
+    const nextArc = [motion(34.1, 51.9, 102), motion(34.2, 51.8, 103), motion(35, 52, 104)]
+    const continuation = readPointerMotion(nextArc[2], nextArc, accepted.at(-1))
+    expect(continuation.map(({ event }) => event)).toEqual(nextArc)
+    expect(continuation.map(({ timeStamp }) => timeStamp)).toEqual([106, 107, 108])
+    expect(arc.map(({ timeStamp }) => timeStamp)).toEqual([92, 92, 98, 93])
+  })
+
+  it('preserves a continuous 450px curved burst after a 40ms stall', () => {
+    const arc = Array.from({ length: 11 }, (_, index) => {
+      const angle = Math.PI * index / 10
+      return motion(250 - 225 * Math.cos(angle), 30 + 225 * Math.sin(angle), 100 + 4 * index)
+    })
+    const [previous, ...batch] = arc
+    const main = batch.pop()!
+    const subpixel = motion(batch[0].clientX + .03, batch[0].clientY + .2, 105)
+    batch.splice(1, 0, subpixel)
+    const accepted = readPointerMotion(main, batch, { event: previous, timeStamp: previous.timeStamp })
+
+    expect(accepted.map(({ event }) => event)).toEqual([...batch, main])
+    expect(accepted[5].event.clientY).toBe(255)
+    expect(main.clientX - previous.clientX).toBe(450)
+  })
+
+  it('rejects non-finite coordinates, screen origin glitches and isolated jump-and-return samples', () => {
+    const previous = { event: motion(100, 200, 100), timeStamp: 100 }
+    const first = motion(120, 210, 103)
+    const next = motion(140, 230, 105)
+    const main = motion(460, 310, 140)
+    const batch = [first, motion(500, -300, 104), next, motion(0, 0, 106), motion(Infinity, 240, 108)]
+
+    expect(readPointerMotion(main, batch, previous).map(({ event }) => event)).toEqual([first, next, main])
+    expect(readPointerMotion(motion(0, 0, 141), [], { event: main, timeStamp: 140 })).toEqual([])
+  })
+
+  it('keeps pressure changes, modifiers and the pointerup sample at stationary coordinates', () => {
+    const previous = { event: motion(100, 200, 100), timeStamp: 100 }
+    const pressure = { ...motion(100, 200, 98), pressure: .7 }
+    const modifier = { ...pressure, shiftKey: true }
+    const up = { ...modifier, type: 'pointerup', buttons: 0 }
+
+    expect(readPointerMotion(up, [pressure, modifier], previous)).toEqual([
+      { event: pressure, timeStamp: 101 }, { event: modifier, timeStamp: 102 }, { event: up, timeStamp: 103 },
+    ])
+  })
+})
 
 describe('adaptive position filtering', () => {
   it('clones the derivative, position and turn history independently', () => {

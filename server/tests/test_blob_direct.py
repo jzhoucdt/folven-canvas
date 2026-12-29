@@ -26,7 +26,7 @@ REQUEST = {**SIZE, "content_type": "application/pdf", "content_md5": MD5}
 
 
 class Remote(LocalDiskStorage):
-    backend = "test"
+    backend = "oss"
 
     def __init__(self, root):
         super().__init__(root)
@@ -92,11 +92,64 @@ def test_direct_upload_never_grants_ownership_for_another_users_object(direct):
     assert result.status_code == 200
     meta = result.json()
     assert meta["purpose"] == "export" and meta["size"] == len(DATA) and meta["supports_range"]
-    assert meta["storage_backend"] == "test" and meta["url"].endswith(blob_key(DIGEST))
+    assert meta["storage_backend"] == "oss" and meta["url"].endswith(blob_key(DIGEST))
     assert time.time() + 85 < meta["expires_at"] <= time.time() + 90
     partial = client.get(URL, headers={**BOB, "Range": "bytes=1-3"})
     assert partial.status_code == 206 and partial.content == DATA[1:4]
     assert client.get(URL, headers=ALICE).content == DATA
+
+
+@pytest.mark.parametrize("backend", ["local", ""])
+def test_missing_local_blob_is_not_readable_or_present(direct, monkeypatch, backend):
+    client, db, remote = direct
+    db.put_blob_owner("a", DIGEST, size=len(DATA), backend=backend, key=blob_key(DIGEST))
+    for method, url in (("HEAD", URL), ("GET", URL), ("GET", URL + "/url")):
+        response = client.request(method, url, headers=ALICE)
+        assert response.status_code == 404
+        if method == "GET":
+            assert response.json() == {"detail": "Blob not found"}
+
+    local_digest = hashlib.sha256(b"on disk").hexdigest()
+    db.put_blob_owner("a", local_digest, key=blob_key(local_digest))
+    (client.app.state.blob_dir / local_digest).write_bytes(b"on disk")
+    remote_digest = hashlib.sha256(b"in object storage").hexdigest()
+    db.put_blob_owner("a", remote_digest, backend="oss", key=blob_key(remote_digest))
+    remote_head = Mock(side_effect=AssertionError("Blob checks must not probe remote storage"))
+    monkeypatch.setattr(remote, "verify_object", remote_head)
+    response = client.post("/api/blobs/check", headers=ALICE, json={
+        "hashes": [DIGEST, local_digest, remote_digest, DIGEST],
+    })
+    assert response.status_code == 200
+    assert response.json() == {"present": [local_digest, remote_digest], "missing": [DIGEST]}
+    remote_head.assert_not_called()
+
+
+@pytest.mark.parametrize(("source", "contents"), [
+    ("stored-key", DATA), ("flat", DATA), ("database", DATA), ("database", b""),
+])
+def test_local_reads_use_actual_size_and_legacy_sources(direct, source, contents):
+    client, db, _ = direct
+    digest = hashlib.sha256(contents).hexdigest()
+    url = f"/api/blobs/{digest}"
+    key = f"legacy/{digest}"
+    local = LocalDiskStorage(client.app.state.blob_dir)
+    if source == "stored-key":
+        local.put_bytes(key, contents)
+    elif source == "flat":
+        local.put_bytes(blob_key(digest), contents)
+    else:
+        db.put_blob("a", digest, contents)
+    db.put_blob_owner("a", digest, size=len(contents) + 1, key=key)
+
+    head = client.head(url, headers=ALICE)
+    assert head.status_code == 200 and head.headers["content-length"] == str(len(contents))
+    response = client.get(url, headers=ALICE)
+    assert response.status_code == 200 and response.content == contents
+    download = client.get(url + "/url", headers=ALICE)
+    assert download.status_code == 200
+    assert download.json()["size"] == len(contents) and download.json()["url"] == url
+    check = client.post("/api/blobs/check", headers=ALICE, json={"hashes": [digest]})
+    assert check.json() == {"present": [digest], "missing": []}
 
 
 @pytest.mark.parametrize("dual", [False, True])

@@ -145,3 +145,25 @@ it('publishes a smooth jump immediately and cancels its delayed repositioning on
   expectPage(79);
   expect(pane.scrollTop).toBe(page79Center - 39);
 });
+
+it('keeps the anchored deep page raster mounted until its zoom replacement is ready', async () => {
+  const view = (zoom: number) => <CanvasInteractionProvider onOpenPdf={noop}>
+    <PdfWorkspace source={source} zoom={zoom} setZoom={noop} registerFit={noop} onOpen={noop} />
+  </CanvasInteractionProvider>;
+  const reader = render(view(0.25));
+  await act(async () => {});
+  const pane = screen.getByLabelText('PDF 阅读区');
+  await scroll(pane, page79Center);
+  const raster = () => pane.querySelector<HTMLCanvasElement>('[data-page="78"] .pdf-page-raster');
+  const original = raster()!;
+  expect(original).not.toBeNull();
+
+  reader.rerender(view(1.5));
+  expect(raster()).toBe(original);
+  expect(original.width).toBeGreaterThan(0);
+  expect(pane.scrollTop).toBeGreaterThan(page79Center);
+
+  await act(async () => {});
+  expect(raster()).not.toBeNull();
+  expect(raster()).not.toBe(original);
+});

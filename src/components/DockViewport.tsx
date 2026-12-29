@@ -229,6 +229,7 @@ export const DockViewport = memo(function DockViewport({ root, preset, layoutRea
         aria-orientation={horizontal ? 'vertical' : 'horizontal'} aria-valuenow={Math.round(split.sizes[index])} aria-valuetext={ratio}
         className={`study-dock-divider dock-resizer${resizing ? ' is-dragging' : ''}${dialCoupled === key ? ' is-dial-coupled' : ''}`}
         data-wheel-zone="split-divider" data-dock-direction={split.direction} data-dock-split-id={split.id}
+        data-left-edge={frame.left === 0 ? 'true' : undefined}
         data-dock-divider-index={index} data-dragging={resizing || undefined} style={frameStyle(frame)}
         onPointerDown={(event) => pointerStart(event, divider)} onPointerMove={pointerMove}
         onPointerUp={(event) => finish(event, true)} onPointerCancel={(event) => finish(event, false)}

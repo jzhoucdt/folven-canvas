@@ -1,5 +1,7 @@
 """Layer metadata, editable annotations, document references and spatial links."""
 
+from base64 import b64decode, urlsafe_b64encode
+from hashlib import sha256
 import json
 import re
 from typing import Annotated, Literal
@@ -8,14 +10,14 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from server.app.services.acl_service import PermissionDeniedError
-from server.app.services.spatial_index import normalize_bbox
+from server.app.services.spatial_index import element_bbox, normalize_bbox
 from ..ink_render import open_pdf_page, pdf_text
 from ..ink_store import (
-    append_operations, as_bbox, cached_clusters, find_cluster, live_entities, make_operation, millis, parse_target,
+    _components, append_operations, as_bbox, cached_clusters, find_cluster, live_entities, make_operation, millis, parse_target,
     pdf_source_for_target, read_blob, resolve_workspace,
 )
 from .common import (Box, Canvas, Id, UNTRUSTED_CONTENT_NOTICE, ai_layer, batch_id,
-                     box_value, check_document, frame_untrusted_fields, frame_untrusted_strings,
+                     box_value, check_document, frame_untrusted_fields, frame_untrusted_strings, frame_untrusted_text,
                      history, ink_box, session)
 from .elements import Create, Delete, Update, commit_mutations, layer_operation
 
@@ -102,7 +104,10 @@ def _annotation(canvas, operation, item):
     key = item.entityId or uuid4().hex
     box = box_value(item.bbox)
     if box is None and item.clusterId:
-        cluster = find_cluster(cached_clusters(canvas.store, canvas.owner), item.clusterId)
+        cluster = find_cluster(
+            cached_clusters(canvas.store, canvas.owner, doc_id=canvas.doc_id, target_id=canvas.target),
+            item.clusterId,
+        )
         if cluster.target_id != canvas.target:
             raise ValueError("Handwriting cluster belongs to another target")
         box = as_bbox(cluster.bbox)
@@ -309,88 +314,264 @@ def import_content(canvasTargetId: Id, operation: Literal["pdf", "docx", "docRef
         return commit_mutations(canvas, changes, canvas.cursor)
 
 
+_REF_BUDGET = 6_000
+_TEXT_BUDGET = 1_024
+
+
+def _bounded_text(value, budget):
+    encoded = value.encode("utf-8")
+    if len(encoded) <= budget:
+        return value, False, len(encoded)
+    clipped = encoded[:budget].decode("utf-8", errors="ignore")
+    return clipped, True, len(clipped.encode("utf-8"))
+
+
+def _cluster_spatial_refs(rows, notes):
+    components = sorted(_components(rows), key=lambda item: (item[1][1], item[1][0], item[0]))
+    for number, (cluster_id, (left, top, right, bottom), members) in enumerate(components, 1):
+        group, representative = members[0]
+        layers = sorted({member["layerId"] for _, member in members})
+        ref = {"kind": "cluster", "clusterId": cluster_id, "marker": f"[C{number}]",
+               "entityId": representative["id"], "elementId": representative["id"],
+               "bbox": {"x": left, "y": top, "w": right - left, "h": bottom - top},
+               "strokeCount": len(members)}
+        if len(layers) == 1:
+            ref["layerId"] = layers[0]
+        else:
+            ref.update(layerIds=layers[:3], layerCount=len(layers))
+        snippet = notes.get(cluster_id) or next(
+            (member["snippet"] for _, member in members if member["snippet"]), None)
+        if snippet:
+            ref["text"] = frame_untrusted_text(snippet[:160] + ("…" if len(snippet) > 160 else ""))
+        yield group, ref
+
+
+def _spatial_ref_page(refs, scope, cursor, limit, text_bytes=0):
+    offset = 0
+    if cursor is not None:
+        try:
+            decoded = b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True).decode("ascii")
+            cursor_scope, position = decoded.split(":")
+            offset = int(position)
+            if cursor_scope != scope or not 0 < offset < len(refs):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Invalid or stale spatialRefs cursor. Restart extract_content.") from None
+
+    page_size = 32 if limit is None else max(1, min(100, limit))
+    page, byte_count = [], 2  # JSON array brackets
+    budget = max(256, _REF_BUDGET - text_bytes)
+    for item in refs[offset:offset + page_size]:
+        size = 2 * len(json.dumps(item[1], ensure_ascii=False).encode("utf-8")) + (4 if page else 0)
+        if page and byte_count + size >= budget:
+            break
+        page.append(item)
+        byte_count += size
+    next_offset = offset + len(page)
+    next_cursor = None
+    if next_offset < len(refs):
+        next_cursor = urlsafe_b64encode(f"{scope}:{next_offset}".encode()).decode().rstrip("=")
+    return page, next_cursor, next_offset
+
+
+def _author_pages(canvas, page_index, layers, page, details, unlocated, complete, include_unlocated):
+    page_groups = {}
+    for group, ref in page:
+        page_groups.setdefault(group, []).append(ref)
+    result = []
+    roles = {canvas.store.actor.user_id: canvas.role}
+    semantic_bytes = 0
+    unlocated_truncated = False
+    for layer in layers.values():
+        authors = []
+        for author_id, author in layer["authors"].items():
+            group = (layer["id"], author_id)
+            spatial_refs = page_groups.get(group, [])
+            if not complete and not spatial_refs:
+                continue
+            if author_id not in roles:
+                roles[author_id] = canvas.store.sync_service.acl.resolve_effective_role(
+                    author_id, "workspace", canvas.workspace, run=canvas.store.execute) or "collaborator"
+            summaries = []
+            if include_unlocated and semantic_bytes < 768:
+                for text, latex, annotation in unlocated.get(group, ()):
+                    remaining = 768 - semantic_bytes
+                    summary = (text[:128] if text else None, latex[:128] if latex else None, annotation)
+                    size = sum(len(item.encode("utf-8")) for item in summary[:2] if item)
+                    if size > remaining:
+                        unlocated_truncated = True
+                        break
+                    summaries.append(summary)
+                    semantic_bytes += size
+            elif include_unlocated and unlocated.get(group):
+                unlocated_truncated = True
+            for ref in spatial_refs:
+                detail = details.get(("strokes" if ref["kind"] == "cluster" else ref["kind"], ref["elementId"]))
+                if detail:
+                    summaries.append(detail)
+            clipped_annotations = []
+            clipped_ocr = []
+            clipped_math = []
+            for _, _, annotation in summaries:
+                if annotation:
+                    remaining = max(0, 768 - semantic_bytes)
+                    annotation_text = (annotation.get("text") or "")[:128]
+                    bounded, was_clipped, used = _bounded_text(annotation_text, remaining)
+                    semantic_bytes += used
+                    unlocated_truncated = unlocated_truncated or was_clipped
+                    clipped_annotations.append({**annotation, "text": bounded})
+            for text, latex, _ in summaries:
+                for value, output in ((text, clipped_ocr), (latex, clipped_math)):
+                    if not value:
+                        continue
+                    remaining = max(0, 768 - semantic_bytes)
+                    bounded, was_clipped, used = _bounded_text(value[:128], remaining)
+                    semantic_bytes += used
+                    unlocated_truncated = unlocated_truncated or was_clipped
+                    output.append(bounded)
+            authors.append({**author, "role": roles[author_id], "spatialRefs": spatial_refs,
+                            "ocrText": clipped_ocr,
+                            "mathExpressions": clipped_math,
+                            "annotations": frame_untrusted_fields(clipped_annotations)})
+        if authors:
+            result.append({**layer, "authors": authors})
+    return [{"pageIndex": page_index, "layers": result}], unlocated_truncated
+
+
+def _extract_text(canvas, bbox, group_by_author, author_filter, layer_filter, ref_mode, cursor, limit):
+    target = parse_target(canvas.target)
+    parts, text_bytes, text_truncated = [], 0, False
+    if canvas.target.startswith("pdf-page:"):
+        workspace = resolve_workspace(canvas.store, canvas.owner, doc_id=canvas.doc_id)
+        source = pdf_source_for_target(canvas.store, canvas.owner, workspace, canvas.target)
+        with open_pdf_page(source, target.page) as page:
+            if page is not None:
+                pdf_part, text_truncated, text_bytes = _bounded_text(
+                    pdf_text(page, ink_box(bbox) if bbox else None), _TEXT_BUDGET)
+                parts.append(pdf_part)
+    bounds = normalize_bbox(box_value(bbox)) if bbox is not None else None
+    selected = None if bounds is None else {
+        (item["collection"], item["elementId"])
+        for item in canvas.index().occupied_rects(canvas.target, bounds)["rects"]}
+    author_filter = author_filter.casefold() if author_filter else None
+    layer_filter = layer_filter.casefold() if layer_filter else None
+    scope = sha256(json.dumps([canvas.target, canvas.store.actor.user_id, canvas.cursor, bounds,
+                               author_filter, layer_filter, ref_mode]).encode()).hexdigest()[:24]
+    refs, cluster_rows = [], []
+    layers, details, unlocated, notes = {}, {}, {}, {}
+    for op in canvas.operations():
+        collection, entity_id, value = op["collection"], op["entityId"], op["value"]
+        key = (collection, entity_id)
+        if selected is not None and key not in selected:
+            continue
+        layer_id = value.get("layerId") or "default"
+        layer = canvas.layers.get(layer_id, {})
+        if layer_filter and all(layer_filter not in str(item).casefold()
+                                for item in (layer_id, layer.get("name", ""))):
+            continue
+        author_id = op.get("authorUserId") or value.get("authorUserId") or value.get("authorName") or "unknown"
+        author_name = value.get("authorName") or author_id
+        if author_filter and all(author_filter not in str(item).casefold() for item in (author_id, author_name)):
+            continue
+        group = (layer_id, author_id)
+        transcription = value.get("transcription")
+        transcription = transcription if isinstance(transcription, dict) else {}
+        text = value.get("content") or value.get("text") or transcription.get("text")
+        text = text if isinstance(text, str) else None
+        if text and not text_truncated:
+            separator_bytes = 1 if parts else 0
+            remaining = max(0, _TEXT_BUDGET - text_bytes - separator_bytes)
+            bounded, was_truncated, used = _bounded_text(text, remaining)
+            if bounded:
+                parts.append(bounded)
+                text_bytes += separator_bytes + used
+            text_truncated = was_truncated or used < len(text.encode("utf-8"))
+        box = element_bbox(value)
+        if box and ref_mode == "cluster" and collection == "strokes":
+            snippet = transcription.get("text") or transcription.get("latex")
+            cluster_rows.append((group, {"id": entity_id, "layerId": layer_id,
+                                         "cluster_id": value.get("cluster_id"),
+                                         "bbox": as_bbox((box["x"], box["y"], box["x"] + box["width"],
+                                                          box["y"] + box["height"])),
+                                         "snippet": snippet if isinstance(snippet, str) else None}))
+        elif box:
+            refs.append((group, {"elementId": entity_id, "kind": collection, "pageIndex": None,
+                                 "bbox": {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]},
+                                 "regionLabel": None, "layerId": layer_id}))
+        if ref_mode == "cluster" and value.get("annotationType") == "transcription" and text:
+            notes[value.get("clusterId")] = text
+        if not group_by_author:
+            continue
+        entry = layers.setdefault(layer_id, {"id": layer_id, "name": layer.get("name", layer_id),
+            "visibility": layer.get("visibility", "shared"), "ownerUserId": layer.get("ownerUserId"),
+            "protected": bool(layer.get("protected") or layer.get("locked")), "authors": {}})
+        stamp = op.get("timestamp") or None
+        author = entry["authors"].setdefault(author_id, {"authorUserId": author_id, "authorName": author_name,
+                "strokeCount": 0, "timestamps": {"firstAt": stamp, "lastAt": stamp}})
+        if stamp is not None:
+            times = author["timestamps"]
+            times["firstAt"] = min(times["firstAt"] or stamp, stamp)
+            times["lastAt"] = max(times["lastAt"] or stamp, stamp)
+        author["strokeCount"] += collection == "strokes"
+        latex = value.get("latex") or transcription.get("latex")
+        annotation = None
+        if collection != "strokes" or value.get("annotationType") or value.get("content"):
+            annotation = {"elementId": entity_id, "kind": collection, "text": text}
+        if box and (text or latex or annotation):
+            details[key] = (text, latex, annotation)
+        elif text or latex:
+            unlocated.setdefault(group, []).append((text, latex, annotation))
+    refs.extend(_cluster_spatial_refs(cluster_rows, notes))
+    refs.sort(key=lambda item: (item[1]["kind"], item[1].get("elementId", ""),
+                                item[1].get("clusterId", ""), item[0]))
+    page, next_cursor, page_end = _spatial_ref_page(refs, scope, cursor, limit, text_bytes)
+
+    def make_result(current_page, following):
+        pages, summaries_truncated = _author_pages(
+            canvas, target.page, layers, current_page, details, unlocated,
+            complete=ref_mode == "stroke" and len(current_page) == len(refs),
+            include_unlocated=cursor is None)
+        response = {"text": frame_untrusted_strings("\n".join(parts)),
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE, "baseVersion": canvas.cursor,
+                    "spatialRefs": [ref for _, ref in current_page], "totalRefs": len(refs),
+                    "hasMore": following is not None, "nextCursor": following, "refModeApplied": ref_mode,
+                    "pages": pages if group_by_author else []}
+        return response, summaries_truncated
+
+    result, summaries_truncated = make_result(page, next_cursor)
+    while len(page) > 1 and len(json.dumps(result, ensure_ascii=False).encode("utf-8")) >= _REF_BUDGET + _TEXT_BUDGET + 768:
+        page.pop()
+        page_end -= 1
+        next_cursor = (urlsafe_b64encode(f"{scope}:{page_end}".encode()).decode().rstrip("=")
+                       if page_end < len(refs) else None)
+        result, summaries_truncated = make_result(page, next_cursor)
+    if text_truncated or summaries_truncated:
+        result["textTruncated"] = True
+    return result
+
+
 def extract_content(canvasTargetId: Id, operation: Literal["text", "ocr", "preview"],
                     bbox: Box | None = None, engine: Literal["auto", "rapidocr", "pix2text", "rapid-latex-ocr"] = "auto",
                     highlightSince: int | None = None, group_by_author: bool = True,
                     author_filter: str | None = None, layer_filter: str | None = None,
-                    annotate_authors: bool = False) -> dict:
-    """Read PDF text and notes, recognize the rendered region with local OCR, or render PNG with ruler metadata."""
+                    annotate_authors: bool = False,
+                    refMode: Annotated[Literal["stroke", "cluster"], Field(
+                        description="Text mode spatial refs use individual strokes or handwriting clusters.")] = "stroke",
+                    cursor: Annotated[str | None, Field(
+                        description="Opaque nextCursor from a previous text result for the same canvas and filters.")] = None,
+                    limit: Annotated[int | None, Field(
+                        description="Maximum text spatial refs per page, default 32, clamped to 1–100.")] = None) -> dict:
+    """Read PDF text and notes, recognize a region with OCR, or render PNG with ruler metadata.
+
+    For text, refMode selects stroke or cluster references. Pass nextCursor as cursor
+    for subsequent pages. The limit defaults to 32 and the JSON byte budget may shorten a page.
+    """
     from ..ink_mcp_server import ink_render_page_overview, ink_render_region
 
     with session() as (store, owner):
         canvas = Canvas(store, owner, canvasTargetId)
-        semantic_layers = {}
-        for op in canvas.operations():
-            value = op["value"]
-            layer_id = value.get("layerId") or "default"
-            layer = canvas.layers.get(layer_id, {"id": layer_id, "name": layer_id, "visibility": "shared", "protected": False})
-            if layer_filter and layer_filter.casefold() not in str(layer_id).casefold() and layer_filter.casefold() not in str(layer.get("name", "")).casefold():
-                continue
-            author_id = op.get("authorUserId") or "unknown"
-            author_name = value.get("authorName") or author_id
-            if author_filter and author_filter.casefold() not in author_id.casefold() and author_filter.casefold() not in author_name.casefold():
-                continue
-            entry = semantic_layers.setdefault(layer_id, {"id": layer_id, "name": layer.get("name", layer_id),
-                "visibility": layer.get("visibility", "shared"), "ownerUserId": layer.get("ownerUserId"),
-                "protected": bool(layer.get("protected") or layer.get("locked")), "authors": {}})
-            author_role = (canvas.role if author_id == store.actor.user_id else
-                           (store.sync_service.acl.resolve_effective_role(author_id, "workspace", canvas.workspace,
-                                                                          run=store.execute) or "collaborator"))
-            author = entry["authors"].setdefault(author_id, {"authorUserId": author_id, "authorName": author_name,
-                "role": author_role,
-                "strokeCount": 0, "ocrText": [], "mathExpressions": [], "annotations": [],
-                "timestamps": {"firstAt": op.get("timestamp"), "lastAt": op.get("timestamp")}, "spatialRefs": []})
-            author["timestamps"]["firstAt"] = min(filter(None, (author["timestamps"]["firstAt"], op.get("timestamp"))), default=None)
-            author["timestamps"]["lastAt"] = max(filter(None, (author["timestamps"]["lastAt"], op.get("timestamp"))), default=None)
-            if op["collection"] == "strokes":
-                author["strokeCount"] += 1
-            text = value.get("content") or value.get("text") or (value.get("transcription") or {}).get("text")
-            if text:
-                author["ocrText"].append(text)
-            latex = value.get("latex") or (value.get("transcription") or {}).get("latex")
-            if latex:
-                author["mathExpressions"].append(latex)
-            if op["collection"] != "strokes" or value.get("annotationType") or value.get("content"):
-                author["annotations"].append({"elementId": op["entityId"], "kind": op["collection"], "text": text})
-            from server.app.services.spatial_index import element_bbox
-            box = element_bbox(value)
-            if box:
-                author["spatialRefs"].append({
-                    "elementId": op["entityId"], "kind": op["collection"], "pageIndex": None,
-                    "bbox": {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}, "regionLabel": None,
-                })
-        semantic = [{**layer, "authors": list(layer["authors"].values())} for layer in semantic_layers.values()]
         if operation == "text":
-            parts = []
-            if canvasTargetId.startswith("pdf-page:"):
-                workspace = resolve_workspace(store, owner, doc_id=canvas.doc_id)
-                source = pdf_source_for_target(store, owner, workspace, canvasTargetId)
-                with open_pdf_page(source, parse_target(canvasTargetId).page) as page:
-                    if page is not None:
-                        parts.append(pdf_text(page, ink_box(bbox) if bbox else None))
-            selected = None if bbox is None else {
-                item["elementId"] for item in canvas.index().occupied_rects(canvasTargetId, box_value(bbox))["rects"]}
-            for op in canvas.operations():
-                if selected is not None and op["entityId"] not in selected:
-                    continue
-                value = op["value"]
-                layer_id = value.get("layerId") or "default"
-                layer = canvas.layers.get(layer_id, {"id": layer_id, "name": layer_id})
-                if layer_filter and layer_filter.casefold() not in str(layer_id).casefold() and \
-                        layer_filter.casefold() not in str(layer.get("name", "")).casefold():
-                    continue
-                author_id = op.get("authorUserId") or value.get("authorUserId") or value.get("authorName") or "unknown"
-                author_name = value.get("authorName") or author_id
-                if author_filter and author_filter.casefold() not in str(author_id).casefold() and \
-                        author_filter.casefold() not in str(author_name).casefold():
-                    continue
-                text = value.get("content") or value.get("text") or (value.get("transcription") or {}).get("text")
-                if text:
-                    parts.append(text)
-            return {"text": frame_untrusted_strings("\n".join(parts)),
-                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE, "baseVersion": canvas.cursor,
-                    "pages": frame_untrusted_fields([{"pageIndex": parse_target(canvasTargetId).page,
-                                                      "layers": semantic}]) if group_by_author else []}
+            return _extract_text(canvas, bbox, group_by_author, author_filter, layer_filter, refMode, cursor, limit)
         render_args = {"doc_id": canvas.doc_id, "target_id": canvasTargetId, "highlight_since": highlightSince,
                        "author_filter": author_filter, "layer_filter": layer_filter,
                        "annotate_authors": annotate_authors}

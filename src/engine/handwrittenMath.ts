@@ -10,6 +10,7 @@ import {
   type MathNoteResult, type MathResultFormat,
 } from './mathNotes';
 import type { PersonalGlyphBankData } from './personalGlyphBank';
+import { activeRulerSnap } from './pressure';
 import { computePointsBBox } from './spatialIndex';
 
 type Point = Pick<Stroke['points'][number], 'x' | 'y'>;
@@ -24,8 +25,49 @@ const join = (a: BBox, b: BBox): BBox => ({
   maxX: Math.max(a.maxX, b.maxX), maxY: Math.max(a.maxY, b.maxY),
 });
 
-function isHandwritten(stroke: Stroke): boolean {
+export function isHandwritten(stroke: Stroke): boolean {
   return !stroke.shape && stroke.points.length > 0 && stroke.brush.kind !== 'eraser' && stroke.brush.kind !== 'highlighter';
+}
+
+const centerlineBounds = new WeakMap<Stroke['points'], BBox>();
+
+function pointBounds(points: Stroke['points']): BBox {
+  let bounds = centerlineBounds.get(points);
+  if (!bounds) {
+    bounds = computePointsBBox(points);
+    centerlineBounds.set(points, bounds);
+  }
+  return bounds;
+}
+
+function cachedBounds(stroke: Stroke): BBox | undefined {
+  const box = stroke.bbox;
+  if (box && Number.isFinite(box.minX) && Number.isFinite(box.minY) && Number.isFinite(box.maxX) && Number.isFinite(box.maxY)
+    && width(box) >= 0 && height(box) >= 0 && (width(box) > 0 || height(box) > 0)) return box;
+}
+
+/** Cheap rejection using the padded ink bounds. The line fit still uses the centerline. */
+export function isPotentialEqualsStroke(stroke: Stroke): boolean {
+  if (stroke.shape || stroke.brush.kind === 'eraser' || stroke.brush.kind === 'highlighter'
+    || (stroke.snappedShape && stroke.snappedShape.kind !== 'line')) return false;
+  const box = cachedBounds(stroke);
+  if (box && !stroke.snappedShape && !activeRulerSnap(stroke)
+    && (width(box) < Math.max(2, stroke.brush.size * .8) || height(box) - width(box) > stroke.brush.size * 1.35)) return false;
+  return (stroke.snappedShape?.points ?? stroke.points).length >= 2;
+}
+
+/** Conservative bounds for filtering. A snapped stroke can have a different raw centerline. */
+export function handwrittenStrokeBounds(stroke: Stroke): BBox {
+  const box = cachedBounds(stroke);
+  if (!box) return pointBounds(stroke.points);
+  return stroke.snappedShape || activeRulerSnap(stroke) ? join(box, pointBounds(stroke.points)) : box;
+}
+
+export interface HandwrittenStrokeQuery {
+  search(bounds: BBox): readonly Stroke[];
+  order(stroke: Stroke): number;
+  preceding?(stroke: Stroke, position: number): Iterable<Stroke>;
+  maxHeight?: number;
 }
 
 function fitLine(points: readonly Point[], axis: 'x' | 'y') {
@@ -55,10 +97,9 @@ function fitLine(points: readonly Point[], axis: 'x' | 'y') {
 }
 
 function horizontalLine(stroke: Stroke) {
-  if (!isHandwritten(stroke) || (stroke.snappedShape && stroke.snappedShape.kind !== 'line')) return null;
+  if (!isPotentialEqualsStroke(stroke)) return null;
   const points = stroke.snappedShape?.points ?? stroke.points;
-  if (points.length < 2) return null;
-  const box = computePointsBBox(points);
+  const box = stroke.snappedShape ? computePointsBBox(points) : pointBounds(stroke.points);
   const span = width(box);
   if (span < Math.max(2, stroke.brush.size * .8)
     || height(box) > Math.max(span * .65, stroke.brush.size * 1.35)) return null;
@@ -72,10 +113,15 @@ function boxesOverlap(a: BBox, b: BBox, padding: number): boolean {
     && a.maxY >= b.minY - padding && a.minY <= b.maxY + padding;
 }
 
+export function isHandwrittenStrokeInBounds(stroke: Stroke, bounds: BBox): boolean {
+  return boxesOverlap(handwrittenStrokeBounds(stroke), bounds, 0);
+}
+
 function hasEqualsInterference(
   strokes: readonly Stroke[], latest: Stroke, candidate: Stroke,
   current: NonNullable<ReturnType<typeof horizontalLine>>,
   previous: NonNullable<ReturnType<typeof horizontalLine>>,
+  query: HandwrittenStrokeQuery | undefined, include: (stroke: Stroke) => boolean,
 ): boolean {
   const barGap = Math.abs(centerY(current.box) - centerY(previous.box));
   const barWidth = Math.min(width(current.box), width(previous.box));
@@ -84,10 +130,17 @@ function hasEqualsInterference(
   const spanMaxX = Math.min(current.box.maxX, previous.box.maxX);
   const dotSizeLimit = Math.max(localPadding * 2.5, barWidth * .25);
   const dotGapLimit = Math.max(localPadding * 3, barGap * .85);
-  for (const stroke of strokes) {
+  const lineGapLimit = Math.max(localPadding * 2.2, barGap * .78);
+  const bars = join(current.box, previous.box);
+  const yPadding = Math.max(dotGapLimit, lineGapLimit, localPadding);
+  const fittedEnds = [current.yAt(spanMinX), current.yAt(spanMaxX), previous.yAt(spanMinX), previous.yAt(spanMaxX)];
+  const neighborhood = { minX: bars.minX - localPadding, maxX: bars.maxX + localPadding,
+    minY: Math.min(bars.minY, ...fittedEnds) - yPadding, maxY: Math.max(bars.maxY, ...fittedEnds) + yPadding };
+  for (const stroke of query?.search(neighborhood) ?? strokes) {
     if (stroke.id === latest.id || stroke.id === candidate.id
-      || stroke.targetId !== latest.targetId || stroke.layerId !== latest.layerId || !isHandwritten(stroke)) continue;
-    const box = computePointsBBox(stroke.points);
+      || stroke.targetId !== latest.targetId || stroke.layerId !== latest.layerId || !include(stroke)) continue;
+    if (!boxesOverlap(handwrittenStrokeBounds(stroke), neighborhood, 0) || !isHandwritten(stroke)) continue;
+    const box = pointBounds(stroke.points);
     if (boxesOverlap(box, current.box, localPadding) || boxesOverlap(box, previous.box, localPadding)) return true;
 
     // Dots in Chinese characters can sit just outside the bars without touching them.
@@ -107,20 +160,26 @@ function hasEqualsInterference(
       Math.abs(centerY(line.box) - centerY(current.box)),
       Math.abs(centerY(line.box) - centerY(previous.box)),
     );
-    if (distance <= Math.max(localPadding * 2.2, barGap * .78)) return true;
+    if (distance <= lineGapLimit) return true;
   }
   return false;
 }
 
-export function detectTrailingEquals(strokes: readonly Stroke[], justAddedStrokeId: string): BBox | null {
-  const index = strokes.findIndex((stroke) => stroke.id === justAddedStrokeId);
+const includeAllStrokes = () => true;
+
+export function detectTrailingEquals(strokes: readonly Stroke[], justAddedStrokeId: string,
+  query?: HandwrittenStrokeQuery, include: (stroke: Stroke) => boolean = includeAllStrokes): BBox | null {
+  const index = strokes.at(-1)?.id === justAddedStrokeId ? strokes.length - 1 : strokes.findIndex((stroke) => stroke.id === justAddedStrokeId);
   if (index < 0) return null;
   const latest = strokes[index], current = horizontalLine(latest);
-  if (!current) return null;
+  if (!current || !include(latest)) return null;
+  function* preceding() {
+    for (let i = index - 1; i >= 0; i--) yield strokes[i];
+  }
   let candidates = 0;
-  for (let i = index - 1; i >= 0 && candidates < 5; i--) {
-    const previous = strokes[i];
-    if (previous.targetId !== latest.targetId || previous.layerId !== latest.layerId || !isHandwritten(previous)) continue;
+  for (const previous of query?.preceding?.(latest, index) ?? preceding()) {
+    if (candidates === 5) break;
+    if (previous.targetId !== latest.targetId || previous.layerId !== latest.layerId || !include(previous) || !isHandwritten(previous)) continue;
     candidates++;
     const candidate = horizontalLine(previous);
     if (!candidate || Math.abs(current.slope - candidate.slope) > .38) continue;
@@ -134,7 +193,7 @@ export function detectTrailingEquals(strokes: readonly Stroke[], justAddedStroke
     const gap = Math.abs((startGap + endGap) / 2);
     if (startGap * endGap > 0 && gap >= Math.max(1, shorter * .08)
       && gap <= Math.max(longer * .95, shorter * 1.8)
-      && !hasEqualsInterference(strokes, latest, previous, current, candidate)) return join(a, b);
+      && !hasEqualsInterference(strokes, latest, previous, current, candidate, query, include)) return join(a, b);
   }
   return null;
 }
@@ -148,30 +207,73 @@ function percentile(values: number[], fraction: number): number {
   return values[Math.max(0, Math.ceil(values.length * fraction) - 1)] ?? 0;
 }
 
-export function collectLeftExpressionStrokes(strokes: readonly Stroke[], equalsBounds: BBox): Stroke[] {
+export function collectLeftExpressionStrokes(strokes: readonly Stroke[], equalsBounds: BBox,
+  query?: HandwrittenStrokeQuery, include: (stroke: Stroke) => boolean = includeAllStrokes): Stroke[] {
   const equalsCap = capHeight(equalsBounds), middle = centerY(equalsBounds);
-  const preceding = strokes.filter(isHandwritten)
-    .map((stroke) => ({ stroke, box: computePointsBBox(stroke.points) }))
-    .filter(({ box }) => box.maxX <= equalsBounds.minX + width(equalsBounds) * .045)
-    .sort((a, b) => b.box.maxX - a.box.maxX);
-  const nearbyHeights = preceding.filter(({ box }) => height(box) >= equalsCap * .2
+  const right = equalsBounds.minX + width(equalsBounds) * .045;
+  const band = (radius: number): BBox => ({ minX: -Infinity, maxX: right, minY: middle - radius, maxY: middle + radius });
+  const candidates = (bounds: BBox, eligible: (box: BBox) => boolean = includeAllStrokes) => {
+    const result: { stroke: Stroke; box: BBox }[] = [];
+    for (const stroke of query?.search(bounds) ?? strokes) {
+      if (!include(stroke)) continue;
+      const cached = handwrittenStrokeBounds(stroke);
+      if (!boxesOverlap(cached, bounds, 0) || !eligible(cached) || !isHandwritten(stroke)) continue;
+      const box = pointBounds(stroke.points);
+      if (box.maxX <= right && boxesOverlap(box, bounds, 0)) result.push({ stroke, box });
+    }
+    return result;
+  };
+  const byRightEdge = (a: { stroke: Stroke; box: BBox }, b: { stroke: Stroke; box: BBox }) =>
+    b.box.maxX - a.box.maxX || (query ? query.order(a.stroke) - query.order(b.stroke) : 0);
+  const nearEquals = (box: BBox) => height(box) >= equalsCap * .2
     && box.minY <= middle + equalsCap * .6 && box.maxY >= middle - equalsCap * .6
-    && equalsBounds.minX - box.maxX <= Math.max(equalsCap * 7, height(box) * 4))
-    .slice(0, 12).map(({ box }) => height(box));
+    && equalsBounds.minX - box.maxX <= Math.max(equalsCap * 7, height(box) * 4);
+  const capBand = band(equalsCap * .6);
+  if (query?.maxHeight !== undefined) capBand.minX = equalsBounds.minX - Math.max(equalsCap * 7, query.maxHeight * 4);
+  const nearbyHeights = candidates(capBand, nearEquals).filter(({ box }) => nearEquals(box))
+    .sort(byRightEdge).slice(0, 12).map(({ box }) => height(box));
   const cap = Math.max(equalsCap, .8 * percentile(nearbyHeights, .65) + .2 * equalsCap);
-  const expression = new Set<string>();
+  const expression = new Map<string, Stroke>();
   const collectedBoxes: BBox[] = [];
   let left = equalsBounds.minX;
   let lineY = middle;
   let maxCollectedHeight = cap;
   const maxDrift = Math.max(cap * 2.5, 120);
-  for (const { stroke, box } of preceding) {
+  function* preceding() {
+    const lineBand = band(maxDrift + cap * 1.4);
+    if (!query) {
+      yield* candidates(lineBand).sort(byRightEdge);
+      return;
+    }
+    // A long expression can extend through several windows. Stop when even the
+    // largest admissible gap cannot reach the next window.
+    const step = cap * 12;
+    for (let maxX = right; left - maxX <= cap * 3.5; maxX -= step) {
+      const minX = maxX - step;
+      yield* candidates({ ...lineBand, minX, maxX })
+        .filter(({ box }) => box.maxX > minX && box.maxX <= maxX).sort(byRightEdge);
+    }
+  }
+  for (const piece of preceding()) {
+    const { stroke, box } = piece;
     const strokeHeight = height(box);
     const maxGap = Math.max(cap * 2.8, Math.min(strokeHeight, cap * 3.5));
-    if (left - box.maxX > maxGap) break;
+    const gap = left - box.maxX;
+    if (gap > maxGap) break;
+    if (gap > cap * 2.8) {
+      // A tall glyph can bridge a wider gap. Preserve the original stopping
+      // rule if a nearer stroke outside the line band would have ended the run.
+      const gapBounds = { minX: box.maxX, maxX: left - cap * 2.8, minY: -Infinity, maxY: Infinity };
+      const position = query?.order ?? ((item: Stroke) => strokes.indexOf(item));
+      if (candidates(gapBounds).some((other) => {
+        const edge = other.box.maxX;
+        return (edge > box.maxX || (edge === box.maxX && position(other.stroke) < position(stroke)))
+          && left - edge > Math.max(cap * 2.8, Math.min(height(other.box), cap * 3.5));
+      })) break;
+    }
     if (Math.abs(centerY(box) - lineY) > cap * 1.4
       && (box.minY > lineY + cap * .6 || box.maxY < lineY - cap * .6)) continue;
-    expression.add(stroke.id);
+    expression.set(stroke.id, stroke);
     collectedBoxes.push(box);
     left = Math.min(left, box.minX);
     maxCollectedHeight = Math.max(maxCollectedHeight, strokeHeight);
@@ -181,23 +283,27 @@ export function collectLeftExpressionStrokes(strokes: readonly Stroke[], equalsB
     }
   }
 
-  const remaining = preceding.filter(({ stroke, box }) => !expression.has(stroke.id)
-    && box.minX >= left - Math.max(cap * .9, maxCollectedHeight * .45) && box.maxX <= equalsBounds.minX);
+  const leftLimit = left - Math.max(cap * .9, maxCollectedHeight * .45);
+  const remaining = !query && collectedBoxes.length
+    ? candidates({ minX: leftLimit, maxX: equalsBounds.minX, minY: -Infinity, maxY: Infinity }) : undefined;
   // Visit newly added boxes too, so a limit made of multiple strokes can join the expression.
   const proximityY = cap * .85;
   for (const collected of collectedBoxes) {
     const proximityX = Math.max(cap * .85, Math.min(height(collected) * .35, cap * 1.6));
-    for (const { stroke, box } of remaining) {
-      if (expression.has(stroke.id)) continue;
+    const neighborhood = { minX: Math.max(leftLimit, collected.minX - proximityX), maxX: Math.min(equalsBounds.minX, collected.maxX + proximityX),
+      minY: collected.minY - proximityY, maxY: collected.maxY + proximityY };
+    for (const { stroke, box } of remaining ?? candidates(neighborhood)) {
+      if (expression.has(stroke.id) || box.minX < leftLimit || box.maxX > equalsBounds.minX) continue;
       const gapX = Math.max(box.minX - collected.maxX, collected.minX - box.maxX);
       const gapY = Math.max(box.minY - collected.maxY, collected.minY - box.maxY);
       if (gapX <= proximityX && gapY <= proximityY) {
-        expression.add(stroke.id);
+        expression.set(stroke.id, stroke);
         collectedBoxes.push(box);
       }
     }
   }
-  return strokes.filter((stroke) => expression.has(stroke.id));
+  return query ? [...expression.values()].sort((a, b) => query.order(a) - query.order(b))
+    : strokes.filter((stroke) => expression.has(stroke.id));
 }
 
 const variants: Readonly<Record<string, readonly Glyph[]>> = {

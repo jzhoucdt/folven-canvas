@@ -37,7 +37,8 @@ describe('writing interaction isolation', () => {
   afterEach(async () => {
     cleanup();
     Reflect.deleteProperty(document, 'elementFromPoint');
-    await vi.advanceTimersByTimeAsync(550);
+    // Let the glass writing lock finish its cooldown before restoring real timers.
+    await vi.advanceTimersByTimeAsync(950);
     resetWritingFreezeForTest();
     vi.useRealTimers();
     vi.restoreAllMocks();

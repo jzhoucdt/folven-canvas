@@ -72,10 +72,11 @@ export function useNativeDialogFocus(
     if (!element) return;
 
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const hasNativeShowModal = typeof element.showModal === 'function';
+    const hasNativeDialog = typeof element.showModal === 'function' && typeof element.close === 'function';
+    const isAlreadyOpen = hasNativeDialog ? element.open : element.hasAttribute('open');
 
-    if (!element.open) {
-      if (hasNativeShowModal) {
+    if (!isAlreadyOpen) {
+      if (hasNativeDialog) {
         element.showModal();
       } else {
         element.setAttribute('open', '');
@@ -88,7 +89,7 @@ export function useNativeDialogFocus(
     }
 
     let removeFallbackEscape: (() => void) | undefined;
-    if (!hasNativeShowModal) {
+    if (!hasNativeDialog) {
       const handleKeyDown = (event: KeyboardEvent) => {
         if (event.key !== 'Escape' || event.isComposing) return;
         if (!fallbackEscapeRef.current) return;
@@ -101,12 +102,12 @@ export function useNativeDialogFocus(
 
     return () => {
       removeFallbackEscape?.();
-      if (element.open) {
-        if (typeof element.close === 'function') {
+      if (hasNativeDialog) {
+        if (element.open) {
           element.close();
-        } else {
-          element.removeAttribute('open');
         }
+      } else {
+        element.removeAttribute('open');
       }
       restoreFocusElement(previousFocus);
     };

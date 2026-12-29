@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { runtimeAdapter, type WebPaneAction, type WebPaneAnchor, type WebPaneNavigation } from '../runtime/adapter';
 import { updateWorkspaceConfig } from '../store/library';
 import { captureResourceAnchor, useResourceJump, type ResourcePaneProps } from '../store/resourceAnchors';
+import { useInkStore } from '../store/useInkStore';
+import { accountOwnerScope } from '../sync/accountOwnerScope';
 import { mountNativePane } from './nativePane';
 import { useNativeWebPaneOverlayFrozen } from './nativePaneOverlayFreeze';
 import { RegionCapture } from './RegionCapture';
@@ -40,6 +42,7 @@ function WebPane({ workspaceId, paneId, resource, readOnly, getCanvasCenter }: R
   const host = useRef<HTMLDivElement>(null);
   const native = useRef<ReturnType<typeof mountNativePane> | null>(null);
   const bridge = runtimeAdapter.webPane;
+  const { serverUrl, accountId } = useInkStore((state) => state.workspaceSettings);
   const savedUrl = parseWebPaneUrl(resource.url ?? '')?.href ?? '';
   const [address, setAddress] = useState<WebPaneAnchor>({ url: savedUrl });
   const [navigation, setNavigation] = useState<WebPaneNavigation>();
@@ -53,21 +56,23 @@ function WebPane({ workspaceId, paneId, resource, readOnly, getCanvasCenter }: R
   const currentUrl = navigation?.url ?? address.url;
   const locked = busy || !!capture;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Navigation and overlays update the mounted pane separately.
   useLayoutEffect(() => {
     if (!bridge || !host.current || !hasAddress) return;
-    const child = mountNativePane(bridge, host.current, address.url,
-      () => setMessage('无法显示网页，请重新打开标签。'), (state) => {
+    const onError = () => setMessage('无法显示网页，请重新打开标签。');
+    let profileScope: string | undefined;
+    try { profileScope = accountOwnerScope(serverUrl, accountId); } catch { onError(); return; }
+    const child = mountNativePane(bridge, host.current, address.url, onError, (state) => {
         if (!/^https?:\/\//i.test(state.url)) return;
         const url = parseWebPaneUrl(state.url);
         if (url) setNavigation({ ...state, url: url.href });
-      });
+      }, { resourceId: resource.id, profileScope, frozen: overlayFrozen || !!capture });
     native.current = child;
-    child.freeze(overlayFrozen || !!capture);
     return () => {
       native.current = null;
       child.dispose();
     };
-  }, [bridge, resource.id, hasAddress]);
+  }, [bridge, resource.id, hasAddress, serverUrl, accountId]);
 
   useEffect(() => {
     native.current?.freeze(overlayFrozen || !!capture);

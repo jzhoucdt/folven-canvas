@@ -40,7 +40,7 @@ function pageFrameElement(pdf: PDFDocumentProxy, docId: string, pageId: number, 
     pageNumber={pageId}
     isActive={options?.rasterPriority === PdfRasterPriority.FocusedPage}
     orderedPage={{ id: pageId }}
-    frame={{ top: 0, contentWidth: width, contentHeight: height, width, height }}
+    scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: width, contentHeight: height, width, height }}
     zoom={zoom}
     marginPx={0}
     pulse={null}
@@ -60,6 +60,7 @@ describe('PdfPageFrame unified raster pool and preview cache ownership', () => {
   afterEach(() => {
     previewBitmapCache.clear();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -173,6 +174,83 @@ describe('PdfPageFrame unified raster pool and preview cache ownership', () => {
 
     previewBitmapCache.clear();
     expect(pdfRasterPool.usage.totalPixels).toBe(0);
+  });
+
+  it('releases a Detail tile on zoom and keeps the old base raster mounted until its replacement is ready', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('devicePixelRatio', 5);
+    const schedule = vi.spyOn(pdfRasterPool, 'schedule');
+    const { pdf, render } = createPdf(1);
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    const root = createRoot(mount);
+    const renderFrame = (zoom: number) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      {pageFrameElement(pdf, 'doc-zoom', 1, { zoom })}
+    </CanvasInteractionProvider>);
+    let finishReplacement!: () => void;
+    const replacement = new Promise<void>((resolve) => { finishReplacement = resolve; });
+
+    try {
+      await act(() => renderFrame(4));
+      const base = mount.querySelector<HTMLCanvasElement>('.pdf-page-raster')!;
+      await act(() => vi.advanceTimersByTimeAsync(80));
+      const detail = mount.querySelector<HTMLCanvasElement>('.pdf-page-raster-detail')!;
+      expect(detail).not.toBeNull();
+      expect(schedule.mock.lastCall?.[0]).toMatchObject({
+        priority: PdfRasterPriority.Detail,
+        surface: { priority: PdfRasterPriority.Detail },
+      });
+
+      render.mockReturnValueOnce({ promise: replacement, cancel: vi.fn() });
+      await act(() => renderFrame(5));
+      expect(mount.querySelector('.pdf-page-raster')).toBe(base);
+      expect(base.isConnected).toBe(true);
+      expect(base.width * base.height).toBeGreaterThan(0);
+      expect(mount.querySelector<HTMLElement>('.pdf-raster-substrate')?.style.width).toBe('4000px');
+      expect(detail.isConnected).toBe(false);
+      expect(detail).toMatchObject({ width: 0, height: 0 });
+
+      await act(async () => finishReplacement());
+      const nextBase = mount.querySelector('.pdf-page-raster');
+      expect(nextBase).not.toBeNull();
+      expect(nextBase).not.toBe(base);
+      expect(base).toMatchObject({ width: 0, height: 0 });
+    } finally {
+      finishReplacement();
+      await act(() => root.unmount());
+      mount.remove();
+    }
+  });
+
+  it('re-renders an evicted overscan page as soon as it becomes visible', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('devicePixelRatio', 1);
+    const { pdf, render } = createPdf(1);
+    const mount = document.createElement('div');
+    const root = createRoot(mount);
+    const renderFrame = (rasterPriority: PdfRasterPriority) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      {pageFrameElement(pdf, 'doc-evicted', 1, { rasterPriority })}
+    </CanvasInteractionProvider>);
+
+    try {
+      await act(() => renderFrame(PdfRasterPriority.Overscan));
+      expect(mount.querySelector('.pdf-page-raster')).not.toBeNull();
+      await act(() => pdfRasterPool.schedule({
+        pixels: MAX_PDF_POOL_PIXELS,
+        priority: PdfRasterPriority.Clip,
+        signal: new AbortController().signal,
+        run: noop,
+      }).promise);
+      expect(mount.querySelector('.pdf-page-raster')).toBeNull();
+      expect(render).toHaveBeenCalledTimes(1);
+
+      await act(() => renderFrame(PdfRasterPriority.Visible));
+      expect(mount.querySelector('.pdf-page-raster')).not.toBeNull();
+      expect(render).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(() => root.unmount());
+    }
   });
 
   it('keeps 6 max-resolution pages within MAX_PDF_POOL_PIXELS and evicts unmounted previews via releaseCanvas', async () => {
