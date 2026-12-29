@@ -145,14 +145,14 @@ it('confirms a switch to the fixed build URL without asking for a destination', 
   expect(useInkStore.getState().workspaceSettings).toMatchObject({ syncMode: 'cloud', serverUrl: 'https://build.example.test', authToken: '' });
 });
 
-it('opens the safe offline wizard from the connected local choice and explicit disconnect action', async () => {
+it('routes both connected local-choice and explicit disconnect through the guided wizard', () => {
   useInkStore.setState({ workspaceSettings: { ...defaultWorkspaceSettings, syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: 'saved-token' } });
   const documents = useInkStore.getState().documents;
   const request = vi.fn();
   window.addEventListener('inkos:request-offline-detach', request);
   render(<SettingsModal initialTab="sync" onClose={vi.fn()} />);
   fireEvent.click(screen.getByRole('radio', { name: /仅本机离线/ }));
-  expect(request).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledTimes(1);
   expect(useInkStore.getState().workspaceSettings).toMatchObject({ syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: 'saved-token' });
   expect(useInkStore.getState().documents).toBe(documents);
   fireEvent.click(screen.getByRole('button', { name: '断开同步，退回仅本机模式' }));
