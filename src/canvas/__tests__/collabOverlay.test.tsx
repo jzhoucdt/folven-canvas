@@ -338,4 +338,170 @@ describe('multiplayer overlays', () => {
       useInkStore.setState(previous);
     }
   });
+
+  it('adapts dark-neutral live strokes on dark paper and applies highlighter blend modes', () => {
+    const darkInk = '#111111';
+    const highlightColor = '#facc15';
+    const neonColor = '#111111';
+    receive(
+      { ...stroke, strokeId: 'dot-gel', tool: 'gel', strokeColor: darkInk, phase: 'start', points: [{ x: 1, y: 2, p: 0.5 }] },
+      { ...stroke, strokeId: 'line-shape', tool: 'shape', strokeColor: darkInk, phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, strokeId: 'line-shape', tool: 'shape', strokeColor: darkInk, phase: 'move', points: [{ x: 5, y: 6 }] },
+      { ...stroke, strokeId: 'hl-1', tool: 'highlighter', strokeColor: highlightColor, phase: 'start', points: [{ x: 2, y: 3 }] },
+      { ...stroke, strokeId: 'hl-1', tool: 'highlighter', strokeColor: highlightColor, phase: 'move', points: [{ x: 8, y: 9 }] },
+      { ...stroke, strokeId: 'neon-1', tool: 'neon', strokeColor: neonColor, phase: 'start', points: [{ x: 3, y: 4 }] },
+      { ...stroke, strokeId: 'neon-1', tool: 'neon', strokeColor: neonColor, phase: 'move', points: [{ x: 9, y: 10 }] },
+    );
+
+    const gelCircle = () => mount.querySelector('[data-live-stroke="dot-gel"] circle')!;
+    const shapeGroup = () => mount.querySelector('[data-live-stroke="line-shape"] g[stroke]')!;
+    const hlNode = () => mount.querySelector<SVGGElement>('[data-live-stroke="hl-1"]')!;
+    const hlGroup = () => mount.querySelector('[data-live-stroke="hl-1"] g[stroke]')!;
+    const neonGroup = () => mount.querySelector('[data-live-stroke="neon-1"] g[stroke]')!;
+
+    // Light paper (default darkPaper=false)
+    expect(gelCircle().getAttribute('fill')).toBe(darkInk);
+    expect(shapeGroup().getAttribute('stroke')).toBe(darkInk);
+    expect(hlNode().style.mixBlendMode).toBe('multiply');
+    expect(hlGroup().getAttribute('stroke')).toBe(highlightColor);
+    expect(neonGroup().getAttribute('stroke')).toBe(neonColor);
+    expect(mount.querySelector<SVGGElement>('[data-live-stroke="dot-gel"]')!.style.mixBlendMode).toBe('');
+
+    // Dark paper (darkPaper=true)
+    act(() => root.render(<CollabOverlay targetId={targetId} camera={{ x: 40, y: -6, zoom: 2 }} darkPaper />));
+    expect(gelCircle().getAttribute('fill')).not.toBe(darkInk);
+    expect(shapeGroup().getAttribute('stroke')).toBe(gelCircle().getAttribute('fill'));
+    expect(hlNode().style.mixBlendMode).toBe('screen');
+    expect(hlGroup().getAttribute('stroke')).toBe(highlightColor);
+    expect(neonGroup().getAttribute('stroke')).toBe(neonColor);
+    expect(styles).not.toMatch(/isolation:\s*isolate/);
+  });
+
+  it('sends stroke.layerId in stroke-live frames and forwards darkPaper from InkCanvas to CollabOverlay', () => {
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const board = `board:${workspaceId}` as const;
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'gel' });
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}>
+      <SpatialLinkContext value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+        <InkCanvas targetId={board} zoom={1} darkPaper collabFocused paneId="left" />
+      </SpatialLinkContext>
+    </CanvasInteractionProvider>));
+
+    receive(
+      { ...stroke, targetId: board, strokeId: 'remote-hl', tool: 'highlighter', strokeColor: '#facc15', phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, targetId: board, strokeId: 'remote-hl', tool: 'highlighter', strokeColor: '#facc15', phase: 'move', points: [{ x: 4, y: 5 }] },
+    );
+    expect(mount.querySelector<SVGGElement>('[data-live-stroke="remote-hl"]')?.style.mixBlendMode).toBe('screen');
+
+    room.messages = [];
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const pointer = { bubbles: true, cancelable: true, pointerType: 'pen', pointerId: 1,
+      button: 0, clientX: 20, clientY: 30, isPrimary: true };
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1, pressure: .5 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { ...pointer, buttons: 0, pressure: 0 }));
+    });
+    const liveMessages = room.messages.filter((msg) => msg.type === 'stroke-live') as Array<{ type: string; layerId?: string }>;
+    expect(liveMessages.length).toBeGreaterThanOrEqual(2);
+    for (const msg of liveMessages) {
+      expect(typeof msg.layerId).toBe('string');
+      expect(msg.layerId!.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('derives remote cursor position from stroke-live and laser points while staying compatible with explicit cursors', () => {
+    receive({ ...stroke, ts: 100, phase: 'start', points: [{ x: 10, y: 20 }] });
+    let nib = mount.querySelector<HTMLElement>('.collab-cursor')!;
+    expect(nib).toBeTruthy();
+    expect(nib.dataset.active).toBe('true');
+    // Camera is { x: 40, y: -6, zoom: 2 } -> (40 + 10*2, -6 + 20*2) = (60, 34)
+    expect(nib.style.transform).toBe('translate(60px, 34px)');
+
+    receive({ ...stroke, ts: 133, phase: 'move', points: [{ x: 15, y: 25 }, { x: 30, y: 40 }] });
+    nib = mount.querySelector<HTMLElement>('.collab-cursor')!;
+    // (40 + 30*2, -6 + 40*2) = (100, 74)
+    expect(nib.style.transform).toBe('translate(100px, 74px)');
+
+    receive({ ...stroke, ts: 166, phase: 'end', points: [] });
+    expect(mount.querySelector<HTMLElement>('.collab-cursor')?.dataset.active).toBeUndefined();
+
+    receive({ ...teammate, ts: 200, type: 'laser', targetId, trailId: 'beam-1', strokeColor: '#f44', size: 4,
+      points: [{ x: 5, y: 8 }, { x: 20, y: 30 }] });
+    nib = mount.querySelector<HTMLElement>('.collab-cursor')!;
+    expect(nib.dataset.active).toBe('true');
+    // (40 + 20*2, -6 + 30*2) = (80, 54)
+    expect(nib.style.transform).toBe('translate(80px, 54px)');
+
+    // Older clients sending explicit cursor frames continue to work seamlessly.
+    receive({ ...cursor, ts: 250, x: 50, y: 60, active: false });
+    nib = mount.querySelector<HTMLElement>('.collab-cursor')!;
+    expect(nib.dataset.active).toBeUndefined();
+    expect(nib.style.transform).toBe('translate(140px, 114px)');
+  });
+
+  it('suppresses redundant sendCursor frames during active draw, erase, and laser gestures', () => {
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const board = `board:${workspaceId}` as const;
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'gel' });
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}>
+      <SpatialLinkContext.Provider value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+        <InkCanvas targetId={board} zoom={1} collabFocused paneId="left" />
+      </SpatialLinkContext.Provider>
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+
+    // Hover before drawing still emits cursor.
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, buttons: 0, pressure: 0, clientX: 10, clientY: 15, isPrimary: true }));
+    });
+    expect(room.messages.filter(({ type }) => type === 'cursor')).toHaveLength(1);
+
+    // Active draw gesture suppresses cursor during pointermove, while sending stroke-live and cursor-inactive on pointerup.
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, button: 0, buttons: 1, pressure: 0.5, clientX: 20, clientY: 30, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, buttons: 1, pressure: 0.5, clientX: 40, clientY: 50, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, buttons: 1, pressure: 0.5, clientX: 60, clientY: 70, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+    });
+    expect(room.messages.filter(({ type }) => type === 'cursor')).toHaveLength(0);
+    expect(room.messages.filter(({ type }) => type === 'stroke-live').length).toBeGreaterThan(0);
+
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 1, button: 0, buttons: 0, pressure: 0, clientX: 60, clientY: 70, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+    });
+    const endCursors = room.messages.filter(({ type }) => type === 'cursor') as Array<{ type: string; active?: boolean }>;
+    expect(endCursors.length).toBeGreaterThanOrEqual(1);
+    expect(endCursors.at(-1)?.active).toBe(false);
+
+    // Active laser gesture also suppresses cursor during pointermove.
+    act(() => useInkStore.setState({ activeTool: 'laser' }));
+    room.messages = [];
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 2, button: 0, buttons: 1, pressure: 0.5, clientX: 15, clientY: 25, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+      canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 2, buttons: 1, pressure: 0.5, clientX: 35, clientY: 45, isPrimary: true }));
+      vi.advanceTimersByTime(40);
+    });
+    expect(room.messages.filter(({ type }) => type === 'cursor')).toHaveLength(0);
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'pen',
+        pointerId: 2, button: 0, buttons: 0, pressure: 0, clientX: 35, clientY: 45, isPrimary: true }));
+    });
+  });
 });

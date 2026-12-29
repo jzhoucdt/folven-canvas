@@ -1,9 +1,10 @@
 import { useRef, useState, type PointerEvent } from 'react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
+import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmRejection';
 import { addDocumentClip } from '../components/DocumentClip';
 import { scratchpadTargetId } from '../components/scratchpadAnchors';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
-import { DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxConverter';
+import { DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxLayout';
 import { useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId } from '../types/ink';
 
@@ -64,7 +65,8 @@ export function DocxClipOverlay({ docId, title, page, html, margin, zoom, resolv
     style={{ left: margin, width: DOCX_PAGE_WIDTH * zoom, height: DOCX_PAGE_HEIGHT * zoom, touchAction: 'none' }}
     onPointerDown={(event) => {
       const stylus = useInkStore.getState().stylusSettings;
-      if (event.button !== 0 || drag.current || (event.pointerType === 'touch' && (stylus.palmRejection || !stylus.allowMouseAndTouchDraw))) return;
+      if (event.button !== 0 || drag.current ||
+        (event.pointerType === 'touch' && isTouchBlockedBySettings(stylus, readStylusSeenSession()))) return;
       event.preventDefault();
       setActiveTarget(targetId);
       drag.current = { pointerId: event.pointerId, ...point(event) };

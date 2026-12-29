@@ -3,7 +3,7 @@ import { publishRoomViewport } from '../../canvas/collabViewport';
 import { bindCollabRoom, getGuestShareAuthHeaders, useCollabStore } from '../../store/collabStore';
 import {
   CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, fetchShareSkeleton, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
-  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, unlockShare, updateWorkspaceShare, type CollabEvents,
+  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, submitShareOp, unlockShare, updateWorkspaceShare, type CollabEvents,
 } from '../collabClient';
 import { createSyncOperation } from '../syncClient';
 import type { StrokePoint } from '../../types/ink';
@@ -229,6 +229,31 @@ describe('room socket', () => {
     expect(socket.frames).toHaveLength(3);
   });
 
+  it('includes layerId on start, batched move, end, and cancel stroke-live frames', () => {
+    vi.useFakeTimers();
+    const { client, socket } = joinedRoom();
+    const stroke = {
+      strokeId: 'stroke-layer-1',
+      targetId,
+      layerId: 'layer-public',
+      tool: 'gel',
+      strokeColor: '#191918',
+      size: 2,
+      opacity: 1,
+    } as const;
+    client.sendStrokeLive({ ...stroke, phase: 'start', points: [{ x: 0, y: 0 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 1, y: 2 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 3, y: 4 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'end', points: [{ x: 5, y: 6 }] });
+    client.sendStrokeLive({ ...stroke, strokeId: 'stroke-layer-2', phase: 'cancel', points: [] });
+    expect(socket.frames.map(({ strokeId, phase, layerId, points }) => ({ strokeId, phase, layerId, points }))).toEqual([
+      { strokeId: 'stroke-layer-1', phase: 'start', layerId: 'layer-public', points: [{ x: 0, y: 0 }] },
+      { strokeId: 'stroke-layer-1', phase: 'move', layerId: 'layer-public', points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] },
+      { strokeId: 'stroke-layer-1', phase: 'end', layerId: 'layer-public', points: [{ x: 5, y: 6 }] },
+      { strokeId: 'stroke-layer-2', phase: 'cancel', layerId: 'layer-public', points: [] },
+    ]);
+  });
+
   it('suppresses operation echoes, emits acknowledgements and preserves other clients’ operations', () => {
     const { client, socket } = joinedRoom();
     const listener = vi.fn();
@@ -411,6 +436,33 @@ describe('room socket', () => {
     const expected = ({ 4402: 'payment-required', 4403: 'forbidden', 4404: 'unavailable', 4410: 'revoked', 4426: 'upgrade-required' } as const)[code as 4402 | 4403 | 4404 | 4410 | 4426];
     expect(status).toHaveBeenCalledWith(expect.objectContaining({ reason: expected }));
   });
+
+  it('tracks and attaches valid cursors for owner sockets across reconnects while omitting unknown initial cursor', () => {
+    vi.useFakeTimers();
+    const owner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token' });
+    cleanup = () => owner.disconnect();
+    owner.connect();
+    expect(RoomSocket.instances[0].url.searchParams.has('cursor')).toBe(false);
+
+    owner.setCursor(0);
+    RoomSocket.instances[0].close(1006);
+    vi.advanceTimersByTime(500);
+    expect(RoomSocket.instances[1].url.searchParams.get('cursor')).toBe('0');
+
+    owner.setCursor(42);
+    owner.setCursor(-1);
+    owner.setCursor(Number.NaN);
+    owner.setCursor(3.5);
+    RoomSocket.instances[1].close(1006);
+    vi.advanceTimersByTime(1000);
+    expect(RoomSocket.instances[2].url.searchParams.get('cursor')).toBe('42');
+
+    owner.disconnect();
+    const seededOwner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token', cursor: 7 });
+    cleanup = () => seededOwner.disconnect();
+    seededOwner.connect();
+    expect(RoomSocket.instances[3].url.searchParams.get('cursor')).toBe('7');
+  });
 });
 
 describe('room state', () => {
@@ -515,5 +567,71 @@ describe('room state', () => {
     expect(useCollabStore.getState()).toMatchObject({ connectionStatus: 'closed', closedReason: 'rotated', followingClientId: null });
     vi.advanceTimersByTime(30_000);
     expect(RoomSocket.instances).toHaveLength(1);
+  });
+
+  it('emits resync-required events and submits share operations over HTTP', async () => {
+    const { client, socket } = joinedRoom();
+    const resyncs: CollabEvents['resync-required'][] = [];
+    client.on('resync-required', (event) => resyncs.push(event));
+    socket.receive(welcome);
+    expect(client.getClientId()).toBe('self');
+    socket.receive({ type: 'resync-required', cursor: 42, reason: 'frame-too-large' });
+    expect(resyncs).toEqual([{ type: 'resync-required', cursor: 42, reason: 'frame-too-large' }]);
+
+    const op = createSyncOperation('strokes', share.workspaceId, 'big-stroke', { id: 'big-stroke', targetId });
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, opId: op.opId, cursor: 43 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await submitShareOp(serverUrl, 'public-token', op, {
+      sessionToken: 'session', clientId: 'self', nickname: '墨', authToken: 'guest-jwt',
+    });
+    expect(result).toEqual({ ok: true, opId: op.opId, cursor: 43 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://ink.example.test/sync/api/share/public-token/ops');
+    expect(init.method).toBe('POST');
+    expect(init.credentials).toBe('omit');
+    expect(new Headers(init.headers).get('X-InkOS-Share-Session')).toBe('session');
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer guest-jwt');
+    expect(JSON.parse(String(init.body))).toEqual({ op, clientId: 'self', nickname: '墨' });
+  });
+
+  it('throttles sendLaser and scales cursor, stroke-live, and laser intervals by participant count', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
+    const { client, socket } = joinedRoom();
+    const participants = Array.from({ length: 12 }, (_, idx) => ({
+      clientId: `peer-${idx}`, nickname: `P${idx}`, color: '#527d9a', role: 'guest' as const,
+    }));
+    socket.receive({ type: 'presence', participants });
+
+    // For 12 participants: cursor interval is 100ms, stroke-live and laser intervals are 66ms.
+    client.sendCursor({ targetId, x: 1, y: 1, tool: 'pen' });
+    client.sendCursor({ targetId, x: 2, y: 2, tool: 'pen' });
+    expect(socket.frames.filter(({ type }) => type === 'cursor')).toHaveLength(1);
+    vi.advanceTimersByTime(50);
+    expect(socket.frames.filter(({ type }) => type === 'cursor')).toHaveLength(1);
+    vi.advanceTimersByTime(50);
+    expect(socket.frames.filter(({ type }) => type === 'cursor')).toHaveLength(2);
+    expect(socket.frames.at(-1)).toMatchObject({ type: 'cursor', x: 2, y: 2 });
+
+    // sendLaser throttles and coalesces queued points within the 66ms window.
+    const laserBase = { targetId, strokeColor: '#ff0000', size: 4 } as const;
+    client.sendLaser({ ...laserBase, trailId: 't1', points: [{ x: 1, y: 1 }] });
+    client.sendLaser({ ...laserBase, trailId: 't2', points: [{ x: 2, y: 2 }] });
+    client.sendLaser({ ...laserBase, trailId: 't3', points: [{ x: 3, y: 3 }] });
+    expect(socket.frames.filter(({ type }) => type === 'laser')).toHaveLength(1);
+    vi.advanceTimersByTime(40);
+    expect(socket.frames.filter(({ type }) => type === 'laser')).toHaveLength(1);
+    vi.advanceTimersByTime(26);
+    const lasers = socket.frames.filter(({ type }) => type === 'laser');
+    expect(lasers).toHaveLength(2);
+    expect(lasers[1]).toMatchObject({ type: 'laser', trailId: 't3', points: [{ x: 2, y: 2 }, { x: 3, y: 3 }] });
+
+    // sendStrokeLive move batches flush at 66ms for 12 participants instead of 33ms.
+    const stroke = { strokeId: 's-adapt', targetId, tool: 'pen', strokeColor: '#111111', size: 2, opacity: 1 } as const;
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 4, y: 5 }] });
+    vi.advanceTimersByTime(33);
+    expect(socket.frames.filter(({ type }) => type === 'stroke-live')).toHaveLength(0);
+    vi.advanceTimersByTime(33);
+    expect(socket.frames.filter(({ type }) => type === 'stroke-live')).toHaveLength(1);
   });
 });

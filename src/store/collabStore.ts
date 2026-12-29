@@ -71,6 +71,7 @@ class PreviewBuckets<T extends { targetId: CanvasTargetId }> {
 
 const STROKE_BLOCK_POINTS = 128;
 const PENDING_COMMIT_TIMEOUT_MS = 5000;
+export const READ_ONLY_DOWNGRADE_NOTICE = '房主已将您的权限更改为仅查看，当前为只读模式。';
 interface StrokeDraft {
   targetId: CanvasTargetId;
   details: Omit<RemoteLiveStroke, 'blocks' | 'tail'>;
@@ -123,6 +124,8 @@ interface RoomState {
   workspaceId: string | null;
   permission: SharePermission;
   allowMathOcr: boolean;
+  allowForkExport: boolean;
+  protectOwnerLayer: boolean;
   expiresAt: number | null;
   hasPassword: boolean;
   connectionStatus: CollabConnectionStatus;
@@ -173,7 +176,7 @@ interface CollabStore extends RoomState {
 function emptyRoom(): RoomState {
   return {
     mode: 'idle', serverUrl: '', shareId: null, shareToken: null, shareSessionToken: null, workspaceId: null,
-    permission: 'view', allowMathOcr: false, expiresAt: null, hasPassword: false,
+    permission: 'view', allowMathOcr: false, allowForkExport: false, protectOwnerLayer: false, expiresAt: null, hasPassword: false,
     connectionStatus: 'disconnected', closedReason: null, selfClientId: null, selfNickname: '', selfColor: '', participants: [],
     remoteCursorsByTarget: {}, remoteLiveStrokesByTarget: {}, remoteLasersByTarget: {},
     committedStrokeIdsByTarget: {}, targetDocumentIds: {}, followingClientId: null, followedViewport: null,
@@ -191,6 +194,8 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     activeShareByWorkspace: { ...state.activeShareByWorkspace, [workspaceId]: share },
     ...(share && state.mode === 'owner' && state.shareId === share.id ? {
       hasPassword: share.hasPassword, permission: share.permission, allowMathOcr: share.allowMathOcr, expiresAt: share.expiresAt,
+      ...(share.allow_fork_export !== undefined ? { allowForkExport: share.allow_fork_export } : {}),
+      ...(share.protect_owner_layer !== undefined ? { protectOwnerLayer: share.protect_owner_layer } : {}),
     } : {}),
   })),
   setFollowingClientId: (clientId) => {
@@ -218,10 +223,13 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     if (followingClientId) setFollowingClientId(followingClientId);
   },
   startPresentation: () => {
+    const { mode, permission, presentationMode, presenterClientId, selfClientId, participants } = get();
+    const isOwner = mode === 'owner' || participants.some((peer) => peer.clientId === selfClientId && peer.role === 'owner');
+    if (!isOwner && permission !== 'edit') return;
+    if (presentationMode && presenterClientId && presenterClientId !== selfClientId && !isOwner) return;
     captureLiveViewport();
     currentClient?.sendPresentationState(true);
-    const self = get().selfClientId;
-    set({ presentationMode: true, presenterClientId: self, presentationDetached: false });
+    set({ presentationMode: true, presenterClientId: selfClientId, presentationDetached: false });
   },
   stopPresentation: () => {
     currentClient?.sendPresentationState(false);
@@ -301,12 +309,16 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
   const { share } = room;
   const state = useCollabStore;
   state.setState({ ...emptyRoom(), mode: room.mode, serverUrl, shareId: share.id, workspaceId: share.workspaceId,
-    permission: share.permission, allowMathOcr: share.allowMathOcr, expiresAt: share.expiresAt, hasPassword: share.hasPassword,
+    permission: share.permission, allowMathOcr: share.allowMathOcr,
+    allowForkExport: share.allow_fork_export ?? false,
+    protectOwnerLayer: share.protect_owner_layer ?? false,
+    expiresAt: share.expiresAt, hasPassword: share.hasPassword,
     participants: room.mode === 'owner' ? room.share.participants : room.participants,
     ...(room.mode === 'guest' ? { shareToken: room.token, shareSessionToken: room.sessionToken ?? null } : {}),
   });
 
   const cursors = new PreviewBuckets<RemoteCursorState>();
+  const lastExplicitCursorTs = new Map<string, number>();
   const strokes = new PreviewBuckets<StrokeDraft>();
   const lasers = new PreviewBuckets<RemoteLaserTrail>();
   let cancelFrame: (() => void) | undefined;
@@ -336,6 +348,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     lasers.retain(keep);
     scheduleFrame();
     for (const clientId of lastViewports.keys()) if (!connected.has(clientId)) lastViewports.delete(clientId);
+    for (const clientId of lastExplicitCursorTs.keys()) if (!connected.has(clientId)) lastExplicitCursorTs.delete(clientId);
     const current = state.getState();
     const following = current.followingClientId && connected.has(current.followingClientId);
     if (!following && current.followingClientId && !current.followPaused) client.sendFollowState(null);
@@ -392,13 +405,17 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }),
     client.on('welcome', (event) => {
       lastViewports.clear();
+      lastExplicitCursorTs.clear();
       const followStatesByClient = { ...(event.followStates ?? {}) };
       desiredFollowingClientId = state.getState().followingClientId;
       state.setState({ selfClientId: event.clientId, selfNickname: event.nickname, selfColor: event.color,
         followers: Object.keys(followStatesByClient).filter((id) => followStatesByClient[id] === event.clientId),
         followStatesByClient,
         presentationMode: Boolean(event.presentationMode), presenterClientId: event.presenterClientId ?? null,
-        permission: event.permission, allowMathOcr: event.allowMathOcr, expiresAt: event.expiresAt });
+        permission: event.permission, allowMathOcr: event.allowMathOcr, expiresAt: event.expiresAt,
+        ...(event.allow_fork_export !== undefined ? { allowForkExport: event.allow_fork_export } : {}),
+        ...(event.protect_owner_layer !== undefined ? { protectOwnerLayer: event.protect_owner_layer } : {}),
+      });
       for (const viewport of Object.values(event.viewports ?? {})) receiveViewport(viewport);
       setRoomPresence(event.participants);
       const current = state.getState();
@@ -422,16 +439,38 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
         state.setState({ participants: [], followers: [], spotlight: null });
       }
     }),
-    client.on('room-config', ({ permission, allowMathOcr, expiresAt }) => {
+    client.on('room-config', ({ permission, allowMathOcr, expiresAt, allow_fork_export, protect_owner_layer }) => {
       const current = state.getState();
-      state.setState({ permission, allowMathOcr, expiresAt, mathServiceNotice: null });
+      const downgraded = room.mode === 'guest' && current.permission === 'edit' && permission === 'view';
+      const operationNotice = downgraded
+        ? READ_ONLY_DOWNGRADE_NOTICE
+        : permission === 'edit' && current.operationNotice === READ_ONLY_DOWNGRADE_NOTICE
+          ? null
+          : current.operationNotice;
+      state.setState({
+        permission,
+        allowMathOcr,
+        expiresAt,
+        mathServiceNotice: null,
+        operationNotice,
+        ...(allow_fork_export !== undefined ? { allowForkExport: allow_fork_export } : {}),
+        ...(protect_owner_layer !== undefined ? { protectOwnerLayer: protect_owner_layer } : {}),
+      });
       const active = current.activeShareByWorkspace[share.workspaceId];
       if (room.mode === 'owner' && active?.id === share.id) {
-        current.setActiveShare(share.workspaceId, { ...active, permission, allowMathOcr, expiresAt });
+        current.setActiveShare(share.workspaceId, {
+          ...active,
+          permission,
+          allowMathOcr,
+          expiresAt,
+          ...(allow_fork_export !== undefined ? { allow_fork_export } : {}),
+          ...(protect_owner_layer !== undefined ? { protect_owner_layer } : {}),
+        });
       }
     }),
     client.on('cursor', (event) => {
       if (event.clientId === state.getState().selfClientId) return;
+      lastExplicitCursorTs.set(event.clientId, event.ts);
       cursors.set(event.clientId, { ...event, receivedAt: Date.now() });
       scheduleFrame();
     }),
@@ -449,12 +488,36 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       }
       const ending = phase === 'end' || phase === 'cancel';
       if (ending && !previous) return;
-      const details = { ...event, receivedAt: Date.now(), pendingCommit: phase === 'end' };
+      const now = Date.now();
+      const details = { ...event, receivedAt: now, pendingCommit: phase === 'end' };
       const stroke: StrokeDraft = phase !== 'start' && previous?.targetId === targetId
         ? previous : { targetId, details, blocks: [], tail: [] };
       stroke.details = details;
       appendStrokePoints(stroke, points);
       strokes.set(key, stroke);
+      const explicitTs = lastExplicitCursorTs.get(clientId);
+      if (explicitTs === undefined || event.ts > explicitTs) {
+        const lastPoint = points.at(-1);
+        const existingCursor = cursors.get(clientId);
+        if (lastPoint) {
+          cursors.set(clientId, {
+            type: 'cursor',
+            clientId,
+            nickname: event.nickname,
+            color: event.color,
+            ts: event.ts,
+            targetId,
+            x: lastPoint.x,
+            y: lastPoint.y,
+            tool: event.tool,
+            active: !ending,
+            page: existingCursor?.targetId === targetId ? existingCursor.page : undefined,
+            receivedAt: now,
+          });
+        } else if (ending && existingCursor?.targetId === targetId) {
+          cursors.set(clientId, { ...existingCursor, ts: event.ts, active: false, receivedAt: now });
+        }
+      }
       scheduleFrame();
       if (ending) strokeExpiryTimers.set(key, setTimeout(() => {
         strokeExpiryTimers.delete(key);
@@ -464,9 +527,29 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     }),
     client.on('laser', (event) => {
       if (event.clientId === state.getState().selfClientId) return;
+      const now = Date.now();
       const key = `${event.clientId}:${event.trailId}`;
       lasers.delete(key);
-      lasers.set(key, { ...event, receivedAt: Date.now() });
+      lasers.set(key, { ...event, receivedAt: now });
+      const lastPoint = event.points.at(-1);
+      const explicitTs = lastExplicitCursorTs.get(event.clientId);
+      if (lastPoint && (explicitTs === undefined || event.ts > explicitTs)) {
+        const existingCursor = cursors.get(event.clientId);
+        cursors.set(event.clientId, {
+          type: 'cursor',
+          clientId: event.clientId,
+          nickname: event.nickname,
+          color: event.color,
+          ts: event.ts,
+          targetId: event.targetId,
+          x: lastPoint.x,
+          y: lastPoint.y,
+          tool: 'laser',
+          active: true,
+          page: existingCursor?.targetId === event.targetId ? existingCursor.page : undefined,
+          receivedAt: now,
+        });
+      }
       scheduleFrame();
       clearTimeout(expiryTimers.get(key));
       expiryTimers.set(key, setTimeout(() => {
@@ -543,6 +626,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     for (const timer of expiryTimers.values()) clearTimeout(timer);
     for (const timer of strokeExpiryTimers.values()) clearTimeout(timer);
     lastViewports.clear();
+    lastExplicitCursorTs.clear();
     client.disconnect();
     state.setState(emptyRoom());
   };
