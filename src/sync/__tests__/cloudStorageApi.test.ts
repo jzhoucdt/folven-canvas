@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudQuotaError, createSyncClient, isCloudQuotaError } from '../syncClient';
+import { folvenIdLanguageClient } from '../../i18n/languageSync';
 import { emitCloudQuotaNotice, useCloudQuotaNotice } from '../cloudQuotaNotice';
 
 const client = () => createSyncClient({ serverUrl: 'https://example.test', authToken: 'test-token' });
@@ -26,6 +27,38 @@ describe('cloud storage and account API contracts', () => {
       'https://example.test/api/preferences', 'https://example.test/api/id/me',
     ]);
     expect(JSON.parse(fetch.mock.calls[3][1].body)).toEqual({ preferences: { inkos_startup_behavior: 'always_bookshelf' } });
+  });
+
+  it('uses the configured server gateway for Folven ID language reads and writes', async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
+    vi.stubGlobal('fetch', fetch);
+    const { folvenIdLanguage } = client();
+    const signal = new AbortController().signal;
+    const patch = { language: 'en-US', language_updated_at: '2026-06-02T10:00:00Z' } as const;
+    await folvenIdLanguage.getPreferences(signal);
+    await folvenIdLanguage.patchPreferences(patch, signal);
+    expect(fetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
+      ['https://example.test/api/preferences/language', 'GET'],
+      ['https://example.test/api/preferences/language', 'PATCH'],
+    ]);
+    expect(fetch.mock.calls[1][1].headers.get('Authorization')).toBe('Bearer test-token');
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual(patch);
+  });
+
+  it('uses the Canvas endpoint for reads and writes when the Folven ID gateway is unavailable', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 404 }))
+      .mockImplementation(() => Promise.resolve(Response.json({})));
+    vi.stubGlobal('fetch', fetch);
+    const canvas = client();
+    const preferences = folvenIdLanguageClient(canvas, canvas.folvenIdLanguage);
+    const signal = new AbortController().signal;
+    await preferences.getPreferences(signal);
+    await preferences.patchPreferences({ language: 'system', language_updated_at: '2026-06-02T10:00:00Z' }, signal);
+    expect(fetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
+      ['https://example.test/api/preferences/language', 'GET'],
+      ['https://example.test/api/preferences', 'GET'],
+      ['https://example.test/api/preferences', 'PATCH'],
+    ]);
   });
 
   it.each(['QUOTA_EXCEEDED', 'FILE_TOO_LARGE'] as const)('preserves structured 413 %s and emits a notice', async (code) => {
