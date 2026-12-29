@@ -1,4 +1,11 @@
-import { invokeTauri, isTauriRuntime, listenTauriEvent, type StagedNativeSelectionDrag } from '../runtime/tauriIpc';
+import {
+  type DropScreenPoint,
+  invokeTauri,
+  isTauriRuntime,
+  listenTauriEvent,
+  type NativeSelectionDragResponse,
+  type StagedNativeSelectionDrag,
+} from '../runtime/tauriIpc';
 
 const listeners = new Set<(active: boolean) => void>();
 let active = false;
@@ -104,6 +111,13 @@ let pointerMoveInFlight = false;
 let pendingPointerMove: MovePointerDragPreviewOptions | null = null;
 let pointerPreviewActive = false;
 let pointerPreviewGeneration = 0;
+let pointerPreviewTransition = Promise.resolve();
+
+function queuePointerPreviewTransition<T>(transition: () => Promise<T>): Promise<T> {
+  const pending = pointerPreviewTransition.then(transition);
+  pointerPreviewTransition = pending.then(() => undefined, () => undefined);
+  return pending;
+}
 
 function sendPointerMove(options: MovePointerDragPreviewOptions): void {
   pointerMoveInFlight = true;
@@ -123,10 +137,10 @@ export async function beginPointerDragPreview(options: BeginPointerDragPreviewOp
   beginNativeSelectionDrag();
   try {
     const { blob, ...request } = options;
-    await invokeTauri('begin_pointer_drag_preview', { request: {
+    await queuePointerPreviewTransition(async () => invokeTauri('begin_pointer_drag_preview', { request: {
       ...request,
       ...(!request.stagedId && blob ? { pngBase64: await blobBase64(blob) } : {}),
-    } });
+    } }));
     if (generation === pointerPreviewGeneration) pointerPreviewActive = true;
     return true;
   } catch {
@@ -149,16 +163,19 @@ export function movePointerDragPreview(options: MovePointerDragPreviewOptions): 
   });
 }
 
-export async function endPointerDragPreview(): Promise<void> {
-  pointerPreviewGeneration += 1;
+export async function endPointerDragPreview(release?: MovePointerDragPreviewOptions): Promise<DropScreenPoint | null> {
+  const generation = ++pointerPreviewGeneration;
   pointerPreviewActive = false;
   if (pointerMoveFrame) cancelAnimationFrame(pointerMoveFrame);
   pointerMoveFrame = 0;
   pendingPointerMove = null;
   try {
-    if (isTauriRuntime()) await invokeTauri('end_pointer_drag_preview');
+    if (!isTauriRuntime()) return null;
+    return await queuePointerPreviewTransition(() => release
+      ? invokeTauri('end_pointer_drag_preview', { ...release })
+      : invokeTauri('end_pointer_drag_preview'));
   } finally {
-    endNativeSelectionDrag();
+    if (generation === pointerPreviewGeneration) endNativeSelectionDrag();
   }
 }
 
@@ -211,11 +228,12 @@ export async function stageSelectionNativeDrag(blob: Blob): Promise<StagedSelect
 }
 
 /** Starts an OS file drag when available and falls back to copying the PNG. */
-export async function startSelectionNativeDrag(input: Blob | StartSelectionNativeDragOptions): Promise<'dropped' | 'cancelled' | 'released' | 'copied'> {
+export async function startSelectionNativeDrag(input: Blob | StartSelectionNativeDragOptions): Promise<'dropped' | 'dropped-webpane' | 'cancelled' | 'released' | 'copied'> {
   const options = input instanceof Blob ? { blob: input } : input;
   const { blob } = options;
   if (isTauriRuntime()) {
     beginNativeSelectionDrag();
+    let result: NativeSelectionDragResponse | undefined;
     try {
       const request = {
         ...(options.stagedId ? { stagedId: options.stagedId } : { pngBase64: await blobBase64(blob) }),
@@ -230,10 +248,19 @@ export async function startSelectionNativeDrag(input: Blob | StartSelectionNativ
         previewHeight: options.previewHeight,
         dpr: options.dpr,
       };
-      const result = await invokeTauri('start_native_selection_drag', { request });
-      if (result.status === 'dropped' || result.status === 'cancelled' || result.status === 'released') return result.status;
+      result = await invokeTauri('start_native_selection_drag', { request });
+      if (result.status === 'dropped' || result.status === 'cancelled' || result.status === 'released') {
+        const { screenX, screenY } = result;
+        const stagedId = result.stagedId ?? options.stagedId;
+        // An explicit cancellation has no release point and must never paste.
+        if (stagedId && screenX !== undefined && screenY !== undefined && (result.overWebPane || result.status === 'cancelled' || !result.dropEffect)) {
+          if (await dropPngIntoAnyWebPaneAtCursor({ stagedId, screenX, screenY })) return 'dropped-webpane';
+        }
+        return result.status;
+      }
       if (result.status === 'busy') return 'cancelled';
-    } catch {
+    } catch (error) {
+      if (result) throw error;
       // Browser clipboard remains available when native drag cannot start.
     } finally {
       endNativeSelectionDrag();

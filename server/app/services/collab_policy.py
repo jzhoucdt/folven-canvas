@@ -1,7 +1,19 @@
 """Access and export rules for workspace collaboration links."""
 
-import time
 import os
+import time
+
+from .acl_service import ROLE_ORDER
+
+_ROLE_RANK = {role: index for index, role in enumerate(ROLE_ORDER)}
+
+
+def _higher_role(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return first if _ROLE_RANK.get(first, len(ROLE_ORDER)) <= _ROLE_RANK.get(second, len(ROLE_ORDER)) else second
 
 
 def public_anon_share_allowed() -> bool:
@@ -37,13 +49,18 @@ def share_role(db, share, account, *, run=None):
     mode = share.get("link_access")
     if mode is None:
         return "editor" if share["permission"] == "edit" else "viewer"
-    if mode == "invited_only":
-        return explicit_role(db, share["workspace_id"], account, run=run)
-    if mode == "public_view" or (mode == "auth_view" and account):
-        return "viewer"
-    if mode == "auth_edit" and account:
-        return "editor"
-    return None
+    if mode not in {"invited_only", "public_view", "auth_view", "auth_edit"}:
+        return None
+    if mode == "public_view":
+        link_role = "viewer"
+    elif mode == "auth_view" and account:
+        link_role = "viewer"
+    elif mode == "auth_edit" and account:
+        link_role = "editor"
+    else:
+        link_role = None
+    member_role = explicit_role(db, share["workspace_id"], account, run=run)
+    return _higher_role(member_role, link_role)
 
 
 def link_access(share):

@@ -297,6 +297,9 @@ def register_collab_routes(app, db, acl, owner, authenticated, access_guard, *, 
 
         member = await run_in_threadpool(grant)
         acl.invalidate()
+        share_service = getattr(app.state, "share_service", None)
+        if share_service:
+            await share_service.refresh_member_role(workspace_id, target)
         return {"member": member}
 
     @app.delete(path + "/members/{target_user_id}")

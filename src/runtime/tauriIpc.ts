@@ -94,10 +94,17 @@ export interface StartNativeSelectionDragRequest {
   dpr?: number;
 }
 
-export interface NativeSelectionDragResponse {
+export interface DropScreenPoint {
+  screenX: number;
+  screenY: number;
+}
+
+export interface NativeSelectionDragResponse extends Partial<DropScreenPoint> {
   status: 'dropped' | 'cancelled' | 'released' | 'busy' | 'unsupported';
   path?: string;
   dropEffect?: number;
+  stagedId?: string;
+  overWebPane?: boolean;
 }
 
 export interface BeginPointerDragPreviewRequest {
@@ -137,7 +144,7 @@ export interface TauriCommandMap {
   stage_native_selection_drag: { args: { pngBase64: string }; result: StagedNativeSelectionDrag };
   begin_pointer_drag_preview: { args: { request: BeginPointerDragPreviewRequest }; result: void };
   move_pointer_drag_preview: { args: MovePointerDragPreviewArgs; result: void };
-  end_pointer_drag_preview: { args: undefined; result: void };
+  end_pointer_drag_preview: { args: MovePointerDragPreviewArgs | undefined; result: DropScreenPoint | null };
   copy_drag_png_to_clipboard: { args: { stagedId: string }; result: void };
   web_pane_open: {
     args: {
@@ -258,9 +265,13 @@ export function createTauriChannel<T>(onMessage: (message: T) => void): Channel<
 
 export function invokeTauri<K extends TauriCommandName>(
   command: K,
-  ...args: TauriCommandMap[K]['args'] extends undefined ? [] : [args: TauriCommandMap[K]['args']]
+  ...args: [TauriCommandMap[K]['args']] extends [undefined]
+    ? []
+    : undefined extends TauriCommandMap[K]['args']
+      ? [args?: Exclude<TauriCommandMap[K]['args'], undefined>]
+      : [args: TauriCommandMap[K]['args']]
 ): Promise<TauriCommandMap[K]['result']> {
-  return args.length > 0
+  return args.length > 0 && args[0] !== undefined
     ? tauriCore.invoke<TauriCommandMap[K]['result']>(command, args[0] as Record<string, unknown>)
     : tauriCore.invoke<TauriCommandMap[K]['result']>(command);
 }
