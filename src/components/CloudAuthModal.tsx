@@ -11,6 +11,7 @@ import {
   applyVerifiedAccount, fallbackLifeosIdConfig, fetchInkAuthCaptchaConfig, fetchLifeosIdConfig, fetchLifeosMe, loginLifeosId, refreshActiveSuiteProfile,
   registerLifeosId, sendLifeosSmsCode, validateInviteCode, type LifeosIdConfig,
 } from '../sync/ssoClient';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, SyncHttpError, type AuthSession, type PhoneAuthConfig, type StandaloneAuthConfig } from '../sync/syncClient';
 import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import { ensurePreCloudMergeSafetySnapshot } from '../sync/localSafetySnapshot';
@@ -59,16 +60,15 @@ function errorMessage(error: unknown): string {
   if (classifyNetworkError(error)) return formatNetworkError(error);
   if (error instanceof SyncHttpError) {
     if (error.status === 401) return '登录失败，请检查账号和凭据';
-    if (error.status === 429) return '请求过于频繁，请稍后再试';
-    if (error.status >= 500) return '云端服务暂不可用，请稍后再试';
+    if (error.code === 'SIGNUP_DISABLED') return '当前服务器已关闭公开注册，请联系管理员。';
+    if (error.code === 'SEAT_LIMIT_REACHED') return '当前服务器的账号名额已满，请联系管理员。';
   }
-  if (error instanceof TypeError) return '无法连接云端服务器，请检查地址和网络';
-  return error instanceof Error ? error.message : '请求失败，请重试';
+  return formatCanvasError(error, '请求失败，请重试');
 }
 
 function captchaRequired(reason: unknown): boolean {
   return reason instanceof SyncHttpError && (reason.status === 400 || reason.status === 403)
-    && /captcha|人机|滑块/i.test(`${reason.code ?? ''} ${reason.message}`);
+    && /captcha|人机|滑块/i.test(`${reason.code ?? ''} ${reason.detail ?? ''} ${reason.message}`);
 }
 
 const requiresInvite = (config: LifeosIdConfig) => ['invite', 'invite-only', 'invite_only', 'invite-required', 'invite_required']
@@ -134,7 +134,7 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   } = useFieldErrors<AuthField>();
   const [sendNotice, setSendNotice] = useState('');
   const [resendAt, setResendAt] = useState(0);
-  const [phoneConfig, setPhoneConfig] = useState<{ url: string; value?: PhoneAuthConfig; error?: string }>();
+  const [phoneConfig, setPhoneConfig] = useState<{ url: string; value?: PhoneAuthConfig; error?: string; retrying?: boolean }>();
   const [lifeosConfigState, setLifeosConfigState] = useState<{ url: string; value: LifeosIdConfig }>();
   const [standaloneConfigState, setStandaloneConfigState] = useState<{ url: string; value?: StandaloneAuthConfig; checked: boolean }>();
   const [idConfigProbe, setIdConfigProbe] = useState<{ url: string; available: boolean; missing: boolean }>();
@@ -152,6 +152,7 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   const accountManagerUrl = lifeosLink(lifeosConfig.account_url, '/account', url);
   const remote = phoneConfig?.url === url ? phoneConfig.value : undefined;
   const configError = phoneConfig?.url === url ? phoneConfig.error : undefined;
+  const retryingPhoneConfig = phoneConfig?.url === url && phoneConfig.retrying === true;
   const fallbackEnabled = Boolean(phonePath && (remote?.fallbackPasswordEnabled ?? cloud?.fallbackPasswordEnabled));
   const tokenEnabled = Boolean(phonePath && (cloud?.tokenLoginEnabled || remote?.patEnabled));
   const signupMode = lifeosConfig.signup_mode.trim().toLowerCase();
@@ -274,6 +275,7 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       throw reason;
     });
     phoneRequest.current = { url, path: phonePath, promise };
+    if (refresh) setPhoneConfig((current) => current?.url === url ? { ...current, retrying: true } : current);
     return promise;
   }, [phonePath, url]);
 
@@ -281,6 +283,15 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
     if (phonePath && url.trim()) void loadPhoneConfig().catch(() => undefined);
     return () => { phoneRequest.current = undefined; };
   }, [loadPhoneConfig, phonePath, url]);
+
+  async function retryPhoneConfig() {
+    if (retryingPhoneConfig) return;
+    try {
+      await loadPhoneConfig(true);
+    } catch {
+      // loadPhoneConfig updates the alert if this request still belongs to the current server.
+    }
+  }
 
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
@@ -391,7 +402,7 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
         }
         const result = await validateInviteCode(url, inviteCode, signal);
         if (result.valid !== true) {
-          setFieldError('inviteCode', result.message || '邀请码无效或已过期', { focus: true });
+          setFieldError('inviteCode', formatCanvasError(result.message, '邀请码无效或已过期'), { focus: true });
           return;
         }
       }
@@ -577,11 +588,15 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       if (!url.trim()) throw new Error('请先在设置中配置同步服务器地址');
       const serverUrl = normalizeSyncUrl(url);
       const client = createSyncClient({ serverUrl });
-      const device = { device_name: 'InkOS Web', platform: 'web' };
+      const device = { device_name: 'Folven Canvas Web', platform: 'web' };
       let result: AuthSession;
       if (standaloneMode) {
         if (tab === 'register') {
-          result = await client.registerPassword(identifier.trim(), password);
+          try { result = await client.registerPassword(identifier.trim(), password); }
+          catch (reason) {
+            if (reason instanceof SyncHttpError && reason.status === 409) throw new Error('该用户名已注册，请换一个用户名或直接登录');
+            throw reason;
+          }
         } else {
           result = await client.loginPassword(identifier.trim(), password);
         }
@@ -660,9 +675,12 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
             { value: 'login', label: '登录', disabled: Boolean(busy) },
             { value: 'register', label: '注册', disabled: Boolean(busy || !registrationEnabled) },
           ]} />
-        {configError && <div className="ink-cloud-auth-message" role="status">
+        {configError && <div className="ink-cloud-auth-message" role="alert">
           <span>{configError}</span>
-          <LiquidPillButton variant="subtle" size="sm" bucket="lg-refract-pill-sm" onClick={() => { void loadPhoneConfig(true).catch(() => undefined); }}>重试</LiquidPillButton>
+          <LiquidPillButton variant="subtle" size="sm" bucket="lg-refract-pill-sm" disabled={retryingPhoneConfig}
+            onClick={() => { void retryPhoneConfig(); }}>
+            {retryingPhoneConfig ? '重试中…' : '重试'}
+          </LiquidPillButton>
         </div>}
         <div className="apple-inset-card ink-cloud-auth-card">
           {standaloneMode && <>

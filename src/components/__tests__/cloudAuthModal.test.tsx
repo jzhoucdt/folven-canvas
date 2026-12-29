@@ -537,4 +537,23 @@ describe('cloud authentication modal', () => {
     expect(document.getElementById(phoneInput.getAttribute('aria-describedby')!)?.textContent).toBe('请输入有效的手机号或带国际区号的号码');
     expect(calls(smsPath)).toHaveLength(0);
   });
+
+  it('explains a duplicate username when standalone registration returns a conflict', async () => {
+    request.mockImplementation(async (input) => {
+      const pathname = path(input);
+      if (pathname === '/api/auth/config') return Response.json({ auth_mode: 'password', signup_mode: 'open' });
+      if (pathname === '/api/auth/register') return Response.json({ detail: 'Username already exists' }, { status: 409 });
+      return missing();
+    });
+    const onSuccess = vi.fn();
+    render(<CloudAuthModal onClose={vi.fn()} onSuccess={onSuccess} serverUrl="https://standalone.example.test" />);
+    await screen.findByRole('heading', { name: '登录服务器账号' });
+    fireEvent.click(screen.getByRole('radio', { name: '注册' }));
+    fireEvent.change(screen.getByLabelText('用户名或邮箱'), { target: { value: 'alice' } });
+    fireEvent.change(screen.getByLabelText('密码（至少 8 位）'), { target: { value: 'password123' } });
+    fireEvent.change(screen.getByLabelText('确认密码'), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册账号' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('该用户名已注册，请换一个用户名或直接登录');
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
 });
