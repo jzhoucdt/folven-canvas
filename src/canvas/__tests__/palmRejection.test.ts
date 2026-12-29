@@ -146,6 +146,7 @@ describe('mounted canvas', () => {
     }, true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    vi.spyOn(performance, 'now').mockReturnValue(1000);
     const onCameraChange = vi.fn();
     const { container } = render(createElement(CanvasInteractionProvider, {
       onOpenPdf() {},

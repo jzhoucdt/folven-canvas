@@ -4,7 +4,7 @@ import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmR
 import { addDocumentClip } from '../components/DocumentClip';
 import { scratchpadTargetId } from '../components/scratchpadAnchors';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
-import { DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxConverter';
+import { DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxLayout';
 import { useInkStore } from '../store/useInkStore';
 import type { BBox, CanvasTargetId } from '../types/ink';
 

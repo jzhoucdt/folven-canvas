@@ -178,11 +178,51 @@ def test_skeleton_requires_password_and_blob_route_scopes_image_hashes(room_clie
     headers = {SHARE_SESSION: session}
     assert client.get(f"{base}/skeleton", headers=headers).status_code == 200
     blob_url = f"{base}/blobs/{image_hash}"
-    assert client.get(blob_url, headers=headers).content == image_data
-    assert client.head(blob_url, headers=headers).headers["etag"] == f'"{image_hash}"'
+    share_get = client.get(blob_url, headers=headers)
+    assert share_get.status_code == 200
+    assert share_get.content == image_data
+    assert share_get.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert share_get.headers["etag"] == f'"{image_hash}"'
+    assert share_get.headers["x-robots-tag"] == "noindex, nofollow"
+    assert share_get.headers["referrer-policy"] == "no-referrer"
+
+    share_head = client.head(blob_url, headers=headers)
+    assert share_head.status_code == 200
+    assert share_head.headers["etag"] == f'"{image_hash}"'
+    assert share_head.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert share_head.headers["x-robots-tag"] == "noindex, nofollow"
+    assert share_head.headers["referrer-policy"] == "no-referrer"
+
+    share_304 = client.get(blob_url, headers={**headers, "If-None-Match": f'W/"{image_hash}"'})
+    assert share_304.status_code == 304
+    assert share_304.content == b""
+    assert share_304.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert share_304.headers["etag"] == f'"{image_hash}"'
+    assert share_304.headers["x-robots-tag"] == "noindex, nofollow"
+    assert share_304.headers["referrer-policy"] == "no-referrer"
+
+    edge_headers = {"X-InkOS-Share-Token": token, **headers}
+    edge_get = client.get(f"/api/blobs/{image_hash}", headers=edge_headers)
+    assert edge_get.status_code == 200
+    assert edge_get.content == image_data
+    assert edge_get.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert edge_get.headers["etag"] == f'"{image_hash}"'
+    assert edge_get.headers["x-robots-tag"] == "noindex, nofollow"
+    assert edge_get.headers["referrer-policy"] == "no-referrer"
+
+    edge_304 = client.head(f"/api/blobs/{image_hash}", headers={**edge_headers, "If-None-Match": f'"{image_hash}"'})
+    assert edge_304.status_code == 304
+    assert edge_304.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    edge_url_meta = client.get(f"/api/blobs/{image_hash}/url", headers=edge_headers)
+    assert edge_url_meta.status_code == 200
+    assert edge_url_meta.headers["cache-control"] == "private, no-store"
+
     clip_url = f"{base}/blobs/{clip_hash}"
     assert client.get(clip_url, headers=headers).content == clip_data
-    assert client.get(f"{base}/blobs/{'0' * 64}", headers=headers).status_code == 404
+    missing_blob = client.get(f"{base}/blobs/{'0' * 64}", headers=headers)
+    assert missing_blob.status_code == 404
+    assert missing_blob.headers["cache-control"] == "private, no-store"
 
     downloads = []
 
@@ -203,6 +243,7 @@ def test_skeleton_requires_password_and_blob_route_scopes_image_hashes(room_clie
     assert redirect.status_code == 302
     assert redirect.headers["location"] == "https://cdn.example.test/image?signature=oss-signed"
     assert redirect.headers["etag"] == f'"{image_hash}"'
+    assert redirect.headers["cache-control"] == "private, no-store"
     assert downloads == [("owner", image_hash, 120, "share")]
 
 
