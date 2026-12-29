@@ -4,8 +4,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     maxWorkers: 4,
-    setupFiles: ['./src/test/vitestSetup.ts'],
-    exclude: [...configDefaults.exclude, 'e2e/**'],
     css: { include: [/\.css\?raw$/] },
+    setupFiles: ['./src/test/vitestSetup.ts', './src/test/preloadLazyRenderers.ts'],
+    exclude: [...configDefaults.exclude, 'e2e/**'],
   },
 });
