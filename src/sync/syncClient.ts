@@ -471,17 +471,26 @@ export interface DiskSnapshotMetadata {
   storageBacked?: boolean;
 }
 
-export interface DiskSnapshot extends DiskSnapshotMetadata {
-  payload: WorkspaceSnapshotPayload;
+export interface DiskSnapshot<Payload = WorkspaceSnapshotPayload> extends DiskSnapshotMetadata {
+  payload: Payload;
 }
 
 export type DiskSnapshotInput = Pick<DiskSnapshot, 'id' | 'workspaceId' | 'label' | 'createdAt' | 'summary' | 'payload'> & {
   kind: 'manual' | 'safety';
 };
 
-function diskSnapshotsPath(workspaceId?: string, snapshotId?: string): string {
+function diskSnapshotsPath(
+  workspaceId?: string,
+  snapshotId?: string,
+  options?: { docId?: string; includePayload?: boolean },
+): string {
   const path = snapshotId === undefined ? '/api/snapshots' : `/api/snapshots/${encodeURIComponent(snapshotId)}`;
-  return workspaceId === undefined ? path : `${path}?${new URLSearchParams({ workspaceId })}`;
+  const params = new URLSearchParams();
+  if (workspaceId !== undefined) params.set('workspaceId', workspaceId);
+  if (options?.docId !== undefined) params.set('docId', options.docId);
+  if (options?.includePayload !== undefined) params.set('includePayload', String(options.includePayload));
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 let lastOperationOrder = 0;
@@ -1349,9 +1358,11 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     },
     listSnapshots: <State>(documentId: string) =>
       json<{ snapshots: Array<SyncSnapshot<State>> }>(`/api/documents/${encodeURIComponent(documentId)}/snapshots`),
-    listDiskSnapshots: (workspaceId?: string) => json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId)),
+    listDiskSnapshots: (workspaceId?: string, options?: { docId?: string; includePayload?: boolean }) =>
+      json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId, undefined, options)),
     createDiskSnapshot: (snapshot: DiskSnapshotInput) => json<DiskSnapshotMetadata>('/api/snapshots', 'POST', snapshot),
-    getDiskSnapshot: (snapshotId: string, workspaceId?: string) => json<DiskSnapshot>(diskSnapshotsPath(workspaceId, snapshotId)),
+    getDiskSnapshot: <Payload = WorkspaceSnapshotPayload>(snapshotId: string, workspaceId?: string, options?: { docId?: string }) =>
+      json<DiskSnapshot<Payload>>(diskSnapshotsPath(workspaceId, snapshotId, options)),
     deleteDiskSnapshot: (snapshotId: string, workspaceId?: string) =>
       json<{ deleted: true; id: string }>(diskSnapshotsPath(workspaceId, snapshotId), 'DELETE'),
   };
