@@ -472,7 +472,7 @@ describe('static ink tiles', () => {
 
     cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
 
-    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outline: expect.any(Array) }));
+    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outlineFlat: expect.any(Float32Array) }));
     expect(cache.renderStats()).toMatchObject({ raster: { thread: 'main', degraded: true, reasons: ['worker-unavailable'] } });
     expect(cache.renderStats().drawStrokeCalls).toBeGreaterThan(0);
     expect(ctx.drawImage).toHaveBeenCalled();

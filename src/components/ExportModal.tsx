@@ -134,17 +134,17 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
   return exportAllowed ? (
     <Dialog title={title} className="ink-export-dialog" headless onClose={() => { if (!exporting.current) onClose(); }}>
       <form className="export-form" onSubmit={(event) => void submit(event)}>
-        <fieldset disabled={busy} className="export-fieldset">
-          <header className="export-header">
+        <header className="export-header">
             <div className="export-header-copy">
               <h2 className="font-display">{title}</h2>
               <p>{subtitle}</p>
             </div>
-            <button type="button" className="ink-dialog-close-btn" onClick={onClose} aria-label="关闭">
+            <button type="button" className="ink-dialog-close-btn" disabled={busy} onClick={onClose} aria-label="关闭">
               <X size={15} strokeWidth={1.5} aria-hidden="true" />
             </button>
-          </header>
-          <div className="export-body">
+        </header>
+        <div className="export-body">
+          <fieldset disabled={busy} className="export-fieldset">
             {workspace && <section>
               <h3 className="apple-group-caption">导出范围</h3>
               <div className="apple-inset-card export-scope-card">
@@ -285,8 +285,9 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
               </div>
             )}
             {error && <p role="alert" className="export-error export-validation-error">{error}</p>}
-          </div>
-          {stage !== null && (
+          </fieldset>
+        </div>
+        {stage !== null && (
             <div className="export-progress-ribbon">
               <span className="sr-only" role="status">{downloadingPdf ? '正在从云端下载 PDF…' : progressStages[stage]}</span>
               <ol className="export-ribbon-stages" aria-label="导出进度">
@@ -300,8 +301,8 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                 ))}
               </ol>
             </div>
-          )}
-          <footer className="export-footer">
+        )}
+        <footer className="export-footer">
             <span className="export-summary">{summary}<span className="font-mono-tabular"> · {ext}</span></span>
             <div className="export-actions">
               <LiquidPillButton variant="subtle" disabled={busy} onClick={onClose}>取消</LiquidPillButton>
@@ -311,8 +312,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                 {busy ? '正在导出…' : allWorkspaces ? '批量导出全部工作区' : zip || (workspaceScope && workspaceFormat !== 'inkos') ? '下载 ZIP' : '导出'}
               </LiquidPillButton>
             </div>
-          </footer>
-        </fieldset>
+        </footer>
       </form>
     </Dialog>
   ) : <Dialog title="导出不可用" className="ink-export-dialog" onClose={onClose}>

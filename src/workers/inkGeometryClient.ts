@@ -22,7 +22,7 @@ function getWorker(): Worker | null {
   if (worker !== undefined) return worker;
   if (typeof Worker === 'undefined') return null;
   try {
-    worker = new Worker(new URL('./inkGeometry.worker.ts', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./inkGeometry.worker.ts', import.meta.url));
     worker.onmessage = ({ data }: MessageEvent<{ id: number; response: GeometryResponse }>) => {
       const resolve = pending.get(data.id);
       pending.delete(data.id);
