@@ -900,7 +900,7 @@ describe('handwritten math backend', () => {
     for (const [input, resultText] of [
       ['1/2 + 1/3', '5/6'], ['1\u00f73', '0.333333'], ['7.5/3=', '2.5'],
       ['\\int_1^5 x^2 dx', '124/3'], ['diff(sin(x), x)', 'cos(x)'],
-      ['sin(0)', '0'],
+      ['sin(0)', '0'], ['∫₀⁶ x² dx =', '72'], ['\\int_{0}^{6} x^{2} dx =', '72'],
     ]) {
       await expect(evaluateHandwrittenMath(input, { fetchImpl })).resolves.toMatchObject({ resultText });
     }

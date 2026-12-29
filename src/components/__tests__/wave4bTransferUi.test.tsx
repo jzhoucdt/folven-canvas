@@ -295,6 +295,60 @@ describe('Wave 4B transfer UI', () => {
     expect(onSync).toHaveBeenCalledOnce();
   });
 
+  it('shows queued feedback when manual sync is requested during an active sync', async () => {
+    const onSync = vi.fn(() => new Promise<void>(() => undefined));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(onSync).toHaveBeenCalledOnce();
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    expect(queue()?.querySelector('.transfer-manual-feedback-queued .transfer-sync-spin')).toBeTruthy();
+  });
+
+  it.each([
+    [{ repairedBlobs: 0 }, '已同步 · 云端已是最新'],
+    [{ repairedBlobs: 3 }, '已同步 · 补传 3 个文件'],
+  ])('shows the completed manual sync result %s and clears it after four seconds', async (result, expected) => {
+    vi.useFakeTimers();
+    let finish!: (value: typeof result) => void;
+    const onSync = vi.fn(() => new Promise<typeof result>((resolve) => { finish = resolve; }));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('正在检查云端同步…');
+    expect(queue()?.querySelector('.transfer-manual-feedback-checking .transfer-sync-spin')).toBeTruthy();
+    await act(async () => { finish(result); await Promise.resolve(); });
+    expect(queue()?.textContent).toContain(expected);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(queue()?.textContent).not.toContain(expected);
+  });
+
+  it('shows returned sync errors as inline alerts', async () => {
+    const onSync = vi.fn().mockResolvedValue('服务器连接失败');
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    await act(async () => { await Promise.resolve(); });
+    expect(queue()?.querySelector('[role="alert"]')?.textContent).toContain('服务器连接失败');
+    expect(queue()?.querySelector('.transfer-manual-feedback-error')).toBeTruthy();
+  });
+
+  it('completes standalone prop driven feedback when syncStatus leaves the in-flight state', async () => {
+    const onSync = vi.fn();
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" syncProgress={{
+      stage: 'done', stageLabel: '完成', retries: 0, conflictBlocked: false, aborted: false,
+    }} />);
+    expect(queue()?.textContent).toContain('已同步 · 云端已是最新');
+  });
+
   it('shows sync stage progress and structured failure details in the status popover', async () => {
     await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
     await render(<TransferStatusPill syncStatus="正在同步 · 推送 3/12 批 · 214/880 条 · 已耗时 42 秒"
@@ -409,14 +463,25 @@ describe('Wave 4B transfer UI', () => {
     expect(useTransferStore.getState()).toMatchObject({ lastSyncedAt, justSyncedUntil: null });
   });
 
-  it('does not schedule automatic backoff for a blocked operation and clears its conflict on manual retry', async () => {
-    const op = createSyncOperation('strokes', 'book', 'stroke', { id: 'stroke', targetId: 'pdf-page:book:2' });
+  it('does not schedule automatic backoff when all queued operations are conflicted and re-keys opid_payload_mismatch on manual retry', async () => {
+    const op = createSyncOperation('strokes', 'book', 'stroke', { id: 'stroke', targetId: 'pdf-page:book:2' }, 100);
+    const otherOp = createSyncOperation('strokes', 'book', 'stroke-other', { id: 'stroke-other', targetId: 'pdf-page:book:2' }, 101);
     const lastConflict = { code: 'opid_payload_mismatch', opId: op.opId, at: Date.now() };
-    await inkDb.syncOps.put({ ...op, lastConflict });
+    const otherConflict = { code: 'conflict', opId: otherOp.opId, at: Date.now() };
+    await inkDb.syncOps.bulkPut([{ ...op, lastConflict }, { ...otherOp, lastConflict: otherConflict }]);
     const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockImplementation(async () => {
-      // A successful retry acknowledges this operation before the UI can show its receipt.
-      expect(await inkDb.syncOps.get(op.opId)).toEqual(op);
-      await inkDb.syncOps.delete(op.opId);
+      const queued = await inkDb.syncOps.toArray();
+      const unblocked = queued.filter((item) => !item.lastConflict);
+      if (!unblocked.length) return { cursor: 0, changed: false };
+      // Manual retry re-keys opid_payload_mismatch with a new opId and clears non-mismatch conflicts in place.
+      expect(await inkDb.syncOps.get(op.opId)).toBeUndefined();
+      const rekeyed = unblocked.find((item) => item.entityId === op.entityId);
+      const inPlace = unblocked.find((item) => item.entityId === otherOp.entityId);
+      expect(rekeyed?.opId).not.toBe(op.opId);
+      expect(rekeyed?.timestamp).toBeGreaterThan(op.timestamp);
+      expect(rekeyed).toMatchObject({ action: op.action, value: op.value, documentId: op.documentId, collection: op.collection, entityId: op.entityId });
+      expect(inPlace).toEqual(otherOp);
+      await inkDb.syncOps.bulkDelete(unblocked.map(({ opId }) => opId));
       return { cursor: 1, changed: true };
     });
     await act(() => root.render(<App />));
@@ -428,9 +493,9 @@ describe('Wave 4B transfer UI', () => {
     await act(async () => {
       await vi.waitFor(() => expect(conflicts).toHaveBeenCalledTimes(3));
       const retryCheck = conflicts.mock.results[2].value;
-      expect(await retryCheck.count()).toBe(1);
+      expect(await retryCheck.count()).toBe(2);
     });
-    expect(syncWorkspace).not.toHaveBeenCalled();
+    expect(syncWorkspace).toHaveBeenCalledOnce();
     expect(timeout.mock.calls.some(([, delay]) => delay === 20_000)).toBe(false);
 
     await act(() => pill().click());
@@ -439,7 +504,7 @@ describe('Wave 4B transfer UI', () => {
       button('重试', queue()!).click();
       await vi.waitFor(() => expect(useTransferStore.getState().lastSyncedAt).not.toBeNull());
     });
-    expect(syncWorkspace).toHaveBeenCalledOnce();
+    expect(syncWorkspace).toHaveBeenCalledTimes(2);
     expect(await inkDb.syncOps.count()).toBe(0);
   });
 
@@ -462,5 +527,36 @@ describe('Wave 4B transfer UI', () => {
 
     await act(() => root.render(null));
     expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it('forces blob reconciliation for manual sync and resync even when background sync is running', async () => {
+    let releaseBackground!: () => void;
+    const background = new Promise<void>((resolve) => { releaseBackground = resolve; });
+    const result = { cursor: 0, changed: false };
+    const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockResolvedValue(result)
+      .mockImplementationOnce(async () => { await background; return result; });
+    const markSynced = vi.spyOn(useTransferStore.getState(), 'markSynced');
+
+    await act(() => root.render(<App />));
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    try {
+      await act(async () => { await vi.waitFor(() => expect(syncWorkspace).toHaveBeenCalledOnce()); });
+      expect(syncWorkspace.mock.calls[0][2]).toMatchObject({ forceBlobReconcile: false });
+
+      await act(() => pill().click());
+      await act(() => button('立即同步', queue()!).click());
+      expect(syncWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      releaseBackground();
+    }
+    await act(async () => { await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(2)); });
+    expect(syncWorkspace.mock.calls[1][2]).toMatchObject({ forceBlobReconcile: true });
+
+    await act(async () => {
+      button('重同步', queue()!).click();
+      await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(3));
+    });
+    expect(syncWorkspace.mock.calls[2][2]).toMatchObject({ forceBlobReconcile: true });
   });
 });

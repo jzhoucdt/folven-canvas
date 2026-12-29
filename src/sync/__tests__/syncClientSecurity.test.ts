@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSyncClient, isSameTrustedOrigin, resolveFreshSyncConfig, setActiveSyncAccountResolver, subscribeAuthenticatedSyncError } from '../syncClient';
+import { createSyncClient, isSameTrustedOrigin, resolveFreshSyncConfig, setActiveSyncAccountResolver, setGuestSyncAccountResolver, subscribeAuthenticatedSyncError } from '../syncClient';
 
 const trustedServerUrl = 'https://inkos.example.test';
 const authToken = 'test-credential';
@@ -7,6 +7,24 @@ const authToken = 'test-credential';
 afterEach(() => vi.unstubAllGlobals());
 
 describe('sync request credentials', () => {
+  it('supports docId metadata listing and on-demand snapshot detail queries', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ snapshots: [{ id: 'revision-1', workspaceId: 'doc-1', createdAt: 1 }] }))
+      .mockResolvedValueOnce(Response.json({ id: 'revision-1', workspaceId: 'doc-1', createdAt: 1, payload: { document: { id: 'doc-1' } } }));
+    vi.stubGlobal('fetch', fetch);
+    const client = createSyncClient({ serverUrl: trustedServerUrl, authToken });
+
+    await expect(client.listDiskSnapshots(undefined, { docId: 'doc-1', includePayload: false }))
+      .resolves.toMatchObject({ snapshots: [{ id: 'revision-1' }] });
+    await expect(client.getDiskSnapshot<{ document: { id: string } }>('revision-1', undefined, { docId: 'doc-1' }))
+      .resolves.toMatchObject({ payload: { document: { id: 'doc-1' } } });
+
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      `${trustedServerUrl}/api/snapshots?docId=doc-1&includePayload=false`,
+      `${trustedServerUrl}/api/snapshots/revision-1?docId=doc-1`,
+    ]);
+  });
+
   it('resolves deferred transfer retries against the active account configuration', () => {
     const release = setActiveSyncAccountResolver(() => ({ serverUrl: trustedServerUrl, authToken: 'fresh-token', accountId: 'fresh-account' }));
     try {
@@ -249,5 +267,38 @@ describe('sync request credentials', () => {
     const error = await createSyncClient({ serverUrl: trustedServerUrl }).putBlobWithProgress('hash', new Blob(['content']))
       .catch((value: unknown) => value);
     expect(error).toMatchObject({ status: 429, retryAfterMs: 12_000 });
+  });
+
+  it('attaches bearer alongside shareHeaders on shared blob requests only for trusted origins', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => new Response(new Uint8Array([1, 2, 3]), {
+      status: 200, headers: { 'Content-Type': 'application/octet-stream', ETag: '"blob-1"' },
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const shareHeaders = { 'X-InkOS-Share-Token': 'auth-share', 'X-InkOS-Share-Session': 'sess-1' };
+
+    const releaseGuest = setGuestSyncAccountResolver(() => ({ serverUrl: trustedServerUrl, authToken }));
+    try {
+      await createSyncClient({ serverUrl: trustedServerUrl, shareHeaders }).downloadBlob('abc123');
+      expect(fetch).toHaveBeenCalled();
+      for (const [, init] of fetch.mock.calls) {
+        const sameOriginHeaders = new Headers(init?.headers);
+        expect(sameOriginHeaders.get('Authorization')).toBe(`Bearer ${authToken}`);
+        expect(sameOriginHeaders.get('X-InkOS-Share-Token')).toBe('auth-share');
+        expect(sameOriginHeaders.get('X-InkOS-Share-Session')).toBe('sess-1');
+        expect(init?.credentials).toBe('omit');
+      }
+
+      fetch.mockClear();
+      await createSyncClient({ serverUrl: 'https://other.example.test', shareHeaders }).downloadBlob('abc123');
+      expect(fetch).toHaveBeenCalled();
+      for (const [, init] of fetch.mock.calls) {
+        const crossOriginHeaders = new Headers(init?.headers);
+        expect(crossOriginHeaders.has('Authorization')).toBe(false);
+        expect(crossOriginHeaders.get('X-InkOS-Share-Token')).toBe('auth-share');
+        expect(init?.credentials).toBe('omit');
+      }
+    } finally {
+      releaseGuest();
+    }
   });
 });

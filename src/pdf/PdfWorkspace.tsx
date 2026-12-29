@@ -4,6 +4,7 @@ import type { PDFDataRangeTransport, PDFDocumentProxy } from 'pdfjs-dist';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
 import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta, ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
@@ -106,6 +107,24 @@ interface LoadedPdf {
   sizeKey?: string;
 }
 
+interface PdfLoadTask {
+  task: ReturnType<typeof loadPdf>;
+  range?: PDFDataRangeTransport;
+  releaseRaster?: () => void;
+}
+
+function destroyPdfTask(resource: PdfLoadTask) {
+  resource.range?.abort();
+  resource.releaseRaster?.();
+  return resource.task.destroy().catch(() => undefined);
+}
+
+function requiresPdfPassword(error: unknown) {
+  return error instanceof Error && error.name === 'PasswordException';
+}
+
+const pdfStreamError = '云端连接中断，部分页面暂时无法加载';
+
 const recentPageSizes = new Map<string, ReadonlyMap<number, PageSize>>();
 
 interface Layout {
@@ -188,11 +207,16 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     source: PdfSource;
     loaded?: LoadedPdf;
     error?: string;
+    recoverable?: boolean;
+    streamError?: string;
     requiresPassword?: boolean;
     incorrectPassword?: boolean;
   } | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const [passwordAttempt, setPasswordAttempt] = useState<{ sourceId: string; password: string; nonce: number } | null>(null);
+  const handleReconnect = useCallback(() => setRetryCount((n) => n + 1), []);
+  const activeTask = useRef<PdfLoadTask | null>(null);
+  const activeTaskSource = useRef<PdfSource | null>(null);
   const loadedForFocus = useRef<LoadedPdf | null>(null);
   const sourceId = source?.id;
   useEffect(() => {
@@ -208,43 +232,57 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     const state = useInkStore.getState();
     if (state.activePdfDocId !== source.id) state.setActivePdf(source.name, source.id, loadedForFocus.current?.pdf.numPages);
   }, [source, embeddedInMultiPane, isFocusedPane]);
+  useEffect(() => () => {
+    const active = activeTask.current;
+    activeTask.current = null;
+    if (active) void destroyPdfTask(active);
+  }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retryCount and passwordNonce intentionally re-trigger PDF loading.
   useEffect(() => {
-    setLoad(null);
+    setLoad((previous) => previous?.source === source && previous.loaded ? { source, loaded: previous.loaded } : null);
+    if (activeTask.current && activeTaskSource.current !== source) {
+      void destroyPdfTask(activeTask.current);
+      activeTask.current = null;
+      activeTaskSource.current = null;
+    }
     if (!source) return;
     const controller = new AbortController();
     const range = source.rangeTransport instanceof InkPdfRangeTransport ? source.rangeTransport.fork() : source.rangeTransport;
-    let task: ReturnType<typeof loadPdf> | undefined;
-    let releaseRaster: (() => void) | undefined;
-    const isPasswordException = (error: unknown) => error instanceof Error && error.name === 'PasswordException';
-    const destroyTask = () => {
-      releaseRaster?.();
-      releaseRaster = undefined;
-      const current = task;
-      task = undefined;
-      return current?.destroy().catch(() => undefined);
+    const isRangeSource = range instanceof InkPdfRangeTransport;
+    let opened = false;
+    let pendingTask: PdfLoadTask | undefined;
+    const destroyPendingTask = () => {
+      const pending = pendingTask;
+      pendingTask = undefined;
+      if (pending) return destroyPdfTask(pending);
     };
-    async function loadSource(input: Uint8Array | PDFDataRangeTransport) {
-      const { loadPdf } = await import('./pdfLoader');
+    async function loadSource(input: Uint8Array | PDFDataRangeTransport, start: typeof loadPdf) {
       controller.signal.throwIfAborted();
       // pdf.js transfers the input buffer to its worker. Sibling panes reuse the original.
-      task = loadPdf(input instanceof Uint8Array ? input.slice() : input, activePassword);
-      const pdf = await task.promise;
+      const resource: PdfLoadTask = {
+        task: start(input instanceof Uint8Array ? input.slice() : input, activePassword),
+        range: input instanceof Uint8Array ? undefined : input,
+      };
+      pendingTask = resource;
+      const pdf = await resource.task.promise;
+      controller.signal.throwIfAborted();
+      const firstPage = await pdf.getPage(1);
       controller.signal.throwIfAborted();
       const raster = input instanceof Uint8Array ? prepareRasterSource(input) : undefined;
-      if (raster) releaseRaster = registerPdfRasterSource(pdf, raster);
-      return { pdf, firstPage: await pdf.getPage(1), transport: input instanceof InkPdfRangeTransport ? input : undefined };
+      if (raster) resource.releaseRaster = registerPdfRasterSource(pdf, raster);
+      return { pdf, firstPage, resource };
     }
-    const fallback = async (error: unknown) => {
-      if (!range || !source.fallbackDownload || controller.signal.aborted || isPasswordException(error)) throw error;
-      range.abort();
-      await destroyTask();
+    const fallback = async (error: unknown, start: typeof loadPdf) => {
+      if (!range || !source.fallbackDownload || controller.signal.aborted || requiresPdfPassword(error)) throw error;
+      if (!opened) {
+        range.abort();
+        await destroyPendingTask();
+      }
       controller.signal.throwIfAborted();
       const bytes = await source.fallbackDownload(controller.signal);
-      controller.signal.throwIfAborted();
-      return loadSource(bytes);
+      return loadSource(bytes, start);
     };
-    const show = async ({ pdf, firstPage, transport }: Awaited<ReturnType<typeof loadSource>>) => {
+    const show = async ({ pdf, firstPage, resource }: Awaited<ReturnType<typeof loadSource>>) => {
       if (controller.signal.aborted) return;
       const { width, height } = firstPage.getViewport({ scale: 1 });
       firstPage.cleanup?.();
@@ -254,43 +292,54 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       if (controller.signal.aborted) return;
       const measured = new Map(cached instanceof Map ? cached : []);
       measured.set(1, { width, height });
+      const previous = activeTask.current;
+      activeTask.current = resource;
+      activeTaskSource.current = source;
+      pendingTask = undefined;
+      const transport = resource.range instanceof InkPdfRangeTransport ? resource.range : undefined;
       setLoad({ source, loaded: { pdf, range: transport, firstPageSize: { width, height }, measured, sizeKey } });
+      if (previous) void destroyPdfTask(previous);
     };
     void (async () => {
       const input = range ?? source.bytes;
       if (!input) throw new Error('Missing PDF source');
-      const opening = loadSource(input);
-      if (range instanceof InkPdfRangeTransport) {
+      const { loadPdf } = await import('./pdfLoader');
+      controller.signal.throwIfAborted();
+      const opening = loadSource(input, loadPdf);
+      if (isRangeSource) {
         const result = await Promise.race([opening.then((pdf) => ({ pdf })), range.failure.then((error) => ({ error }))])
           .catch((error: unknown) => ({ error }));
         if ('error' in result) {
-          await show(await fallback(result.error));
+          await show(await fallback(result.error, loadPdf));
         } else {
           await show(result.pdf);
-          await show(await fallback(await range.failure));
+          opened = true;
+          await show(await fallback(await range.failure, loadPdf));
         }
       } else {
-        await show(await opening.catch(fallback));
+        await show(await opening.catch((error: unknown) => fallback(error, loadPdf)));
       }
     })().catch((error: unknown) => {
       if (controller.signal.aborted) return;
-      range?.abort();
-      void destroyTask();
-      const requiresPassword = isPasswordException(error);
+      if (!opened) range?.abort();
+      void destroyPendingTask();
+      const requiresPassword = requiresPdfPassword(error);
       const incorrectPassword = requiresPassword && (activePassword !== undefined || (error as { code?: number }).code === 2);
-      setLoad({
-        source,
-        error: requiresPassword
+      const recoverable = isRangeSource && !requiresPassword;
+      setLoad((previous) => {
+        if (isRangeSource && previous?.source === source && previous.loaded) {
+          return { source, loaded: previous.loaded, streamError: pdfStreamError };
+        }
+        const message = requiresPassword
           ? (incorrectPassword ? '密码不正确，请重试' : '这份 PDF 需要密码，请解锁后继续阅读。')
-          : '无法打开 PDF，请重新选择文件。',
-        requiresPassword,
-        incorrectPassword,
+          : recoverable ? '云端 PDF 连接中断，请重试连接。' : '无法打开 PDF，请重新选择文件。';
+        return { source, error: message, recoverable, requiresPassword, incorrectPassword };
       });
     });
     return () => {
       controller.abort(new Error('已关闭文档'));
-      range?.abort();
-      void destroyTask();
+      if (!opened && activeTask.current?.range !== range) range?.abort();
+      void destroyPendingTask();
     };
   }, [source, retryCount, activePassword, passwordNonce]);
 
@@ -313,8 +362,10 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
 
   const current = load?.source === source ? load : null;
   useLayoutEffect(() => {
-    if (!isFocusedPane || !current?.error) return;
-    const pdfOpenError = { documentId: current.source.id, sha256: current.source.sha256, message: current.error };
+    if (!isFocusedPane || !current) return;
+    const message = current.error ?? current.streamError;
+    if (!message) return;
+    const pdfOpenError = { documentId: current.source.id, sha256: current.source.sha256, message };
     useTransferStore.setState({ pdfOpenError });
     return () => {
       if (useTransferStore.getState().pdfOpenError === pdfOpenError) useTransferStore.setState({ pdfOpenError: null });
@@ -330,14 +381,24 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     return () => controller.abort();
   }, [loadedPdf, readOnly, sourceId]);
   if (source && loaded) return <PdfDocumentViewport key={source.id} {...{ source, loaded, zoom, setZoom, registerFit }} {...options}
-    readOnly={readOnly}
+    readOnly={readOnly} streamError={current?.streamError} onReconnect={handleReconnect}
     embeddedInMultiPane={embeddedInMultiPane} isFocusedPane={isFocusedPane} docLabel={docLabel} onFocusPane={onFocusPane} onPageChange={onPageChange}
     organizerOpen={organizerOpen} onOrganizerChange={onOrganizerChange}
     resolveClipTarget={resolveClipTarget} onSpatialLinkJump={onSpatialLinkJump} onPdfLinkRegion={onPdfLinkRegion} />;
   const loading = Boolean(source && !current?.error);
   return <div className="pdf-empty">
     {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label="正在打开 PDF"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
-      : current?.error ? <DocumentErrorCard
+      : current?.error && current.recoverable ? <div className="pdf-empty-body">
+        <LiquidSurface tier="control" className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+        <h1>PDF 精读</h1>
+        <p role="alert">{current.error}</p>
+        <div className="pdf-empty-actions">
+          <button type="button" className="pdf-open-button" onClick={handleReconnect}>重新连接</button>
+          {!readOnly && (onRelink ?? onOpen) && <button type="button" onClick={onRelink ?? onOpen}>
+            <FileUp size={16} strokeWidth={1.5} aria-hidden="true" />打开 PDF
+          </button>}
+        </div>
+      </div> : current?.error ? <DocumentErrorCard
         title="PDF 精读"
         message={current.requiresPassword ? '这份 PDF 需要密码，请解锁后继续阅读。' : current.error}
         onRetry={handleRetry}
@@ -362,9 +423,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   onVirtualPagesChange, onExportPages, onImportPageFrames, onShowImportCanvas,
   thumbnailConcurrency = 3, readOnly = false, paneId,
   embeddedInMultiPane = false, isFocusedPane = true, docLabel, onFocusPane, onPageChange, onOpenPageNotes, organizerOpen: externalOrganizerOpen,
-  onOrganizerChange, resolveClipTarget, onSpatialLinkJump: _onSpatialLinkJump, onPdfLinkRegion: _onPdfLinkRegion }:
+  onOrganizerChange, resolveClipTarget, onSpatialLinkJump: _onSpatialLinkJump, onPdfLinkRegion: _onPdfLinkRegion,
+  streamError, onReconnect }:
   Pick<PdfWorkspaceProps, 'zoom' | 'setZoom' | 'registerFit'> & PdfDocumentOptions & { source: PdfSource; loaded: LoadedPdf } & {
     docLabel?: string; onFocusPane?: () => void;
+    streamError?: string; onReconnect: () => void;
     resolveClipTarget?: (sourceDocId: string, sourcePageId: number) => CanvasTargetId;
     onSpatialLinkJump?: (link: import('../types/ink').SpatialLink, remoteAnchor: import('../types/ink').SpatialAnchor) => void;
     onPdfLinkRegion?: (anchor: import('../types/ink').SpatialAnchor) => void;
@@ -554,7 +617,53 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
   }, []);
 
+  const saveAnchorRef = useRef(saveAnchor);
+  saveAnchorRef.current = saveAnchor;
+  const setZoomRef = useRef(setZoom);
+  setZoomRef.current = setZoom;
+  const zoomFitAnchorIndexRef = useRef<number | null>(null);
+  const scrollMotionRef = useRef<CameraMotionController | null>(null);
+  const zoomMotionRef = useRef<CameraMotionController | null>(null);
+  if (!scrollMotionRef.current) {
+    scrollMotionRef.current = createCameraMotionController({
+      read: () => {
+        const element = pane.current;
+        return { x: element?.scrollLeft ?? 0, y: element?.scrollTop ?? 0, zoom: 1 };
+      },
+      apply: (camera) => {
+        const element = pane.current;
+        if (!element) return { x: 0, y: 0, zoom: 1 };
+        const maxLeft = element.scrollWidth - element.clientWidth;
+        const maxTop = element.scrollHeight - element.clientHeight;
+        element.scrollLeft = maxLeft > 0 ? Math.max(0, Math.min(maxLeft, camera.x)) : Math.max(0, camera.x);
+        element.scrollTop = maxTop > 0 ? Math.max(0, Math.min(maxTop, camera.y)) : Math.max(0, camera.y);
+        return { x: element.scrollLeft, y: element.scrollTop, zoom: 1 };
+      },
+    });
+  }
+  if (!zoomMotionRef.current) {
+    zoomMotionRef.current = createCameraMotionController({
+      read: () => ({ x: 0, y: 0, zoom: currentView.current.zoom }),
+      apply: (camera) => {
+        const nextZoom = clampZoom(camera.zoom);
+        const element = pane.current;
+        if (element && zoomFitAnchorIndexRef.current !== null) {
+          saveAnchorRef.current(undefined, element.clientHeight * 0.5, zoomFitAnchorIndexRef.current);
+        }
+        setZoomRef.current(nextZoom);
+        return { x: 0, y: 0, zoom: nextZoom };
+      },
+    });
+  }
+  useEffect(() => () => {
+    scrollMotionRef.current?.dispose();
+    zoomMotionRef.current?.dispose();
+  }, []);
+
   const interruptNavigation = useCallback(() => {
+    scrollMotionRef.current?.cancel();
+    zoomMotionRef.current?.cancel();
+    zoomFitAnchorIndexRef.current = null;
     pageLock.current = null;
     if (deferredJump.current === null) return;
     clearTimeout(jumpTimer.current);
@@ -842,28 +951,43 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         element.scrollLeft += normalizeWheelDelta(detail.deltaX, detail.deltaMode);
       }
     };
+    const cancelActiveMotion = () => {
+      if (scrollMotionRef.current?.isActive() || zoomMotionRef.current?.isActive()) interruptNavigation();
+    };
     element.addEventListener('wheel', wheel, { passive: false });
     element.addEventListener(ROUTED_WHEEL_EVENT, routedWheel);
+    element.addEventListener('pointerdown', cancelActiveMotion, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelActiveMotion, { capture: true, passive: true });
     return () => {
       element.removeEventListener('wheel', wheel);
       element.removeEventListener(ROUTED_WHEEL_EVENT, routedWheel);
+      element.removeEventListener('pointerdown', cancelActiveMotion, true);
+      element.removeEventListener('touchstart', cancelActiveMotion, true);
     };
   }, [interruptNavigation, saveAnchor, setZoom, wheelZoomSensitivity]);
 
   useEffect(() => {
     registerFit(() => {
       pauseFollowingViewport();
+      interruptNavigation();
       const element = pane.current;
       if (!element) return;
       const current = currentView.current;
       const index = requestedPage.current - 1;
       const frame = current.layout.frames[index];
       if (!frame) return;
-      saveAnchor(undefined, element.clientHeight * 0.5, index);
-      setZoom(clampZoom((element.clientWidth - sideInset * 2) / (frame.width / current.zoom)));
+      const targetZoom = clampZoom((element.clientWidth - sideInset * 2) / (frame.width / current.zoom));
+      zoomFitAnchorIndexRef.current = index;
+      zoomMotionRef.current?.animateTo(
+        { x: 0, y: 0, zoom: targetZoom },
+        {
+          onSettle: () => { zoomFitAnchorIndexRef.current = null; },
+          onCancel: () => { zoomFitAnchorIndexRef.current = null; },
+        },
+      );
     });
     return () => registerFit(null);
-  }, [registerFit, saveAnchor, setZoom]);
+  }, [interruptNavigation, registerFit]);
 
   const measure = useCallback((page: number, size: PageSize) => {
     setMeasured((previous) => {
@@ -1042,10 +1166,13 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const frame = currentView.current.layout.frames[page - 1];
     if (!element || !frame) return;
     pauseFollowingViewport();
-    interruptNavigation();
-    element.scrollTop = pageScrollTop(frame, element.clientHeight);
+    const targetTop = pageScrollTop(frame, element.clientHeight);
     activatePage(page);
-  }, [activatePage, interruptNavigation]);
+    scrollMotionRef.current?.animateTo(
+      { x: element.scrollLeft, y: targetTop, zoom: 1 },
+      { immediate: prefersReducedMotion(), onSettle: () => updateScroll(page) },
+    );
+  }, [activatePage, updateScroll]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1064,12 +1191,13 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const page = Math.min(jump.page, currentView.current.layout.frames.length);
     const frame = currentView.current.layout.frames[page - 1];
     if (!frame) return;
-    const reduceMotion = initialJump.current === jump.nonce || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = initialJump.current === jump.nonce || prefersReducedMotion();
     const positionFor = (current: PageFrame) => {
       const view = currentView.current;
       return jump.bbox ? readingFocusPosition(jump.bbox, current, element, view.layout.width, view.margin, view.zoom)
         : { top: pageScrollTop(current, element.clientHeight), left: element.scrollLeft };
     };
+    scrollMotionRef.current?.cancel();
     deferredJump.current = page;
     const moveToPage = () => {
       const currentFrame = currentView.current.layout.frames[page - 1];
@@ -1089,8 +1217,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     else {
       readingWriter.current?.cancel();
       updateScroll(page);
-      element.scrollTo({ ...positionFor(frame), behavior: 'smooth' });
-      jumpTimer.current = setTimeout(moveToPage, 550);
+      const position = positionFor(frame);
+      scrollMotionRef.current?.animateTo(
+        { x: position.left, y: position.top, zoom: 1 },
+        { onSettle: moveToPage },
+      );
     }
   }, [activatePage, jump, source.id, updateScroll]);
 
@@ -1242,6 +1373,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
           })}
         </div>
       </div>
+      {streamError && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-stream-reconnect" role="alert">
+        <span>{streamError}</span>
+        <button type="button" onClick={onReconnect}>重新连接</button>
+      </LiquidSurface>}
       {!organizerOpen && !readOnly && toast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-virtual-toast" role="status">
         <span>{toast.message}</span>
         {toast.canUndo && <button type="button" onClick={undoPages}>撤销</button>}

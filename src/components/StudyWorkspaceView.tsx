@@ -59,6 +59,7 @@ import { SpatialLinkContext, type SpatialLinkContextValue } from './spatialLinkC
 import { TimeMachineDrawer, TimeMachineRestoreFeedback, type TimeMachineRestoreStatus } from './TimeMachineDrawer';
 import { captureFolderDrop, extractFolderDrop, sha256Bytes } from '../utils/folderDropImport';
 import { composeWorkspaceCover, createWorkspaceCoverTriggers } from '../export/workspaceCover';
+import { isWritingFrozen } from '../runtime/writingFreeze';
 import type { ImportFolders } from './FolderImportPicker';
 import { hasWorkspaceFileDrag, WorkspaceExplorer } from './WorkspaceExplorer';
 import { ExternalDriveModal } from './ExternalDriveModal';
@@ -551,12 +552,18 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
   const immediateCoverVisualKey = useRef<string | null>(null);
   const coverDirty = useRef(!Boolean(doc.coverDataUrl));
   const coverComposition = useRef<Promise<void> | null>(null);
+  const retryCoverAfterFreeze = useRef<() => void>(() => undefined);
 
   const saveWorkspaceCover = useCallback(async () => {
     if (!coverDirty.current || coverComposition.current) return;
+    if (isWritingFrozen()) {
+      retryCoverAfterFreeze.current();
+      return;
+    }
     const target = latestDoc.current;
     const visualKey = previousCoverVisualKey.current;
     const composition = composeWorkspaceCover(target).then((cover) => {
+      if (!cover && isWritingFrozen()) retryCoverAfterFreeze.current();
       if (!cover || visualKey !== previousCoverVisualKey.current) return;
       coverDirty.current = false;
       savedCoverVisualKey.current = visualKey;
@@ -567,6 +574,7 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
     if (coverComposition.current === composition) coverComposition.current = null;
   }, []);
   const coverTriggers = useMemo(() => createWorkspaceCoverTriggers(saveWorkspaceCover), [saveWorkspaceCover]);
+  retryCoverAfterFreeze.current = coverTriggers.idle;
 
   useEffect(() => {
     if (!doc.coverDataUrl) {

@@ -664,6 +664,45 @@ def test_gc_marks_untracked_orphans_and_rescues_stale_markers(cloud):
     assert cloud.client.get(blob_url(owned), headers=ALICE).content == b"owned"
 
 
+def test_gc_preserves_workspace_blob_without_blob_owner(cloud):
+    data = b"workspace-only blob reference"
+    sha256 = upload(cloud, data)
+    key = blob_key(sha256)
+    workspace(cloud, "workspace-only", sourceSha256=sha256)
+    with cloud.db.transaction(write=True) as run:
+        run("DELETE FROM blob_owners WHERE sha256 = ?", (sha256,))
+    assert row(cloud.db, "SELECT 1 FROM workspace_blobs WHERE sha256 = ?", (sha256,)) is not None
+
+    now = int(time.time())
+    result = cloud.gc(now=now)
+    assert result["marked_unreferenced"] == 0
+    assert blob_row(cloud, sha256)["unreferenced_since"] is None
+
+    with cloud.db.transaction(write=True) as run:
+        run("UPDATE blobs SET unreferenced_since = ? WHERE sha256 = ?", (now, sha256))
+    after_grace = now + 2 * DAY
+    assert cloud.db.orphan_blob_candidates(after_grace, after_grace - DAY) == []
+    result = cloud.gc(now=after_grace)
+    assert result["rescued"] == 1
+    assert result["marked_unreferenced"] == 0
+    assert result["deleted_blobs"] == []
+    assert blob_row(cloud, sha256)["unreferenced_since"] is None
+    assert cloud.storage.get_bytes(key) == data
+
+    with cloud.db.transaction(write=True) as run:
+        run("DELETE FROM workspace_blobs WHERE sha256 = ?", (sha256,))
+    assert row(cloud.db, "SELECT 1 FROM blob_owners WHERE sha256 = ?", (sha256,)) is None
+    result = cloud.gc(now=after_grace)
+    assert result["marked_unreferenced"] == 1
+    assert result["deleted_blobs"] == []
+    assert blob_row(cloud, sha256)["unreferenced_since"] == after_grace
+    assert cloud.gc(now=after_grace + DAY - 1)["deleted_blobs"] == []
+    assert cloud.storage.get_bytes(key) == data
+    assert cloud.gc(now=after_grace + DAY + 1)["deleted_blobs"] == [sha256]
+    assert blob_row(cloud, sha256) is None
+    assert cloud.storage.get_bytes(key) is None
+
+
 def test_cross_user_dedup_survives_eviction_and_future_gc(cloud):
     shared = upload(cloud, b"shared")
     assert upload(cloud, b"shared", headers=BOB) == shared

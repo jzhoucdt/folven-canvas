@@ -296,6 +296,42 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
   font-weight: 500;
 }
 
+.transfer-sync-spin {
+  animation: transfer-sync-spin 900ms linear infinite;
+}
+
+@keyframes transfer-sync-spin {
+  to { transform: rotate(360deg); }
+}
+
+.transfer-manual-feedback {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 0 7px;
+  padding: 8px 10px;
+  border: 1px solid var(--ink-hairline);
+  border-radius: 9px;
+  background: var(--lg-well-bg);
+  color: var(--ink-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.transfer-manual-feedback-checking,
+.transfer-manual-feedback-queued {
+  color: var(--ink-text-primary);
+}
+
+.transfer-manual-feedback-success {
+  color: var(--transfer-green);
+}
+
+.transfer-manual-feedback-error {
+  border-color: color-mix(in srgb, var(--transfer-amber) 35%, transparent);
+  color: var(--transfer-amber);
+}
+
 .transfer-queue-details {
   padding: 7px 0;
   border-top: 0.5px solid var(--ink-hairline);
@@ -445,6 +481,10 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .transfer-sync-spin {
+    animation: none;
+  }
+
   .dynamic-status-pill[data-transfer-state="syncing"] .transfer-pill-ring,
   .ink-popover-panel.transfer-queue-panel.lg-control {
     animation: none;
