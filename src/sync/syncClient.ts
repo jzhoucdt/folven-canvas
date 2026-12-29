@@ -1,3 +1,4 @@
+import type { LanguagePreference } from '../i18n/types';
 import type {
   CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, RemoteSessionState,
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
@@ -10,7 +11,9 @@ import { getAbortReason, REQUEST_TIMEOUT_MS, UPLOAD_TIMEOUT_MESSAGE, withRequest
 import { emitCloudQuotaNotice, type CloudQuotaDetails } from './cloudQuotaNotice';
 import { normalizeSyncUrl } from './syncConfig';
 import { assertApiResponseOrigin, isHtmlPayload, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { SyncAbortError, SyncHttpError, SyncStallError } from './syncErrors';
 export { normalizeSyncUrl } from './syncConfig';
+export { SyncAbortError, SyncHttpError, SyncStallError };
 
 export const SYNC_IDLE_TIMEOUT_MS = 45_000;
 /** 快照上传是整包 JSON（大文档可达数十 MB 原始体积），15s 默认超时必然误杀。 */
@@ -49,32 +52,6 @@ export interface SyncProgress {
   reused?: boolean;
 }
 
-export class SyncStallError extends Error {
-  readonly code = 'sync_stalled';
-  constructor(readonly stage: SyncStage, readonly elapsedMs: number, readonly requestId: string) {
-    super(`同步请求停滞（${Math.round(elapsedMs / 1000)} 秒无响应）`);
-    this.name = 'SyncStallError';
-  }
-}
-
-export class SyncAbortError extends Error {
-  readonly code = 'sync_aborted';
-  constructor(readonly stage: SyncStage, readonly requestId?: string) {
-    super('同步已取消');
-    this.name = 'SyncAbortError';
-  }
-}
-
-export class SyncHttpError extends Error {
-  constructor(readonly status: number, readonly detail?: string, readonly validationIssues?: unknown[],
-    readonly conflict?: { code: string; opId?: string; collection?: string }, readonly clientRequestId?: string,
-    readonly window?: SyncCursorWindow, readonly code?: string, readonly actionUrl?: string,
-    readonly actionLabel?: string, readonly retryAfterMs?: number) {
-    super(`同步请求失败 ${status}${detail ? ` (${detail})` : ''}`);
-    this.name = 'SyncHttpError';
-  }
-}
-
 type AuthenticatedSyncErrorListener = (error: SyncHttpError, config: SyncConfig) => void;
 const authenticatedSyncErrorListeners = new Set<AuthenticatedSyncErrorListener>();
 
@@ -110,6 +87,8 @@ export function isCloudQuotaError(error: unknown): error is CloudQuotaError {
 export interface AccountPreferences {
   inkos_startup_behavior?: 'restore_last' | 'always_bookshelf';
   inkos_default_sync_mode?: 'cloud' | 'local';
+  language?: LanguagePreference;
+  language_updated_at?: string;
 }
 
 export interface StorageWorkspaceItem {
@@ -1078,19 +1057,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   }
 
   return {
-    getPreferences: async (): Promise<AccountPreferences> => {
-      try { return await json<AccountPreferences>('/api/preferences'); }
+    folvenIdLanguage: {
+      getPreferences: (signal: AbortSignal) => json<unknown>('/api/preferences/language', 'GET', undefined, signal),
+      patchPreferences: (patch: AccountPreferences, signal: AbortSignal) =>
+        json<unknown>('/api/preferences/language', 'PATCH', patch, signal),
+    },
+    getPreferences: async (signal?: AbortSignal): Promise<AccountPreferences> => {
+      try { return await json<AccountPreferences>('/api/preferences', 'GET', undefined, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me');
+        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me', 'GET', undefined, signal);
         return me.preferences ?? {};
       }
     },
-    patchPreferences: async (patch: AccountPreferences): Promise<unknown> => {
-      try { return await json('/api/preferences', 'PATCH', patch); }
+    patchPreferences: async (patch: AccountPreferences, signal?: AbortSignal): Promise<unknown> => {
+      try { return await json('/api/preferences', 'PATCH', patch, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        return json('/api/id/me', 'PATCH', { preferences: patch });
+        return json('/api/id/me', 'PATCH', { preferences: patch }, signal);
       }
     },
     getStorageSummary: () => json<StorageSummary>('/api/storage/summary'),

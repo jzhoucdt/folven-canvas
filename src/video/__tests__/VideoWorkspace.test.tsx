@@ -456,9 +456,9 @@ describe('VideoWorkspace', () => {
     expect(next.preload).toBe('metadata');
   });
 
-  it('preloads on initial load, play and seeking and downgrades on explicit pause', () => {
+  it('keeps paused initial load and seeks on metadata while play uses auto', () => {
     const { video } = show();
-    expect(video.preload).toBe('auto');
+    expect(video.preload).toBe('metadata');
     fireEvent.click(screen.getByLabelText('播放'));
     expect(video.preload).toBe('auto');
     fireEvent.click(screen.getByLabelText('暂停'));
@@ -470,7 +470,7 @@ describe('VideoWorkspace', () => {
     fireEvent.seeking(video);
     expect(video.preload).toBe('auto');
     fireEvent.seeked(video);
-    expect(video.preload).toBe('auto');
+    expect(video.preload).toBe('metadata');
 
     fireEvent.pause(video);
     expect(video.preload).toBe('metadata');

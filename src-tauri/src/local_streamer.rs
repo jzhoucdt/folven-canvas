@@ -1,8 +1,9 @@
+use crate::{net_policy, platform};
 use reqwest::header::{HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -90,12 +91,12 @@ impl UpstreamValidationPolicy {
     }
 
     fn allows(&self, ip: IpAddr) -> bool {
-        !is_non_public_ip(ip) || self.allowed.iter().any(|network| network.contains(ip))
+        !net_policy::is_non_public_ip(ip) || self.allowed.iter().any(|network| network.contains(ip))
     }
 }
 
 #[derive(Clone)]
-struct StreamEntry {
+struct StreamMeta {
     doc_id: Option<String>,
     url: String,
     headers: HashMap<String, String>,
@@ -103,13 +104,46 @@ struct StreamEntry {
     size: Option<u64>,
     content_type: Option<String>,
     expires_at: Option<u64>,
-    cache: HashMap<u64, Vec<u8>>,
-    cache_order: VecDeque<u64>,
+}
+
+#[derive(Default)]
+struct ChunkCache {
+    chunks: HashMap<u64, Arc<[u8]>>,
+    order: VecDeque<u64>,
+}
+
+impl ChunkCache {
+    fn get(&self, idx: u64) -> Option<Arc<[u8]>> {
+        self.chunks.get(&idx).cloned()
+    }
+
+    fn insert(&mut self, idx: u64, bytes: Arc<[u8]>) {
+        if !self.chunks.contains_key(&idx) {
+            self.order.push_back(idx);
+        }
+        self.chunks.insert(idx, bytes);
+        while self.order.len() > CACHE_CHUNKS {
+            if let Some(old) = self.order.pop_front() {
+                self.chunks.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Clone)]
+struct StreamEntry {
+    meta: Arc<StreamMeta>,
+    cache: Arc<Mutex<ChunkCache>>,
     in_flight: HashMap<u64, InFlightChunkRx>,
     resolved_url: Arc<tokio::sync::RwLock<Option<String>>>,
 }
 
-type InFlightChunkRx = watch::Receiver<Option<Result<Vec<u8>, String>>>;
+type InFlightChunkRx = watch::Receiver<Option<Result<Arc<[u8]>, String>>>;
 
 impl Default for LocalStreamerState {
     fn default() -> Self {
@@ -138,6 +172,8 @@ impl LocalStreamerState {
 
 fn build_upstream_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        // Connect to the validated addresses directly so proxy DNS cannot bypass the pin.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(20))
@@ -211,16 +247,23 @@ async fn register_stream(
     if let Some(doc_id) = request.doc_id.as_deref() {
         if let Some(stream_id) = inner.by_doc.get(doc_id).cloned() {
             if let Some(entry) = inner.streams.get_mut(&stream_id) {
-                let same_file = entry.filename == request.filename && entry.size == request.size;
-                entry.url = request.url;
-                entry.headers = request.headers;
-                entry.filename = request.filename;
-                entry.size = request.size;
-                entry.content_type = request.content_type;
-                entry.expires_at = request.expires_at;
+                let same_file =
+                    entry.meta.filename == request.filename && entry.meta.size == request.size;
+                entry.meta = Arc::new(StreamMeta {
+                    doc_id: request.doc_id,
+                    url: request.url,
+                    headers: request.headers,
+                    filename: request.filename,
+                    size: request.size,
+                    content_type: request.content_type,
+                    expires_at: request.expires_at,
+                });
                 if !same_file {
-                    entry.cache.clear();
-                    entry.cache_order.clear();
+                    entry
+                        .cache
+                        .lock()
+                        .map_err(|_| "stream cache poisoned")?
+                        .clear();
                 }
                 entry.in_flight.clear();
                 entry.resolved_url = Arc::new(tokio::sync::RwLock::new(None));
@@ -238,15 +281,16 @@ async fn register_stream(
     inner.streams.insert(
         stream_id.clone(),
         StreamEntry {
-            doc_id: request.doc_id,
-            url: request.url,
-            headers: request.headers,
-            filename: request.filename,
-            size: request.size,
-            content_type: request.content_type,
-            expires_at: request.expires_at,
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
+            meta: Arc::new(StreamMeta {
+                doc_id: request.doc_id,
+                url: request.url,
+                headers: request.headers,
+                filename: request.filename,
+                size: request.size,
+                content_type: request.content_type,
+                expires_at: request.expires_at,
+            }),
+            cache: Arc::new(Mutex::new(ChunkCache::default())),
             in_flight: HashMap::new(),
             resolved_url: Arc::new(tokio::sync::RwLock::new(None)),
         },
@@ -264,7 +308,7 @@ pub fn unregister_direct_stream(
         .lock()
         .map_err(|_| "streamer state poisoned".to_owned())?;
     if let Some(entry) = inner.streams.remove(&stream_id) {
-        if let Some(doc_id) = entry.doc_id {
+        if let Some(doc_id) = entry.meta.doc_id.clone() {
             inner.by_doc.remove(&doc_id);
         }
     }
@@ -277,7 +321,7 @@ fn response_for(inner: &Inner, stream_id: &str) -> RegisterDirectStreamResponse 
     RegisterDirectStreamResponse {
         stream_id: stream_id.to_owned(),
         local_url: format!("http://127.0.0.1:{port}/s/{}/{stream_id}", inner.secret),
-        expires_at: entry.expires_at,
+        expires_at: entry.meta.expires_at,
     }
 }
 
@@ -361,7 +405,7 @@ async fn handle_connection(
         write_response(&mut socket, 404, "Not Found", &[], origin.as_deref()).await?;
         return Ok(());
     };
-    if let Some(expires) = entry.expires_at {
+    if let Some(expires) = entry.meta.expires_at {
         if now_secs() >= expires {
             let headers = vec![
                 ("Cache-Control", "no-store".to_owned()),
@@ -478,7 +522,7 @@ async fn stream_range_response(
         return stream_full_response(socket, state, stream_id, entry, origin).await;
     }
     let start = range.map_or(0, |(start, _)| start);
-    let known_total = entry.size;
+    let known_total = entry.meta.size;
     let mut end = match range {
         Some((_, u64::MAX)) => open_ended_window(start, known_total),
         Some((_, end)) => known_total.map_or(end, |total| end.min(total.saturating_sub(1))),
@@ -503,11 +547,12 @@ async fn stream_range_response(
         return Ok(());
     }
     let total = known_total.or_else(|| {
-        state
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.streams.get(stream_id).and_then(|stream| stream.size))
+        state.inner.lock().ok().and_then(|inner| {
+            inner
+                .streams
+                .get(stream_id)
+                .and_then(|stream| stream.meta.size)
+        })
     });
     if range.is_none() {
         end = total.map_or(u64::MAX, |size| size.saturating_sub(1));
@@ -524,7 +569,7 @@ async fn stream_range_response(
         ("Cache-Control", "private, max-age=300".to_owned()),
         (
             "Content-Type",
-            video_content_type(entry, entry.content_type.as_deref()),
+            video_content_type(entry, entry.meta.content_type.as_deref()),
         ),
     ];
     if end != u64::MAX {
@@ -594,7 +639,7 @@ async fn stream_full_response(
     entry: &StreamEntry,
     origin: Option<&str>,
 ) -> Result<(), String> {
-    let Some(total) = entry.size.filter(|size| *size > 0) else {
+    let Some(total) = entry.meta.size.filter(|size| *size > 0) else {
         return stream_unranged_response(socket, state, entry, origin).await;
     };
 
@@ -681,7 +726,7 @@ fn spawn_chunk_fetch(
     stream_id: String,
     entry: StreamEntry,
     idx: u64,
-) -> tokio::task::JoinHandle<Result<Vec<u8>, String>> {
+) -> tokio::task::JoinHandle<Result<Arc<[u8]>, String>> {
     tokio::spawn(async move { get_chunk(&state, &stream_id, &entry, idx).await })
 }
 
@@ -698,7 +743,7 @@ async fn stream_unranged_response(
             return Ok(());
         }
     };
-    write_upstream_response(socket, response, entry, entry.size, origin).await
+    write_upstream_response(socket, response, entry, entry.meta.size, origin).await
 }
 
 async fn write_upstream_response(
@@ -762,15 +807,20 @@ async fn get_chunk(
     stream_id: &str,
     entry: &StreamEntry,
     idx: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Arc<[u8]>, String> {
     let (mut receiver, sender) = {
         let mut inner = state.inner.lock().map_err(|_| "state poisoned")?;
         let entry_state = inner
             .streams
             .get_mut(stream_id)
             .ok_or_else(|| "stream was unregistered".to_owned())?;
-        if let Some(bytes) = entry_state.cache.get(&idx) {
-            return Ok(bytes.clone());
+        if let Some(bytes) = entry_state
+            .cache
+            .lock()
+            .map_err(|_| "stream cache poisoned")?
+            .get(idx)
+        {
+            return Ok(bytes);
         }
         if let Some(receiver) = entry_state.in_flight.get(&idx) {
             (receiver.clone(), None)
@@ -796,18 +846,17 @@ async fn get_chunk(
         fetch_upstream(state, entry, Some((start, end)))
             .await
             .map(|(bytes, upstream_total, _)| {
+                let bytes = Arc::<[u8]>::from(bytes);
                 if let Ok(mut inner) = state.inner.lock() {
                     if let Some(current) = inner.streams.get_mut(stream_id) {
-                        if current.url == entry.url {
-                            if current.size.is_none() {
-                                current.size = upstream_total;
+                        if current.meta.url == entry.meta.url {
+                            if current.meta.size.is_none() && upstream_total.is_some() {
+                                let mut meta = (*current.meta).clone();
+                                meta.size = upstream_total;
+                                current.meta = Arc::new(meta);
                             }
-                            current.cache.insert(idx, bytes.clone());
-                            current.cache_order.push_back(idx);
-                            while current.cache_order.len() > CACHE_CHUNKS {
-                                if let Some(old) = current.cache_order.pop_front() {
-                                    current.cache.remove(&old);
-                                }
+                            if let Ok(mut cache) = current.cache.lock() {
+                                cache.insert(idx, bytes.clone());
                             }
                         }
                     }
@@ -816,7 +865,7 @@ async fn get_chunk(
             });
     if let Ok(mut inner) = state.inner.lock() {
         if let Some(current) = inner.streams.get_mut(stream_id) {
-            if current.url == entry.url {
+            if current.meta.url == entry.meta.url {
                 current.in_flight.remove(&idx);
             }
         }
@@ -842,13 +891,13 @@ async fn probe_head(
 
 fn video_content_type(entry: &StreamEntry, upstream: Option<&str>) -> String {
     let supplied = upstream
-        .or(entry.content_type.as_deref())
+        .or(entry.meta.content_type.as_deref())
         .unwrap_or_default()
         .trim();
     if !supplied.is_empty() && !supplied.eq_ignore_ascii_case("application/octet-stream") {
         return supplied.to_owned();
     }
-    let filename = entry.filename.to_ascii_lowercase();
+    let filename = entry.meta.filename.to_ascii_lowercase();
     let extension_type = [
         (".mp4", "video/mp4"),
         (".m4v", "video/mp4"),
@@ -1006,7 +1055,7 @@ async fn send_upstream_response_using(
     if let Some(url) = cached {
         candidates.push((url, true));
     }
-    candidates.push((entry.url.clone(), false));
+    candidates.push((entry.meta.url.clone(), false));
     let mut last_error = "upstream request failed".to_owned();
     for (base, using_cache) in candidates {
         match send_upstream_from(client, entry, &base, range, &state.validation_policy).await {
@@ -1015,7 +1064,7 @@ async fn send_upstream_response_using(
                     || response.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
             {
                 let final_url = response.url().as_str().to_owned();
-                if final_url != entry.url {
+                if final_url != entry.meta.url {
                     *entry.resolved_url.write().await = Some(final_url);
                 }
                 return Ok(response);
@@ -1071,7 +1120,7 @@ async fn send_upstream_from(
     range: Option<(u64, u64)>,
     validation_policy: &UpstreamValidationPolicy,
 ) -> Result<reqwest::Response, String> {
-    let original_origin = Url::parse(&entry.url)
+    let original_origin = Url::parse(&entry.meta.url)
         .map_err(|error| error.to_string())?
         .origin();
     let (mut current, mut resolved_addrs) =
@@ -1080,7 +1129,7 @@ async fn send_upstream_from(
         let same_origin = original_origin == current.origin();
         let hop_client = build_hop_client(client, &current, &resolved_addrs)?;
         let mut request = hop_client.get(current.clone());
-        for (name, value) in &entry.headers {
+        for (name, value) in &entry.meta.headers {
             if same_origin || !is_sensitive_header(name) {
                 request = request.header(name, value);
             }
@@ -1098,6 +1147,9 @@ async fn send_upstream_from(
                 .get("location")
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(|| "redirect missing location".to_owned())?;
+            if net_policy::has_control_or_whitespace(location) || location.contains('\\') {
+                return Err("invalid upstream redirect URL".to_owned());
+            }
             let next_url = current.join(location).map_err(|error| error.to_string())?;
             (current, resolved_addrs) =
                 validate_and_resolve_upstream_url(next_url.as_str(), validation_policy).await?;
@@ -1164,74 +1216,15 @@ fn allowed_origin(origin: &str) -> bool {
             || (url.scheme() == "tauri" && host == "localhost"))
 }
 
-fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || octets[0] == 0
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-        || octets[0] >= 240
-}
-
-fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_non_public_ipv4(mapped);
-    }
-    let seg = ip.segments();
-    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || seg[..3] == [0x64, 0xff9b, 1];
-    let six_to_four = seg[0] == 0x2002;
-    let teredo = seg[..2] == [0x2001, 0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || nat64
-        || six_to_four
-        || teredo
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfec0
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
-        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
-        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
-}
-
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_public_ipv4(v4),
-        IpAddr::V6(v6) => is_non_public_ipv6(v6),
-    }
-}
-
-fn is_blocked_hostname(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    normalized.eq_ignore_ascii_case("localhost")
-        || normalized.to_ascii_lowercase().ends_with(".localhost")
-        || normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata.azure.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-}
-
 fn parse_and_check_url_structure(value: &str) -> Result<(Url, u16), String> {
-    if value
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if net_policy::has_control_or_whitespace(value) || value.contains('\\') {
         return Err("invalid upstream URL".to_owned());
     }
     let url = Url::parse(value).map_err(|_| "invalid upstream URL".to_owned())?;
     if !matches!(url.scheme(), "https" | "http") {
         return Err("upstream URL must use https".to_owned());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if net_policy::has_userinfo(&url) {
         return Err("upstream URL userinfo is not allowed".to_owned());
     }
     let host_str = url
@@ -1255,7 +1248,7 @@ async fn validate_and_resolve_upstream_url(
         url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Domain(domain) => {
-            if is_blocked_hostname(domain) {
+            if net_policy::is_blocked_hostname(domain) {
                 return Err("non-public upstream host is not allowed".to_owned());
             }
             tokio::net::lookup_host((domain, port))
@@ -1301,35 +1294,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 fn random_hex(bytes: usize) -> Result<String, String> {
     let mut data = vec![0u8; bytes];
-    fill_random(&mut data)?;
+    platform::fill_random(&mut data)?;
     Ok(data.iter().map(|b| format!("{b:02x}")).collect())
-}
-#[cfg(unix)]
-fn fill_random(data: &mut [u8]) -> Result<(), String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
-    file.read_exact(data).map_err(|error| error.to_string())
-}
-#[cfg(windows)]
-fn fill_random(data: &mut [u8]) -> Result<(), String> {
-    use windows_sys::Win32::Security::Cryptography::BCryptGenRandom;
-    let status = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            data.as_mut_ptr(),
-            data.len() as u32,
-            0x00000002,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(format!("OS cryptographic random source failed ({status})"))
-    }
-}
-#[cfg(not(any(unix, windows)))]
-fn fill_random(_data: &mut [u8]) -> Result<(), String> {
-    Err("OS cryptographic random source unavailable".to_owned())
 }
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -1899,6 +1865,7 @@ mod tests {
                 "http://[2001:db8::1]/file",
                 "http://localhost/file",
                 "http://foo.localhost/file",
+                r"https://93.184.216.34\file",
                 "http://metadata.google.internal/computeMetadata/v1/",
             ] {
                 assert!(
@@ -1954,15 +1921,16 @@ mod tests {
 
     fn test_stream_entry(url: String, headers: HashMap<String, String>) -> StreamEntry {
         StreamEntry {
-            doc_id: Some("doc-ssrf-test".to_owned()),
-            url,
-            headers,
-            filename: "video.mp4".to_owned(),
-            size: Some(4),
-            content_type: Some("video/mp4".to_owned()),
-            expires_at: None,
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
+            meta: Arc::new(StreamMeta {
+                doc_id: Some("doc-ssrf-test".to_owned()),
+                url,
+                headers,
+                filename: "video.mp4".to_owned(),
+                size: Some(4),
+                content_type: Some("video/mp4".to_owned()),
+                expires_at: None,
+            }),
+            cache: Arc::new(Mutex::new(ChunkCache::default())),
             in_flight: HashMap::new(),
             resolved_url: Arc::new(tokio::sync::RwLock::new(None)),
         }
@@ -2021,7 +1989,7 @@ mod tests {
                 HashMap::new(),
             );
             assert!(
-                send_upstream_from(&client, &strict_entry, &strict_entry.url, None, &UpstreamValidationPolicy::default())
+                send_upstream_from(&client, &strict_entry, &strict_entry.meta.url, None, &UpstreamValidationPolicy::default())
                     .await
                     .is_err()
             );
@@ -2181,6 +2149,52 @@ mod tests {
     }
 
     #[test]
+    fn cached_chunks_serve_ranges_across_chunk_boundaries() {
+        let chunk_size = CHUNK_SIZE as usize;
+        let first: Arc<[u8]> = (0..chunk_size).map(|index| (index % 251) as u8).collect();
+        let second: Arc<[u8]> = (0..chunk_size)
+            .map(|index| ((index + 17) % 251) as u8)
+            .collect();
+        let cache = ChunkCache {
+            chunks: HashMap::from([(0, Arc::clone(&first)), (1, Arc::clone(&second))]),
+            order: VecDeque::from([0, 1]),
+        };
+
+        let start = chunk_size - 3;
+        let end = chunk_size + 4;
+        let mut served = Vec::new();
+        served.extend_from_slice(&cache.get(0).unwrap()[start..]);
+        served.extend_from_slice(&cache.get(1).unwrap()[..end - chunk_size + 1]);
+
+        let mut expected = first[start..].to_vec();
+        expected.extend_from_slice(&second[..end - chunk_size + 1]);
+        assert_eq!(served, expected);
+    }
+
+    #[test]
+    fn cache_hits_share_the_same_chunk_allocation() {
+        let mut cache = ChunkCache::default();
+        let chunk: Arc<[u8]> = Arc::from([1, 2, 3]);
+        cache.insert(7, Arc::clone(&chunk));
+
+        let hit = cache.get(7).unwrap();
+        assert!(Arc::ptr_eq(&chunk, &hit));
+    }
+
+    #[test]
+    fn chunk_cache_evicts_oldest_entry_at_limit() {
+        let mut cache = ChunkCache::default();
+        for idx in 0..=(CACHE_CHUNKS as u64) {
+            cache.insert(idx, Arc::from([idx as u8]));
+        }
+
+        assert_eq!(cache.chunks.len(), CACHE_CHUNKS);
+        assert_eq!(cache.order.len(), CACHE_CHUNKS);
+        assert!(cache.get(0).is_none());
+        assert!(cache.get(CACHE_CHUNKS as u64).is_some());
+    }
+
+    #[test]
     fn query_string_is_removed_before_route_matching() {
         assert_eq!(routing_path("/s/secret/id?r=1"), "/s/secret/id");
     }
@@ -2204,8 +2218,7 @@ mod tests {
             {
                 let mut inner = state.inner.lock().unwrap();
                 let entry = inner.streams.get_mut(&registered.stream_id).unwrap();
-                entry.cache.insert(2, vec![1, 2, 3]);
-                entry.cache_order.push_back(2);
+                entry.cache.lock().unwrap().insert(2, Arc::from([1, 2, 3]));
             }
 
             let mut renewal = test_request(upstream, Some(MOCK_BYTES as u64));
@@ -2214,8 +2227,9 @@ mod tests {
             let renewed_resolved_url = {
                 let inner = state.inner.lock().unwrap();
                 let entry = &inner.streams[&renewed.stream_id];
-                assert_eq!(entry.cache.get(&2), Some(&vec![1, 2, 3]));
-                assert_eq!(entry.cache_order, VecDeque::from([2]));
+                let cache = entry.cache.lock().unwrap();
+                assert_eq!(&*cache.chunks[&2], &[1, 2, 3]);
+                assert_eq!(cache.order, VecDeque::from([2]));
                 Arc::clone(&entry.resolved_url)
             };
             assert!(renewed_resolved_url.read().await.is_none());
