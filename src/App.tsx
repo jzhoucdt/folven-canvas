@@ -710,6 +710,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         if (!isCurrent()) return reason ?? syncUnavailableMessage();
         await Promise.all([...syncing].filter((id) => {
           const current = useInkStore.getState().documents.find((document) => document.id === id);
+          // The sync pass has already checked whether persisted errors can be cleared.
+          if (!reason && current?.syncState === 'error') return false;
           return !current || !['local-only', 'cloud-only', 'pinned-offline'].includes(current.syncState);
         }).map((id) => updateDocument(id, {
           syncState: reason ? 'error' : pending.has(id) ? 'unsynced' : 'synced',

@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { suiteConfig } from '../../config/suiteConfig';
 import { inkDb } from '../../db/inkDb';
-import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, setWorkspaceResourceLocalSource,
+import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, refreshLibrary, setWorkspaceResourceLocalSource,
   updateDocument, updateReadingState } from '../../store/library';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary } from '../../store/libraryState';
 import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot, resetDiskSnapshotSyncThrottleForTest } from '../../store/timeMachine';
@@ -158,6 +158,64 @@ describe('cloud sync', () => {
     vi.unstubAllGlobals();
     await flushLibrary();
     await inkDb.delete();
+  });
+
+  it('clears a stale workspace error on a successful empty retry and refreshes the shelf', async () => {
+    const cloud = api();
+    const doc = newDocument('board', 'Study', 'study');
+    const error = { syncState: 'error' as const, syncError: 'HTTP 400 Bad Request' };
+    useInkStore.setState({ workspaceSettings: { ...defaultWorkspaceSettings, ...config, syncEnabled: true } });
+    cloud.remote(createSyncOperation('documents', doc.id, doc.id, doc, doc.updatedAt));
+    await syncWorkspace(config);
+    await inkDb.documents.update(doc.id, error);
+    await refreshLibrary();
+    expect(await inkDb.syncOps.count()).toBe(0);
+
+    const controller = new AbortController();
+    await expect(syncWorkspace(config, undefined, { signal: controller.signal, finishOpenWorkspace: async () => {
+      controller.abort();
+    } })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await inkDb.documents.get(doc.id)).toMatchObject(error);
+
+    await expect(syncWorkspace(config)).resolves.toEqual({ cursor: 1, changed: true });
+    expect(await inkDb.syncOps.count()).toBe(0);
+    expect(await inkDb.documents.get(doc.id)).toMatchObject({ syncState: 'synced', updatedAt: doc.updatedAt });
+    expect((await inkDb.documents.get(doc.id))?.syncError).toBeUndefined();
+    const shelfDoc = useInkStore.getState().documents.find(({ id }) => id === doc.id);
+    expect(shelfDoc?.syncState).toBe('synced');
+    expect(shelfDoc?.syncError).toBeUndefined();
+    expect(cloud.pushed).toEqual([]);
+
+    await inkDb.documents.update(doc.id, { syncError: error.syncError });
+    cloud.remote(createSyncOperation('documents', doc.id, doc.id, { ...doc, ...error, title: 'Updated' }, doc.updatedAt + 1));
+    await syncWorkspace(config);
+    const pulled = await inkDb.documents.get(doc.id);
+    expect(pulled).toMatchObject({ title: 'Updated', syncState: 'synced' });
+    expect(pulled?.syncError).toBeUndefined();
+  });
+
+  it('keeps workspace errors with pending child operations, unfinished transfers, or unpublished metadata', async () => {
+    const cloud = api();
+    const [pending, failed, queued, unpublished] = ['pending', 'failed', 'queued', 'unpublished']
+      .map((id) => newDocument('board', id, id));
+    const child = { ...newDocument('board', 'Child', 'child'), parentWorkspaceId: pending.id };
+    const error = { syncState: 'error' as const, syncError: 'HTTP 400 Bad Request' };
+    for (const doc of [pending, failed, queued, child]) cloud.remote(createSyncOperation('documents', doc.id, doc.id, doc));
+    await syncWorkspace(config);
+    await inkDb.documents.where('id').anyOf([pending.id, failed.id, queued.id]).modify(error);
+    await inkDb.documents.put({ ...unpublished, ...error });
+    const operation = createSyncOperation('notes', child.id, 'note', { id: 'note', targetId: `board:${child.id}` });
+    await inkDb.syncOps.put({ ...operation, lastConflict: { code: 'opid_payload_mismatch', at: Date.now() } });
+    const transfers = useTransferStore.getState();
+    const transfer = { name: 'Source', direction: 'upload' as const, channel: 'direct' as const, loadedBytes: 0, totalBytes: 1 };
+    transfers.startTransfer({ ...transfer, id: 'failed', documentId: failed.id });
+    transfers.failTransfer('failed', 'Upload failed');
+    transfers.startTransfer({ ...transfer, id: 'queued', workspaceId: queued.id, status: 'queued' });
+
+    await syncWorkspace(config);
+
+    expect(await inkDb.syncOps.count()).toBe(1);
+    for (const { id } of [pending, failed, queued, unpublished]) expect(await inkDb.documents.get(id)).toMatchObject(error);
   });
 
   it('skips the ownership write transaction when all documents are owned or ineligible', async () => {
