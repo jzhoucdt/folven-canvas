@@ -30,6 +30,7 @@ from weakref import finalize
 
 import httpx
 import orjson
+from anyio import CancelScope
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
@@ -382,17 +383,6 @@ def create_app(
     broker = realtime_broker if realtime_broker is not None else build_realtime_broker_from_env()
     hub = room_hub_class(broker=broker) if room_hub_class is ShareRoomHub else room_hub_class()
     signaling = p2p_hub if p2p_hub is not None else P2PSignalingHub(broker=broker)
-    mcp_app = None
-    mcp_session_manager = None
-    try:
-        from mcp.ink_mcp_http import create_mounted_mcp_app
-
-        mcp_app = create_mounted_mcp_app(
-            share_room_hub=hub, token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
-        )
-        mcp_session_manager = mcp_app.state.session_manager
-    except ImportError as exc:
-        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     sync = sync_service_class(db, acl, hub)
     if database is not None and snapshot_dir is not None:
         db.snapshot_store = SnapshotStore(snapshot_dir)
@@ -422,6 +412,19 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
+    mcp_app = None
+    mcp_session_manager = None
+    try:
+        from mcp.ink_mcp_http import create_mounted_mcp_app
+
+        mcp_app = create_mounted_mcp_app(
+            share_room_hub=hub,
+            token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
+            access_checker=access_guard.require,
+        )
+        mcp_session_manager = mcp_app.state.session_manager
+    except ImportError as exc:
+        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}
@@ -1839,33 +1842,37 @@ def create_app(
                 raise HTTPException(413, detail)
             output.write(chunk)
 
+        def inflate_slice(pending):
+            nonlocal inflater, seen_member
+            while pending:
+                if inflater is None:
+                    if seen_member:
+                        pending = pending.lstrip(b"\0")
+                        if not pending:
+                            break
+                    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                try:
+                    decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
+                except zlib.error as exc:
+                    raise HTTPException(400, "Invalid gzip snapshot body") from exc
+                write(decoded)
+                if inflater.eof:
+                    seen_member = True
+                    pending = inflater.unused_data
+                    inflater = None
+                else:
+                    pending = inflater.unconsumed_tail
+
         async for chunk in request.stream():
             if not compressed:
-                write(chunk)
+                if chunk:
+                    await run_in_threadpool(write, chunk)
                 continue
             for offset in range(0, len(chunk), CHUNK_SIZE):
-                pending = chunk[offset:offset + CHUNK_SIZE]
-                while pending:
-                    if inflater is None:
-                        if seen_member:
-                            pending = pending.lstrip(b"\0")
-                            if not pending:
-                                break
-                        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    try:
-                        decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
-                    except zlib.error as exc:
-                        raise HTTPException(400, "Invalid gzip snapshot body") from exc
-                    write(decoded)
-                    if inflater.eof:
-                        seen_member = True
-                        pending = inflater.unused_data
-                        inflater = None
-                    else:
-                        pending = inflater.unconsumed_tail
+                await run_in_threadpool(inflate_slice, chunk[offset:offset + CHUNK_SIZE])
         if compressed and (inflater is not None or not seen_member):
             raise HTTPException(400, "Invalid gzip snapshot body")
-        output.flush()
+        await run_in_threadpool(output.flush)
 
     def _persist_snapshot(account: str, doc_id: str, source, response):
         with tempfile.TemporaryFile() as extras:
@@ -1905,24 +1912,34 @@ def create_app(
                 account, doc_id, body.id or uuid4().hex,
                 body.createdAt if body.createdAt is not None else millis(), payload, response,
             )
+            size = response.tell()
+            response.seek(0)
+            return size
+
+    async def _close_snapshot_file(file):
+        with CancelScope(shield=True):
+            await run_in_threadpool(file.close)
 
     @app.post("/api/documents/{doc_id}/snapshots", status_code=201)
     async def save_snapshot(doc_id: Id, request: Request, account: Annotated[str, Depends(owner)]):
-        response = tempfile.TemporaryFile()
+        response = await run_in_threadpool(tempfile.TemporaryFile)
         try:
-            with tempfile.TemporaryFile() as source:
+            source = await run_in_threadpool(tempfile.TemporaryFile)
+            try:
                 await _read_snapshot_request(request, source)
-                await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
-            size = response.tell()
-            response.seek(0)
+                size = await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
+            finally:
+                await _close_snapshot_file(source)
         except BaseException:
-            response.close()
+            await _close_snapshot_file(response)
             raise
 
         async def stream_response():
-            with response:
+            try:
                 while chunk := await run_in_threadpool(response.read, CHUNK_SIZE):
                     yield chunk
+            finally:
+                await _close_snapshot_file(response)
 
         return StreamingResponse(
             stream_response(), status_code=201, media_type="application/json", headers={"Content-Length": str(size)},
