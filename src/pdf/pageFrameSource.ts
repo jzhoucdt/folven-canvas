@@ -6,7 +6,7 @@ import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
 import type { InkPdfRangeTransport } from './inkPdfRangeTransport';
 import type { loadPdf } from './pdfLoader';
-import { prepareRasterBlob, registerPdfRasterSource } from './pdfRasterBackend';
+import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
 
 const DEFAULT_OPEN_SOURCE_ESTIMATED_BYTES = 4 * 1024 * 1024;
 
@@ -91,11 +91,11 @@ async function openSource(
     if (input instanceof Uint8Array) {
       onBytes?.(Math.max(DEFAULT_OPEN_SOURCE_ESTIMATED_BYTES, input.byteLength * 2));
     }
-    const blob = input instanceof Uint8Array && prepareRasterBlob(input, original);
+    const raster = input instanceof Uint8Array ? prepareRasterSource(input, original) : undefined;
     task = loadPdf(input);
     const pdf = await task.promise;
     signal.throwIfAborted();
-    if (blob) releaseRaster = registerPdfRasterSource(pdf, blob, options.sha256);
+    if (raster) releaseRaster = registerPdfRasterSource(pdf, raster);
     return pdf;
   }
 

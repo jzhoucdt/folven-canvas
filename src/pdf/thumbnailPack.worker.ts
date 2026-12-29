@@ -1,7 +1,7 @@
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { LocalPdfResources } from './pdfResources';
+import { resolvePdfWasmUrl, supportsPdfWasm } from './pdfWasmSupport';
 import { encodeThumbnailPack, THUMBNAIL_BATCH_SIZE } from './thumbnailPackFormat';
 
 const width = 320;
@@ -9,15 +9,20 @@ const height = 440;
 
 async function generate(source: Blob) {
   // PDF.js normally uses window.location and document.createElement on the viewer thread.
-  const port = new Worker(workerUrl, { type: 'module' });
+  const port = new Worker(new URL('./pdfjs.worker.ts', import.meta.url));
   GlobalWorkerOptions.workerPort = port;
   port.onerror = () => self.postMessage({ type: 'error' });
   const ownerDocument = {
     fonts: self.fonts,
     createElement: () => new OffscreenCanvas(1, 1),
   } as unknown as Document;
-  const task = getDocument({ data: new Uint8Array(await source.arrayBuffer()),
-    ownerDocument, BinaryDataFactory: LocalPdfResources });
+  const task = getDocument({
+    data: new Uint8Array(await source.arrayBuffer()),
+    ownerDocument,
+    BinaryDataFactory: LocalPdfResources,
+    useWasm: supportsPdfWasm(),
+    wasmUrl: resolvePdfWasmUrl(),
+  });
   try {
     const pdf = await task.promise;
     for (let start = 1; start <= pdf.numPages; start += THUMBNAIL_BATCH_SIZE) {
