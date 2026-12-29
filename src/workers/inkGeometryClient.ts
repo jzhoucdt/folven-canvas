@@ -1,5 +1,6 @@
 import type { Stroke } from '../types/ink';
 import { performGeometryRequest, prepareStrokeGeometry } from './inkGeometry';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import type { GeometryRequest, GeometryResponse, OcrClusterGeometry, PreparedStrokeGeometry, PrepareStrokeOptions } from './inkGeometry';
 
 export { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } from './inkGeometry';
@@ -56,7 +57,7 @@ async function postRequest(request: GeometryRequest): Promise<GeometryResponse |
 
 export async function prepareStrokeGeometryBatch(strokes: readonly Stroke[], zoom: number, options?: PrepareStrokeOptions): Promise<PreparedStrokeGeometry[]> {
   if (!strokes.length) return [];
-  const response = await postRequest({ kind: 'prepare', strokes, zoom, options });
+  const response = await postRequest({ kind: 'prepare', strokes: strokes.map(toPlainStroke), zoom, options });
   return response?.kind === 'prepare' ? response.geometry : strokes.map((stroke) => prepareStrokeGeometry(stroke, zoom, options));
 }
 

@@ -4,6 +4,7 @@ import type {
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
 } from '../types/ink';
 import { randomUuid } from '../utils/randomUuid';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
 import { decodeStrokeFromWire, encodeStrokeForWire } from './strokeCompactCodec';
@@ -511,7 +512,7 @@ export function createSyncOperation(
   lastOperationOrder = Math.max(lastOperationOrder + 1, Date.now());
   const opId = `${String(lastOperationOrder).padStart(16, '0')}-${randomUuid()}`;
   const wireValue = collection === 'strokes' && value && typeof value === 'object' && 'points' in value
-    ? encodeStrokeForWire(value as Stroke)
+    ? encodeStrokeForWire(toPlainStroke(value as Stroke))
     : value;
   return value === undefined
     ? { opId, documentId, collection, entityId, timestamp, action: 'delete' }

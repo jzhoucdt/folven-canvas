@@ -119,7 +119,8 @@ describe('workspace Time Machine', () => {
     expect(await inkDb.strokes.toCollection().primaryKeys()).toEqual(['diagram', 'old', 'other']);
     expect(state().notesByTarget[canvas]?.[0].content).toBe('before');
     expect(state().strokesByTarget[target]?.[0].id).toBe('old');
-    expect(state().spatialLinks.map(({ id }) => id).sort()).toEqual(['original', 'other']);
+    expect(state().spatialLinks.map(({ id }) => id)).toEqual(['original']);
+    expect(await inkDb.spatialLinks.get('other')).toBeDefined();
     expect((await listWorkspaceSnapshots(root.id)).map(({ id }) => id)).toEqual([safetySnapshot.id, snapshot.id]);
     expect(await inkDb.syncOps.where('documentId').equals(foreign.id).count()).toBe(0);
   });

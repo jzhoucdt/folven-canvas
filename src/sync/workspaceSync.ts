@@ -18,6 +18,7 @@ import { parseSelectionColors, useInkStore } from '../store/useInkStore';
 import { retainMissingWorkspaceGroups } from '../store/workspaceModel';
 import type { CanvasTargetId, Folder, InkDocument, InkSelection, SpatialLink, Stroke, ToolSet } from '../types/ink';
 import { stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { multiWindowSync } from './multiWindowSync';
 import { assemblePdf, cachedPdfLength } from './pdfChunkCache';
 import { cancelBlobUploadsForDocuments, uploadBlobSmart } from './smartBlobUpload';
@@ -1354,7 +1355,7 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
     if (collection !== 'strokes' || !isRecord(value)) return;
     const current = await db.strokes.get(entityId);
     if (!current || current.targetId !== value.targetId || documentIdForTarget(current.targetId) !== operation.documentId) return;
-    await db.strokes.put(mergeStrokeMetadata(current, value));
+    await db.strokes.put(toPlainStroke(mergeStrokeMetadata(current, value)));
     return;
   }
   if (collection === 'spatialLinks' || collection === 'toolPresets') {
@@ -1630,7 +1631,8 @@ export async function applyRemoteOperations(
       deletes.delete(row.id);
       staged.set(row.id, row);
     }
-    if (puts.size) await table.bulkPut([...puts.values()]);
+    if (puts.size) await table.bulkPut(collection === 'strokes'
+      ? [...puts.values()].map((row) => toPlainStroke(row as Stroke)) as RemoteRow[] : [...puts.values()]);
     if (deletes.size) await table.bulkDelete([...deletes]);
   }));
   for (const operation of sessions) await applyOperation(operation);
