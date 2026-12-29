@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://folven.canvas/schemas/sidecar-protocol.schema.json",
+  "title": "Folven Canvas OCR Sidecar Protocol",
+  "description": "Canonical cross-language schema for OCR requests, responses, and math evaluation results shared across Python (sidecar/server), Rust (Tauri bridge), and TypeScript (frontend).",
+  "$defs": {
+    "OcrEngine": {
+      "type": "string",
+      "enum": ["rapidocr", "pix2text", "rapid-latex-ocr", "auto"]
+    },
+    "OcrMode": {
+      "type": "string",
+      "enum": ["auto", "formula", "text"]
+    },
+    "MathEvalStatus": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "unsolvable",
+        "timeout",
+        "syntax_error",
+        "uncomputable",
+        "parse_error",
+        "exact",
+        "numeric",
+        "symbolic"
+      ]
+    },
+    "MathEvalResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exact": {
+          "type": ["string", "null"]
+        },
+        "numeric": {
+          "type": ["string", "null"]
+        },
+        "latex": {
+          "type": ["string", "null"]
+        },
+        "approximate": {
+          "type": "boolean"
+        },
+        "evalStatus": {
+          "$ref": "#/$defs/MathEvalStatus"
+        },
+        "evalError": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "OcrRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clusterId", "imageBase64"],
+      "properties": {
+        "clusterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "engine": {
+          "$ref": "#/$defs/OcrEngine",
+          "default": "rapidocr"
+        },
+        "imageBase64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8388608
+        },
+        "mode": {
+          "anyOf": [
+            { "$ref": "#/$defs/OcrMode" },
+            { "type": "null" }
+          ]
+        },
+        "evaluate": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "OcrResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clusterId", "text"],
+      "properties": {
+        "clusterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "engine": {
+          "$ref": "#/$defs/OcrEngine"
+        },
+        "text": {
+          "type": "string"
+        },
+        "latex": {
+          "type": ["string", "null"]
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": ["string", "null"]
+        },
+        "evaluated": {
+          "anyOf": [
+            { "$ref": "#/$defs/MathEvalResult" },
+            { "type": "null" }
+          ]
+        },
+        "evalStatus": {
+          "anyOf": [
+            { "$ref": "#/$defs/MathEvalStatus" },
+            { "type": "null" }
+          ]
+        },
+        "evalError": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}
