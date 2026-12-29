@@ -1,6 +1,8 @@
+import { accountSessionGeneration } from '../db/accountSessionGuard';
 import { inkDb } from '../db/inkDb';
 import { readWorkspaceContent, readWorkspaceDocuments } from '../db/workspaceContent';
 import { flushLibrary } from '../store/library';
+import { enqueueWorkspaceThumbnailBackfill } from '../store/thumbnailPackBackfill';
 import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 import type { InkDocument } from '../types/ink';
@@ -158,11 +160,16 @@ export function evictWorkspaceLocalBlobs(workspaceId: string): Promise<void> {
 }
 
 export function pinWorkspaceOffline(workspaceId: string, config?: SyncConfig): Promise<void> {
+  const db = inkDb;
+  const generation = accountSessionGeneration();
   return transition(workspaceId, async () => {
     const root = await inkDb.documents.get(workspaceId);
     if (root?.syncState === 'local-only') throw new Error('请先上传至云端，再固定离线保存');
-    await verifyLocalWorkspace(workspaceId, configuredCloudSync(config));
+    const documents = await verifyLocalWorkspace(workspaceId, configuredCloudSync(config));
     await updateWorkspace(workspaceId, { pinnedOffline: true, syncState: 'pinned-offline', onDemandCachedAt: null, syncError: undefined });
+    if (db === inkDb && generation === accountSessionGeneration()) {
+      enqueueWorkspaceThumbnailBackfill(documents.filter((doc) => doc.kind === 'pdf').map((doc) => doc.id));
+    }
     await removeWorkspaceOnDemandCache(workspaceId);
   });
 }

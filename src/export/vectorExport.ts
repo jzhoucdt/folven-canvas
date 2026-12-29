@@ -1,14 +1,24 @@
 import { getSelectionBounds } from '../canvas/geometry';
 import { groupLayerContent } from '../canvas/layerContent';
 import { escapeHtml } from '../canvas/markdown';
-import { paperColors, resolvePaperTone } from '../canvas/paperRenderer';
+import { isDarkPaper, resolvePaperBackground, resolvePaperLineColor } from '../canvas/paperRenderer';
 import { shapePaint, traceShapeStroke, type StrokePath } from '../canvas/shapePaint';
 import { neonPaintLayers, strokeStyle, tracePencilGrain, traceStroke } from '../canvas/strokeRenderer';
 import { activeRulerSnap, smoothPoints } from '../engine/pressure';
-import { prepareStrokeGeometry } from '../workers/inkGeometry';
+import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
+import { resolveEntityImageBlob } from '../sync/clipBlobStorage';
 import type { BBox, CanvasImage, CanvasPageFrame, DocRefCard, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, Stroke } from '../types/ink';
+import { prepareStrokeGeometry } from '../workers/inkGeometry';
 import type { PageFramePreview } from './pageFramePreviews';
+
+const INLINE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,/i;
+
+export interface SvgExportOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: number) => void;
+  resolveImageSource?: (object: CanvasImage | PdfClipCard) => Promise<string | null | undefined> | string | null | undefined;
+}
 
 export const area = (bounds: BBox) => ({
   width: Math.max(1, bounds.maxX - bounds.minX), height: Math.max(1, bounds.maxY - bounds.minY),
@@ -19,6 +29,68 @@ export function computeContentBounds(content: InkSelection, padding = 0): BBox |
   if (!bounds) return null;
   const inset = Number.isFinite(padding) ? Math.max(0, padding) : 0;
   return { minX: bounds.minX - inset, minY: bounds.minY - inset, maxX: bounds.maxX + inset, maxY: bounds.maxY + inset };
+}
+
+function sniffImageMime(bytes: Uint8Array, fallback?: string): string {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
+  if (fallback && /^image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon)$/i.test(fallback)) {
+    return fallback.toLowerCase();
+  }
+  return 'image/png';
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunkSize));
+    let piece = '';
+    for (let i = 0; i < slice.length; i++) piece += String.fromCharCode(slice[i]);
+    binary += piece;
+  }
+  return btoa(binary);
+}
+
+async function blobToEmbeddedDataUrl(blob: Blob, fallbackMime?: string): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mime = sniffImageMime(bytes, blob.type || fallbackMime);
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
+async function ensureEmbeddedDataUrl(source: string | null | undefined, fallbackMime?: string): Promise<string | undefined> {
+  if (!source) return undefined;
+  if (INLINE_DATA_IMAGE_RE.test(source)) return source;
+  if (/^(?:blob:|data:image\/)/i.test(source)) {
+    try {
+      const response = await fetch(source);
+      if (response.ok) return await blobToEmbeddedDataUrl(await response.blob(), fallbackMime);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+async function resolveImageDataUri(
+  object: CanvasImage | PdfClipCard,
+  resolveImageSource?: SvgExportOptions['resolveImageSource'],
+): Promise<string | undefined> {
+  if (resolveImageSource) {
+    const provided = await resolveImageSource(object);
+    if (provided !== undefined) {
+      return ensureEmbeddedDataUrl(provided, object.imageMime);
+    }
+  }
+  const direct = await ensureEmbeddedDataUrl(object.imageDataUrl, object.imageMime);
+  if (direct) return direct;
+  const blob = await resolveEntityImageBlob(object);
+  if (!blob) return undefined;
+  return blobToEmbeddedDataUrl(blob, object.imageMime);
 }
 
 function vectorPath(trace: (path: StrokePath) => void): string {
@@ -86,21 +158,8 @@ function svgPaper(paper: PaperConfig, bounds: BBox): string {
   const { width, height } = area(bounds);
   const { pattern } = paper;
   const spacing = Math.max(4, paper.spacing);
-
-  // Import helper functions from paperRenderer
-  const resolveBg = paper.customBgColor && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(paper.customBgColor.trim())
-    ? paper.customBgColor : (paperColors[resolvePaperTone(paper.tone)] ?? paperColors.kokuyo);
-  const resolveLine = paper.customLineColor && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(paper.customLineColor.trim())
-    ? paper.customLineColor : ((() => {
-      // Inline simple line color resolution
-      const lineColors: Record<string, string> = {
-        kokuyo: '#CFDCE2', cream: '#DFD3BD', white: '#E2E5EC', mist: '#D8DCE3',
-        sage: '#CFE0CC', ice: '#CFDDE9', blush: '#E8D4D8', kraft: '#CEBA98',
-        dark: '#2D313B', chalkboard: '#30453B', blueprint: '#3A649E',
-        sepia: '#DFD3BD', 'soft-gray': '#D8DCE3',
-      };
-      return lineColors[paper.tone] ?? lineColors.kokuyo;
-    })());
+  const resolveBg = resolvePaperBackground(paper);
+  const resolveLine = resolvePaperLineColor(paper);
 
   const fill = `<rect x="${bounds.minX}" y="${bounds.minY}" width="${width}" height="${height}" fill="${resolveBg}"/>`;
   if (pattern === 'blank') return fill;
@@ -126,37 +185,52 @@ function objectTransform(object: { x: number; y: number; rotation?: number; skew
   return `translate(${object.x} ${object.y}) rotate(${(object.rotation ?? 0) * 180 / Math.PI}) skewX(${(object.skew ?? 0) * 180 / Math.PI})`;
 }
 
-function svgImage(object: CanvasImage | PdfClipCard): string {
-  if (!/^data:image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,/i.test(object.imageDataUrl)) return '';
+function svgImage(object: CanvasImage | PdfClipCard, dataUri: string | undefined, dark: boolean, clipIndex: number): string {
+  const isClip = 'sourcePage' in object;
+  const hasImage = Boolean(dataUri && INLINE_DATA_IMAGE_RE.test(dataUri));
+  if (!hasImage && !isClip) return '';
   const { width, height } = object;
   const crop = 'crop' in object ? object.crop : undefined;
-  const href = escapeHtml(object.imageDataUrl);
-  const image = crop
-    ? `<svg width="${width}" height="${height}" viewBox="${crop.x} ${crop.y} ${crop.width} ${crop.height}" preserveAspectRatio="none"><image href="${href}" width="1" height="1" preserveAspectRatio="none"/></svg>`
-    : `<image href="${href}" width="${width}" height="${height}" preserveAspectRatio="none"/>`;
-  const label = 'sourcePage' in object ? `P.${object.sourcePage}` : '';
+  const href = hasImage ? escapeHtml(dataUri!) : '';
+  const image = hasImage
+    ? crop
+      ? `<svg width="${width}" height="${height}" viewBox="${crop.x} ${crop.y} ${crop.width} ${crop.height}" preserveAspectRatio="none"><image href="${href}" width="1" height="1" preserveAspectRatio="none"/></svg>`
+      : `<image href="${href}" width="${width}" height="${height}" preserveAspectRatio="none"/>`
+    : `<rect width="${width}" height="${height}" fill="${dark ? '#1d1e22' : '#f6f6f8'}"/>`;
+
+  if (!isClip) {
+    return `<g transform="${objectTransform(object)}">${image}</g>`;
+  }
+
+  const surface = dark ? '#17181b' : '#ffffff';
+  const border = dark ? '#34363d' : '#d5d7de';
+  const textColor = dark ? '#ecedef' : '#16171a';
+  const label = `P.${object.sourcePage}`;
   const badgeWidth = Math.max(5, label.length) * 7 + 16;
-  const page = label ? `<rect x="5" y="5" width="${badgeWidth}" height="21" rx="4" fill="white"/><text x="${5 + badgeWidth / 2}" y="20" text-anchor="middle" font-size="11" font-family="monospace" style="font-variant-numeric:tabular-nums">${escapeHtml(label)}</text>` : '';
-  return `<g transform="${objectTransform(object)}">${image}${page}</g>`;
+  const clipId = `ink-clip-${clipIndex}`;
+  const badge = `<rect x="5" y="5" width="${badgeWidth}" height="21" rx="4" fill="${surface}" stroke="${border}"/><text x="${5 + badgeWidth / 2}" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="${textColor}" style="font-variant-numeric:tabular-nums">${escapeHtml(label)}</text>`;
+  return `<g transform="${objectTransform(object)}"><clipPath id="${clipId}"><rect width="${width}" height="${height}" rx="8"/></clipPath><g clip-path="url(#${clipId})"><rect width="${width}" height="${height}" fill="${surface}"/>${image}</g><rect width="${width}" height="${height}" rx="8" fill="none" stroke="${border}"/>${badge}</g>`;
 }
 
-function svgDocRef(card: DocRefCard, dark: boolean, cover?: string): string {
+function svgDocRef(card: DocRefCard, dark: boolean, cover: string | undefined, index: number): string {
   const { width, height } = card;
   const title = escapeHtml(card.titleSnapshot);
   const previewHeight = docRefPreviewHeight(card);
-  const preview = cover && /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,/i.test(cover)
+  const surface = dark ? '#17181b' : '#ffffff';
+  const header = dark ? '#1d1e22' : '#f6f6f8';
+  const border = dark ? '#34363d' : '#d5d7de';
+  const textColor = dark ? '#ecedef' : '#16171a';
+  const clipId = `ink-docref-${index}`;
+  const preview = cover && INLINE_DATA_IMAGE_RE.test(cover)
     ? `<image href="${escapeHtml(cover)}" y="${DOC_REF_TITLE_HEIGHT}" width="${width}" height="${previewHeight}" preserveAspectRatio="xMidYMid ${card.previewMode === 'fit' ? 'meet' : 'slice'}"/>`
     : '';
-  return `<g transform="${objectTransform(card)}"><title>${title}</title>
-    <rect width="${width}" height="${height}" rx="6" fill="${dark ? '#24262d' : '#f0f1f5'}" stroke="${dark ? '#484b55' : '#ccd0d8'}"/>
-    <svg width="${width}" height="${DOC_REF_TITLE_HEIGHT}" overflow="hidden"><text x="9" y="18" font-size="12" font-family="sans-serif" fill="${dark ? '#f2f3f6' : '#20242c'}">${title}</text></svg>
-    ${preview}</g>`;
+  return `<g transform="${objectTransform(card)}"><title>${title}</title><clipPath id="${clipId}"><rect width="${width}" height="${height}" rx="7"/></clipPath><g clip-path="url(#${clipId})"><rect width="${width}" height="${height}" fill="${surface}"/><rect y="${DOC_REF_TITLE_HEIGHT}" width="${width}" height="${previewHeight}" fill="${header}"/><svg width="${width}" height="${DOC_REF_TITLE_HEIGHT}" overflow="hidden"><text x="8" y="18" font-size="12" font-weight="600" font-family="sans-serif" fill="${textColor}">${title}</text></svg>${preview}</g><rect width="${width}" height="${height}" rx="7" fill="none" stroke="${border}"/></g>`;
 }
 
 function svgPageFrame(frame: CanvasPageFrame, preview?: string): string {
   const { w, h, docId, page } = frame;
   const label = `PDF · P.${page}`;
-  const content = preview && /^data:image\/(?:png|jpe?g|webp);base64,/i.test(preview)
+  const content = preview && INLINE_DATA_IMAGE_RE.test(preview)
     ? `<image href="${escapeHtml(preview)}" width="${w}" height="${h}" preserveAspectRatio="xMidYMid meet"/>`
     : `<svg width="${w}" height="${h}" overflow="hidden"><text x="8" y="18" font-size="11" font-family="monospace" fill="#4b5563">${label}</text></svg>`;
   return `<g transform="${objectTransform(frame)}"><title>${label} · ${escapeHtml(docId)}</title><rect width="${w}" height="${h}" fill="white"/>${content}</g>`;
@@ -203,47 +277,111 @@ function svgStroke(stroke: Stroke, layerOpacity: number, dark: boolean, index: n
   return `<path d="${path}" ${paint} opacity="${alpha}"${fill ? ' fill-rule="nonzero"' : ''}${blend}/>${grain ? `<path d="${grain}" fill="${color}" opacity="${alpha * .28}"/>` : ''}`;
 }
 
-export function generateSvg(content: InkSelection, bounds: BBox, paper?: PaperConfig, scale = 1, layers?: readonly LayerMeta[],
-  documentCover?: (docId: string) => string | undefined, pageFramePreview?: PageFramePreview,
+export async function generateSvg(
+  content: InkSelection,
+  bounds: BBox,
+  paper?: PaperConfig,
+  scale = 1,
+  layers?: readonly LayerMeta[],
+  documentCover?: (docId: string) => string | undefined,
+  pageFramePreview?: PageFramePreview,
   previewLegacyWithV2 = false,
-): string {
+  options: SvgExportOptions = {},
+): Promise<string> {
+  const { signal, onProgress, resolveImageSource } = options;
+  signal?.throwIfAborted();
+
   const { width, height } = area(bounds);
-  // Check if paper is dark using simple luminance check
-  const isDark = paper && (() => {
-    const resolveBg = paper.customBgColor && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(paper.customBgColor.trim())
-      ? paper.customBgColor : (paperColors[resolvePaperTone(paper.tone)] ?? paperColors.kokuyo);
-    const hex = resolveBg.trim().replace(/^#/, '');
-    let r: number, g: number, b: number;
-    if (/^[0-9a-f]{3}$/i.test(hex)) {
-      r = Number.parseInt(hex[0] + hex[0], 16);
-      g = Number.parseInt(hex[1] + hex[1], 16);
-      b = Number.parseInt(hex[2] + hex[2], 16);
-    } else if (/^[0-9a-f]{6}$/i.test(hex)) {
-      r = (Number.parseInt(hex, 16) >> 16) & 255;
-      g = (Number.parseInt(hex, 16) >> 8) & 255;
-      b = Number.parseInt(hex, 16) & 255;
-    } else {
-      return false;
-    }
-    const [rLin, gLin, bLin] = [r, g, b].map((v) => {
-      const c = v / 255;
-      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    });
-    const luminance = 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
-    return luminance < 0.25;
-  })();
+  const dark = paper ? isDarkPaper(paper) : false;
+  const groups = groupLayerContent(content, layers);
+
+  // Resolve all media assets to self-contained base64 data:image/... URIs (zero blob: URLs).
+  const totalMedia = groups.reduce(
+    (sum, group) => sum + group.content.pageFrames.length + group.content.images.length
+      + group.content.clips.length + (group.content.docRefs?.length ?? 0),
+    0,
+  );
+  let resolvedMedia = 0;
+  const bumpMediaProgress = () => {
+    resolvedMedia++;
+    if (totalMedia > 0) onProgress?.((resolvedMedia / totalMedia) * 0.6);
+  };
+
+  const resolvedGroups = await Promise.all(groups.map(async ({ content: groupContent, opacity }) => {
+    signal?.throwIfAborted();
+    const imagesAndClips = [...groupContent.images, ...groupContent.clips];
+    const imageUris = await Promise.all(imagesAndClips.map(async (item) => {
+      signal?.throwIfAborted();
+      const uri = await resolveImageDataUri(item, resolveImageSource);
+      bumpMediaProgress();
+      return uri;
+    }));
+    const docRefCovers = await Promise.all((groupContent.docRefs ?? []).map(async (card) => {
+      signal?.throwIfAborted();
+      const uri = await ensureEmbeddedDataUrl(documentCover?.(card.docId));
+      bumpMediaProgress();
+      return uri;
+    }));
+    const pageFrameUris = await Promise.all(groupContent.pageFrames.map(async (frame) => {
+      signal?.throwIfAborted();
+      let raw = pageFramePreview?.(frame);
+      if (!raw && !pageFramePreview) {
+        try {
+          raw = cachedPageFrameCanvas(frame)?.toDataURL('image/png');
+        } catch {
+          raw = undefined;
+        }
+      }
+      const uri = await ensureEmbeddedDataUrl(raw, 'image/png');
+      bumpMediaProgress();
+      return uri;
+    }));
+    return { content: groupContent, opacity, imageUris, docRefCovers, pageFrameUris };
+  }));
+
+  signal?.throwIfAborted();
 
   let noteIndex = 0;
   let strokeIndex = 0;
-  const artwork = groupLayerContent(content, layers).map(({ content, opacity }) => {
-    const withOpacity = (svg: string) => svg && opacity < 1 ? `<g opacity="${opacity}">${svg}</g>` : svg;
+  let clipIndex = 0;
+  let docRefIndex = 0;
+  const withOpacity = (svg: string, opacity: number) => (svg && opacity < 1 ? `<g opacity="${opacity}">${svg}</g>` : svg);
+
+  // 1. Page frames sorted globally by z (matching canvas/PNG z-order)
+  const frameEntries = resolvedGroups.flatMap((group, groupIndex) =>
+    group.content.pageFrames.map((frame, frameIndex) => ({
+      frame,
+      preview: group.pageFrameUris[frameIndex],
+      opacity: group.opacity,
+      groupIndex,
+    })),
+  );
+  frameEntries.sort((a, b) => a.frame.z - b.frame.z || a.groupIndex - b.groupIndex);
+  const pageFramesSvg = frameEntries
+    .map(({ frame, preview, opacity }) => withOpacity(svgPageFrame(frame, preview), opacity))
+    .join('');
+
+  // 2. Per-layer content: images/clips -> docRefs -> non-mask strokes -> notes (matching canvas/PNG z-order)
+  const layerArtwork = resolvedGroups.map(({ content: groupContent, opacity, imageUris, docRefCovers }) => {
+    signal?.throwIfAborted();
+    const imagesAndClips = [...groupContent.images, ...groupContent.clips];
+    const normalStrokes = groupContent.strokes.filter((stroke) => !stroke.shape?.maskReveal);
     return [
-      ...[...content.pageFrames].sort((a, b) => a.z - b.z).map((frame) => withOpacity(svgPageFrame(frame, pageFramePreview?.(frame)))),
-      ...content.strokes.map((stroke) => svgStroke(stroke, opacity, isDark ?? false, strokeIndex++, previewLegacyWithV2)),
-      ...[...content.images, ...content.clips].map((image) => withOpacity(svgImage(image))),
-      ...(content.docRefs ?? []).map((card) => withOpacity(svgDocRef(card, isDark ?? false, documentCover?.(card.docId)))),
-      ...content.notes.map((note) => withOpacity(svgNote(note, noteIndex++, isDark ?? false))),
+      ...imagesAndClips.map((image, index) => withOpacity(svgImage(image, imageUris[index], dark, clipIndex++), opacity)),
+      ...(groupContent.docRefs ?? []).map((card, index) => withOpacity(svgDocRef(card, dark, docRefCovers[index], docRefIndex++), opacity)),
+      ...normalStrokes.map((stroke) => svgStroke(stroke, opacity, dark, strokeIndex++, previewLegacyWithV2)),
+      ...groupContent.notes.map((note) => withOpacity(svgNote(note, noteIndex++, dark), opacity)),
     ].join('');
   }).join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width * scale}" height="${height * scale}" viewBox="${bounds.minX} ${bounds.minY} ${width} ${height}">${paper ? svgPaper(paper, bounds) : ''}${artwork}</svg>`;
+
+  // 3. Mask-reveal strokes on top (matching canvas/PNG z-order)
+  const maskArtwork = resolvedGroups.map(({ content: groupContent, opacity }) =>
+    groupContent.strokes
+      .filter((stroke) => Boolean(stroke.shape?.maskReveal))
+      .map((stroke) => svgStroke(stroke, opacity, dark, strokeIndex++, previewLegacyWithV2))
+      .join(''),
+  ).join('');
+
+  onProgress?.(1);
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width * scale}" height="${height * scale}" viewBox="${bounds.minX} ${bounds.minY} ${width} ${height}">${paper ? svgPaper(paper, bounds) : ''}${pageFramesSvg}${layerArtwork}${maskArtwork}</svg>`;
 }

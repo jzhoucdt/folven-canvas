@@ -1,10 +1,11 @@
 import Dexie, { type Transaction } from 'dexie';
-import { inkDb, personalInkDb, type CachedDocument, type CachedFolder } from '../db/inkDb';
+import { inkDb, personalInkDb, type CachedDocument, type CachedFolder, type InkOSDB, type SourceBlob } from '../db/inkDb';
 import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, filterAccountDocuments, filterAccountFolders, hasForeignAccountCache,
   isAccountRecordVisible, prepareAccountCache } from '../db/accountSessionGuard';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { generateSamplePdfBytes } from '../engine/samplePdf';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
@@ -17,7 +18,7 @@ import { isVirtualDriveVideo, isWithinExternalDirectory, normalizeExternalRemote
 import { compactPendingSyncOps, MAX_PENDING_SYNC_OPS, putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { clampMarginPx } from '../pdf/margin';
 import { listPdfPages } from '../pdf/pdfPageOrder';
-import { generateThumbnailPacks } from '../pdf/thumbnailPackImport';
+import { thumbnailWorkPaused, waitForThumbnailWorkIdle } from '../runtime/thumbnailWorkIdle';
 import { encodeCoverThumbnail } from '../services/coverThumbnailSync';
 import { scheduleSessionStatePush } from '../sync/sessionHandoff';
 import { hashImportContent, sha256Bytes } from '../utils/folderDropImport';
@@ -38,6 +39,7 @@ import { canEditWorkspaceContent, useCollabStore } from './collabStore';
 import { getGuestDockOverride, guestDockStorageKey, setGuestDockOverride } from './guestDockLayout';
 import { docRefLinkId, resourceForDocumentReference } from './spatialLinks';
 import { recordWorkspaceEditForAutoSnapshot, removeWorkspaceSnapshotIds, scheduleWorkspaceDiskSnapshotSync } from './timeMachine';
+import { needsThumbnailPackBackfill, notifyPdfBlobCached, queueImportedThumbnails, scheduleStartupThumbnailPackBackfill } from './thumbnailPackBackfill';
 import { adaptToolWheelForCanvasOnly, buildToolWheelFromStore, restoreClipTool } from './toolSets';
 import { resolveBoardPaper, resolveScratchpadPaper, useInkStore as store } from './useInkStore';
 import { addResourceToConfig, addWorkspaceGroupToConfig, collectWorkspaceDocIds, createNamedCanvasResource,
@@ -61,15 +63,15 @@ export function hasPendingLibraryWrites(): boolean {
   return pendingWrites > 0 || readingPatches.size > 0;
 }
 
-function enqueue<T>(work: () => Promise<T>): Promise<T> {
+function enqueue<T>(work: () => Promise<T>, background = false): Promise<T> {
   pendingWrites++;
   const db = inkDb;
   const next = writes.then(() => {
     if (inkDb !== db) throw new DOMException('工作区已切换', 'AbortError');
-    return withIdbQuotaRetry(work);
+    return background ? work() : withIdbQuotaRetry(work);
   }).finally(() => { pendingWrites--; });
   writes = next.catch((error: unknown) => {
-    store.setState({ persistenceError: error instanceof Error ? error.message : String(error) });
+    if (!background) store.setState({ persistenceError: error instanceof Error ? error.message : String(error) });
   });
   return next;
 }
@@ -116,6 +118,15 @@ function announceWorkspaceChange(workspaceId: string, transaction: Transaction |
   workspaceIds.add(workspaceId);
 }
 
+function withDocumentAccountOwner(doc: CachedDocument, current?: CachedDocument, parent?: CachedDocument): CachedDocument {
+  const settings = store.getState().workspaceSettings;
+  const accountOwner = authenticatedAccountId(settings);
+  const parentOwner = parent?.ownerAccountId && isAccountRecordVisible(parent, settings) ? accountOwner : parent?.ownerAccountId;
+  const ownerAccountId = current?.ownerAccountId || parentOwner ||
+    (doc.syncState !== 'local-only' ? doc.ownerAccountId || accountOwner : undefined);
+  return ownerAccountId ? { ...doc, ownerAccountId } : doc;
+}
+
 async function putDocument(doc: CachedDocument, sync = true): Promise<void> {
   const parentTransaction = Dexie.currentTransaction;
   await inkDb.transaction('rw', [inkDb.documents, inkDb.syncOps], async () => {
@@ -124,14 +135,7 @@ async function putDocument(doc: CachedDocument, sync = true): Promise<void> {
     if (current?.syncState === 'local-only' || parent?.syncState === 'local-only') {
       doc = { ...doc, syncState: 'local-only', pinnedOffline: false, onDemandCachedAt: null };
     }
-    if (inkDb === personalInkDb) {
-      const settings = store.getState().workspaceSettings;
-      const accountOwner = authenticatedAccountId(settings);
-      const parentOwner = parent?.ownerAccountId && isAccountRecordVisible(parent, settings) ? accountOwner : parent?.ownerAccountId;
-      const ownerAccountId = current?.ownerAccountId || parentOwner ||
-        (doc.syncState !== 'local-only' ? doc.ownerAccountId || accountOwner : undefined);
-      if (ownerAccountId) doc = { ...doc, ownerAccountId };
-    }
+    if (inkDb === personalInkDb) doc = withDocumentAccountOwner(doc, current, parent);
     await inkDb.documents.put(doc);
     if (sync) await putCoalescedSyncOps([createSyncOperation('documents', doc.id, doc.id, doc, doc.updatedAt)]);
   });
@@ -270,6 +274,7 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
   const unavailableIds = documents.filter((doc) => doc.trashedAt !== null).map(({ id }) => id);
   for (const { id } of previous.documents) if (!currentIds.has(id)) unavailableIds.push(id);
   if (unavailableIds.length) cancelBlobUploadsForDocuments(new Set(unavailableIds));
+  const changedLayersByDoc = new Map<string, Set<string>>();
   store.setState((state) => {
     const active = new Set(documents.filter((doc) => doc.trashedAt === null && isTopLevelWorkspace(doc)).map((doc) => doc.id));
     const openTabIds = state.openTabIds.filter((id) => active.has(id));
@@ -284,6 +289,28 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
     });
     const unchanged = nextDocuments.length === state.documents.length
       && nextDocuments.every((doc, index) => doc === state.documents[index]);
+    if (!unchanged) {
+      const nextIds = new Set(nextDocuments.map((doc) => doc.id));
+      for (const next of nextDocuments) {
+        const before = previousDocuments.get(next.id);
+        if (!before || sameValue(before.layers, next.layers)) continue;
+        const beforeLayers = new Map((before.layers ?? []).map((layer) => [layer.id, layer]));
+        const afterLayers = new Map((next.layers ?? []).map((layer) => [layer.id, layer]));
+        const changed = new Set<string>();
+        for (const [id, layer] of beforeLayers) {
+          if (!afterLayers.has(id) || !sameValue(layer, afterLayers.get(id))) changed.add(id);
+        }
+        for (const id of afterLayers.keys()) {
+          if (!beforeLayers.has(id)) changed.add(id);
+        }
+        if (changed.size) changedLayersByDoc.set(next.id, changed);
+      }
+      for (const [id, before] of previousDocuments) {
+        if (!nextIds.has(id) && before.layers?.length) {
+          changedLayersByDoc.set(id, new Set(before.layers.map((layer) => layer.id)));
+        }
+      }
+    }
     const sameFolders = sameValue(state.folders, folders);
     if (unchanged && sameFolders && sameValue(openTabIds, state.openTabIds)
       && sameValue(recentIds, state.recentIds) && activeTabId === state.activeTabId) return state;
@@ -295,6 +322,7 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
       activeTabId,
     };
   });
+  if (changedLayersByDoc.size) store.getState().pruneLayerHistory(changedLayersByDoc);
   const activeId = store.getState().activeTabId;
   const before = previous.documents.find(({ id }) => id === previous.activeTabId)?.toolWheel;
   const after = documents.find(({ id }) => id === activeId)?.toolWheel;
@@ -345,7 +373,10 @@ export function initializeLibrary(): Promise<void> {
       startWorkspaceHydration(activeTabId);
       loadTabWheel(activeTabId);
     }
-    if (useCollabStore.getState().mode !== 'guest') scheduleLegacyDiskSweep(inkDb);
+    if (useCollabStore.getState().mode !== 'guest') {
+      scheduleLegacyDiskSweep(inkDb);
+      scheduleStartupThumbnailPackBackfill();
+    }
   })().finally(() => { initialize = undefined; });
 }
 
@@ -1267,27 +1298,79 @@ export function getWorkspaceSourceDigests(root: InkDocument, documents: readonly
   return digests;
 }
 
-function queueImportedThumbnails(doc: InkDocument, source: Blob) {
-  const pdfSha256 = doc.sourceSha256;
-  if (doc.kind !== 'pdf' || !pdfSha256 || doc.thumbnailPacks?.pdfSha256 === pdfSha256) return;
-  void generateThumbnailPacks(source).then(async (packs) => {
-    if (!packs.length) return;
-    const thumbnailPacks = { pdfSha256, batches: packs.map(({ sha256 }) => sha256) };
-    await enqueue(async () => {
-      const saved = await inkDb.transaction('rw', [inkDb.documents, inkDb.blobs, inkDb.syncOps], async () => {
-        const current = await inkDb.documents.get(doc.id);
-        if (!current || current.sourceSha256 !== pdfSha256 || current.trashedAt !== null) return;
-        await inkDb.blobs.bulkPut(packs);
-        const next = { ...current, thumbnailPacks, updatedAt: Math.max(Date.now(), current.updatedAt + 1), syncState: current.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const };
-        await putDocument(next);
-        return next;
-      });
-      if (saved) store.setState(({ documents }) => ({ documents: documents.map((item) =>
-        item.id === doc.id && item.sourceSha256 === pdfSha256
-          ? { ...item, thumbnailPacks, updatedAt: Math.max(item.updatedAt, saved.updatedAt), syncState: saved.syncState }
-          : item) }));
-    });
-  }).catch(() => undefined); // The visible-page renderer remains available if generation fails.
+/** Serialize thumbnail metadata with library edits that read and then replace document rows. */
+export async function persistThumbnailPacks(db: InkOSDB, pdfSha256: string, packs: SourceBlob[], signal: AbortSignal,
+  isCurrent: () => boolean): Promise<void> {
+  const thumbnailPacks = { pdfSha256, batches: packs.map(({ sha256 }) => sha256) };
+  while (isCurrent()) {
+    await waitForThumbnailWorkIdle(signal, true, true);
+    const complete = await enqueue(async () => {
+      if (!isCurrent()) return true;
+      if (thumbnailWorkPaused(true, true)) return false;
+
+      let transaction: Transaction | null = null;
+      const abort = () => transaction?.abort();
+      signal.addEventListener('abort', abort, { once: true });
+      const workspaceIds = new Set<string>();
+      let saved: CachedDocument[] | undefined;
+      try {
+        saved = await db.transaction('rw', [db.documents, db.blobs, db.syncOps], async () => {
+          transaction = Dexie.currentTransaction;
+          if (!isCurrent()) return [];
+          if (thumbnailWorkPaused(true, true)) return;
+          // Cache eviction can remove the PDF while the worker still holds its Blob.
+          if (!(await db.blobs.where('sha256').equals(pdfSha256).count())) return [];
+          const candidates = await db.documents.where('sourceSha256').equals(pdfSha256).filter(needsThumbnailPackBackfill).toArray();
+          if (!candidates.length) return [];
+          const parentIds = [...new Set(candidates.flatMap((doc) => doc.parentWorkspaceId ? [doc.parentWorkspaceId] : []))];
+          const parents = new Map((await db.documents.bulkGet(parentIds)).flatMap((parent) => parent ? [[parent.id, parent]] : []));
+          if (!isCurrent()) return [];
+          if (thumbnailWorkPaused(true, true)) return;
+
+          const session = store.getState().workspaceSettings;
+          const documents: CachedDocument[] = [];
+          const operations: ReturnType<typeof createSyncOperation>[] = [];
+          for (const current of candidates) {
+            const parent = current.parentWorkspaceId ? parents.get(current.parentWorkspaceId) : undefined;
+            if (db === personalInkDb && (!isAccountRecordVisible(current, session) || (parent && !isAccountRecordVisible(parent, session)))) continue;
+            const localWorkspace = current.syncState === 'local-only' || parent?.syncState === 'local-only';
+            const localOnly = localWorkspace || current.sourceLocalOnly === true;
+            let next: CachedDocument = { ...current, thumbnailPacks, updatedAt: Math.max(Date.now(), current.updatedAt + 1),
+              syncState: localWorkspace ? 'local-only' : localOnly ? current.syncState : 'unsynced' };
+            if (!localOnly) {
+              if (db === personalInkDb) next = withDocumentAccountOwner(next, current, parent);
+              operations.push(createSyncOperation('documents', next.id, next.id, next, next.updatedAt));
+              workspaceIds.add(next.parentWorkspaceId ?? next.id);
+            }
+            documents.push(next);
+          }
+          if (!documents.length) return [];
+          await db.blobs.bulkPut(packs);
+          await db.documents.bulkPut(documents);
+          if (operations.length) await putCoalescedSyncOps(operations, db.syncOps);
+          if (!isCurrent()) abort();
+          return documents;
+        });
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
+
+      if (!saved) return false;
+      if (saved.length && isCurrent()) {
+        const updated = new Map(saved.map((doc) => [doc.id, doc]));
+        store.setState(({ documents }) => ({ documents: documents.map((item) => {
+          const next = updated.get(item.id);
+          return next && item.sourceSha256 === pdfSha256 && item.trashedAt === null
+            ? { ...item, thumbnailPacks, updatedAt: Math.max(item.updatedAt, next.updatedAt),
+              syncState: item.updatedAt > next.updatedAt ? item.syncState : next.syncState }
+            : item;
+        }) }));
+        if (isCurrent()) workspaceIds.forEach(publishWorkspaceChange);
+      }
+      return true;
+    }, true);
+    if (complete) return;
+  }
 }
 
 export function addResourceToWorkspace(workspaceId: string, input: WorkspaceResource | WorkspaceSourceImport): Promise<WorkspaceResource>;
@@ -1295,6 +1378,7 @@ export function addResourceToWorkspace(workspaceId: string, input: WorkspaceSour
   dedupe: WorkspaceSourceDigests): Promise<WorkspaceResource | undefined>;
 export async function addResourceToWorkspace(workspaceId: string, input: WorkspaceResource | WorkspaceSourceImport,
   dedupe?: WorkspaceSourceDigests): Promise<WorkspaceResource | undefined> {
+  const db = inkDb;
   const generation = accountSessionGeneration();
   const { documents } = store.getState();
   if (!documents.some((doc) => doc.id === workspaceId && isTopLevelWorkspace(doc) && doc.trashedAt === null)) {
@@ -1368,7 +1452,7 @@ export async function addResourceToWorkspace(workspaceId: string, input: Workspa
     return true;
   });
   if (!added) return undefined;
-  if (child) queueImportedThumbnails(child, input.blob);
+  if (child) queueImportedThumbnails(child, db, generation);
   recordWorkspaceEditForAutoSnapshot(workspaceId);
   return store.getState().documents.find(({ id }) => id === workspaceId)?.workspace?.resources.find(({ id }) => id === resource.id) ?? resource;
 }
@@ -1559,6 +1643,7 @@ export async function hashSource(bytes: ArrayBuffer): Promise<string> {
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,
   sourceType: 'pdf' | 'docx' | 'pptx' = kind, originalSourceSha256?: string,
   options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string } = {}): Promise<InkDocument> {
+  const db = inkDb;
   const generation = accountSessionGeneration();
   await flushLibrary();
   const hash = await hashImportContent(source);
@@ -1595,7 +1680,7 @@ export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blo
   const [root] = created;
   store.setState(({ documents }) => ({ documents: [...documents.filter((entry) => entry.id !== root.id), ...created] }));
   const imported = created.at(-1);
-  if (imported?.sourceSha256 === hash) queueImportedThumbnails(imported, source);
+  if (imported?.sourceSha256 === hash) queueImportedThumbnails(imported, db, generation);
   openTab(root.id);
   return root;
 }
@@ -1630,6 +1715,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
   const hash = doc.sourceSha256;
   if (!hash) return;
   const db = inkDb;
+  const generation = accountSessionGeneration();
   const local = await db.blobs.get(hash);
   const pdf = doc.kind === 'pdf';
   if (local) {
@@ -1646,7 +1732,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
     if (pdf) onPdfDownload?.(true);
     try {
       return await downloadDocumentBlob({ serverUrl, authToken, accountId }, hash, undefined,
-        { documentId: doc.id, name: doc.title, pdf });
+        { documentId: doc.id, name: doc.title, pdf, purpose: 'export' });
     } finally {
       if (pdf) onPdfDownload?.(false);
     }
@@ -1658,6 +1744,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
     const blob = await assemblePdf(db, hash, length, async () => { throw new Error('请联网下载完整的 PDF'); });
     await assertDocumentReadable(doc.id);
     await withIdbQuotaRetry(() => db.blobs.put({ sha256: hash, blob }));
+    if (db === inkDb && generation === accountSessionGeneration()) notifyPdfBlobCached(hash, doc.id);
     return blob;
   }
 }
@@ -1703,7 +1790,7 @@ export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (ac
     let blob = (await inkDb.blobs.get(blobId))?.blob;
     if (!blob && sync) {
       const { downloadDocumentBlob } = await import('../sync/workspaceSync');
-      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label });
+      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label, purpose: 'export' });
     }
     if (!blob) throw new Error(`《${label}》缺少原始文件`);
     sources.set(blobId, blob);
@@ -1804,7 +1891,7 @@ async function saveWorkspaceCopy(
     }
     for (const link of spatialLinks) operations.push(createSyncOperation('spatialLinks', document.id, link.id, link));
     await Promise.all([
-      inkDb.strokes.bulkAdd(content.strokes), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
+      inkDb.strokes.bulkAdd(content.strokes.map(toPlainStroke)), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
       inkDb.clips.bulkAdd(content.clips), inkDb.docRefs.bulkAdd(content.docRefs ?? []), inkDb.spatialLinks.bulkAdd(spatialLinks),
       inkDb.pageFrames.bulkAdd(content.pageFrames), putCoalescedSyncOps(operations.map((operation) => ({ ...operation, ownerAccountId }))),
     ]);

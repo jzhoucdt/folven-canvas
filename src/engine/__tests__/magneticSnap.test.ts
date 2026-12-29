@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createPaperSnapResolver } from '../../canvas/paperRenderer';
 import { DEFAULT_SHAPE_CONFIG } from '../../store/toolSets';
 import type { PaperPattern, ShapeToolKind } from '../../types/ink';
-import { snapLine } from '../magneticSnap';
+import { snapBoundsTranslation, snapLine } from '../magneticSnap';
 import { computeShapeBBox, recognizeShapeWithGuide, snapRecognizedShape } from '../shapeSnap';
 import { shapeDragPreview, shapeFrame } from '../shapeStroke';
 
@@ -138,5 +138,39 @@ describe('paper alignment', () => {
     });
     expect(snapLine(start, end, { paperLine: paperLine('blank') })).toMatchObject({ start: { y: 25 }, end: { y: 25 } });
     expect(snapLine(start, end, { enabled: false, paperLine: paperLine('ruled') })).toEqual({ start, end });
+  });
+});
+
+describe('snapBoundsTranslation', () => {
+  const moving = [{ minX: 10, minY: 20, maxX: 50, maxY: 60 }];
+  const target = [{ minX: 100, minY: 120, maxX: 200, maxY: 220 }];
+
+  it('snaps along the X axis and returns the active vertical guide coordinate', () => {
+    // moving minX (10) + 88 = 98, within 4px of target minX (100) -> snaps to +90
+    const result = snapBoundsTranslation(moving, target, { x: 88, y: 10 }, 1);
+    expect(result).toEqual({ x: 90, y: 10, guides: { vertical: [100], horizontal: [] } });
+  });
+
+  it('snaps along the Y axis and returns the active horizontal guide coordinate', () => {
+    // moving maxY (60) + 57 = 117, within 4px of target minY (120) -> snaps to +60
+    const result = snapBoundsTranslation(moving, target, { x: 5, y: 57 }, 1);
+    expect(result).toEqual({ x: 5, y: 60, guides: { vertical: [], horizontal: [120] } });
+  });
+
+  it('snaps on both axes simultaneously and returns both vertical and horizontal guides', () => {
+    // center X: moving center = 30, target center = 150 -> delta.x = 122 snaps to 120 (guide 150)
+    // center Y: moving center = 40, target center = 170 -> delta.y = 127 snaps to 130 (guide 170)
+    const result = snapBoundsTranslation(moving, target, { x: 122, y: 127 }, 1);
+    expect(result).toEqual({ x: 120, y: 130, guides: { vertical: [150], horizontal: [170] } });
+  });
+
+  it('returns unmodified delta and empty guides when outside zoom-adjusted tolerance', () => {
+    // At zoom=2, tolerance is 4 / 2 = 2 world units. Offset of 3 is outside tolerance.
+    const result = snapBoundsTranslation(moving, target, { x: 87, y: 57 }, 2);
+    expect(result).toEqual({ x: 87, y: 57, guides: { vertical: [], horizontal: [] } });
+
+    // At zoom=2, offset of 1.5 is inside tolerance -> snaps.
+    const snapped = snapBoundsTranslation(moving, target, { x: 88.5, y: 58.5 }, 2);
+    expect(snapped).toEqual({ x: 90, y: 60, guides: { vertical: [100], horizontal: [120] } });
   });
 });

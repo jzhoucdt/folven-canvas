@@ -2,6 +2,7 @@ import { ArrowRight, BookOpen, ChevronLeft, ChevronRight, Copy, Eye, LoaderCircl
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { runtimeAdapter } from '../runtime/adapter';
 import { buildDesktopDeepLinkUrl } from '../runtime/deepLink';
+import { createCameraMotionController, type CameraMotionController } from '../canvas/cameraMotion';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canvasInteraction';
 import { getAccountGuardState, readPersonalAccountSettings, revokeAccountSession } from '../db/accountSessionGuard';
 import { WorkspaceOcrSubscription } from '../engine/workspaceOcr';
@@ -37,6 +38,26 @@ function accountSettingsForShare() {
   return useCollabStore.getState().mode === 'guest'
     ? getGuestRoomAccountSettings()
     : useInkStore.getState().workspaceSettings;
+}
+
+function trustedTokenForServer(serverUrl: string, settings?: Partial<WorkspaceSettings>): string | undefined {
+  const token = settings?.authToken?.trim();
+  if (!token) return undefined;
+  const trustedServerUrl = settings?.serverUrl?.trim() || globalThis.location?.origin;
+  return isSameTrustedOrigin(serverUrl, trustedServerUrl) ? token : undefined;
+}
+
+function resolveInMemoryShareAuthToken(serverUrl: string): string | undefined {
+  if (getAccountGuardState() !== 'ready') return undefined;
+  return trustedTokenForServer(serverUrl, accountSettingsForShare())
+    ?? trustedTokenForServer(serverUrl, useInkStore.getState().workspaceSettings);
+}
+
+async function resolvePersistedShareAuthToken(serverUrl: string): Promise<string | undefined> {
+  if (getAccountGuardState() !== 'ready') return undefined;
+  const persisted = await readPersonalAccountSettings().catch(() => undefined);
+  if (getAccountGuardState() !== 'ready') return undefined;
+  return trustedTokenForServer(serverUrl, persisted);
 }
 
 interface SharedWorkspaceViewProps {
@@ -217,11 +238,12 @@ export function ForkWorkspaceButton({ workspaceId, title, serverUrl, shareToken,
   </LiquidPillButton>;
 }
 
-function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, allowForkExport, onOpenWorkspace }: {
+function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, onOpenWorkspace }: {
   doc: InkDocument; documents: InkDocument[]; loading: boolean; allowedResourceIds?: ReadonlySet<string> | null;
-  serverUrl: string; shareToken: string; shareSessionToken?: string; allowForkExport: boolean; onOpenWorkspace?: (workspaceId: string) => void;
+  serverUrl: string; shareToken: string; shareSessionToken?: string; onOpenWorkspace?: (workspaceId: string) => void;
 }) {
   const permission = useCollabStore((state) => state.permission);
+  const allowForkExport = useCollabStore((state) => state.allowForkExport);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
   const connectionStatus = useCollabStore((state) => state.connectionStatus);
   const mathNotice = useCollabStore((state) => state.mathServiceNotice);
@@ -233,6 +255,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   const activePdfDocId = useInkStore((state) => state.activePdfDocId);
   const handedness = useInkStore((state) => state.workspaceSettings.handedness);
   const documentFit = useRef<(() => void) | null>(null);
+  const workspaceMainRef = useRef<HTMLElement>(null);
   const [canvasZoom, setCanvasZoom] = useState(1);
   const registerFit = useCallback((fit: (() => void) | null) => { documentFit.current = fit; }, []);
   const config = authorizedWorkspaceView(resolveStudyWorkspace(doc, documents), allowedResourceIds);
@@ -245,6 +268,38 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   const pageCount = pdf ? listPdfPages(pdf.pageCount, pdf.virtualPages, pdf.hiddenPages).length : 0;
   const displayedPage = pdf && activePdfDocId === pdf.id ? page : pdf?.readingState.page ?? 1;
   const zoom = isDocument ? resourceDoc?.readingState.zoom ?? 1 : canvasZoom;
+  const docZoomRef = useRef({ docId: resourceDoc?.id, zoom });
+  docZoomRef.current = { docId: resourceDoc?.id, zoom };
+  const docZoomMotionRef = useRef<CameraMotionController | null>(null);
+  if (!docZoomMotionRef.current) {
+    docZoomMotionRef.current = createCameraMotionController({
+      read: () => ({ x: 0, y: 0, zoom: docZoomRef.current.zoom }),
+      apply: (camera) => {
+        const docId = docZoomRef.current.docId;
+        const scale = Math.min(5, Math.max(0.1, camera.zoom));
+        if (docId) updateReadingState(docId, { zoom: scale });
+        return { x: 0, y: 0, zoom: scale };
+      },
+    });
+  }
+  useEffect(() => () => docZoomMotionRef.current?.dispose(), []);
+  useEffect(() => { docZoomMotionRef.current?.cancel(); }, [resourceDoc?.id]);
+  useEffect(() => {
+    const element = workspaceMainRef.current;
+    if (!element) return;
+    const cancelDocZoom = () => docZoomMotionRef.current?.cancel();
+    const passive = { passive: true } as AddEventListenerOptions;
+    element.addEventListener('wheel', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('pointerdown', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('keydown', cancelDocZoom, passive);
+    return () => {
+      element.removeEventListener('wheel', cancelDocZoom, true);
+      element.removeEventListener('pointerdown', cancelDocZoom, true);
+      element.removeEventListener('touchstart', cancelDocZoom, true);
+      element.removeEventListener('keydown', cancelDocZoom);
+    };
+  }, []);
   const readOnly = loading || permission === 'view';
   const notice = operationNotice || status || (cooldown > 0 ? mathNotice?.message : undefined)
     || (loading ? '正在载入共享墨迹…' : connectionStatus !== 'connected' ? '正在连接协作房间…' : undefined);
@@ -264,7 +319,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
     pauseFollow();
     const scale = Math.min(5, Math.max(0.1, next));
     if (isDocument && resourceDoc) {
-      updateReadingState(resourceDoc.id, { zoom: scale });
+      docZoomMotionRef.current?.animateTo({ x: 0, y: 0, zoom: scale });
       return;
     }
     zoomCanvas(activeTarget, scale / zoom);
@@ -292,10 +347,10 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
           <button type="button" aria-label="下一页" disabled={displayedPage >= pageCount} onClick={() => changePage(displayedPage + 1)}><ChevronRight size={15} strokeWidth={1.5} aria-hidden="true" /></button>
         </div>}
         <div className="shared-controls" role="group" aria-label="缩放">
-          <button type="button" aria-label="缩小" onClick={() => setZoom(zoom / 1.2)}><Minus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
+          <button type="button" aria-label="缩小" onClick={() => setZoom((isDocument ? (docZoomMotionRef.current?.getTarget()?.zoom ?? zoom) : zoom) / 1.2)}><Minus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
           <button type="button" aria-label="恢复原始大小" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-          <button type="button" aria-label="放大" onClick={() => setZoom(zoom * 1.2)}><Plus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
-          <button type="button" aria-label="适合窗口" onClick={() => { pauseFollow(); if (isDocument) documentFit.current?.(); else fitCanvas(activeTarget); }}>
+          <button type="button" aria-label="放大" onClick={() => setZoom((isDocument ? (docZoomMotionRef.current?.getTarget()?.zoom ?? zoom) : zoom) * 1.2)}><Plus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
+          <button type="button" aria-label="适合窗口" onClick={() => { pauseFollow(); docZoomMotionRef.current?.cancel(); if (isDocument) documentFit.current?.(); else fitCanvas(activeTarget); }}>
             <Maximize size={14} strokeWidth={1.5} aria-hidden="true" />
           </button>
         </div>
@@ -307,7 +362,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
         </button>}
       </LiquidSurface>}
     </header>
-    <main className="ink-workspace">
+    <main className="ink-workspace" ref={workspaceMainRef}>
       <CollabFollowStatus workspaceId={doc.id} />
       <WorkspaceOcrSubscription targetId={activeTarget} ready={!readOnly && connectionStatus === 'connected'} />
       <StudyWorkspaceView doc={doc} documents={documents} allowedResourceIds={allowedResourceIds}
@@ -334,6 +389,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   const [stage1Progress, setStage1Progress] = useState<ShareSkeletonProgress>({ loadedBytes: 0, totalBytes: 0, percent: 0 });
   const joinRequest = useRef<AbortController | null>(null);
   const leave = useRef<(() => void) | null>(null);
+  const resolvedAuthToken = useRef<string | undefined>(undefined);
   const cooldown = useCooldown(issue?.retryAt);
   const inGuestRoom = useCollabStore((state) => state.mode === 'guest' && state.shareToken === token);
   const closed = useCollabStore((state) => inGuestRoom && state.connectionStatus === 'closed');
@@ -342,10 +398,29 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchShareInfo(serverUrl, token, controller.signal, { prepareBundle: true }).then((result) => {
+    const authToken = resolveInMemoryShareAuthToken(serverUrl);
+    resolvedAuthToken.current = authToken;
+    const infoOptions = authToken ? { prepareBundle: true, authToken } : { prepareBundle: true };
+    void fetchShareInfo(serverUrl, token, controller.signal, infoOptions).then((result) => {
       if (!controller.signal.aborted) setInfo(result);
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setIssue(joinProblem(error, 'info'));
+      if (controller.signal.aborted) return;
+      const problem = joinProblem(error, 'info');
+      setIssue(problem);
+      if (!authToken && problem.kind === 'login_required' && getAccountGuardState() === 'ready') {
+        void resolvePersistedShareAuthToken(serverUrl).then((persistedToken) => {
+          if (controller.signal.aborted || !persistedToken) return;
+          resolvedAuthToken.current = persistedToken;
+          return fetchShareInfo(serverUrl, token, controller.signal, { prepareBundle: true, authToken: persistedToken }).then((result) => {
+            if (!controller.signal.aborted) {
+              setIssue(undefined);
+              setInfo(result);
+            }
+          });
+        }).catch((retryError: unknown) => {
+          if (!controller.signal.aborted) setIssue(joinProblem(retryError, 'info'));
+        });
+      }
     });
     return () => controller.abort();
   }, [serverUrl, token, reload]);
@@ -389,11 +464,15 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
     let room: PreparedGuestRoom | undefined;
     let authenticatedSession: string | undefined;
     try {
-      authenticatedSession = info.requiresPassword ? (await unlockShare(serverUrl, token, password, signal)).sessionToken : undefined;
+      const authToken = resolveInMemoryShareAuthToken(serverUrl)
+        ?? (getAccountGuardState() === 'ready' ? resolvedAuthToken.current : undefined);
+      authenticatedSession = info.requiresPassword
+        ? (await (authToken ? unlockShare(serverUrl, token, password, signal, authToken) : unlockShare(serverUrl, token, password, signal))).sessionToken
+        : undefined;
       stage1Timer = window.setTimeout(() => setShowStage1Progress(true), 400);
-      const result = await fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, {
-        onStage1Progress(progress) { setStage1Progress(progress); },
-        async onSnapshot(bootstrap) {
+      const bundleCallbacks = {
+        onStage1Progress(progress: ShareSkeletonProgress) { setStage1Progress(progress); },
+        async onSnapshot(bootstrap: Parameters<typeof prepareGuestCollabRoom>[0]['bootstrap']) {
           window.clearTimeout(stage1Timer);
           setShowStage1Progress(false);
           setAllowedResourceIds(bootstrap.allowedResourceIds == null ? null : new Set(bootstrap.allowedResourceIds));
@@ -401,33 +480,36 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
             await room.replaceBootstrap(bootstrap);
             return;
           }
-          room = await prepareGuestCollabRoom({ serverUrl, token, sessionToken: authenticatedSession, nickname: name, bootstrap, signal,
+          room = await prepareGuestCollabRoom({ serverUrl, token, sessionToken: authenticatedSession, ...(authToken ? { authToken } : {}), nickname: name, bootstrap, signal,
             onSnapshotReady: () => setJoinedId(bootstrap.workspace.id),
           });
           if (signal.aborted) { room.leave(); return; }
           leave.current = room.leave;
         },
-        onSkeleton(skeleton) {
+        onSkeleton(skeleton: { cursor: number }) {
           if (!room || signal.aborted) return;
           setSkeletonEntered(true);
           room.connect(skeleton.cursor, 'bundle');
         },
-        onStage2Progress(progress) {
+        onStage2Progress(progress: Parameters<ReturnType<typeof useCollabStore.getState>['setHydration']>[0]) {
           useCollabStore.getState().setHydration(progress);
         },
-        onMeta(meta) { return room?.applyMetaChunk(meta); },
-        onTarget(target) {
+        onMeta(meta: unknown) { return room?.applyMetaChunk(meta); },
+        onTarget(target: Parameters<PreparedGuestRoom['hydrateTargetChunk']>[0]) {
           if (!room) throw new Error('The shared workspace has not been prepared');
           return room.hydrateTargetChunk(target);
         },
         getPriorityTarget() {
           return useCollabStore.getState().hydrationPriorityTargetId ?? undefined;
         },
-        onIncremental(ops) {
+        onIncremental(ops: Parameters<PreparedGuestRoom['applyIncremental']>[0]) {
           if (!room) throw new Error('共享工作区尚未就绪');
           return room.applyIncremental(ops);
         },
-      });
+      };
+      const result = await (authToken
+        ? fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, bundleCallbacks, authToken)
+        : fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, bundleCallbacks));
       if (signal.aborted) return;
       room?.connect(result.cursor, result.source);
       if (!result.skeleton) useCollabStore.getState().setHydration({ phase: 'idle', percent: 0, loadedBytes: 0,
@@ -457,8 +539,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   const doc = joinedId ? documents.find(({ id }) => id === joinedId) : undefined;
   if (doc) return <CanvasInteractionProvider onOpenPdf={noop}>
     <GuestWorkspace doc={doc} documents={documents} loading={joining && !skeletonEntered} allowedResourceIds={allowedResourceIds}
-      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken}
-      allowForkExport={info?.allow_fork_export === true} onOpenWorkspace={onOpenWorkspace} />
+      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken} onOpenWorkspace={onOpenWorkspace} />
   </CanvasInteractionProvider>;
   if (issue?.kind === 'missing') return <ShareCard title="分享链接已失效"><p className="shared-message" role="status">{issue.message}</p></ShareCard>;
   if (issue?.kind === 'login_required') return <>
