@@ -290,4 +290,16 @@ describe('SharedWorkspaceView', () => {
     expect(fetchShareInfo).toHaveBeenLastCalledWith(serverUrl, nextToken, expect.any(AbortSignal), { prepareBundle: true });
     expect(host.querySelector('form')).toBeTruthy();
   });
+
+  it('updates GuestWorkspace fork export controls live from collabStore state', async () => {
+    await render();
+    await enter();
+    expect(host.textContent).toContain('房主已关闭另存与导出');
+    expect(host.textContent).not.toContain('另存到我的书架');
+    await act(() => useCollabStore.setState({ allowForkExport: true }));
+    expect(host.textContent).toContain('另存到我的书架');
+    expect(host.textContent).not.toContain('房主已关闭另存与导出');
+    await act(() => useCollabStore.setState({ allowForkExport: false }));
+    expect(host.textContent).toContain('房主已关闭另存与导出');
+  });
 });
