@@ -31,7 +31,7 @@ import httpx
 import orjson
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -45,7 +45,8 @@ except ModuleNotFoundError as exc:
     from sidecar import ocr_worker
 
 from . import pptx_converter
-from .config import API_VERSION, SERVER_VERSION
+from .ocr_upstream import load_upstream, validate_png_base64
+from .config import API_VERSION, SERVER_VERSION, static_cdn_base_url
 from .access_guard import (
     AccessError, AccessGuard, AccessTransport, SlidingWindowRateLimiter, configured_max_upload_bytes, raw_user_id,
 )
@@ -74,6 +75,7 @@ from .share_rooms import SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub,
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
 from .snapshot_store import InvalidSnapshotId, SnapshotStore
+from .static_assets import CompressibleGZipMiddleware, register_static_routes
 from .storage import MediaStorage, create_storage
 
 Id = Annotated[str, Field(min_length=1, max_length=512)]
@@ -411,6 +413,7 @@ def create_app(
         trash_retention_days=int(os.getenv("INKOS_TRASH_RETENTION_DAYS", "30")),
     )
     ocr_lock = asyncio.Lock()
+    ocr_upstream = load_upstream()
     compute_queue = compute_queue or build_compute_queue_from_env()
     pptx_lock = asyncio.Lock()
     pending_operations: dict[str, int] = {}
@@ -544,6 +547,7 @@ def create_app(
     app.state.put_chunked_upload_part = uploads.put_chunk
     app.state.complete_chunked_upload = uploads.complete
     app.state.p2p_hub = p2p_hub if p2p_hub is not None else P2PSignalingHub()
+    app.add_middleware(CompressibleGZipMiddleware, minimum_size=500, compresslevel=6)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -986,13 +990,70 @@ def create_app(
 
     @app.post("/api/ocr")
     async def ocr(body: OcrRequest, _account: Annotated[str, Depends(resolve_core_ocr_owner)]):
+        if ocr_upstream is not None:
+            try:
+                validate_png_base64(body.imageBase64)
+            except ValueError as exc:
+                raise HTTPException(422, "Invalid OCR image") from exc
+            fallback = {"clusterId": body.clusterId, "engine": body.engine, "text": "", "latex": None,
+                        "available": False, "detail": "Upstream OCR service unavailable"}
+            if body.evaluate is True:
+                fallback.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
+            try:
+                async with httpx.AsyncClient(timeout=ocr_upstream.timeout, follow_redirects=False,
+                                             trust_env=False) as client:
+                    upstream_response = await client.post(ocr_upstream.ocr_url,
+                        json=body.model_dump(exclude_none=True), headers=ocr_upstream.headers)
+                if upstream_response.status_code != 200:
+                    return fallback
+                data = upstream_response.json()
+                if not isinstance(data, dict) or data.get("available") is not True:
+                    return fallback
+                text = str(data.get("text") or "")
+                latex = data.get("latex")
+                result = {"clusterId": body.clusterId, "engine": body.engine, "text": text,
+                          "latex": latex, "available": True}
+                if body.evaluate is True:
+                    for key in ("evalStatus", "evalError", "evaluated"):
+                        if key in data:
+                            result[key] = data[key]
+                    if "evalStatus" not in data or "evalError" not in data:
+                        try:
+                            evaluated = ocr_worker.evaluate_latex_detailed(str(latex or text))
+                            result.setdefault("evalStatus", evaluated.get("evalStatus", "syntax_error"))
+                            result.setdefault("evalError", evaluated.get("evalError", "未识别到可求值的公式"))
+                            if "evaluated" not in result and "evaluated" in evaluated:
+                                result["evaluated"] = evaluated["evaluated"]
+                        except Exception:
+                            result.setdefault("evalStatus", "syntax_error")
+                            result.setdefault("evalError", "未识别到可求值的公式")
+                return result
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.debug("OCR upstream request failed: %s", exc)
+                return fallback
         # The worker reuses model instances, which it normally calls serially.
         async with ocr_lock:
             return await run_in_threadpool(recognize_ocr, body)
 
     @app.get("/api/ocr/status", dependencies=[Depends(require_ocr_secret)])
-    def ocr_status(_account: Annotated[str, Depends(owner)]):
-        return ocr_worker.get_runtime_status()
+    async def ocr_status(_account: Annotated[str, Depends(owner)]):
+        local_status = ocr_worker.get_runtime_status()
+        if ocr_upstream is None:
+            return local_status
+        upstream = {"configured": True, "reachable": False, "available": False}
+        try:
+            async with httpx.AsyncClient(timeout=min(5.0, ocr_upstream.timeout), follow_redirects=False,
+                                         trust_env=False) as client:
+                response = await client.get(ocr_upstream.status_url, headers=ocr_upstream.headers)
+            if response.status_code == 200:
+                data = response.json()
+                if isinstance(data, dict):
+                    upstream["reachable"] = True
+                    upstream["available"] = data.get("available", True) is True
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            logger.debug("OCR upstream status probe failed: %s", exc)
+            pass
+        return {**local_status, "upstream": upstream}
 
     @app.get("/api/convert/capabilities", dependencies=[Depends(require_ocr_secret)])
     def convert_capabilities(_account: Annotated[str, Depends(owner)]):
@@ -1683,26 +1744,7 @@ def create_app(
     )
     static_dir_value = os.environ.get("INKOS_STATIC_DIR", "").strip()
     if static_dir_value:
-        static_root = Path(static_dir_value).resolve()
-        static_index = static_root / "index.html"
-        if static_root.is_dir() and static_index.is_file():
-            @app.api_route("/{static_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-            def serve_static(static_path: str, request: Request):
-                request_path = request.url.path
-                if (request_path == "/api" or request_path.startswith(("/api/", "/mcp", "/ws"))
-                        or request_path == "/health"):
-                    raise HTTPException(404, "Not found")
-                relative_path = static_path.lstrip("/")
-                candidate = (static_root / relative_path).resolve()
-                try:
-                    candidate.relative_to(static_root)
-                except ValueError:
-                    raise HTTPException(404, "Not found") from None
-                if candidate.is_dir():
-                    candidate = candidate / "index.html"
-                if not candidate.is_file():
-                    candidate = static_index
-                return FileResponse(candidate)
+        register_static_routes(app, static_dir_value, cdn_base_url=static_cdn_base_url())
     if mcp_app is not None:
         app.add_route("/mcp", mcp_app, methods=["GET", "POST", "DELETE"])
         app.mount("/mcp", mcp_app)

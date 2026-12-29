@@ -9,6 +9,7 @@ import { ErrorRecoveryCard, formatErrorDetails, ModalErrorBoundary, SharedViewEr
 import { JoinCollabModal } from './components/JoinCollabModal';
 import { LogoutConfirmModals, SessionRevokedGate } from './components/LogoutConfirmModals';
 import { OfflineDetachWizardHost, requestOfflineDetachWizard } from './components/OfflineDetachWizardModal';
+import { OcrProgressPill } from './components/OcrProgressPill';
 import { ExitSyncGuardModal } from './components/ExitSyncGuardModal';
 import { CloudAccessNoticeBanner } from './components/CloudAccessNoticeBanner';
 import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } from './components/PdfImportDialog';
@@ -62,6 +63,7 @@ import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
 import { createSyncClient, createSyncOperation, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { formatCanvasError } from './sync/formatCanvasError';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
 import { createSyncDisplay, SyncDisplayContext } from './sync/syncDisplay';
@@ -660,7 +662,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         if (problem instanceof Error && (problem.name === 'SyncAbortError' || controller.signal.aborted)) {
           reason = '同步已取消';
         } else {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
         }
         if (reason) {
           const conflictOps = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict)
@@ -727,7 +729,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       } catch (problem) {
         if (!isCurrent()) return reason ?? syncUnavailableMessage;
         if (reason === undefined) {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
           reportProgress({ stage: 'failed' }, reason);
         }
       }
@@ -1490,6 +1492,7 @@ export function App({ pathname = typeof window === 'undefined' ? '' : window.loc
     <AccountSessionBoundary>{popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
       switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}</AccountSessionBoundary>
     <WorkspaceExpandOverlay />
+    <OcrProgressPill />
   </>;
 }
 
