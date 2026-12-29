@@ -1,11 +1,14 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { suiteConfig } from '../config/suiteConfig';
 import { inkDb } from '../db/inkDb';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
 import type { InkPdfRangeTransport } from './inkPdfRangeTransport';
 import type { loadPdf } from './pdfLoader';
 import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
+
+const DEFAULT_OPEN_SOURCE_ESTIMATED_BYTES = 4 * 1024 * 1024;
 
 interface FrameSource {
   docId: string;
@@ -25,11 +28,47 @@ interface OpenSource {
   controller: AbortController;
   state: FrameSourceState;
   listeners: Set<Listener>;
+  lastUsedAt: number;
+  estimatedBytes: number;
 }
 
 const openSources = new Map<string, OpenSource>();
 
-async function openSource(options: FrameSource, signal: AbortSignal, update: Listener) {
+function evictIdleOpenSources(targetReductionBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
+  if (targetReductionBytes <= 0 || openSources.size === 0) return 0;
+  const idle: Array<[string, OpenSource]> = [];
+  for (const entry of openSources.entries()) {
+    if (entry[1].listeners.size === 0) idle.push(entry);
+  }
+  idle.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+  let freed = 0;
+  for (const [key, source] of idle) {
+    if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+    openSources.delete(key);
+    source.controller.abort();
+    freed += source.estimatedBytes;
+  }
+  return freed;
+}
+
+canvasMemoryGovernor.register({
+  id: 'pdf-open-sources',
+  tier: 1,
+  getBytes: () => {
+    let total = 0;
+    for (const source of openSources.values()) total += source.estimatedBytes;
+    return total;
+  },
+  evict: (targetReductionBytes, _pressure, deadlineMs) =>
+    evictIdleOpenSources(targetReductionBytes, deadlineMs),
+});
+
+async function openSource(
+  options: FrameSource,
+  signal: AbortSignal,
+  update: Listener,
+  onBytes?: (bytes: number) => void,
+) {
   let task: ReturnType<typeof loadPdf> | undefined;
   let range: InkPdfRangeTransport | undefined;
   let releaseRaster: (() => void) | undefined;
@@ -49,7 +88,11 @@ async function openSource(options: FrameSource, signal: AbortSignal, update: Lis
   async function open(input: Parameters<typeof loadPdf>[0], original?: Blob) {
     const { loadPdf } = await import('./pdfLoader');
     signal.throwIfAborted();
-    const raster = input instanceof Uint8Array ? prepareRasterSource(input, original) : undefined;
+    let raster: ReturnType<typeof prepareRasterSource>;
+    if (input instanceof Uint8Array) {
+      onBytes?.(Math.max(DEFAULT_OPEN_SOURCE_ESTIMATED_BYTES, input.byteLength * 2));
+      raster = prepareRasterSource(input, original);
+    }
     task = loadPdf(input);
     const pdf = await task.promise;
     signal.throwIfAborted();
@@ -107,19 +150,36 @@ export function subscribePageFrameSource(options: FrameSource, listener: Listene
   const key = JSON.stringify([options.workspaceId, options.docId, options.sha256]);
   let source = openSources.get(key);
   if (!source) {
-    const entry: OpenSource = { controller: new AbortController(), state: {}, listeners: new Set() };
+    const entry: OpenSource = {
+      controller: new AbortController(),
+      state: {},
+      listeners: new Set(),
+      lastUsedAt: Date.now(),
+      estimatedBytes: DEFAULT_OPEN_SOURCE_ESTIMATED_BYTES,
+    };
     source = entry;
     openSources.set(key, entry);
-    void openSource(options, entry.controller.signal, (state) => {
-      if (entry.controller.signal.aborted) return;
-      entry.state = state;
-      entry.listeners.forEach((notify) => notify(state));
-    });
+    void openSource(
+      options,
+      entry.controller.signal,
+      (state) => {
+        if (entry.controller.signal.aborted) return;
+        entry.state = state;
+        entry.lastUsedAt = Date.now();
+        entry.listeners.forEach((notify) => notify(state));
+      },
+      (bytes) => {
+        if (entry.controller.signal.aborted) return;
+        entry.estimatedBytes = bytes;
+      },
+    );
   }
+  source.lastUsedAt = Date.now();
   source.listeners.add(listener);
   listener(source.state);
   return () => {
     source.listeners.delete(listener);
+    source.lastUsedAt = Date.now();
     if (source.listeners.size) return;
     openSources.delete(key);
     source.controller.abort();

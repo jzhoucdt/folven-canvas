@@ -72,13 +72,24 @@ export async function convertPptxToPdf(file: File, config: PptxConvertConfig): P
 
   try {
     reportProgress(0);
-    const response = await fetch(`${base}/api/convert/pptx?filename=${filename}`, {
+    const response = await fetch(`${base}/api/convert/pptx?filename=${filename}&presign=1`, {
       method: 'POST', headers, body: file, credentials: 'omit', redirect: 'error', cache: 'no-store',
     });
-    if (response.status === 200 && /^application\/pdf(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
-      const blob = await response.blob();
+    let pdfResponse = response;
+    let converter = response.headers.get('X-InkOS-Converter') ?? undefined;
+    if (response.status === 200 && /^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+      const plan = await response.json() as { direct?: boolean; url?: string; converter?: string };
+      if (plan?.direct === true && typeof plan.url === 'string' && /^https?:\/\//i.test(plan.url)) {
+        pdfResponse = await fetch(plan.url, {
+          method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+        });
+        if (typeof plan.converter === 'string') converter = plan.converter;
+      }
+    }
+    if (pdfResponse.status === 200 && /^application\/pdf(?:\s*;|$)/i.test(pdfResponse.headers.get('Content-Type') ?? '')) {
+      const blob = await pdfResponse.blob();
       reportProgress(100);
-      return { ok: true, blob, converter: response.headers.get('X-InkOS-Converter') ?? undefined };
+      return { ok: true, blob, converter };
     }
     if ([404, 405, 501].includes(response.status)) {
       return { ok: false, code: 'NOT_IMPLEMENTED', message: '当前服务端未启用 PPTX 转换引擎，请先将课件导出为 PDF 后导入。' };
@@ -89,7 +100,7 @@ export async function convertPptxToPdf(file: File, config: PptxConvertConfig): P
     if (response.status === 422) {
       return { ok: false, code: 'ERROR', message: '无法转换此课件，请检查文件是否完整，或将课件导出为 PDF 后导入。' };
     }
-    return { ok: false, code: 'ERROR', message: `课件转换失败（${response.status}），请重试或将课件导出为 PDF 后导入。` };
+    return { ok: false, code: 'ERROR', message: `课件转换失败（${pdfResponse.status}），请重试或将课件导出为 PDF 后导入。` };
   } catch {
     return { ok: false, code: 'OFFLINE', message: offlineMessage };
   }
