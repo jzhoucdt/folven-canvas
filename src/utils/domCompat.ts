@@ -47,7 +47,7 @@ export function traceRoundedRect(
 }
 
 let cachedRtfCtor: typeof Intl.RelativeTimeFormat | undefined;
-let cachedRtf: Intl.RelativeTimeFormat | null = null;
+const cachedRtfByLocale = new Map<string, Intl.RelativeTimeFormat | null>();
 
 const ZH_UNIT_LABELS: Record<Intl.RelativeTimeFormatUnit, string> = {
   year: '年',
@@ -95,22 +95,62 @@ function formatRelativeTimeZhFallback(value: number, unit: Intl.RelativeTimeForm
   return value < 0 ? `${abs}${label}前` : `${abs}${label}后`;
 }
 
-export function formatRelativeTimeZh(value: number, unit: Intl.RelativeTimeFormatUnit): string {
+function formatRelativeTimeEnFallback(value: number, unit: Intl.RelativeTimeFormatUnit): string {
+  const normalized = unit.endsWith('s') ? unit.slice(0, -1) : unit;
+  if (normalized === 'second' && value === 0) return 'now';
+  if (normalized === 'day') {
+    if (value === 0) return 'today';
+    if (value === -1) return 'yesterday';
+    if (value === 1) return 'tomorrow';
+  } else if (normalized === 'week') {
+    if (value === 0) return 'this week';
+    if (value === -1) return 'last week';
+    if (value === 1) return 'next week';
+  } else if (normalized === 'month') {
+    if (value === 0) return 'this month';
+    if (value === -1) return 'last month';
+    if (value === 1) return 'next month';
+  } else if (normalized === 'year') {
+    if (value === 0) return 'this year';
+    if (value === -1) return 'last year';
+    if (value === 1) return 'next year';
+  }
+  const abs = Math.abs(value);
+  const label = abs === 1 ? normalized : `${normalized}s`;
+  return value < 0 ? `${abs} ${label} ago` : `in ${abs} ${label}`;
+}
+
+export function formatRelativeTime(
+  value: number,
+  unit: Intl.RelativeTimeFormatUnit,
+  locale = 'zh-CN',
+): string {
   const Ctor = typeof Intl !== 'undefined' && typeof Intl.RelativeTimeFormat === 'function'
     ? Intl.RelativeTimeFormat
     : undefined;
   if (Ctor) {
     if (cachedRtfCtor !== Ctor) {
       cachedRtfCtor = Ctor;
-      try {
-        cachedRtf = new Ctor('zh-CN', { numeric: 'auto' });
-      } catch {
-        cachedRtf = null;
-      }
+      cachedRtfByLocale.clear();
     }
-    if (cachedRtf) return cachedRtf.format(value, unit);
+    let formatter = cachedRtfByLocale.get(locale);
+    if (formatter === undefined) {
+      try {
+        formatter = new Ctor(locale, { numeric: 'auto' });
+      } catch {
+        formatter = null;
+      }
+      cachedRtfByLocale.set(locale, formatter);
+    }
+    if (formatter) return formatter.format(value, unit);
   }
-  return formatRelativeTimeZhFallback(value, unit);
+  return locale.toLowerCase().startsWith('zh')
+    ? formatRelativeTimeZhFallback(value, unit)
+    : formatRelativeTimeEnFallback(value, unit);
+}
+
+export function formatRelativeTimeZh(value: number, unit: Intl.RelativeTimeFormatUnit): string {
+  return formatRelativeTime(value, unit, 'zh-CN');
 }
 
 export function safeMatchMedia(query: string): MediaQueryList | null {

@@ -4,6 +4,7 @@ import { createElement, Fragment, useRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyInert,
+  formatRelativeTime,
   formatRelativeTimeZh,
   matchesMedia,
   observeResize,
@@ -140,6 +141,9 @@ describe('formatRelativeTimeZh', () => {
       expect(formatRelativeTimeZh(-1, 'year')).toBe('去年');
       expect(formatRelativeTimeZh(2, 'day')).toBe('后天');
       expect(formatRelativeTimeZh(3, 'hour')).toBe('3小时后');
+      expect(formatRelativeTime(-1, 'day', 'en-US')).toBe('yesterday');
+      expect(formatRelativeTime(-5, 'minute', 'en-US')).toBe('5 minutes ago');
+      expect(formatRelativeTime(1, 'hour', 'en-US')).toBe('in 1 hour');
     } finally {
       Object.defineProperty(Intl, 'RelativeTimeFormat', {
         value: originalRtf,
