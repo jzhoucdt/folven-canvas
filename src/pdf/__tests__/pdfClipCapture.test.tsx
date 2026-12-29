@@ -101,7 +101,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="late-page" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 640, contentHeight: 320, width: 640, height: 320 }} zoom={1} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640, contentHeight: 320, width: 640, height: 320 }} zoom={1} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
           onClip={noop} onClipSource={noop} />
       </CanvasInteractionProvider>));
@@ -132,7 +132,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="clip-test" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
           onClip={onClip} onClipSource={noop} />
       </CanvasInteractionProvider>));
@@ -172,7 +172,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="clip-lift" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
           onReadingStateChange={noop} onClip={onClip} onClipSource={noop} />
       </CanvasInteractionProvider>));
@@ -210,7 +210,7 @@ describe('PDF page clip capture', () => {
     const onClip = vi.fn();
     const show = (zoom: number) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame pdf={pdf} docId="zoom-pool" pageNumber={1} isActive orderedPage={{ id: 1 }}
-        frame={{ top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom }}
+        scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom }}
         zoom={zoom} marginPx={0} pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop}
         onZoomChange={noop} onReadingStateChange={noop} onClip={onClip} onClipSource={noop} />
     </CanvasInteractionProvider>);
@@ -271,6 +271,7 @@ describe('PDF page clip capture', () => {
     const zoom = 4;
     const frame = { top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom };
     const pageProps = { pdf, frame, zoom, marginPx: 0, isActive: false, pulse: null, onPulseEnd: noop,
+      scrollViewport: { top: 0, left: 0, width: 1200, height: 900 }, layoutWidth: 1200,
       onMeasure: noop, onActivate: noop, onPan: noop, onZoomChange: noop, onReadingStateChange: noop, onClip: noop, onClipSource: noop };
     const show = (visiblePaper: number) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame {...pageProps} docId="visible-pdf" pageNumber={1} orderedPage={{ id: 1 }} rasterPriority={PdfRasterPriority.FocusedPage} />
@@ -323,7 +324,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="lazy-test" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 800.5, contentHeight: 400.25, width: 800.5, height: 400.25 }} zoom={1} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 800.5, contentHeight: 400.25, width: 800.5, height: 400.25 }} zoom={1} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={onActivate} onPan={noop} onZoomChange={noop} onClip={noop} onClipSource={noop} />
       </CanvasInteractionProvider>));
       const placeholder = mount.querySelector<HTMLDivElement>('[data-lazy-ink-placeholder="true"]')!;

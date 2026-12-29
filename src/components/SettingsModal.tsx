@@ -1,5 +1,5 @@
 import { liveQuery } from 'dexie';
-import { Check, Cpu, Database, Info, Link2, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
+import { Check, ChevronRight, Cpu, Database, Info, Link2, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { allowsSingleKeyShortcuts } from '../canvas/canvasInteraction';
 import { PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperBackground, resolvePaperLineColor, resolvePaperTone } from '../canvas/paperRenderer';
@@ -22,6 +22,7 @@ import { flushLibrary, refreshLibrary } from '../store/library';
 import type { ExternalDriveWorkspace } from './ExternalDriveModal';
 import { resolveMathAutoMode } from '../store/libraryState';
 import { resolveBoardPaper, useInkStore } from '../store/useInkStore';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, type SyncConfig } from '../sync/syncClient';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
 import { abortAccountWorkspaceSync, countPendingAccountSyncOps, listWorkspaceSnapshots, restoreWorkspaceSnapshot, saveWorkspaceSnapshot, type WorkspaceSnapshot } from '../sync/workspaceSync';
@@ -114,6 +115,23 @@ function Select<T extends string>({ value, options, change, label, disabled }: {
 
 function Feedback({ children }: { children: ReactNode }) {
   return <p className="settings-feedback" role="status">{children}</p>;
+}
+
+function AdvancedDisclosure({ summary, children }: { summary: string; children: ReactNode }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
+  return <div className="settings-advanced-disclosure">
+    <button type="button" className="apple-row settings-advanced-trigger" aria-expanded={open} aria-controls={contentId}
+      onClick={() => setOpen((value) => !value)}>
+      <span className="settings-advanced-heading">
+        <span className="apple-row-title">{t('settings.advanced')}</span>
+        <span className="apple-row-desc">{summary}</span>
+      </span>
+      <ChevronRight className="settings-advanced-chevron" size={15} strokeWidth={1.8} aria-hidden="true" />
+    </button>
+    <div id={contentId} hidden={!open} className="settings-advanced-body">{open && children}</div>
+  </div>;
 }
 
 function PressureCurve({ gamma }: { gamma: number }) {
@@ -422,14 +440,16 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       <Row label={t('settings.input.pressurePreset')} desc={t('settings.input.pressurePresetDesc')}>
         <LiquidSegmented compact ariaLabel={t('settings.input.pressurePreset')} value={stylus.pressureGamma} onChange={(pressureGamma) => setStylus({ pressureGamma })}
           options={[
-            { value: 0.7, label: '0.7', title: t('settings.input.pressureSoft') },
-            { value: 1, label: '1.0', title: t('settings.input.pressureLinear') },
-            { value: 1.5, label: '1.5', title: t('settings.input.pressureFirm') },
+            { value: 0.7, label: t('settings.input.pressureSoft') },
+            { value: 1, label: t('settings.input.pressureLinear') },
+            { value: 1.5, label: t('settings.input.pressureFirm') },
           ]} />
       </Row>
-      <div className="apple-row settings-pressure-row"><PressureCurve gamma={stylus.pressureGamma} /></div>
-      <Slider label={t('settings.input.pressureGamma')} min={0.4} max={2.2} step={0.05} value={stylus.pressureGamma}
-        formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
+      <AdvancedDisclosure summary={t('settings.input.pressureCurveFineTune')}>
+        <div className="apple-row settings-pressure-row"><PressureCurve gamma={stylus.pressureGamma} /></div>
+        <Slider label={t('settings.input.pressureGamma')} min={0.4} max={2.2} step={0.05} value={stylus.pressureGamma}
+          formatted={stylus.pressureGamma.toFixed(2)} change={(pressureGamma) => setStylus({ pressureGamma })} />
+      </AdvancedDisclosure>
     </Section>
     <Section title={t('settings.input.inkSection')}>
       <Row label={t('settings.input.stylusStatus')}>
@@ -503,6 +523,11 @@ function PerformanceSettings() {
       {card(t('settings.perf.ftsCache'), fts, () => {
         void clearPdfTextFtsCache().then(() => setFeedback(t('settings.perf.clearedFts')), () => setFeedback(t('settings.perf.failedFts')));
       })}
+      <AdvancedDisclosure summary={t('settings.perf.cacheStorageSummary')}>
+        <p className="apple-row apple-row-desc">
+          {t('settings.perf.cacheStorageDesc')}
+        </p>
+      </AdvancedDisclosure>
       {feedback && <Feedback>{feedback}</Feedback>}
     </Section>
     <Section title={t('settings.perf.renderSection')} desc={t('settings.perf.renderDesc')}>
@@ -532,7 +557,7 @@ function SnapshotSettings({ config }: { config: SyncConfig }) {
     if (!id || busy) return;
     setBusy(true);
     setFeedback('');
-    void work(id).catch((error: unknown) => setFeedback(error instanceof Error ? error.message : t('settings.snapshots.failed')))
+    void work(id).catch((error: unknown) => setFeedback(formatCanvasError(error, t('settings.snapshots.failed'))))
       .finally(() => setBusy(false));
   }
 
@@ -647,7 +672,7 @@ function AccountServerSwitchDialog({ target, onClose, onBackupExport, onCloudAut
       onClose();
       onCloudAuth?.(nextUrl);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t('settings.sync.switch.failed'));
+      setError(formatCanvasError(reason, t('settings.sync.switch.failed')));
       setWorking(false);
     }
   }
@@ -709,7 +734,7 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
     const nextUrl = connection.serverUrl.trim();
     try { if (!serverUrlLocked && nextUrl) normalizeSyncUrl(nextUrl); }
     catch (reason) {
-      setConnectionError(reason instanceof Error ? reason.message : t('settings.sync.invalidUrl'));
+      setConnectionError(formatCanvasError(reason, t('settings.sync.invalidUrl')));
       return false;
     }
     if (requestServerSwitch(mode, nextUrl)) return false;
@@ -736,7 +761,7 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
       ...(patch.inkos_startup_behavior && { startupBehavior: patch.inkos_startup_behavior }) });
     if (settings.syncEnabled && serverUrl && settings.authToken && navigator.onLine !== false) {
       void createSyncClient({ serverUrl, authToken: settings.authToken, accountId: settings.accountId })
-        .patchPreferences(patch).catch((reason: unknown) => setConnectionError(reason instanceof Error ? reason.message : t('settings.sync.prefSyncUnavailable')));
+        .patchPreferences(patch).catch((reason: unknown) => setConnectionError(formatCanvasError(reason, t('settings.sync.prefSyncUnavailable'))));
     }
   };
   function chooseMode(next: SyncMode) {
@@ -799,11 +824,13 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
       </label>}
       {mode === 'cloud' && <p className="apple-row apple-row-desc">{t('settings.sync.cloudHint')}</p>}
       {mode === 'self-hosted' && settings.accountId && settings.authToken && <p className="apple-row apple-row-desc" role="status">{t('settings.sync.selfHostedSignedIn')}</p>}
-      {mode === 'self-hosted' && !settings.accountId && <label className="apple-row settings-field-row">
-        <span className="apple-row-title">{t('settings.sync.patLabel')}</span>
-        <input className="ink-glass-input" type="password" autoComplete="off" value={connection.authToken}
-          onChange={(event) => editConnection({ authToken: event.currentTarget.value })} />
-      </label>}
+      {mode === 'self-hosted' && !settings.accountId && <AdvancedDisclosure summary={t('settings.sync.patDisclosure')}>
+        <label className="apple-row settings-field-row">
+          <span className="apple-row-title">{t('settings.sync.patLabel')}</span>
+          <input className="ink-glass-input" type="password" autoComplete="off" value={connection.authToken}
+            onChange={(event) => editConnection({ authToken: event.currentTarget.value })} />
+        </label>
+      </AdvancedDisclosure>}
       <div className="apple-row settings-actions">
         {dirty && <LiquidPillButton size="sm" onClick={saveConnection}>{t('settings.sync.saveConnection')}</LiquidPillButton>}
         {onCloudAuth && <LiquidPillButton size="sm" variant="prominent" onClick={connect}><LogIn size={14} />{mode === 'self-hosted' ? t('settings.sync.signInServer') : t('settings.sync.signInCloud')}</LiquidPillButton>}
@@ -880,16 +907,18 @@ function OcrSettings() {
         <Select label={t('settings.ocr.engine')} value={settings.ocrProvider} change={(ocrProvider) => change({ ocrProvider })}
           options={[
             { value: 'disabled', label: t('settings.ocr.disabled') },
-            { value: 'rapidocr', label: 'RapidOCR' },
+            { value: 'rapidocr', label: t('settings.ocr.rapidocr') },
             { value: 'pix2text', label: t('settings.ocr.pix2text') },
           ]} />
       </Row>
-      <label className="apple-row settings-field-row">
-        <span className="apple-row-title">{t('settings.ocr.backendUrl')}</span>
-        <input className="ink-glass-input font-mono-tabular" type="url" inputMode="url" placeholder="http://localhost:8000/api/ocr"
-          disabled={settings.ocrProvider === 'disabled'} value={settings.ocrBackendUrl ?? ''}
-          onChange={(event) => change({ ocrBackendUrl: event.currentTarget.value })} />
-      </label>
+      <AdvancedDisclosure summary={t('settings.ocr.backendUrl')}>
+        <label className="apple-row settings-field-row">
+          <span className="apple-row-title">{t('settings.ocr.backendUrl')}</span>
+          <input className="ink-glass-input font-mono-tabular" type="url" inputMode="url" placeholder="http://localhost:8000/api/ocr"
+            disabled={settings.ocrProvider === 'disabled'} value={settings.ocrBackendUrl ?? ''}
+            onChange={(event) => change({ ocrBackendUrl: event.currentTarget.value })} />
+        </label>
+      </AdvancedDisclosure>
     </Section>
     <Section title={t('settings.ocr.mathSection')}>
       <Row label={t('settings.ocr.mathMode')} desc={t('settings.ocr.mathModeDesc')}>
@@ -938,6 +967,7 @@ function OcrSettings() {
     </Section>
   </div>;
 }
+
 function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' | 'updater'>) {
   const { t } = useI18n();
   const [runtime, setRuntime] = useState<RuntimeInfo>();

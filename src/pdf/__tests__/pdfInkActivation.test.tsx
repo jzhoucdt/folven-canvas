@@ -39,7 +39,7 @@ it('commits the first pen stroke when contact starts on a lazy PDF page', async 
   try {
     await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame pdf={pdf} docId={doc.id} pageNumber={1} isActive orderedPage={{ id: 1 }}
-        frame={{ top: 0, contentWidth: 500, contentHeight: 400, width: 500, height: 400 }} zoom={1} marginPx={0} onReadingStateChange={noop}
+        scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 500, contentHeight: 400, width: 500, height: 400 }} zoom={1} marginPx={0} onReadingStateChange={noop}
         pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop} onClip={noop} onClipSource={noop} />
     </CanvasInteractionProvider>));
     expect(mount.querySelectorAll('canvas')).toHaveLength(1);
@@ -79,7 +79,7 @@ it('does not mount a PDF loading spinner or capsule for an overscan page', async
   }) } as unknown as PDFDocumentProxy;
   const { container, unmount } = render(<CanvasInteractionProvider onOpenPdf={noop}>
     <PdfPageFrame pdf={pdf} docId={doc.id} pageNumber={1} isActive orderedPage={{ id: 1 }}
-      frame={{ top: 0, contentWidth: 500, contentHeight: 400, width: 500, height: 400 }} zoom={1} marginPx={0}
+      scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 500, contentHeight: 400, width: 500, height: 400 }} zoom={1} marginPx={0}
       onReadingStateChange={noop} pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop}
       onPan={noop} onZoomChange={noop} onClip={noop} onClipSource={noop} rasterPriority={PdfRasterPriority.Overscan} />
   </CanvasInteractionProvider>);
