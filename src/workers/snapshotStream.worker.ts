@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import '../polyfills';
 import { performSnapshotStreamRequest, type SnapshotStreamRequest } from './snapshotStream';
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;

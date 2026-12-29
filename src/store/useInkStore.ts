@@ -832,7 +832,7 @@ export interface StrokeMutationDelta {
 }
 
 type IncrementalStrokeChange = {
-  previous: WeakRef<readonly Stroke[]>;
+  previous: symbol;
   removed: Stroke[];
   inserted: Stroke[];
   affectedLayerIds: LayerId[];
@@ -855,8 +855,19 @@ let strokeDeltaGlobalSeq = 0;
 let strokeBranchCounter = 0;
 
 const incrementalStrokeChanges = new WeakMap<readonly Stroke[], IncrementalStrokeChange>();
+const strokeArrayIdentities = new WeakMap<readonly Stroke[], symbol>();
 const strokeRevisionMeta = new WeakMap<readonly Stroke[], { targetId: CanvasTargetId; seq: number; branchId: number }>();
 const targetDeltaJournal = new Map<CanvasTargetId, { branchId: number; latestSeq: number; entries: StrokeMutationDelta[] }>();
+
+// Store an array's identity without keeping the array alive from another revision.
+function strokeArrayIdentity(source: readonly Stroke[]): symbol {
+  let identity = strokeArrayIdentities.get(source);
+  if (identity === undefined) {
+    identity = Symbol();
+    strokeArrayIdentities.set(source, identity);
+  }
+  return identity;
+}
 
 function collectDeltaFlags(removed: readonly Stroke[], inserted: readonly Stroke[]) {
   const layerIds = new Set<LayerId>();
@@ -908,7 +919,7 @@ export function getStrokeDeltaChain(
     }
   }
   const direct = incrementalStrokeChanges.get(current);
-  if (direct?.previous.deref() === previous) {
+  if (direct && direct.previous === strokeArrayIdentities.get(previous)) {
     return [{
       seq: currMeta?.seq ?? 0,
       branchId: currMeta?.branchId ?? 0,
@@ -937,7 +948,7 @@ export function getRecordedStrokeChanges(
     };
   }
   const recorded = incrementalStrokeChanges.get(current);
-  if (recorded?.previous.deref() === previous) {
+  if (recorded && recorded.previous === strokeArrayIdentities.get(previous)) {
     return {
       removed: recorded.removed,
       inserted: recorded.inserted,
@@ -1036,7 +1047,7 @@ function recordIncrementalStrokeChange(
     && insertedCopy.every((stroke, index) => current[previous.length + index] === stroke);
 
   incrementalStrokeChanges.set(current, {
-    previous: new WeakRef(previous),
+    previous: strokeArrayIdentity(previous),
     removed: removedCopy,
     inserted: insertedCopy,
     ...flags,
