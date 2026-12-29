@@ -21,7 +21,9 @@ use tauri::{
 mod deep_link;
 mod local_streamer;
 mod native_drag;
+mod net_policy;
 mod ocr_sidecar;
+mod platform;
 mod stylus_detect;
 mod updater;
 #[cfg(desktop)]
@@ -205,7 +207,7 @@ fn validate_external_url(raw: &str) -> Result<url::Url, String> {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let parsed = validate_external_url(&url)?;
-    open_system_url(&parsed)
+    platform::open_system_url(parsed.as_str())
 }
 
 #[tauri::command]
@@ -225,48 +227,7 @@ fn open_suite_desktop_url(url: String) -> Result<(), String> {
     {
         return Err("桌面应用链接无效".to_owned());
     }
-    open_system_url(&parsed)
-}
-
-fn open_system_url(parsed: &url::Url) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::{
-            core::{w, HSTRING},
-            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        };
-        let address = HSTRING::from(parsed.as_str());
-        let result =
-            unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
-        if result.0 as isize <= 32 {
-            return Err("无法打开系统浏览器".to_owned());
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        Ok(())
-    }
-
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        let _ = parsed;
-        Err("当前平台不支持打开系统浏览器".to_owned())
-    }
+    platform::open_system_url(parsed.as_str())
 }
 
 #[tauri::command]
@@ -419,56 +380,11 @@ async fn read_local_file_chunk(
     Ok(Response::new(bytes))
 }
 
-#[cfg(windows)]
-struct StartupLock(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl StartupLock {
-    fn acquire(identifier: &str) -> std::io::Result<Self> {
-        use windows_sys::Win32::{
-            Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
-            System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE},
-        };
-
-        let name: Vec<u16> = format!("{identifier}-startup")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // The single-instance plugin creates its activation window after claiming its mutex.
-        // Serialize startup until that window exists so a simultaneous launch cannot miss it.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        if matches!(
-            unsafe { WaitForSingleObject(handle, INFINITE) },
-            WAIT_OBJECT_0 | WAIT_ABANDONED
-        ) {
-            return Ok(Self(handle));
-        }
-        let error = std::io::Error::last_os_error();
-        unsafe { CloseHandle(handle) };
-        Err(error)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for StartupLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
-
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(windows)]
-    let startup_lock = StartupLock::acquire(&context.config().identifier)
+    let startup_lock = platform::StartupLock::acquire(&context.config().identifier)
         .expect("could not serialize InkOS startup");
 
     let builder = tauri::Builder::default();

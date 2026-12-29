@@ -123,4 +123,34 @@ describe('fetchShareSkeletonBundle', () => {
     ]);
     expect(onSnapshot).toHaveBeenCalledOnce();
   });
+
+  it('hydrates signed skeleton chunks without forwarding the share session', async () => {
+    const meta = await chunk('{}');
+    const page = await targetChunk('page-a');
+    const skeleton = makeSkeleton([{ targetId: 'page-a', chunks: [page.hash], bytes: page.length, entityCount: 0 }], meta);
+    const content = new Map([[meta.hash, meta.bytes], [page.hash, page.bytes]]);
+    const directOrigin = 'https://cdn.example.test';
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      const url = new URL(input);
+      const hash = url.pathname.split('/').at(-1) ?? '';
+      if (url.origin === directOrigin) {
+        expect(init?.headers).toBeUndefined();
+        return new Response(content.get(hash));
+      }
+      if (url.pathname.endsWith('/skeleton')) return Response.json(skeleton);
+      expect(url.searchParams.get('presign')).toBe('1');
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Token')).toBe(token);
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Session')).toBe('session');
+      return Response.json({ direct: true, url: `${directOrigin}/chunks/${hash}?signature=abc` });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onTarget = vi.fn();
+    await expect(fetchShareSkeletonBundle(serverUrl, token, 'session', undefined, {
+      onSnapshot: vi.fn(), onIncremental: vi.fn(), onTarget,
+    })).resolves.toMatchObject({ cursor: 20, skeleton: true });
+    expect(onTarget).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ targetId: 'page-a' }));
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
 });
