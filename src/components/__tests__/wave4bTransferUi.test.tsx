@@ -474,4 +474,35 @@ describe('Wave 4B transfer UI', () => {
     await act(() => root.render(null));
     expect(unlisten).toHaveBeenCalledOnce();
   });
+
+  it('forces blob reconciliation for manual sync and resync even when background sync is running', async () => {
+    let releaseBackground!: () => void;
+    const background = new Promise<void>((resolve) => { releaseBackground = resolve; });
+    const result = { cursor: 0, changed: false };
+    const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockResolvedValue(result)
+      .mockImplementationOnce(async () => { await background; return result; });
+    const markSynced = vi.spyOn(useTransferStore.getState(), 'markSynced');
+
+    await act(() => root.render(<App />));
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    try {
+      await act(async () => { await vi.waitFor(() => expect(syncWorkspace).toHaveBeenCalledOnce()); });
+      expect(syncWorkspace.mock.calls[0][2]).toMatchObject({ forceBlobReconcile: false });
+
+      await act(() => pill().click());
+      await act(() => button('立即同步', queue()!).click());
+      expect(syncWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      releaseBackground();
+    }
+    await act(async () => { await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(2)); });
+    expect(syncWorkspace.mock.calls[1][2]).toMatchObject({ forceBlobReconcile: true });
+
+    await act(async () => {
+      button('重同步', queue()!).click();
+      await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(3));
+    });
+    expect(syncWorkspace.mock.calls[2][2]).toMatchObject({ forceBlobReconcile: true });
+  });
 });
