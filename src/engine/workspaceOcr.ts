@@ -1,9 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useOptionalWritingSource } from '../canvas/canvasInteraction';
 import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
-import { evaluateMathNote } from './mathNotes';
 import { assignDirtyClusters } from './cluster';
-import { collectLeftExpressionStrokes, detectTrailingEquals } from './handwrittenMath';
 import { createLocalOcrProvider, getWorkspaceOcrBackend, isGuestMathAvailable } from './localOcr';
 import { useCollabStore } from '../store/collabStore';
 import { getIncrementalStrokeChanges, useInkStore } from '../store/useInkStore';
@@ -27,19 +25,9 @@ export const MAX_AUTO_OCR_CLUSTER_STROKES = 1000;
 
 const EMPTY_STROKES: readonly Stroke[] = [];
 
-const trailingEquals = /[=\uff1d]\s*(?:\$\$?|\\[\])])?$/;
-const symbolicCommand = /^(?:solve|diff|integrate)\s*\(/i;
-
 function clusterBox(strokes: Stroke[]): BBox {
   return strokes.reduce((box, { bbox }) => ({ minX: Math.min(box.minX, bbox.minX), minY: Math.min(box.minY, bbox.minY),
     maxX: Math.max(box.maxX, bbox.maxX), maxY: Math.max(box.maxY, bbox.maxY) }), strokes[0].bbox);
-}
-
-function endsWithHandwrittenEquals(group: Stroke[], bbox: BBox): boolean {
-  const last = group[group.length - 1];
-  const equals = detectTrailingEquals(group, last.id);
-  return Boolean(equals && equals.maxX >= bbox.maxX - last.brush.size
-    && collectLeftExpressionStrokes(group.filter(({ layerId }) => layerId === last.layerId), equals).length);
 }
 
 function sameStrokeGeometry(left: Stroke, right: Stroke): boolean {
@@ -69,7 +57,6 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
   const settings = useInkStore((state) => state.workspaceSettings);
   const guest = useCollabStore((state) => state.mode === 'guest');
   const guestCanRecognize = useCollabStore((state) => state.permission === 'edit' && state.allowMathOcr && state.connectionStatus !== 'closed');
-  const { mathAutoEval } = settings;
   const engine = guest && !guestCanRecognize ? 'disabled' : settings.ocrProvider;
   // Array identity is the store's cheap monotonic content token. It changes
   // when strokes change, while transcription write-back keeps the active OCR
@@ -189,21 +176,8 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
               setWorkspaceOcrProgress({ active: true, completed, total: worklist.length, targetId });
               continue;
             }
-            const updatedAt = Date.now();
-            const state = useInkStore.getState();
-            if (state.saveLocalTranscription(group, { clusterId, text, latex, bbox, updatedAt,
-              strokeCount: ids.length, strokeHash, geometryHash, source: 'local-ocr' })) {
-              const recognized = text || latex || '';
-              const content = symbolicCommand.test(recognized) && !trailingEquals.test(recognized) ? `= ${recognized}` : recognized;
-              const math = mathAutoEval ? evaluateMathNote(content) : null;
-              if (math && (math.plotPoints || (![text, latex ?? ''].some((value) => trailingEquals.test(value))
-                && !endsWithHandwrittenEquals(group, bbox)))) {
-                const id = `math:${targetId}:${clusterId}`;
-                if (state.notesByTarget[targetId]?.some((note) => note.id === id)) state.updateNote(targetId, id, { content });
-                else state.addNote({ id, targetId, layerId: 'ai-notes', content, x: bbox.minX, y: bbox.maxY + 8,
-                  width: 240, height: math.plotPoints ? 170 : 112, collapsed: false, createdAt: updatedAt, updatedAt });
-              }
-            }
+            useInkStore.getState().saveLocalTranscription(group, { clusterId, text, latex, bbox, updatedAt: Date.now(),
+              strokeCount: ids.length, strokeHash, geometryHash, source: 'local-ocr' });
           } catch (error) {
             if (controller.signal.aborted || runToken.current !== token) {
               clearProgress(token);
@@ -239,7 +213,7 @@ export function useWorkspaceOcr(targetId: CanvasTargetId, writing: boolean, read
       runToken.current += 1;
       resetWorkspaceOcrProgress();
     };
-  }, [authToken, backendUrl, engine, guest, mathAutoEval, ready, shareToken, shareSession, strokesGeneration, targetId, trustedServerUrl, writing, writingSource]);
+  }, [authToken, backendUrl, engine, guest, ready, shareToken, shareSession, strokesGeneration, targetId, trustedServerUrl, writing, writingSource]);
 }
 
 export function WorkspaceOcrSubscription({ targetId, writing = false, ready }: {
