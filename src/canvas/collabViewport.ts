@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { getCollabRoomClient, useCollabStore, type RemoteViewportEvent } from '../store/collabStore';
 import type { CanvasTargetId } from '../types/ink';
+import { prefersReducedMotion, stepExponentialCamera } from './cameraMotion';
 import type { Camera } from './geometry';
 
 type Viewport = RemoteViewportEvent['viewport'];
@@ -138,7 +139,7 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
   // A session owns one clock. Packets only move its destination, including during a stroke.
   useLayoutEffect(() => {
     if (!clientId) return;
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = prefersReducedMotion();
     let frame: number | undefined;
     let lastTime = 0;
     let camera: Camera;
@@ -155,19 +156,21 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
         return;
       }
       const snap = needsSnap.current;
-      const alpha = snap || reduceMotion ? 1 : 1 - Math.exp(-24 * dt / 1000);
       needsSnap.current = false;
-      const approach = (from: number, to: number, epsilon: number) =>
-        alpha === 1 || Math.abs(to - from) <= epsilon ? to : from + alpha * (to - from);
-      camera = { x: approach(camera.x, target.x, .1), y: approach(camera.y, target.y, .1),
-        zoom: approach(camera.zoom, target.zoom, .0001) };
+      const step = stepExponentialCamera(camera, target, dt, {
+        damping: 24,
+        positionEpsilon: .1,
+        zoomEpsilon: .0001,
+        snap: snap || reduceMotion,
+      });
+      camera = step.camera;
       isFollowingCameraUpdate = true;
       try {
         apply(camera);
       } finally {
         isFollowingCameraUpdate = false;
       }
-      if (camera.x !== target.x || camera.y !== target.y || camera.zoom !== target.zoom) frame = requestAnimationFrame(tick);
+      if (!step.settled) frame = requestAnimationFrame(tick);
     }
     wake.current = () => {
       if (frame !== undefined) return;

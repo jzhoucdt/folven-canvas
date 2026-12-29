@@ -334,3 +334,34 @@ def test_document_snapshot_routes_offload_state_and_prune_extras(snapshot_api):
     assert {file.name for file in owner_dir(root).iterdir()} == {f"{item}.json.gz" for item in expected_ids}
     with gzip.open(owner_dir(root) / "auto-44.json.gz", "rt", encoding="utf-8") as file:
         assert json.load(file)["state"] == autos[-1]["state"]
+
+
+def test_metadata_only_listing_keeps_legacy_document_snapshot_contract(snapshot_api):
+    client, _, _ = snapshot_api
+    document_id = "metadata-history"
+    legacy_url = f"/api/documents/{document_id}/snapshots"
+    for index in range(40):
+        state = {"document": {"id": document_id, "title": f"Revision {index}"}, "strokes": ["x" * 4096]}
+        response = client.post(legacy_url, json={
+            "id": f"revision-{index:02}", "createdAt": 1_700_000_000_000 + index, "state": state,
+        })
+        assert response.status_code == 201, response.text
+
+    metadata_response = client.get("/api/snapshots", params={"docId": document_id, "includePayload": "false"})
+    assert metadata_response.status_code == 200, metadata_response.text
+    assert len(metadata_response.content) < 10 * 1024
+    metadata = metadata_response.json()["snapshots"]
+    assert len(metadata) == 40
+    assert all("payload" not in snapshot and "state" not in snapshot for snapshot in metadata)
+    assert all(snapshot["workspaceId"] == document_id for snapshot in metadata)
+
+    # The legacy route retains its full-payload response shape and restore data.
+    legacy = client.get(legacy_url)
+    assert legacy.status_code == 200
+    snapshots = legacy.json()["snapshots"]
+    assert len(snapshots) == 40
+    assert snapshots[0]["state"]["document"]["title"] == "Revision 39"
+
+    detail = client.get("/api/snapshots/revision-39", params={"docId": document_id})
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["payload"]["document"]["title"] == "Revision 39"

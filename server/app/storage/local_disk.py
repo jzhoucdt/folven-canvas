@@ -1,5 +1,6 @@
 """Store blobs alongside existing flat files and serve them via authenticated routes."""
 
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import time
 
 from .base import (
     DEFAULT_PART_SIZE, SHA256, ObjectMeta, PresignedDownload, PresignedMultipartUpload,
-    PresignedUpload, validate_content_md5, validate_key,
+    PresignedUpload, storage_prefix, validate_content_md5, validate_key,
 )
 
 
@@ -29,6 +30,14 @@ class LocalDiskStorage:
         if (len(parts) >= 3 and parts[-3] == "blobs" and SHA256.fullmatch(parts[-1])
                 and parts[-2] == parts[-1][:2]):
             parts = parts[-1:]
+        elif (len(parts) >= 4 and parts[-3] == "backups" and parts[-1].endswith(".inkos")
+                and "/".join(parts[:-3]) == storage_prefix()):
+            # Keep case-sensitive owner IDs and backup names distinct on local volumes.
+            parts = parts[:-2] + [hashlib.sha256(key.encode()).hexdigest() + ".inkos"]
+        elif (len(parts) >= 5 and parts[-4] == "thumbnails" and SHA256.fullmatch(parts[-2])
+              and "/".join(parts[:-4]) == storage_prefix()):
+            # Keep the new scoped paths short enough for local Windows volumes.
+            parts = parts[:-3] + [hashlib.sha256(key.encode()).hexdigest() + Path(parts[-1]).suffix]
         elif len(parts) >= 4 and parts[-4] == "snapshots":
             root, parts = self.snapshot_dir, parts[-3:]
         target = root.joinpath(*parts)
@@ -69,6 +78,40 @@ class LocalDiskStorage:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def put_file(
+        self,
+        key: str,
+        path: Path | str,
+        content_type: str = "application/octet-stream",
+        content_md5: str | None = None,
+        forbid_overwrite: bool = False,
+        chunk_size: int = 64 * 1024,
+    ) -> None:
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        source_path = Path(path)
+        target = self.path_for(key)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        md5 = hashlib.md5() if content_md5 is not None else None
+        stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with source_path.open("rb") as source, stream:
+                while chunk := source.read(chunk_size):
+                    if md5 is not None:
+                        md5.update(chunk)
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if md5 is not None and base64.b64encode(md5.digest()).decode() != content_md5:
+                raise ValueError("Content-MD5 mismatch")
+            if forbid_overwrite:
+                os.link(temporary, target)
+            else:
+                os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def verify_object(self, key, expected_size=None, expected_sha256=None):
         try:
             with self.path_for(key).open("rb") as source:
@@ -90,6 +133,21 @@ class LocalDiskStorage:
             return self.path_for(key).read_bytes()
         except FileNotFoundError:
             return None
+
+    def iter_bytes(self, key: str, chunk_size: int = 64 * 1024):
+        if chunk_size <= 0:
+            raise ValueError("Chunk size must be positive")
+        try:
+            source = self.path_for(key).open("rb")
+        except FileNotFoundError:
+            return None
+
+        def chunks():
+            with source:
+                while chunk := source.read(chunk_size):
+                    yield chunk
+
+        return chunks()
 
     def get_range(self, key: str, start: int, end: int) -> bytes | None:
         if start < 0 or end < start:

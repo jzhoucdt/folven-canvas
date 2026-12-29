@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, ChevronRight, Ellipsis, Link2, PanelsTopLeft, Plus, Trash2 } from 'lucide-react';
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { prefersReducedMotion } from '../canvas/cameraMotion';
 import {
   addTableCol, addTableRow, createBlock, createCanvasEmbedBlock, deleteBlock, insertBlockAfter, moveBlock,
   toggleCollapse, toggleTodo, updateBlock, type BlockDocData, type BlockNode, type BlockQuoteCardData,
@@ -76,7 +77,8 @@ function focusBlock(root: HTMLElement | null, id: string, jump = false) {
   if (!row) return;
   (row.querySelector<HTMLElement>('.block-body :is(textarea, input:not([type="checkbox"]), select)') ?? row)
     .focus({ preventScroll: true });
-  row.scrollIntoView?.({ block: jump ? 'center' : 'nearest' });
+  const behavior: ScrollBehavior = jump && !prefersReducedMotion() ? 'smooth' : 'auto';
+  row.scrollIntoView?.({ block: jump ? 'center' : 'nearest', behavior });
   if (jump) {
     row.classList.remove('animate-jump-highlight');
     void row.offsetWidth;
@@ -112,7 +114,29 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
   const [menu, setMenu] = useState<MenuState>();
   const [actions, setActions] = useState<string>();
   const pendingFocus = useRef<string | undefined>(undefined);
+  const jumpingUntil = useRef(0);
   const latest = useRef(props);
+
+  useEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    const cancelSmoothJump = () => {
+      if (performance.now() >= jumpingUntil.current) return;
+      jumpingUntil.current = 0;
+      element.scrollTo?.({ top: element.scrollTop, left: element.scrollLeft, behavior: 'instant' });
+    };
+    const passive = { passive: true } as AddEventListenerOptions;
+    element.addEventListener('wheel', cancelSmoothJump, passive);
+    element.addEventListener('pointerdown', cancelSmoothJump, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelSmoothJump, { capture: true, passive: true });
+    element.addEventListener('keydown', cancelSmoothJump, passive);
+    return () => {
+      element.removeEventListener('wheel', cancelSmoothJump);
+      element.removeEventListener('pointerdown', cancelSmoothJump, true);
+      element.removeEventListener('touchstart', cancelSmoothJump, true);
+      element.removeEventListener('keydown', cancelSmoothJump);
+    };
+  }, []);
   const cardsByBlock = useMemo(() => {
     const grouped = new Map<string, BlockQuoteCardData[]>();
     for (const card of data.quoteCards) {
@@ -132,7 +156,10 @@ export function BlockDocWorkspace(props: BlockDocWorkspaceProps) {
   });
 
   useLayoutEffect(() => {
-    if (focusBlockId) focusBlock(root.current, focusBlockId, true);
+    if (focusBlockId) {
+      if (!prefersReducedMotion()) jumpingUntil.current = performance.now() + 700;
+      focusBlock(root.current, focusBlockId, true);
+    }
   }, [focusBlockId, focusToken]);
 
   function activate(block: BlockNode, next: BlockDocData) {

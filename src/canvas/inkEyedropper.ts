@@ -45,10 +45,16 @@ function geometryForStroke(stroke: Stroke, zoom: number): HitGeometry {
   const geometry = prepareStrokeGeometry(stroke, geometryZoom);
   const centerline = geometry.centerline ?? geometry.points;
   const toPoints = (ring: number[][]) => ring.map(([x, y]) => ({ x, y }));
+  const flatToPoints = (ring: Float32Array): Point[] => {
+    const out = new Array<Point>(ring.length >>> 1);
+    for (let i = 0; i < out.length; i++) out[i] = { x: ring[i * 2], y: ring[i * 2 + 1] };
+    return out;
+  };
+  const hasSubpaths = Boolean(geometry.outlineSubpathsFlat || geometry.outlineSubpaths);
   const prepared = {
     zoom: geometryZoom,
-    outline: !geometry.outlineSubpaths && geometry.outline ? toPoints(geometry.outline) : undefined,
-    outlineSubpaths: geometry.outlineSubpaths?.map(toPoints),
+    outline: !hasSubpaths ? (geometry.outlineFlat ? flatToPoints(geometry.outlineFlat) : geometry.outline ? toPoints(geometry.outline) : undefined) : undefined,
+    outlineSubpaths: geometry.outlineSubpathsFlat ? geometry.outlineSubpathsFlat.map(flatToPoints) : geometry.outlineSubpaths?.map(toPoints),
     paths: centerline ? [centerline] : strokePaths(stroke),
   };
   hitGeometry.set(stroke, prepared);
