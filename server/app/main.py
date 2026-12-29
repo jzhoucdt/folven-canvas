@@ -34,7 +34,7 @@ from anyio import CancelScope
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -168,11 +168,29 @@ class TrashPurge(BaseModel):
     all: bool = False
 
 
+LanguagePreference = Literal["system", "zh-CN", "en-US"]
+
+
+class LanguagePreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: LanguagePreference
+    language_updated_at: AwareDatetime
+
+
 class PreferencesPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inkos_startup_behavior: Literal["restore_last", "always_bookshelf"] | None = None
     inkos_default_sync_mode: Literal["cloud", "local"] | None = None
+    language: LanguagePreference | None = None
+    language_updated_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_language_revision(self):
+        if (self.language is None) != (self.language_updated_at is None):
+            raise ValueError("language and language_updated_at must be set together")
+        return self
 
 
 class OcrRequest(BaseModel):
@@ -935,9 +953,40 @@ def create_app(
 
     @app.patch("/api/preferences")
     def patch_preferences(body: PreferencesPatch, account: Annotated[str, Depends(owner)]):
-        result = db.patch_preferences(account, body.model_dump(exclude_none=True))
+        result = db.patch_preferences(account, body.model_dump(mode="json", exclude_none=True))
         access_guard.invalidate(account)
         return result
+
+    async def folven_language(request: Request, body: LanguagePreferencesPatch | None = None):
+        # The cloud shell supplies the trusted ID client. Standalone servers use their own preferences.
+        gateway = getattr(app.state, "lifeos_id_client", None)
+        authorization = request.headers.get("authorization", "")
+        if gateway is None or not gateway.base_url.is_absolute_url or not authorization.lower().startswith("bearer "):
+            raise HTTPException(404, "Folven ID preferences unavailable")
+        try:
+            options = {"json": {"prefs_json": body.model_dump(mode="json")}} if body else {}
+            result = await gateway.request(request.method, "/api/v1/preferences", headers={"Authorization": authorization},
+                                           follow_redirects=False, **options)
+            if result.status_code in {401, 404, 405, 501}:
+                # Older Canvas-only tokens still have a local account and preference store.
+                raise HTTPException(404, "Folven ID preferences unavailable")
+            result.raise_for_status()
+            payload = result.json()
+            preferences = payload.get("prefs_json") if isinstance(payload, dict) else None
+            if not isinstance(preferences, dict):
+                raise ValueError("Invalid preferences payload")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "Folven ID preferences temporarily unavailable") from None
+        return JSONResponse({key: preferences[key] for key in ("language", "language_updated_at") if key in preferences},
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/preferences/language")
+    async def get_folven_language(request: Request, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request)
+
+    @app.patch("/api/preferences/language")
+    async def patch_folven_language(request: Request, body: LanguagePreferencesPatch, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request, body)
 
     @app.post("/api/auth/register", status_code=201)
     def register(credentials: Credentials, request: Request):
