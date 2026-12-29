@@ -1,6 +1,10 @@
 import { computePointsBBox, strokePaths } from '../engine/spatialIndex';
 import { isClosedShape } from '../engine/shapeStroke';
-import type { BBox, CanvasImage, CanvasPageFrame, DocRefCard, InkSelection, PdfClipCard, Stroke } from '../types/ink';
+import type { SpatialAnchorTransform, TargetSpatialLink } from '../store/spatialLinks';
+import type { BBox, CanvasImage, CanvasPageFrame, DocRefCard, InkSelection, MarkdownNote, PdfClipCard, Stroke } from '../types/ink';
+import type { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
+import { applyMatrix, boxCorners, getSelectionBounds, intersectsPolygon, objectCorners,
+  polygonBoxIntersectionArea, preparePolygon, type Matrix, type Point } from './geometry';
 
 export function applyModifierSelection(currentIds: readonly string[], hitId: string | undefined, additive: boolean): string[] {
   if (!additive) return hitId ? [hitId] : [];
@@ -11,9 +15,6 @@ export function applyModifierSelection(currentIds: readonly string[], hitId: str
 export function selectedElementIds({ strokes, notes, images, clips, docRefs = [], pageFrames }: InkSelection): string[] {
   return [...strokes, ...notes, ...images, ...clips, ...docRefs, ...pageFrames].map(({ id }) => id);
 }
-import type { SpatialAnchorTransform, TargetSpatialLink } from '../store/spatialLinks';
-import { applyMatrix, boxCorners, getSelectionBounds, intersectsPolygon, objectCorners,
-  polygonBoxIntersectionArea, type Matrix, type Point } from './geometry';
 
 const backdropCoverageThreshold = 0.55;
 
@@ -32,16 +33,27 @@ export function foregroundSelectionIds({ strokes, notes }: Pick<InkSelection, 's
 
 export const spatialAnchorSelectionId = ({ link, side }: TargetSpatialLink) => `spatial-anchor:${side}:${link.id}`;
 
-export function areaSpatialAnchorIds(polygon: Point[], elementIds: readonly string[], anchors: readonly TargetSpatialLink[]): string[] {
+export interface AreaSpatialAnchorOptions {
+  readonly entityIndex?: CanvasEntitySpatialIndex;
+  readonly region?: BBox;
+  readonly isRect?: boolean;
+}
+
+export function areaSpatialAnchorIds(polygon: Point[], elementIds: readonly string[],
+  anchors: readonly TargetSpatialLink[], options?: AreaSpatialAnchorOptions): string[] {
   const elements = new Set(elementIds);
-  return anchors.filter(({ localAnchor }) => {
+  const prepared = preparePolygon(polygon, options?.region, options?.isRect);
+  const candidates = options?.entityIndex
+    ? options.entityIndex.queryAnchorsForSelection(prepared.bounds, elementIds)
+    : anchors;
+  return candidates.filter(({ localAnchor }) => {
     const boundIds = localAnchor.elementIds;
     if (boundIds?.length) {
       if (boundIds.some((id) => elements.has(id))) return true;
       if (elements.size > 0) return false;
     }
     const { bbox } = localAnchor;
-    if (!intersectsPolygon(boxCorners(bbox), polygon, true)) return false;
+    if (!intersectsPolygon(boxCorners(bbox), polygon, true, { prepared, pathBounds: bbox })) return false;
     const area = (bbox.maxX - bbox.minX) * (bbox.maxY - bbox.minY);
     if (!(area > 0 && Number.isFinite(area))) return true;
     return polygonBoxIntersectionArea(polygon, bbox) / area >= backdropCoverageThreshold;
@@ -75,23 +87,49 @@ export function backgroundCardsInPaintOrder({ images, clips, docRefs = [], pageF
   return [...[...pageFrames].sort((a, b) => a.z - b.z), ...images, ...clips, ...docRefs];
 }
 
+export interface AreaSelectionOptions {
+  readonly getCardLayerRank?: (card: BackgroundCard) => number;
+  readonly entityIndex?: CanvasEntitySpatialIndex;
+  readonly filterNote?: (note: MarkdownNote) => boolean;
+  readonly filterCard?: (card: BackgroundCard) => boolean;
+  readonly isRect?: boolean;
+}
+
 export function areaSelectionIds(polygon: Point[], region: BBox, candidates: readonly Stroke[],
   objects: Omit<InkSelection, 'strokes'>,
-  { getCardLayerRank = () => 0 }: { getCardLayerRank?: (card: BackgroundCard) => number } = {}): string[] {
+  { getCardLayerRank = () => 0, entityIndex, filterNote, filterCard, isRect }: AreaSelectionOptions = {}): string[] {
+  const prepared = preparePolygon(polygon, region, isRect);
+  const preparedOpts = { prepared };
+  const strokeOpts: { prepared: typeof prepared; pathBounds?: BBox } = { prepared };
   const strokes = candidates.filter((stroke) => {
     const { shape } = stroke;
+    if (!shape && !stroke.snappedShape && !stroke.rulerSnap) {
+      strokeOpts.pathBounds = stroke.bbox;
+      return intersectsPolygon(stroke.points, polygon, false, strokeOpts);
+    }
     const filled = !!shape && isClosedShape(shape) && (shape.fillMode !== 'stroke' || Boolean(shape.maskReveal));
-    return strokePaths(stroke).some((path) => intersectsPolygon(path, polygon, filled));
+    return strokePaths(stroke).some((path) => intersectsPolygon(path, polygon, filled, preparedOpts));
   });
-  const notes = objects.notes.filter((note) => intersectsPolygon(objectCorners(note), polygon, true));
-  const intersectingCards = backgroundCardsInPaintOrder(objects).flatMap((card) => {
+  const regionObjects = entityIndex ? entityIndex.queryRegion(region) : objects;
+  const candidateNotes = filterNote ? regionObjects.notes.filter(filterNote) : regionObjects.notes;
+  const notes = candidateNotes.filter((note) => intersectsPolygon(objectCorners(note), polygon, true, preparedOpts));
+  const cards = backgroundCardsInPaintOrder(regionObjects);
+  const filteredCards = filterCard ? cards.filter(filterCard) : cards;
+  const cardOpts: { prepared: typeof prepared; pathBounds?: BBox } = { prepared };
+  const polyBounds = prepared.bounds;
+  const intersectingCards = filteredCards.flatMap((card) => {
     const corners = objectCorners(card);
     const bounds = computePointsBBox(corners);
     const cardArea = (bounds.maxX - bounds.minX) * (bounds.maxY - bounds.minY);
     if (bounds.maxX < region.minX || bounds.minX > region.maxX || bounds.maxY < region.minY || bounds.minY > region.maxY ||
-      !(cardArea > 0 && Number.isFinite(cardArea) && ('w' in card ? card.w > 0 && card.h > 0 : card.width > 0 && card.height > 0)) ||
-      !intersectsPolygon(corners, polygon, true)) return [];
-    return [{ card, coverageRatio: polygonBoxIntersectionArea(polygon, bounds) / cardArea }];
+      !(cardArea > 0 && Number.isFinite(cardArea) && ('w' in card ? card.w > 0 && card.h > 0 : card.width > 0 && card.height > 0))) return [];
+    cardOpts.pathBounds = bounds;
+    if (!intersectsPolygon(corners, polygon, true, cardOpts)) return [];
+    const intersectionArea = prepared.isAxisAlignedRect
+      ? Math.max(0, Math.min(polyBounds.maxX, bounds.maxX) - Math.max(polyBounds.minX, bounds.minX)) *
+        Math.max(0, Math.min(polyBounds.maxY, bounds.maxY) - Math.max(polyBounds.minY, bounds.minY))
+      : polygonBoxIntersectionArea(polygon, bounds);
+    return [{ card, coverageRatio: intersectionArea / cardArea }];
   });
   const coveredCards = intersectingCards.filter(({ coverageRatio }) => coverageRatio >= backdropCoverageThreshold);
   if (hasForeground({ strokes, notes }) || coveredCards.length) {

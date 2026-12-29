@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import '../polyfills';
 import { performGeometryRequest } from './inkGeometry';
 import type { GeometryRequest } from './inkGeometry';
 
