@@ -90,7 +90,7 @@ describe('grouped SettingsModal section registry and inline confirmations', () =
     ['performance', '性能与缓存'],
     ['cloud', '同步与账号'],
     ['sync', '同步与账号'],
-    ['ocr', 'OCR 与 Math Notes'],
+    ['ocr', '手写识别与公式'],
     ['about', '关于与许可证'],
   ] as const)('maps legacy initialTab alias "%s" to "%s"', (alias, expectedLabel) => {
     render(<SettingsModal initialTab={alias} onClose={vi.fn()} />);

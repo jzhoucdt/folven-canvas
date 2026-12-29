@@ -91,8 +91,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   },
   {
     id: 'ocr',
-    label: 'OCR 与 Math Notes',
-    sub: '离线识别与公式求值',
+    label: '手写识别与公式',
+    sub: '手写内容识别与算式求解',
     group: 'preferences',
     icon: ScanText,
     color: '#FF9500',
@@ -101,7 +101,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   {
     id: 'performance',
     label: '性能与缓存',
-    sub: '瓦片与缩略图缓存',
+    sub: '画布显示与文档预览',
     group: 'device',
     icon: Cpu,
     color: '#34C759',

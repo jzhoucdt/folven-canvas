@@ -1,6 +1,7 @@
 import { getStroke, getStrokeOutlinePoints, getStrokePoints, type StrokeOptions } from 'perfect-freehand'
 import type { BrushKind, BrushPreset, Stroke, StrokePoint } from '../types/ink'
 import { detectMacroCorners, MACRO_CORNER_LOOKAHEAD, OneEuroFilter, sampleIntervalMs } from './inkFilter'
+import { minimumV2DotRadius, V2_BRUSH_PROFILES } from './v2/profiles'
 
 const thinningByBrush: Record<BrushKind, number> = {
   gel: 0.35,
@@ -13,7 +14,10 @@ const thinningByBrush: Record<BrushKind, number> = {
   eraser: 0,
 }
 
-const fountainSizeMultiplier = 1.45
+// Fountain and pencil share the same nominal point size.  Fountain's stronger
+// thinning already provides its pressure contrast, so its base size stays
+// close to the other writing brushes instead of carrying a legacy 1.45x boost.
+const fountainSizeMultiplier = 1.05
 const writingDotMinPressure = 0.45
 const writingEntryMinStrength = 0.08
 const penPlaceholderSampleCount = 6
@@ -68,7 +72,9 @@ export function computeTiltWidthMultiplier(
   }
 
   if (brushKind === 'fountain') {
-    return { widthScale: 1 + tilt * 0.5, opacityScale: 1, isSideShading: false }
+    // Keep a small high-tilt expression while avoiding a broad normal writing
+    // stroke at the common 20–30° pen angle.
+    return { widthScale: 1 + tilt * 0.04, opacityScale: 1, isSideShading: false }
   }
 
   return { widthScale: 1, opacityScale: 1, isSideShading: false }
@@ -80,7 +86,12 @@ export function maximumStrokeRadius(brush: BrushPreset): number {
   const tiltWidth = computeTiltWidthMultiplier(brush.kind, 90, 0).widthScale
   const sizeMultiplier = brush.kind === 'fountain' ? fountainSizeMultiplier : 1
   const radius = brush.size * sizeMultiplier * tiltWidth * (0.5 + thinningByBrush[brush.kind] / 2)
-  return isWritingBrush(brush.kind) ? Math.max(radius, minimumWritingDotDiameter(brush.size) / 2) : radius
+  const v1Radius = isWritingBrush(brush.kind) ? Math.max(radius, minimumWritingDotDiameter(brush.size) / 2) : radius
+  if (brush.kind !== 'fountain' && brush.kind !== 'gel') return v1Radius
+	const profile = V2_BRUSH_PROFILES[brush.kind]
+	const v2Radius = brush.size * profile.baseScale * (1 + profile.thinning) *
+		(1 + profile.entryAccent) * 0.5 * 1.05
+	return Math.max(v1Radius, v2Radius, minimumV2DotRadius(brush.size, profile))
 }
 
 function minimumWritingDotDiameter(size: number): number {

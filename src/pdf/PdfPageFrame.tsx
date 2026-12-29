@@ -3,6 +3,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { InkCanvas } from '../canvas/InkCanvas';
+import { renderRegionCopyPng } from '../canvas/clipboard';
 import { isDarkPaper, renderPaper, resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { stopFollowingViewport } from '../canvas/collabViewport';
@@ -22,6 +23,7 @@ import { capturePdfRegionToDataUrl, releaseCanvas } from './pdfClipCapture';
 import { retainPdfPage } from './pdfPageLifetime';
 import { drawWithFallback, rasterBackend, type RasterBackend } from './pdfRasterBackend';
 import { pdfRasterPool, PdfRasterPriority, pdfRasterSize, type PdfRasterSurface } from './pdfRasterPool';
+import { computeFiniteInkWindow, computePdfDetailTile, type FiniteInkWindow, type PdfDetailTile, type ViewportRect } from './pdfViewportWindow';
 import { previewBitmapCache, type PreviewBitmapMetadata } from './previewBitmapCache';
 
 export interface PageSize {
@@ -49,6 +51,8 @@ interface PdfPageFrameProps {
   isActive: boolean;
   orderedPage: OrderedPdfPage;
   frame: PageFrame;
+  scrollViewport: ViewportRect;
+  layoutWidth: number;
   zoom: number;
   marginPx: number;
   pulse: number | null;
@@ -83,6 +87,13 @@ interface PdfPageFrameProps {
 const LINK_CLICK_SIZE = { width: 140, height: 60 };
 
 type Point = { x: number; y: number };
+type SubstrateRegion = { imageDataUrl: string; bounds: BBox; opacity?: number };
+interface ClipDrag {
+  start: Point;
+  lastLocal: Point;
+  overlay: HTMLDivElement;
+  pointerId: number;
+}
 interface MarginDrag {
   startX: number;
   startMarginPx: number;
@@ -92,6 +103,7 @@ interface MarginDrag {
   side: 'left' | 'right';
 }
 const emptyAnchors: readonly ScratchpadAnchor[] = [];
+const DETAIL_SETTLE_MS = 80;
 const marginDetents = [0, 120, 220];
 const clipBox = (start: Point, end: Point): BBox => ({
   minX: Math.min(start.x, end.x), minY: Math.min(start.y, end.y),
@@ -104,12 +116,15 @@ function marginAtPointer(resize: MarginDrag, clientX: number): number {
   return clampMarginPx(resize.startMarginPx + delta);
 }
 
-export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, pageNumber, isActive, orderedPage, frame, zoom, marginPx, pulse, onPulseEnd, onMeasure, onActivate, onPan, onZoomChange, onReadingStateChange, onMarginPreview, onClip, onClipSource, anchors = emptyAnchors, onAnchor, pulseRect, onUpdateVirtualPagePaper, onDeleteVirtualPage, linkMode = false, onLinkRegion, readOnly = false, rasterPriority = isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.Visible }: PdfPageFrameProps) {
+export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, pageNumber, isActive, orderedPage, frame, scrollViewport, layoutWidth, zoom, marginPx, pulse, onPulseEnd, onMeasure, onActivate, onPan, onZoomChange, onReadingStateChange, onMarginPreview, onClip, onClipSource, anchors = emptyAnchors, onAnchor, pulseRect, onUpdateVirtualPagePaper, onDeleteVirtualPage, linkMode = false, onLinkRegion, readOnly = false, rasterPriority = isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.Visible }: PdfPageFrameProps) {
   const [marginPreview, setMarginPreview] = useState<number | null>(null);
   const displayedMarginPx = marginPreview ?? marginPx;
   const margin = displayedMarginPx * zoom;
   const displayedFrameWidth = frame.contentWidth + margin * 2;
   const frameWidth = onMarginPreview ? frame.width : displayedFrameWidth;
+  const frameHeight = frame.contentHeight;
+  const frameLeft = Math.max(0, (Math.max(layoutWidth, scrollViewport.width) - frameWidth) / 2);
+  const deviceDpr = window.devicePixelRatio || 1;
   const clipMode = useInkStore((state) => !readOnly && state.clipMode);
   const base = useInkStore((state) => selectDocumentLayers(state, docId).find((layer) => layer.id === 'base'));
   const baseVisible = base?.visible ?? true;
@@ -149,7 +164,9 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   const [dialCoupled, setDialCoupled] = useState(false);
   const rasterHost = useRef<HTMLDivElement>(null);
   const surface = useRef({ priority: rasterPriority }).current;
-  const renderedRaster = useRef<{ canvas: HTMLCanvasElement; page: PDFPageProxy; scale: number; backend: string } | null>(null);
+  const detailHost = useRef<HTMLDivElement>(null);
+  const detailSurface = useRef<PdfRasterSurface>({ priority: PdfRasterPriority.Detail }).current;
+  const renderedRaster = useRef<{ canvas: HTMLCanvasElement; page: PDFPageProxy; backend: string } | null>(null);
   const activeRaster = useRef<{
     canvas: HTMLCanvasElement;
     docId: string;
@@ -157,17 +174,58 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     metadata: PreviewBitmapMetadata;
     releasePage?: () => void;
   } | null>(null);
-  const [rasterRevision, retryRaster] = useState(0);
-  const drag = useRef<{ start: Point; pointerId: number } | null>(null);
+  const drag = useRef<ClipDrag | null>(null);
   const marginDrag = useRef<MarginDrag | null>(null);
   const clipTask = useRef<AbortController | undefined>(undefined);
   const resolvedPaper = useMemo(() => paper ? resolveVirtualPagePaper({ paper, paperConfig }) : null, [paper, paperConfig]);
-  const finiteOrigin = useMemo(() => ({ x: margin, y: 0 }), [margin]);
+  const [inkCanvasCount, setInkCanvasCount] = useState(4);
+  const inkGeometry = `${frameWidth}:${frameHeight}:${zoom}:${margin}`;
+  const previousInk = useRef<{ geometry: string; rect: FiniteInkWindow } | null>(null);
+  const finiteSize = useMemo(() => ({ width: frameWidth, height: frameHeight }), [frameWidth, frameHeight]);
+  const inkWindow = computeFiniteInkWindow({
+    frameLeft, frameTop: frame.top, frameWidth, frameHeight, scrollViewport, deviceDpr, canvasCount: inkCanvasCount,
+    previous: previousInk.current?.geometry === inkGeometry ? previousInk.current.rect : undefined,
+  });
+  useLayoutEffect(() => { previousInk.current = { geometry: inkGeometry, rect: inkWindow }; }, [inkGeometry, inkWindow]);
+  const finiteOrigin = useMemo(() => ({ x: margin - inkWindow.left, y: -inkWindow.top }), [margin, inkWindow.left, inkWindow.top]);
+  const finitePageBounds = useMemo(() => ({
+    minX: -margin / zoom, minY: 0, maxX: (frameWidth - margin) / zoom, maxY: frameHeight / zoom,
+  }), [frameWidth, frameHeight, margin, zoom]);
+  const viewport = useMemo(() => page?.getViewport({ scale: zoom }), [page, zoom]);
+  const baseDensity = useMemo(() => viewport ? pdfRasterSize(viewport.width, viewport.height, deviceDpr).density : 0, [viewport, deviceDpr]);
+  const detailEnabled = !resolvedPaper && !!viewport && baseVisible && ready && !rasterEvicted &&
+    rasterPriority >= PdfRasterPriority.Visible;
+  const previousDetail = useRef<{ viewport: NonNullable<typeof viewport>; deviceDpr: number; tile: PdfDetailTile } | null>(null);
+  const detailTile = useMemo(() => detailEnabled && viewport ? computePdfDetailTile({
+    contentLeft: frameLeft + margin, contentTop: frame.top, contentWidth: frame.contentWidth, contentHeight: frameHeight,
+    scrollViewport, deviceDpr, baseDensity,
+    previous: previousDetail.current?.viewport === viewport && previousDetail.current.deviceDpr === deviceDpr
+      ? previousDetail.current.tile : undefined,
+  }) : null, [baseDensity, detailEnabled, deviceDpr, frame.contentWidth, frame.top, frameHeight, frameLeft, margin, scrollViewport, viewport]);
+  useLayoutEffect(() => {
+    previousDetail.current = viewport && detailTile ? { viewport, deviceDpr, tile: detailTile } : null;
+  }, [detailTile, deviceDpr, viewport]);
   const badges = useMemo(() => layoutAnchorBadges(anchors.map(({ clip }) => clip.sourceRect),
     { zoom, margin, frameWidth }), [anchors, frameWidth, margin, zoom]);
   const [hoveredAnchor, setHoveredAnchor] = useState<string | null>(null);
   const linkContext = useSpatialLinkContext();
   const picking = !readOnly && (reboxing || (linkMode && Boolean(onLinkRegion)));
+
+  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SubstrateRegion | null> => {
+    if (paper || !page || !baseVisible) return null;
+    const viewport = page.getViewport({ scale: 1 });
+    const clampedRect = {
+      minX: Math.max(0, Math.min(viewport.width, worldRect.minX)),
+      minY: Math.max(0, Math.min(viewport.height, worldRect.minY)),
+      maxX: Math.max(0, Math.min(viewport.width, worldRect.maxX)),
+      maxY: Math.max(0, Math.min(viewport.height, worldRect.maxY)),
+    };
+    if (clampedRect.maxX - clampedRect.minX < 1 || clampedRect.maxY - clampedRect.minY < 1) return null;
+    const imageDataUrl = await capturePdfRegionToDataUrl(pdf, page, clampedRect, window.devicePixelRatio, signal,
+      () => renderedRaster.current?.page === page && renderedRaster.current.backend === rasterBackend(pdf, pageId)
+        ? renderedRaster.current.canvas : null);
+    return signal.aborted ? null : { imageDataUrl, bounds: clampedRect, opacity: base?.opacity ?? 1 };
+  }, [base?.opacity, baseVisible, page, pageId, paper, pdf]);
 
   useEffect(() => {
     if (paper) return;
@@ -219,9 +277,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
 
   useLayoutEffect(() => {
     pdfRasterPool.setPriority(surface, rasterPriority);
-    if (rasterEvicted && rasterPriority > PdfRasterPriority.Overscan) {
+    if (rasterEvicted && rasterPriority >= PdfRasterPriority.Visible) {
       setRasterEvicted(false);
-      retryRaster((revision) => revision + 1);
     }
   }, [rasterEvicted, rasterPriority, surface]);
 
@@ -241,9 +298,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     if (rasterEvicted) return;
     if (!host || (!page && !resolvedPaper)) return;
     const controller = new AbortController();
-    const viewport = page?.getViewport({ scale: zoom });
     const { width, height, density } = pdfRasterSize(viewport?.width ?? paperWidth,
-      viewport?.height ?? paperHeight, window.devicePixelRatio);
+      viewport?.height ?? paperHeight, deviceDpr);
     const revision = `${width}x${height}:${paper ?? 'pdf'}:${JSON.stringify(paperConfig ?? null)}`;
     const backend: RasterBackend | undefined = resolvedPaper ? undefined : rasterBackend(pdf, pageId);
     const metadata: PreviewBitmapMetadata = { page: pageId, zoom, sourceSha, revision, backend };
@@ -275,13 +331,14 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
         activeRaster.current = { canvas, docId, pageId, metadata, releasePage };
         previewBitmapCache.set(docId, { canvas, metadata, borrowed: true, surface });
         host.replaceChildren(canvas);
-        renderedRaster.current = page && backend ? { canvas, page, scale: zoom * density, backend } : null;
+        renderedRaster.current = page && backend ? { canvas, page, backend } : null;
         setReady(true);
         setError('');
         return;
       }
       releasePage?.();
     }
+    // The host keeps displaying its CSS-scaled raster while the replacement renders off-DOM.
     const { promise } = pdfRasterPool.schedule({
       pixels: width * height,
       priority: surface.priority,
@@ -299,7 +356,9 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
             const ctx = canvas.getContext('2d');
             if (ctx) renderPaper(ctx, resolvedPaper, { x: paperMargin * density, y: 0, zoom }, density);
           } else if (page && viewport) {
-            actualBackend = await drawWithFallback(page, { canvas, viewport, transform: [density, 0, 0, density, 0, 0] }, signal, pdf);
+            // The host scales the entire bitmap to the page. Map both page edges to the rounded backing edges.
+            actualBackend = await drawWithFallback(page, { canvas, viewport,
+              transform: [width / viewport.width, 0, 0, height / viewport.height, 0, 0] }, signal, pdf);
             signal.throwIfAborted();
           }
           canvas.className = resolvedPaper ? 'pdf-virtual-paper' : 'pdf-page-raster';
@@ -320,7 +379,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
           activeRaster.current = { canvas, docId, pageId, metadata: actualMetadata, releasePage };
           previewBitmapCache.set(docId, { canvas, metadata: actualMetadata, borrowed: true, surface });
           host.replaceChildren(canvas);
-          renderedRaster.current = page && actualBackend ? { canvas, page, scale: zoom * density, backend: actualBackend } : null;
+          renderedRaster.current = page && actualBackend ? { canvas, page, backend: actualBackend } : null;
           setReady(true);
           setError('');
         } finally {
@@ -338,7 +397,59 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       }
     });
     return () => controller.abort();
-  }, [pdf, docId, sourceSha, pageId, page, zoom, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface, rasterRevision]);
+  }, [pdf, docId, sourceSha, pageId, page, zoom, viewport, deviceDpr, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface]);
+
+  useLayoutEffect(() => () => pdfRasterPool.release(detailSurface), [detailEnabled, detailSurface, deviceDpr, viewport]);
+
+  useLayoutEffect(() => {
+    const host = detailHost.current;
+    if (!host || !page || !viewport || !detailTile) {
+      pdfRasterPool.release(detailSurface);
+      return;
+    }
+    const { left, top, pixelWidth, pixelHeight, density, transform } = detailTile;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const { promise } = pdfRasterPool.schedule({
+        pixels: pixelWidth * pixelHeight,
+        priority: PdfRasterPriority.Detail,
+        surface: detailSurface,
+        signal: controller.signal,
+        run: async (signal, retain) => {
+          const canvas = document.createElement('canvas');
+          canvas.className = 'pdf-page-raster-detail';
+          canvas.width = pixelWidth;
+          canvas.height = pixelHeight;
+          canvas.style.left = `${left}px`;
+          canvas.style.top = `${top}px`;
+          canvas.style.width = `${pixelWidth / density}px`;
+          canvas.style.height = `${pixelHeight / density}px`;
+          const releasePage = retainPdfPage(page);
+          let retained = false;
+          try {
+            await drawWithFallback(page, { canvas, viewport, transform }, signal, pdf);
+            retain((evicted) => {
+              if (evicted) controller.abort();
+              canvas.remove();
+              releaseCanvas(canvas);
+            });
+            retained = true;
+            host.replaceChildren(canvas);
+          } finally {
+            releasePage();
+            if (!retained) releaseCanvas(canvas);
+          }
+        },
+      });
+      void promise.catch(() => {
+        // Keep displaying the base raster if the detail draw fails or is cancelled.
+      });
+    }, DETAIL_SETTLE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [detailSurface, detailTile, page, pdf, viewport]);
 
   useEffect(() => {
     drag.current = null;
@@ -438,15 +549,24 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     setClipError(false);
     setActiveTarget(targetId);
     const start = point(event);
-    drag.current = { start, pointerId: event.pointerId };
+    drag.current = { start, lastLocal: start, overlay: event.currentTarget, pointerId: event.pointerId };
     setSelection(clipBox(start, start));
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function cancelClip(event: PointerEvent<HTMLDivElement>) {
-    if (drag.current?.pointerId !== event.pointerId) return;
+    const current = drag.current;
+    if (current?.pointerId !== event.pointerId) return;
     drag.current = null;
     setSelection(null);
+  }
+
+  function moveClip(event: PointerEvent<HTMLDivElement>) {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    const end = point(event);
+    current.lastLocal = end;
+    setSelection(clipBox(current.start, end));
   }
 
   function finishClip(event: PointerEvent<HTMLDivElement>) {
@@ -488,7 +608,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     clipTask.current = controller;
     void capturePdfRegionToDataUrl(pdf, page, sourceRect, window.devicePixelRatio, controller.signal,
       () => renderedRaster.current?.page === page && renderedRaster.current.backend === rasterBackend(pdf, pageId)
-        ? renderedRaster.current : null)
+        ? renderedRaster.current.canvas : null)
       .then((image) => { if (!controller.signal.aborted) onClip(pageId, sourceRect, image); })
       .catch(() => { if (!controller.signal.aborted) setClipError(true); });
   }
@@ -588,7 +708,10 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
           </button>
         </div>}
       </div>
-      {(resolvedPaper || paper === undefined) && <div className="pdf-raster-host" ref={rasterHost} style={substrateStyle} hidden={!showRaster} aria-hidden="true" />}
+      {(resolvedPaper || paper === undefined) && <div className="pdf-raster-substrate" style={substrateStyle} hidden={!showRaster} aria-hidden="true">
+        <div className="pdf-raster-host" ref={rasterHost} />
+        {!resolvedPaper && <div className="pdf-raster-detail-host" ref={detailHost} />}
+      </div>}
       {margin > 0 && !paper && <>
         <div className="pdf-page-margin-rule" aria-hidden="true"
           style={{ left: margin, height: frame.contentHeight }} />
@@ -598,13 +721,16 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       {!paper && baseVisible && !ready && error && <div role="status" className="pdf-page-status" style={contentStyle}>
         <LiquidSurface tier="control" className="pdf-page-status-pill">{error}</LiquidSurface>
       </div>}
-      {!paper && baseVisible && !ready && !error && !rasterEvicted && rasterPriority > PdfRasterPriority.Overscan &&
+      {!paper && baseVisible && !ready && !error && rasterPriority >= PdfRasterPriority.Visible &&
         <div role="status" className="pdf-page-status" style={contentStyle}>
           <LiquidSurface tier="control" className="pdf-page-status-pill">
             <LoaderCircle className="pdf-spinner" size={15} strokeWidth={1.5} aria-hidden="true" />载入页面
           </LiquidSurface>
         </div>}
-      {showInk ? <InkCanvas targetId={targetId} paper={resolvedPaper ?? undefined} darkPaper={resolvedPaper ? isDarkPaper(resolvedPaper) : false} zoom={zoom} finite finiteOrigin={finiteOrigin} onPan={onPan} onZoomChange={onZoomChange} onClipSource={onClipSource} readOnly={readOnly} collabPage={pageNumber} />
+      {showInk ? <InkCanvas targetId={targetId} paper={resolvedPaper ?? undefined} darkPaper={resolvedPaper ? isDarkPaper(resolvedPaper) : false} zoom={zoom} finite finiteOrigin={finiteOrigin}
+        finiteSize={finiteSize} finiteWindow={inkWindow.windowed ? inkWindow : undefined}
+        finitePageBounds={finitePageBounds} onFiniteCanvasCountChange={setInkCanvasCount}
+        onPan={onPan} onZoomChange={onZoomChange} onClipSource={onClipSource} onCaptureSubstrateRegion={captureSubstrateRegion} readOnly={readOnly} collabPage={pageNumber} />
         : <div className="pdf-ink-lazy-placeholder" data-lazy-ink-placeholder="true"
           onPointerEnter={() => setInkMounted(true)} onPointerDown={startInk} />}
       {!readOnly && (isActive || resizingMargin) && <>
@@ -635,9 +761,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
         data-link-pick={picking || undefined}
         style={{ ...contentStyle, touchAction: 'none' }}
         onPointerDown={startClip}
-        onPointerMove={(event) => {
-          if (drag.current?.pointerId === event.pointerId) setSelection(clipBox(drag.current.start, point(event)));
-        }}
+        onPointerMove={moveClip}
         onPointerUp={finishClip}
         onPointerCancel={cancelClip}
         onLostPointerCapture={cancelClip}

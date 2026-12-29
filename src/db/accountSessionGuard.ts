@@ -8,6 +8,7 @@ import { allDocumentBlobHashes } from '../sync/workspaceBlobReferences';
 import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 import type { WorkspaceSettings } from '../types/ink';
+import { isNetworkResilienceError } from '../sync/networkGuard';
 
 export type CacheDisposition = 'wipe' | 'keep-locked' | 'keep-local' | 'wipe-device';
 type Session = {
@@ -132,6 +133,7 @@ export function filterAccountFolders<T extends AccountOwned & { id: string; pare
 }
 
 export function classifyAuthRevocation(errorOrStatus: unknown): boolean {
+  if (isNetworkResilienceError(errorOrStatus)) return false;
   if (globalThis.navigator?.onLine === false || errorOrStatus instanceof TypeError) return false;
   if (typeof errorOrStatus === 'number') return [401, 4401].includes(errorOrStatus);
   if (!errorOrStatus || typeof errorOrStatus !== 'object') return false;
@@ -643,28 +645,38 @@ export function installAccountSessionGuard(): () => void {
     const isRefreshCall = /\/api\/id\/refresh(?:\?|$)/i.test(requestUrl);
     if (response.status === 401 && !isRefreshCall) {
       const storeSession = useInkStore.getState().workspaceSettings;
-      const refreshToken = storeSession.authToken?.trim() === session.authToken?.trim() &&
-        storeSession.accountId === session.accountId
-        ? storeSession.refreshToken?.trim()
-        : undefined;
-      const canRefresh = Boolean(refreshToken || session.accountId?.startsWith('dailyos:'));
-      if (canRefresh) {
-        const refreshed = await tryRefreshAccessToken(fetchRequest, {
-          ...session,
-          refreshToken,
-        });
-        if (refreshed === 'transient') {
-          markTransientAuthResponse(response);
-          return response;
+      const sameAccount = storeSession.accountId === session.accountId &&
+        isSameTrustedOrigin(storeSession.serverUrl, trusted);
+      const currentAccessToken = storeSession.authToken?.trim();
+      const supportsRefresh = Boolean(storeSession.refreshToken?.trim() || session.accountId?.startsWith('dailyos:'));
+      let refreshed: 'failed' | 'transient' | string | undefined;
+      if (sameAccount && supportsRefresh && currentAccessToken && currentAccessToken !== session.authToken.trim()) {
+        // Another concurrent request already rotated the access token while this request was in flight.
+        refreshed = currentAccessToken;
+      } else {
+        const refreshToken = currentAccessToken === session.authToken.trim() &&
+          storeSession.accountId === session.accountId
+          ? storeSession.refreshToken?.trim()
+          : undefined;
+        const canRefresh = Boolean(refreshToken || session.accountId?.startsWith('dailyos:'));
+        if (canRefresh) {
+          refreshed = await tryRefreshAccessToken(fetchRequest, {
+            ...session,
+            refreshToken,
+          });
         }
-        if (refreshed !== 'failed') {
-          if (init?.signal?.aborted || request?.signal?.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
-          }
-          const retryHeaders = new Headers(headers);
-          retryHeaders.set('Authorization', `Bearer ${refreshed}`);
-          return fetchRequest.call(globalThis, input, { ...init, headers: retryHeaders });
+      }
+      if (refreshed === 'transient') {
+        markTransientAuthResponse(response);
+        return response;
+      }
+      if (refreshed && refreshed !== 'failed') {
+        if (init?.signal?.aborted || request?.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
         }
+        const retryHeaders = new Headers(headers);
+        retryHeaders.set('Authorization', `Bearer ${refreshed}`);
+        return fetchRequest.call(globalThis, input, { ...init, headers: retryHeaders });
       }
     }
     if (observedSync) return response;

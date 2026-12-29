@@ -73,7 +73,7 @@ def register_token_routes(app, db, acl, owner):
     def issue(body: TokenRequest, user: str = Depends(owner)):
         now = int(time.time())
         scopes = set(body.scope.replace(",", " ").split())
-        if not scopes or scopes - {"read", "write", "admin", "write_any_layer"}:
+        if not scopes or scopes - {"read", "write", "admin", "write_any_layer", "layout_human_layers"}:
             raise HTTPException(422, "Invalid token scope")
         if body.expiresAt is not None and body.expiresAt <= now:
             raise HTTPException(422, "Token must expire in the future")

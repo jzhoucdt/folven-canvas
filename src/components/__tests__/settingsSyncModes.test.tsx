@@ -57,7 +57,15 @@ it('offers local, official cloud and self-hosted modes equally with local select
   const address = screen.getByLabelText<HTMLInputElement>('服务器地址');
   fireEvent.change(address, { target: { value: 'https://self.example.test' } });
   expect(address.value).toBe('https://self.example.test');
-  expect(screen.getByLabelText('个人访问令牌 (PAT，可选)')).toBeTruthy();
+  const advanced = screen.getByRole('button', { name: /高级设置.*使用访问令牌连接/ });
+  const tokenLabel = '个人访问令牌（可选）';
+  expect(screen.queryByLabelText(tokenLabel)).toBeNull();
+  fireEvent.click(advanced);
+  fireEvent.change(screen.getByLabelText(tokenLabel), { target: { value: 'draft-token' } });
+  fireEvent.click(advanced);
+  expect(screen.queryByLabelText(tokenLabel)).toBeNull();
+  fireEvent.click(advanced);
+  expect(screen.getByLabelText<HTMLInputElement>(tokenLabel).value).toBe('draft-token');
   fireEvent.click(local);
   expect(useInkStore.getState().workspaceSettings.syncEnabled).toBe(false);
   await act(async () => {});

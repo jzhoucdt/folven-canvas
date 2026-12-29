@@ -203,7 +203,7 @@ describe('noisy stylus quality', () => {
   it('keeps live, committed, incremental, and worker geometry 100% identical (maxDiff = 0)', () => {
     const points = noisyChineseFoldHook(96)
     for (const smoothing of [.1, .28, .6]) {
-      const current = stroke(points, smoothing, 'fountain')
+      const current = { ...stroke(points, smoothing, 'fountain'), engineVersion: 1 as const }
       const live = prepareStrokeGeometry(current, 1, { isFinal: false })
       const committed = prepareStrokeGeometry(current, 1, { isFinal: true })
       const worker = performGeometryRequest({ kind: 'prepare', strokes: [current], zoom: 1 })
@@ -215,7 +215,7 @@ describe('noisy stylus quality', () => {
 
       let previous: ReturnType<typeof prepareStrokeGeometry> = {}
       for (let index = 6; index <= points.length; index += 5) {
-        const growing = stroke(points.slice(0, index), smoothing, 'fountain')
+        const growing = { ...stroke(points.slice(0, index), smoothing, 'fountain'), engineVersion: 1 as const }
         const next = prepareStrokeGeometry(growing, 1, { isFinal: false }, previous)
         const full = prepareStrokeGeometry(growing, 1, { isFinal: false })
         expect(next).toEqual(full)

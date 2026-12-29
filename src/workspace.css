@@ -254,7 +254,7 @@
 
 html.dark .zen-exit-pill.lg-control {
   background: var(--fv-bg-raised);
-  border-color: var(--fv-border-hair);
+  border-color: var(--lg-outer-border);
   color: var(--fv-ink-primary);
 }
 
@@ -1393,6 +1393,27 @@ html.is-kbd-nav .lib-screen :is(.lib-nav-item, .lg-pill-button, input[type='sear
 }
 .ink-spotlight-preview-jump > span { overflow: hidden; text-overflow: ellipsis; }
 .ink-spotlight-preview-jump > svg { flex: none; }
+
+.ink-spotlight-ocr-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 6px 18px 7px;
+  border-top: 0.5px solid var(--ink-hairline);
+  color: var(--ink-text-secondary);
+  font-size: 10.5px;
+  line-height: 1.25;
+}
+
+.ink-spotlight-ocr-hint > svg { flex: none; animation: ink-spotlight-ocr-spin 2.2s linear infinite; }
+.ink-spotlight-ocr-hint > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@keyframes ink-spotlight-ocr-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-spotlight-ocr-hint > svg { animation: none; }
+}
 
 .companion-notes-header {
   display: flex;

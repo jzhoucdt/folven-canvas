@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
 
 /** Native modal `<dialog>` with a glass sheet or a two-material surface. */
 export function Dialog({ title, onClose, className = '', children, headless = false, subtitle, twoMaterial = false }: {
@@ -11,11 +12,17 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  useNativeWebPaneOverlayFreeze(true);
 
   useEffect(() => {
     const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
+    if (!element) return;
+    if (typeof element.showModal === 'function' && typeof element.close === 'function') {
+      element.showModal();
+      return () => element.close();
+    }
+    element.setAttribute('open', '');
+    return () => element.removeAttribute('open');
   }, []);
 
   return (

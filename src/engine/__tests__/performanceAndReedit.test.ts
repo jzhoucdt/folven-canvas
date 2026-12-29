@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
+import { strokeBounds } from '../../canvas/geometry';
 import { inkDb } from '../../db/inkDb';
 import { useInkStore } from '../../store/useInkStore';
 import type { BrushPreset, Stroke, StrokePoint } from '../../types/ink';
@@ -78,7 +79,9 @@ describe('performance and stroke re-editing', () => {
     store.updateSelectedStrokesBrush(targetId, [stroke.id], patch);
     const [edited, untouched] = readStrokes();
     expect(edited.brush).toEqual({ ...stroke.brush, ...patch });
-    expect(edited.bbox).toEqual({ minX: 4, minY: 14, maxX: 46, maxY: 66 });
+    expect(edited.bbox).toEqual(strokeBounds(edited));
+    expect(edited.bbox.minX).toBeLessThan(10);
+    expect(edited.bbox.maxX).toBeGreaterThan(40);
     expect(edited.dirty).toBe(true);
     expect(edited.updatedAt).toBeGreaterThan(stroke.updatedAt);
     expect(edited.points).toBe(stroke.points);

@@ -3,11 +3,14 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import { useCollabStore } from '../store/collabStore';
 import { formatTransferBytes, formatTransferSpeed, transferDisplayName, useTransferStore, type PdfOpenError, type TransferItem } from '../store/transferStore';
 import { useInkStore } from '../store/useInkStore';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { formatSyncStage, type SyncProgressState } from '../sync/syncProgress';
 import { useSyncDisplay } from '../sync/syncDisplay';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { SyncPanel } from './SyncPanel';
+import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import { classifyNetworkError, formatNetworkError } from '../sync/networkGuard';
 import './transferStatusPill.css';
 
 interface TransferStatusPillProps {
@@ -25,8 +28,21 @@ const statusOrder = { active: 0, queued: 0, error: 1, done: 2 };
 const channelLabels = {
   edge: '云端加速',
   range: '正在从云端下载 PDF…',
-  direct: '云端直连',
 };
+
+function channelLabel(item: TransferItem): string {
+  if (item.channel === 'direct') return item.direction === 'upload' ? '云端上传' : '云端下载';
+  return channelLabels[item.channel];
+}
+
+function readableTransferError(error?: string): string {
+  if (error && /failed to fetch/i.test(error)) return '网络连接中断，请检查网络后重试';
+  if (error && classifyNetworkError(error)) return formatNetworkError(error);
+  if (error && /network(?: error| failure)?|load failed|offline/i.test(error)) {
+    return '网络连接中断，请检查网络后重试';
+  }
+  return formatCanvasError(error, '传输失败');
+}
 
 const roomSourceVisibleMs = 5000;
 const transferRingRadius = 14.25;
@@ -95,6 +111,8 @@ function SyncButton({ onSync }: { onSync?: () => void }) {
 }
 
 function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?: PdfOpenError | null }) {
+  const [pendingAction, setPendingAction] = useState<'local-only' | 'retry'>();
+  const [actionError, setActionError] = useState<{ item: TransferItem; message: string }>();
   const percent = transferPercent(item);
   const unreadable = pdfOpenError && item.direction === 'download' && item.status === 'done'
     && (item.documentId === pdfOpenError.documentId || (item.sha256 && item.sha256 === pdfOpenError.sha256));
@@ -104,13 +122,28 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
   const name = transferDisplayName(item.name);
   const canRetry = !item.terminal || (item.errorCode === 'QUOTA_EXCEEDED' && Boolean(item.retry));
   const makeLocalOnly = item.terminal ? item.makeLocalOnly : undefined;
+
+  async function runRowAction(kind: 'local-only' | 'retry', action: TransferItem['retry'], fallback: string) {
+    if (!action || pendingAction) return;
+    setPendingAction(kind);
+    setActionError(undefined);
+    try {
+      await action();
+    } catch (error) {
+      const current = useTransferStore.getState().items[item.id];
+      if (current?.status === 'error') setActionError({ item: current, message: formatCanvasError(error, fallback) });
+    } finally {
+      setPendingAction(undefined);
+    }
+  }
+
   return <li className="transfer-queue-row" data-transfer-channel={item.channel} data-transfer-row-status={unreadable ? 'error' : item.status}>
     <div className="transfer-queue-row-heading">
       <Direction className="transfer-queue-direction" size={13} strokeWidth={1.5} aria-hidden="true" />
       <span className="transfer-queue-filename" title={name}>{name}</span>
       <span className="transfer-queue-channel">
         {(item.channel === 'range' || item.channel === 'direct') && <Cloud size={10} strokeWidth={1.5} aria-hidden="true" />}
-        <span>{channelLabels[item.channel]}</span>
+        <span>{channelLabel(item)}</span>
       </span>
     </div>
     {unreadable ? <span className="transfer-queue-error">PDF 无法打开</span> : <>
@@ -125,15 +158,19 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
         {item.status === 'done' && <span>已完成</span>}
       </div>
       {item.status === 'error' && <div className="transfer-queue-error" data-transfer-error-code={item.errorCode}>
-        <span className="transfer-queue-error-message">{item.error || '传输失败'}</span>
+        <span className="transfer-queue-error-message">{readableTransferError(item.error)}</span>
         {(makeLocalOnly || canRetry) && <div className="transfer-queue-error-actions">
           {makeLocalOnly && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm"
-            className="transfer-queue-action" onClick={() => { void Promise.resolve().then(makeLocalOnly).catch(() => undefined); }}>
-            改为仅本地
+            className="transfer-queue-action" disabled={Boolean(pendingAction)}
+            onClick={() => { void runRowAction('local-only', makeLocalOnly, '切换为仅本地失败，请重试'); }}>
+            {pendingAction === 'local-only' ? '处理中…' : '改为仅本地'}
           </LiquidPillButton>}
           {canRetry && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
-            disabled={!item.retry} onClick={() => { void Promise.resolve(item.retry?.()).catch(() => undefined); }}>重试</LiquidPillButton>}
+            disabled={!item.retry || Boolean(pendingAction)} onClick={() => { void runRowAction('retry', item.retry, '重试失败，请稍后再试'); }}>
+            {pendingAction === 'retry' ? '重试中…' : '重试'}
+          </LiquidPillButton>}
         </div>}
+        {actionError?.item === item && <p className="transfer-queue-action-error" role="alert">{actionError.message}</p>}
       </div>}
     </>}
   </li>;
@@ -153,6 +190,7 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
   const clearJustSynced = useTransferStore((state) => state.clearJustSynced);
   const [open, setOpen] = useState(false);
   const [diagnosticOpen, setDiagnosticOpen] = useState(false);
+  useNativeWebPaneOverlayFreeze(open);
   const anchor = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const popoverId = useId();

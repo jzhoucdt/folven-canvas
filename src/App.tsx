@@ -9,6 +9,7 @@ import { ErrorRecoveryCard, formatErrorDetails, ModalErrorBoundary, SharedViewEr
 import { JoinCollabModal } from './components/JoinCollabModal';
 import { LogoutConfirmModals, SessionRevokedGate } from './components/LogoutConfirmModals';
 import { OfflineDetachWizardHost, requestOfflineDetachWizard } from './components/OfflineDetachWizardModal';
+import { OcrProgressPill } from './components/OcrProgressPill';
 import { ExitSyncGuardModal } from './components/ExitSyncGuardModal';
 import { CloudAccessNoticeBanner } from './components/CloudAccessNoticeBanner';
 import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } from './components/PdfImportDialog';
@@ -22,6 +23,7 @@ import { StylusHud } from './components/StylusHud';
 import { TopBar } from './components/TopBar';
 import { VersionUpdateBanner } from './components/VersionUpdateBanner';
 import { WindowControls, WindowDragRegion } from './components/WindowControls';
+import { WorkspaceExpandOverlay } from './components/WorkspaceExpandOverlay';
 import { bindWorkspaceSidebarShortcut, hasWorkspaceFileDrag } from './components/WorkspaceExplorer';
 import { suiteConfig, useAppTheme } from './config/suiteConfig';
 import { allowsSingleKeyShortcuts, boardTarget, CanvasInteractionProvider, isEditing, isShortcutBlocked, useCanvasInteraction } from './canvas/canvasInteraction';
@@ -55,11 +57,13 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectActiveLayers, subscrib
 import { collectWorkspaceDocIds, dockTabForResource, getDockResources, isTopLevelWorkspace, resolveBoardCanvasTarget, resolveDockTabTargetId,
   isDocumentResource, mediaFileKind, resolveStudyWorkspace, targetBelongsToWorkspace } from './store/workspaceModel';
 import { resolveFocusedContext, useFocusedPages } from './store/focusedContext';
+import { resolvePenWheelTarget } from './components/orbitalOrientation';
 import { multiWindowSync } from './sync/multiWindowSync';
 import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
 import { createSyncClient, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { formatCanvasError } from './sync/formatCanvasError';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
 import { createSyncDisplay, SyncDisplayContext } from './sync/syncDisplay';
@@ -155,17 +159,15 @@ function BoardCoverSubscription({ board }: { board: InkDocument }) {
   }, []);
   useEffect(() => {
     dirty.current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let idle: number | undefined;
     let cancelCapture: (() => void) | undefined;
-    const schedule = () => {
-      timer = setTimeout(() => {
-        dirty.current = false;
-        cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
-      }, 5000);
+    const captureWhenWritable = () => {
+      cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
     };
-    if ('requestIdleCallback' in window) idle = window.requestIdleCallback(schedule);
-    else schedule();
+    const timer = setTimeout(() => {
+      if ('requestIdleCallback' in window) idle = window.requestIdleCallback(captureWhenWritable, { timeout: 1000 });
+      else captureWhenWritable();
+    }, 5000);
     return () => {
       clearTimeout(timer);
       cancelCapture?.();
@@ -367,6 +369,23 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const focusedContext = useMemo(() => resolveFocusedContext(doc, documents, focusedPages), [doc, documents, focusedPages]);
   const activeReader = focusedContext?.readerDoc ?? undefined;
   const historyTarget = focusedContext?.targetId ?? boardTarget;
+  const visibleWritableTargets = useMemo(() => {
+    if (!workspace) return [] as CanvasTargetId[];
+    const targets: CanvasTargetId[] = [];
+    for (const group of listAllGroups(workspace.dockRoot)) {
+      const tab = group.tabs.find(({ id }) => id === group.activeTabId);
+      if (!tab || !['canvas', 'pdf', 'docx', 'companion-notes'].includes(tab.kind)) continue;
+      const target = resolveDockTabTargetId(tab, workspace, documents, focusedPages);
+      if (target) targets.push(target);
+    }
+    return targets;
+  }, [workspace, documents, focusedPages]);
+  const lastWritableTarget = useRef<{ docId: string | undefined; targetId?: CanvasTargetId }>({ docId });
+  if (lastWritableTarget.current.docId !== docId) lastWritableTarget.current = { docId };
+  const writableFocused = Boolean(focusedContext?.targetId && ['canvas', 'pdf', 'docx', 'companion'].includes(focusedContext.kind));
+  if (writableFocused && focusedContext?.targetId) lastWritableTarget.current.targetId = focusedContext.targetId;
+  const wheelTarget = resolvePenWheelTarget(focusedContext?.kind, focusedContext?.targetId,
+    lastWritableTarget.current.targetId, visibleWritableTargets);
   const workspaceHydrated = useInkStore((state) => Boolean(docId && state.hydratedWorkspaceIds.includes(docId)));
   useWorkspaceIndex(libraryReady);
 
@@ -538,7 +557,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
         if (!isCurrent()) return syncUnavailableMessage;
         conflictBlocked = conflictOps.length > 0;
-        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 条操作存在 409 冲突，已阻断推送`);
+        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 项更改与云端版本冲突，已暂停上传`);
         // 手动重试沿用 v0.2.3 语义：用户主动触发时清除冲突标记后重推；自动退避路径保持阻断。
         if (manual && conflictBlocked) {
           await inkDb.transaction('rw', inkDb.syncOps, async () => {
@@ -628,7 +647,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         if (problem instanceof Error && (problem.name === 'SyncAbortError' || controller.signal.aborted)) {
           reason = '同步已取消';
         } else {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
         }
         if (reason) {
           const conflictOps = hasForeignAccountCache() ? (await readQueue()).filter(({ lastConflict }) => lastConflict)
@@ -695,7 +714,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       } catch (problem) {
         if (!isCurrent()) return reason ?? syncUnavailableMessage;
         if (reason === undefined) {
-          reason = problem instanceof Error ? problem.message : String(problem);
+          reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
           reportProgress({ stage: 'failed' }, reason);
         }
       }
@@ -947,6 +966,16 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     return file ? (await attachFiles(workspaceId, [file]))[0] : undefined;
   }, [attachFiles, notify]);
   const attachFromShelf = useCallback(async (workspaceId: string, files: File[]) => { await attachFiles(workspaceId, files); }, [attachFiles]);
+  const attachInitialFiles = useCallback(async (workspaceId: string, files: File[]) => {
+    const [first, ...rest] = await attachFiles(workspaceId, files);
+    if (!first) return;
+    try {
+      await openWorkspaceResourceInNextPane(workspaceId, first.id);
+      for (const resource of rest) await focusOrOpenDockResource(workspaceId, resource.id);
+    } catch {
+      notify('无法打开已添加的资料');
+    }
+  }, [attachFiles, notify]);
   const importWorkspaceResource = useCallback(() => docId ? attachToWorkspace(docId) : undefined, [attachToWorkspace, docId]);
   const attachToActiveWorkspace = useCallback((files: File[], groupId?: string | null, origins?: ExternalFileOrigin[]) =>
     docId ? attachFiles(docId, files, groupId, origins) : Promise.resolve([]), [attachFiles, docId]);
@@ -1321,14 +1350,14 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         onExportAll={openBackupExport}
         onSettings={() => setModal('settings')} onAbout={() => setModal('about')} onCommand={() => setModal('command')}
         onCloudAuth={showCloudAuth} onCancelSync={cancelSync}
-        onAttach={(id) => void attachToWorkspace(id)} onAttachFiles={attachFromShelf}
+        onAttach={(id) => void attachToWorkspace(id)} onAttachFiles={attachFromShelf} onAttachInitialFiles={attachInitialFiles}
         onAttachFolders={importFolders} onImportFolders={importFoldersOnShelf} />}
       {doc && <StudyWorkspaceView key={doc.id} doc={doc} documents={documents} onImport={importWorkspaceResource} onAttachFiles={attachToActiveWorkspace}
         onImportFolders={importFoldersInActiveWorkspace} enablePopout incomingNavigation={incomingNavigation}
         onClipSource={clipSource} registerFit={registerFit} onAuthExpired={showCloudAuth}
         onExportPages={exportPages} onCanvasZoom={setCanvasZoom}
         pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
-      {doc && focusedContext?.targetId && <FloatingPenBox historyTarget={historyTarget} clipAvailable={clipAvailable} />}
+      {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
       {stylusHudOpen && <StylusHud />}
       {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
         {status || `无法保存工作区 · ${error}`}
@@ -1433,10 +1462,14 @@ export function App({ pathname = typeof window === 'undefined' ? '' : window.loc
   // Keep the destination across the account guard's sign-out screen.
   const [switchLoginServer, setSwitchLoginServer] = useState<string>();
   const route = parsePathname(pathname);
-  if (route.kind === 'share') return <PublicShare token={route.token} />;
+  if (route.kind === 'share') return <><PublicShare token={route.token} /><WorkspaceExpandOverlay /></>;
   const popout = typeof window !== 'undefined' ? parsePopoutParams(window.location.search) : null;
-  return <AccountSessionBoundary>{popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
-    switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}</AccountSessionBoundary>;
+  return <>
+    <AccountSessionBoundary>{popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
+      switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}</AccountSessionBoundary>
+    <WorkspaceExpandOverlay />
+    <OcrProgressPill />
+  </>;
 }
 
 function PublicShare({ token }: { token: string }) {
