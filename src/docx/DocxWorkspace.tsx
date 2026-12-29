@@ -2,6 +2,7 @@ import { BookOpen, LoaderCircle } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { InkCanvas } from '../canvas/InkCanvas';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
+import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
 import { documentViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta } from '../canvas/wheelRouter';
@@ -147,6 +148,45 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     return { width, height, step, zoom, margin: marginPx * zoom };
   }, [marginPx, zoom]);
   const rendered = useRef(view);
+  const setZoomRef = useRef(setZoom);
+  setZoomRef.current = setZoom;
+  const scrollMotionRef = useRef<CameraMotionController | null>(null);
+  const zoomMotionRef = useRef<CameraMotionController | null>(null);
+  if (!scrollMotionRef.current) {
+    scrollMotionRef.current = createCameraMotionController({
+      read: () => {
+        const element = pane.current;
+        return { x: element?.scrollLeft ?? 0, y: element?.scrollTop ?? 0, zoom: 1 };
+      },
+      apply: (camera) => {
+        const element = pane.current;
+        if (!element) return { x: 0, y: 0, zoom: 1 };
+        const maxLeft = element.scrollWidth - element.clientWidth;
+        const maxTop = element.scrollHeight - element.clientHeight;
+        element.scrollLeft = maxLeft > 0 ? Math.max(0, Math.min(maxLeft, camera.x)) : Math.max(0, camera.x);
+        element.scrollTop = maxTop > 0 ? Math.max(0, Math.min(maxTop, camera.y)) : Math.max(0, camera.y);
+        return { x: element.scrollLeft, y: element.scrollTop, zoom: 1 };
+      },
+    });
+  }
+  if (!zoomMotionRef.current) {
+    zoomMotionRef.current = createCameraMotionController({
+      read: () => ({ x: 0, y: 0, zoom: rendered.current.zoom }),
+      apply: (camera) => {
+        const nextZoom = clampZoom(camera.zoom);
+        setZoomRef.current(nextZoom);
+        return { x: 0, y: 0, zoom: nextZoom };
+      },
+    });
+  }
+  useEffect(() => () => {
+    scrollMotionRef.current?.dispose();
+    zoomMotionRef.current?.dispose();
+  }, []);
+  const cancelMotion = useCallback(() => {
+    scrollMotionRef.current?.cancel();
+    zoomMotionRef.current?.cancel();
+  }, []);
 
   const updateScroll = useCallback((forcePage?: number) => {
     const element = pane.current;
@@ -190,6 +230,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     documentId: source.id,
     onStart: () => {
       if (isPresentationLocked()) return;
+      cancelMotion();
       pauseFollowingViewport();
       anchor.current = null;
       publishedScroll.current = undefined;
@@ -303,15 +344,15 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     const top = pageGap + current.step * (page - 1);
     const position = jump.bbox ? readingFocusPosition(jump.bbox, { top, width: current.width }, element,
       current.width + sideInset * 2, current.margin, current.zoom) : { top: top - pageGap / 2, left: element.scrollLeft };
-    if (initialJump.current !== jump.nonce && jump.bbox && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      element.scrollTo({ ...position, behavior: 'smooth' });
-    } else {
-      element.scrollLeft = position.left;
-      element.scrollTop = position.top;
-    }
+    const reduceMotion = initialJump.current === jump.nonce || prefersReducedMotion();
+    cancelMotion();
     useInkStore.getState().clearPdfJumpRequest(jump.nonce);
     updateScroll(page);
-  }, [count, jump, updateScroll]);
+    scrollMotionRef.current?.animateTo(
+      { x: position.left, y: position.top, zoom: 1 },
+      { immediate: reduceMotion, onSettle: () => updateScroll(page) },
+    );
+  }, [cancelMotion, count, jump, updateScroll]);
 
   useLayoutEffect(() => {
     const element = pane.current;
@@ -335,6 +376,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
         event.preventDefault();
         return;
       }
+      cancelMotion();
       pauseFollowingViewport();
       if (!(event.ctrlKey || event.metaKey) || !element) return;
       event.preventDefault();
@@ -344,35 +386,45 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
       const delta = normalizeWheelDelta(event.deltaY, event.deltaMode, element.clientHeight || undefined);
       setZoom(clampZoom(rendered.current.zoom * computeWheelZoomScale(delta, wheelZoomSensitivity)));
     }
+    const cancelOnInput = () => cancelMotion();
     element.addEventListener('wheel', wheel, { passive: false });
+    element.addEventListener('pointerdown', cancelOnInput, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelOnInput, { capture: true, passive: true });
     return () => {
       window.removeEventListener('blur', flushReading);
       window.removeEventListener('pagehide', flushReading);
       flushReading();
       element.removeEventListener('wheel', wheel);
+      element.removeEventListener('pointerdown', cancelOnInput, true);
+      element.removeEventListener('touchstart', cancelOnInput, true);
       if (observer) observer.disconnect();
       else window.removeEventListener('resize', scheduleUpdate);
       cancelAnimationFrame(pendingFrame.current);
       pendingFrame.current = 0;
     };
-  }, [scheduleUpdate, setZoom, updateScroll, wheelZoomSensitivity]);
+  }, [cancelMotion, scheduleUpdate, setZoom, updateScroll, wheelZoomSensitivity]);
 
   useEffect(() => {
     registerFit(() => {
       if (isPresentationLocked()) return;
       pauseFollowingViewport();
+      cancelMotion();
       const element = pane.current;
-      if (element) setZoom(clampZoom((element.clientWidth - sideInset * 2) / (DOCX_PAGE_WIDTH + 2 * marginPx)));
+      if (element) {
+        const targetZoom = clampZoom((element.clientWidth - sideInset * 2) / (DOCX_PAGE_WIDTH + 2 * marginPx));
+        zoomMotionRef.current?.animateTo({ x: 0, y: 0, zoom: targetZoom });
+      }
     });
     return () => registerFit(null);
-  }, [marginPx, registerFit, setZoom]);
+  }, [cancelMotion, marginPx, registerFit]);
 
   const pan = useCallback((dx: number, dy: number) => {
     if (!pane.current || isPresentationLocked()) return;
+    cancelMotion();
     pauseFollowingViewport();
     pane.current.scrollLeft -= dx;
     pane.current.scrollTop -= dy;
-  }, []);
+  }, [cancelMotion]);
 
   function followClip(docId: string, page: number) {
     if (docId === source.id) useInkStore.getState().requestPdfJump(page, undefined, source.id);
@@ -392,6 +444,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
               event.preventDefault();
               return;
             }
+            cancelMotion();
             pauseFollowingViewport();
           }
         }}>
