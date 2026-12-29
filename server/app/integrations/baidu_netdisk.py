@@ -15,7 +15,9 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from ..config import baidu_web_stream_proxy_mode, web_video_proxy_allowed
-from .common import build_folder_tree, classify_supported_kind, guess_content_type
+from .common import (
+    build_folder_tree, classify_supported_kind, guess_content_type, resolve_safe_stream_headers,
+)
 from .crypto import IntegrationCryptoError, decrypt_json, encrypt_json, sign_token, verify_token
 
 BAIDU_TOKEN_URL = "https://openapi.baidu.com/oauth/2.0/token"
@@ -164,11 +166,10 @@ async def _streaming_response(client: _BaiduClient, url: str, filename: str, req
     for header in ("Content-Range", "Content-Length"):
         if header in upstream.headers:
             headers[header] = upstream.headers[header]
-    media_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].strip()
-    if not media_type or media_type == "application/octet-stream":
-        media_type = guess_content_type(filename, media_type or None)
-    if download:
-        headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(filename, safe="")
+    media_type, security_headers = resolve_safe_stream_headers(
+        upstream.headers.get("Content-Type"), filename, download=download,
+    )
+    headers.update(security_headers)
 
     if is_async:
         async def content() -> AsyncIterator[bytes]:

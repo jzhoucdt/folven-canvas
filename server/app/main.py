@@ -30,10 +30,11 @@ from weakref import finalize
 
 import httpx
 import orjson
+from anyio import CancelScope
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -73,6 +74,7 @@ from .compute.queue import ComputeJobQueue, build_compute_queue_from_env
 from .compute.router import register_compute_routes
 from .db import SHARE_ANNOTATIONS, OperationConflictError, SNAPSHOT_COLLECTION, Database, SeatLimitError, SnapshotConflict
 from .p2p_signaling import P2PSignalingHub, register_p2p_routes
+from .realtime_broker import RealtimeBroker, build_realtime_broker_from_env
 from .share_rooms import (
     SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes, share_signed_url_ttl_seconds,
 )
@@ -166,11 +168,29 @@ class TrashPurge(BaseModel):
     all: bool = False
 
 
+LanguagePreference = Literal["system", "zh-CN", "en-US"]
+
+
+class LanguagePreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: LanguagePreference
+    language_updated_at: AwareDatetime
+
+
 class PreferencesPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inkos_startup_behavior: Literal["restore_last", "always_bookshelf"] | None = None
     inkos_default_sync_mode: Literal["cloud", "local"] | None = None
+    language: LanguagePreference | None = None
+    language_updated_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_language_revision(self):
+        if (self.language is None) != (self.language_updated_at is None):
+            raise ValueError("language and language_updated_at must be set together")
+        return self
 
 
 class OcrRequest(BaseModel):
@@ -371,24 +391,16 @@ def create_app(
     snapshot_dir: Path | str | None = None,
     upload_ttl_seconds: float | None = None,
     p2p_hub: P2PSignalingHub | None = None,
+    realtime_broker: RealtimeBroker | None = None,
     acl_service: AclService | None = None,
     sync_service_class=SyncService,
     room_hub_class=ShareRoomHub,
 ) -> FastAPI:
     db = database or getattr(acl_service, "db", None) or Database(snapshot_dir=snapshot_dir)
     acl = acl_service if acl_service is not None else TreeAclService(db, allow_unregistered=True)
-    hub = room_hub_class()
-    mcp_app = None
-    mcp_session_manager = None
-    try:
-        from mcp.ink_mcp_http import create_mounted_mcp_app
-
-        mcp_app = create_mounted_mcp_app(
-            share_room_hub=hub, token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
-        )
-        mcp_session_manager = mcp_app.state.session_manager
-    except ImportError as exc:
-        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
+    broker = realtime_broker if realtime_broker is not None else build_realtime_broker_from_env()
+    hub = room_hub_class(broker=broker) if room_hub_class is ShareRoomHub else room_hub_class()
+    signaling = p2p_hub if p2p_hub is not None else P2PSignalingHub(broker=broker)
     sync = sync_service_class(db, acl, hub)
     if database is not None and snapshot_dir is not None:
         db.snapshot_store = SnapshotStore(snapshot_dir)
@@ -418,6 +430,19 @@ def create_app(
         internal_service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
     access_guard = AccessGuard(db, internal_token=internal_service_token, transport=access_transport,
                                ttl_seconds=access_cache_ttl_seconds)
+    mcp_app = None
+    mcp_session_manager = None
+    try:
+        from mcp.ink_mcp_http import create_mounted_mcp_app
+
+        mcp_app = create_mounted_mcp_app(
+            share_room_hub=hub,
+            token_verifier=lambda raw_token: verify_mcp_token(raw_token, db, acl),
+            access_checker=access_guard.require,
+        )
+        mcp_session_manager = mcp_app.state.session_manager
+    except ImportError as exc:
+        logger.warning("MCP HTTP support is unavailable because optional MCP dependencies could not be imported: %s", exc)
     uploads = GuardedUploads(db, access_guard, upload_store, blob_dir, blobs.existing_blobs)
     ocr_limiter = SlidingWindowRateLimiter(clock=ocr_clock)
     ocr_owner_exempt = os.getenv("INKOS_OCR_OWNER_EXEMPT", "true").lower() in {"1", "true", "yes"}
@@ -473,15 +498,27 @@ def create_app(
         try:
             blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             db.initialize()
-            share_service.event_loop = asyncio.get_running_loop()
             if os.environ.get("INKOS_OCR_PREWARM", "").lower() in {"1", "true", "yes"}:
                 try:
                     await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
                 except Exception as exc:
                     logger.warning("OCR prewarm failed: %s", exc)
             async with AsyncExitStack() as stack:
+                stack.push_async_callback(broker.close)
+                await broker.start()
+                if isinstance(hub, ShareRoomHub):
+                    stack.push_async_callback(hub.shutdown)
+                    await hub.start()
+                    session_key = await broker.room_session_key()
+                    if session_key is not None:
+                        share_service.set_session_key(session_key)
+                if isinstance(signaling, P2PSignalingHub):
+                    await signaling.start()
                 if mcp_session_manager is not None:
                     await stack.enter_async_context(mcp_session_manager.run())
+                stack.push_async_callback(compute_queue.close)
+                stack.push_async_callback(share_service.shutdown)
+                share_service.event_loop = asyncio.get_running_loop()
                 stop = asyncio.Event()
                 collector = asyncio.create_task(collect_media(stop))
                 watcher = asyncio.create_task(watch_mcp_writes(stop)) if isinstance(hub, ShareRoomHub) else None
@@ -492,8 +529,6 @@ def create_app(
                     stop.set()
                     if watcher:
                         await watcher
-                    await share_service.shutdown()
-                    await compute_queue.close()
                     await collector
         finally:
             db.close()
@@ -507,6 +542,7 @@ def create_app(
     app.state.acl_service = acl
     app.state.sync_service = sync
     app.state.room_hub = hub
+    app.state.realtime_broker = broker
     app.state.verify_mcp_token = lambda raw_token: verify_mcp_token(raw_token, db, acl)
     auth_attempts: dict[str, deque[float]] = defaultdict(deque)
     auth_attempts_lock = Lock()
@@ -560,7 +596,7 @@ def create_app(
     app.state.init_chunked_upload = uploads.init
     app.state.put_chunked_upload_part = uploads.put_chunk
     app.state.complete_chunked_upload = uploads.complete
-    app.state.p2p_hub = p2p_hub if p2p_hub is not None else P2PSignalingHub()
+    app.state.p2p_hub = signaling
     app.add_middleware(CompressibleGZipMiddleware, minimum_size=500, compresslevel=6)
     app.add_middleware(
         CORSMiddleware,
@@ -917,9 +953,40 @@ def create_app(
 
     @app.patch("/api/preferences")
     def patch_preferences(body: PreferencesPatch, account: Annotated[str, Depends(owner)]):
-        result = db.patch_preferences(account, body.model_dump(exclude_none=True))
+        result = db.patch_preferences(account, body.model_dump(mode="json", exclude_none=True))
         access_guard.invalidate(account)
         return result
+
+    async def folven_language(request: Request, body: LanguagePreferencesPatch | None = None):
+        # The cloud shell supplies the trusted ID client. Standalone servers use their own preferences.
+        gateway = getattr(app.state, "lifeos_id_client", None)
+        authorization = request.headers.get("authorization", "")
+        if gateway is None or not gateway.base_url.is_absolute_url or not authorization.lower().startswith("bearer "):
+            raise HTTPException(404, "Folven ID preferences unavailable")
+        try:
+            options = {"json": {"prefs_json": body.model_dump(mode="json")}} if body else {}
+            result = await gateway.request(request.method, "/api/v1/preferences", headers={"Authorization": authorization},
+                                           follow_redirects=False, **options)
+            if result.status_code in {401, 404, 405, 501}:
+                # Older Canvas-only tokens still have a local account and preference store.
+                raise HTTPException(404, "Folven ID preferences unavailable")
+            result.raise_for_status()
+            payload = result.json()
+            preferences = payload.get("prefs_json") if isinstance(payload, dict) else None
+            if not isinstance(preferences, dict):
+                raise ValueError("Invalid preferences payload")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "Folven ID preferences temporarily unavailable") from None
+        return JSONResponse({key: preferences[key] for key in ("language", "language_updated_at") if key in preferences},
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/preferences/language")
+    async def get_folven_language(request: Request, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request)
+
+    @app.patch("/api/preferences/language")
+    async def patch_folven_language(request: Request, body: LanguagePreferencesPatch, _account: Annotated[str, Depends(owner)]):
+        return await folven_language(request, body)
 
     @app.post("/api/auth/register", status_code=201)
     def register(credentials: Credentials, request: Request):
@@ -1824,33 +1891,37 @@ def create_app(
                 raise HTTPException(413, detail)
             output.write(chunk)
 
+        def inflate_slice(pending):
+            nonlocal inflater, seen_member
+            while pending:
+                if inflater is None:
+                    if seen_member:
+                        pending = pending.lstrip(b"\0")
+                        if not pending:
+                            break
+                    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                try:
+                    decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
+                except zlib.error as exc:
+                    raise HTTPException(400, "Invalid gzip snapshot body") from exc
+                write(decoded)
+                if inflater.eof:
+                    seen_member = True
+                    pending = inflater.unused_data
+                    inflater = None
+                else:
+                    pending = inflater.unconsumed_tail
+
         async for chunk in request.stream():
             if not compressed:
-                write(chunk)
+                if chunk:
+                    await run_in_threadpool(write, chunk)
                 continue
             for offset in range(0, len(chunk), CHUNK_SIZE):
-                pending = chunk[offset:offset + CHUNK_SIZE]
-                while pending:
-                    if inflater is None:
-                        if seen_member:
-                            pending = pending.lstrip(b"\0")
-                            if not pending:
-                                break
-                        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    try:
-                        decoded = inflater.decompress(pending, min(CHUNK_SIZE, MAX_SNAPSHOT_BODY_BYTES - size + 1))
-                    except zlib.error as exc:
-                        raise HTTPException(400, "Invalid gzip snapshot body") from exc
-                    write(decoded)
-                    if inflater.eof:
-                        seen_member = True
-                        pending = inflater.unused_data
-                        inflater = None
-                    else:
-                        pending = inflater.unconsumed_tail
+                await run_in_threadpool(inflate_slice, chunk[offset:offset + CHUNK_SIZE])
         if compressed and (inflater is not None or not seen_member):
             raise HTTPException(400, "Invalid gzip snapshot body")
-        output.flush()
+        await run_in_threadpool(output.flush)
 
     def _persist_snapshot(account: str, doc_id: str, source, response):
         with tempfile.TemporaryFile() as extras:
@@ -1890,24 +1961,34 @@ def create_app(
                 account, doc_id, body.id or uuid4().hex,
                 body.createdAt if body.createdAt is not None else millis(), payload, response,
             )
+            size = response.tell()
+            response.seek(0)
+            return size
+
+    async def _close_snapshot_file(file):
+        with CancelScope(shield=True):
+            await run_in_threadpool(file.close)
 
     @app.post("/api/documents/{doc_id}/snapshots", status_code=201)
     async def save_snapshot(doc_id: Id, request: Request, account: Annotated[str, Depends(owner)]):
-        response = tempfile.TemporaryFile()
+        response = await run_in_threadpool(tempfile.TemporaryFile)
         try:
-            with tempfile.TemporaryFile() as source:
+            source = await run_in_threadpool(tempfile.TemporaryFile)
+            try:
                 await _read_snapshot_request(request, source)
-                await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
-            size = response.tell()
-            response.seek(0)
+                size = await run_in_threadpool(_persist_snapshot, account, doc_id, source, response)
+            finally:
+                await _close_snapshot_file(source)
         except BaseException:
-            response.close()
+            await _close_snapshot_file(response)
             raise
 
         async def stream_response():
-            with response:
+            try:
                 while chunk := await run_in_threadpool(response.read, CHUNK_SIZE):
                     yield chunk
+            finally:
+                await _close_snapshot_file(response)
 
         return StreamingResponse(
             stream_response(), status_code=201, media_type="application/json", headers={"Content-Length": str(size)},
