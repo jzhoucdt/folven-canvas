@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type CachedFolder, type InkOSDB } from '../db/inkDb';
+import { t } from '../i18n';
 import { accountCacheBlocked, accountSessionGeneration, hasForeignAccountCache, isAccountRecordVisible, readSyncAccountScope,
   registerSyncAccountScope } from '../db/accountSessionGuard';
 import { authenticatedAccountId, matchesAccountOwner } from './accountOwnerScope';
@@ -26,7 +27,7 @@ import {
 import {
   createSyncClient, createSyncOperation, documentIdForTarget, isCursorGapError, isMissingSyncEndpoint,
   normalizeSyncUrl, resolveFreshSyncConfig, SyncHttpError,
-  type BlobDownloadProgress, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
+  type BlobDownloadProgress, type DiskSnapshotMetadata, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
   type SyncEntityVersionMeta, type SyncOperation, type SyncSnapshot, type SyncVersion,
   type SyncProgress,
   type WorkspaceBootstrapResponse, type WorkspaceSyncResponse,
@@ -50,6 +51,8 @@ import { mergeStrokeMetadata } from './strokeMetadataPatch';
 type Client = ReturnType<typeof createSyncClient>;
 type WorkspaceSnapshotState = Omit<InkSelection, 'pageFrames'> & { document: InkDocument; pageFrames?: InkSelection['pageFrames'] };
 export type WorkspaceSnapshot = SyncSnapshot<WorkspaceSnapshotState>;
+export type WorkspaceSnapshotMetadata = Pick<DiskSnapshotMetadata, 'id' | 'createdAt' | 'workspaceId'> &
+  Partial<Pick<DiskSnapshotMetadata, 'kind' | 'label' | 'summary' | 'byteSize' | 'storageBacked'>>;
 const inkCollections = ['strokes', 'notes', 'clips', 'images', 'docRefs', 'pageFrames'] as const;
 const workspaceCollections = [...inkCollections, 'spatialLinks'] as const;
 type WorkspaceCollection = typeof workspaceCollections[number];
@@ -2202,8 +2205,8 @@ export async function syncWorkspace(
   return promise;
 }
 
-export async function listWorkspaceSnapshots(config: SyncConfig, docId: string): Promise<WorkspaceSnapshot[]> {
-  return (await createSyncClient(config).listSnapshots<WorkspaceSnapshotState>(docId)).snapshots;
+export async function listWorkspaceSnapshots(config: SyncConfig, docId: string): Promise<WorkspaceSnapshotMetadata[]> {
+  return (await createSyncClient(config).listDiskSnapshots(undefined, { docId, includePayload: false })).snapshots;
 }
 
 export async function saveWorkspaceSnapshot(config: SyncConfig, docId: string): Promise<WorkspaceSnapshot> {
@@ -2220,9 +2223,24 @@ export async function saveWorkspaceSnapshot(config: SyncConfig, docId: string): 
 }
 
 export async function restoreWorkspaceSnapshot(
-  config: SyncConfig, docId: string, snapshot: WorkspaceSnapshot,
+  config: SyncConfig, docId: string, snapshot: string | Pick<WorkspaceSnapshotMetadata, 'id'> | WorkspaceSnapshot,
 ): Promise<void> {
-  const { document } = snapshot.state;
+  let state: WorkspaceSnapshotState;
+  if (typeof snapshot === 'object' && 'state' in snapshot && snapshot.state) {
+    state = snapshot.state;
+  } else {
+    const snapshotId = typeof snapshot === 'string' ? snapshot : snapshot.id;
+    try {
+      const remote = await createSyncClient(config).getDiskSnapshot<WorkspaceSnapshotState>(snapshotId, undefined, { docId });
+      state = remote.payload;
+    } catch (error) {
+      if (error instanceof SyncHttpError && error.status === 404) {
+        throw new Error(t('sync.snapshot.restoreNotFound'));
+      }
+      throw error;
+    }
+  }
+  const { document } = state ?? {};
   if (!document || document.id !== docId) throw new Error('快照与当前文档不匹配');
   const documentOp = createSyncOperation('documents', docId, docId, document);
   await assertWorkspaceSyncAccount(config);
@@ -2235,19 +2253,19 @@ export async function restoreWorkspaceSnapshot(
     const allOps: SyncOperation[] = [documentOp];
     for (const collection of inkCollections) {
       const currentRows = await documentRows(collection, docId);
-      let snapshotRows = collection === 'docRefs' || collection === 'pageFrames' ? snapshot.state[collection] ?? [] : snapshot.state[collection];
+      let snapshotRows = collection === 'docRefs' || collection === 'pageFrames' ? state[collection] ?? [] : state[collection];
       if (!Array.isArray(snapshotRows) || snapshotRows.some((row) => documentIdForTarget(row.targetId) !== docId)) {
         throw new Error('快照批注的文档目标无效');
       }
-      if (collection === 'clips') snapshotRows = await rehydrateSnapshotMedia(snapshot.state.clips, 'clips');
-      if (collection === 'images') snapshotRows = await rehydrateSnapshotMedia(snapshot.state.images, 'images');
+      if (collection === 'clips') snapshotRows = await rehydrateSnapshotMedia(state.clips, 'clips');
+      if (collection === 'images') snapshotRows = await rehydrateSnapshotMedia(state.images, 'images');
       const saved = new Set(snapshotRows.map(({ id }) => id));
       for (const row of currentRows) {
         if (!saved.has(row.id)) allOps.push(createSyncOperation(collection, docId, row.id));
       }
       for (const row of snapshotRows) allOps.push(createSyncOperation(collection, docId, row.id, row));
       if (collection === 'docRefs') {
-        const cards = snapshot.state.docRefs ?? [];
+        const cards = state.docRefs ?? [];
         const deleted = currentRows.filter(({ id }) => !saved.has(id));
         const linkIds = [...deleted, ...cards].map(({ id }) => docRefLinkId(id));
         const links = await inkDb.spatialLinks.bulkGet(linkIds);

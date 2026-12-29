@@ -283,12 +283,12 @@ describe('smart selection in the mounted ink canvas', () => {
       pointer(canvas, 'pointermove', [156, 150], 'pen');
     });
     await act(() => new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }));
-    expect(toolbar()).toBeNull();
+    expect(toolbar()?.classList.contains('is-transforming')).toBe(true);
     expect(contentUndoCount()).toBe(1);
     expect(undoCount()).toBe(2);
     act(() => pointer(canvas, 'pointerup', [156, 150], 'pen'));
     expect(selectedIds()).toEqual(['stroke']);
-    expect(toolbar()).not.toBeNull();
+    expect(toolbar()?.classList.contains('is-transforming')).toBe(false);
     expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(2);
     expect(selection().strokes[0].points).toEqual(stroke.points.map((point) => ({ ...point, x: point.x + 6 })));
     expect(contentUndoCount()).toBe(2);
@@ -331,7 +331,13 @@ describe('smart selection in the mounted ink canvas', () => {
     expect(selectedIds()).toEqual(['note']);
     const corners = [...mount.querySelectorAll<HTMLButtonElement>('.ink-corner-handle')];
     expect(corners).toHaveLength(4);
-    expect(corners.map(({ style }) => [parseFloat(style.left), parseFloat(style.top)])).toEqual([
+    expect(corners.map(({ style }) => {
+      expect(style.left).toBe('');
+      expect(style.top).toBe('');
+      const match = style.transform.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)/);
+      expect(match).not.toBeNull();
+      return [parseFloat(match![1]), parseFloat(match![2])];
+    })).toEqual([
       [27, 27], [63, 27], [63, 63], [27, 63],
     ]);
     expect(mount.querySelector('.ink-selection-interior')?.getAttribute('points')).toBe('40,40 50,40 50,50 40,50');
@@ -419,10 +425,10 @@ describe('smart selection in the mounted ink canvas', () => {
       });
       expect(selection().strokes[0]).toBe(stroke);
       expect(mount.querySelector('output')?.textContent?.trim()).toBe('115%');
-      expect(mount.querySelector('.ink-selection-actions')).toBeNull();
+      expect(mount.querySelector('.ink-selection-actions')?.classList.contains('is-transforming')).toBe(true);
       act(() => { vi.advanceTimersByTime(1); });
       expect(undoCount()).toBe(1);
-      expect(toolbar()).not.toBeNull();
+      expect(toolbar()?.classList.contains('is-transforming')).toBe(false);
       const scaled = selection().strokes[0];
       const scale = Math.exp(200 * 0.0007);
       expect(scaled.brush.size).toBeCloseTo(locked ? 2 : 2 * scale);
@@ -561,7 +567,7 @@ describe('smart selection in the mounted ink canvas', () => {
         vi.advanceTimersByTime(349);
       });
       expect(mount.querySelector('output')?.textContent).toBe('90°');
-      expect(toolbar()).toBeNull();
+      expect(toolbar()?.classList.contains('is-transforming')).toBe(true);
       expect(selection().strokes[0]).toBe(stroke);
       expect(undoCount()).toBe(0);
 
