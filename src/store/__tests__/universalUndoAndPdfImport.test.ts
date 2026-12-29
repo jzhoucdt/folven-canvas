@@ -947,7 +947,7 @@ describe('selection history', () => {
     get().undo(targetId);
     expect(selection()).toEqual([]);
     expect(get().strokesByTarget[targetId]).toEqual([]);
-    expect(get().undoByTarget[targetId]).toEqual([]);
+    expect(get().undoByTarget[targetId]).toBeUndefined();
     get().redo(targetId);
     expect(get().strokesByTarget[targetId]).toEqual([first]);
 

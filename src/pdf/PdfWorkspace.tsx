@@ -22,7 +22,7 @@ import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { PdfPageFrame, type PageFrame, type PageSize } from './PdfPageFrame';
 import { effectiveMarginPx } from './margin';
 import { PdfRasterPriority } from './pdfRasterPool';
-import { prepareRasterBlob, registerPdfRasterSource } from './pdfRasterBackend';
+import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
 import { createReadingPositionWriter, readingFocusPosition, readingOffsetRatio, restoreReadingScrollTop } from './readingPosition';
 import { pageRenderWindow } from './pageRenderWindow';
 import { listPdfPages, resolveActivePdfPage, VIRTUAL_PDF_PAGE_SIZE, type OrderedPdfPage } from './pdfPageOrder';
@@ -209,8 +209,8 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       task = loadPdf(input instanceof Uint8Array ? input.slice() : input);
       const pdf = await task.promise;
       controller.signal.throwIfAborted();
-      const blob = input instanceof Uint8Array && prepareRasterBlob(input);
-      if (blob) releaseRaster = registerPdfRasterSource(pdf, blob, source?.sha256);
+      const raster = input instanceof Uint8Array ? prepareRasterSource(input) : undefined;
+      if (raster) releaseRaster = registerPdfRasterSource(pdf, raster);
       return { pdf, firstPage: await pdf.getPage(1), transport: input instanceof InkPdfRangeTransport ? input : undefined };
     }
     const fallback = async (error: unknown) => {
