@@ -141,6 +141,7 @@ export interface InkTranscription {
   updatedAt: number;
   strokeCount?: number;
   strokeHash?: string;
+  geometryHash?: string;
   /** @deprecated Legacy payloads are stripped on read and write. */
   strokeIds?: string[];
 }

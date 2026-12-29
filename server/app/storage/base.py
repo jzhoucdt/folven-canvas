@@ -62,6 +62,8 @@ class MediaStorage(Protocol):
     Backends with server-side copy may also expose promote_verified(source_key,
     destination_key, meta, content_type). Verification can return metadata without
     a SHA-256 when the provider only exposes the size and object version.
+    Backends that support overriding download response headers may accept
+    content_encoding as an optional presign_download keyword.
     """
 
     backend: str
@@ -125,11 +127,31 @@ def backup_key(owner: str, backup_id: str) -> str:
     return f"{storage_prefix()}/backups/{_segment(owner)}/{_segment(backup_id)}.inkos"
 
 
-def thumbnail_key(sha256: str, batch_index: int | None = None) -> str:
+def thumbnail_key(sha256: str, batch_index: int | None = None, owner: str | None = None) -> str:
     if not SHA256.fullmatch(sha256) or (batch_index is not None and batch_index < 0):
         raise ValueError("Invalid thumbnail key")
     name = "manifest.json" if batch_index is None else f"{batch_index:04d}.webp-pack"
+    if owner is not None:
+        return f"{storage_prefix()}/thumbnails/{_segment(owner)}/{sha256}/{name}"
     return f"{storage_prefix()}/thumbnails/{sha256}/{name}"
+
+
+def converted_pdf_key(sha256: str) -> str:
+    if not SHA256.fullmatch(sha256):
+        raise ValueError("Invalid converted PDF SHA-256")
+    return f"{storage_prefix()}/converted/pptx/{sha256[:2]}/{sha256}.pdf"
+
+
+def share_bundle_chunk_key(share_id: str, digest: str, encoding: str = "gzip") -> str:
+    if not SHA256.fullmatch(digest) or encoding not in {"identity", "gzip", "zstd"}:
+        raise ValueError("Invalid share bundle chunk key")
+    return f"{storage_prefix()}/share-bundles/{_segment(share_id)}/{digest}.{encoding}"
+
+
+def share_bundle_manifest_key(share_id: str, kind: str, version_hash: str) -> str:
+    if not SHA256.fullmatch(version_hash) or kind not in {"skeleton", "checkpoint"}:
+        raise ValueError("Invalid share bundle manifest key")
+    return f"{storage_prefix()}/share-bundles/{_segment(share_id)}/manifests/{kind}-{version_hash}.json"
 
 
 def validate_content_md5(content_md5: str | None, data: bytes | None = None) -> None:
