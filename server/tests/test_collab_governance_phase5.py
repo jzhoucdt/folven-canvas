@@ -519,3 +519,64 @@ def test_account_purge_repairs_shared_head_for_surviving_collaborators(env):
         head = env.db.entity_history(run, OWNER_ID, "strokes", "shared-ink", WS, document_id=WS)
     assert (head["cursor"], head["winner_author"]) == (winner, OWNER_ID)
     assert (head["latest_cursor"], head["latest_author"]) == (latest, CAROL_ID)
+
+
+def test_shared_child_document_snapshots_enforce_document_acl_and_private_filter(env):
+    client = env.client
+    policy(env)
+    invite(env, BOB_EMAIL)
+
+    child_id = "child-doc-snapshots"
+    push(env, operation("documents", child_id, timestamp=10, value={
+        "kind": "board",
+        "title": "Shared Child",
+        "parentWorkspaceId": WS,
+        "layers": [layer("shared-layer", OWNER_ID), layer("owner-private", OWNER_ID, private=True)],
+    }))
+
+    snapshot_body = {
+        "id": "child-snap-1",
+        "createdAt": 1_700_000_000_001,
+        "state": {
+            "document": {
+                "id": child_id,
+                "parentWorkspaceId": WS,
+                "title": "Shared Child",
+                "layers": [layer("shared-layer", OWNER_ID), layer("owner-private", OWNER_ID, private=True)],
+            },
+            "strokes": [
+                {"id": "public-stroke", "layerId": "shared-layer", "text": "visible"},
+                {"id": "secret-stroke", "layerId": "owner-private", "text": "owner-only"},
+            ],
+        },
+    }
+    saved = client.post(f"/api/documents/{child_id}/snapshots", headers=OWNER, json=snapshot_body)
+    assert saved.status_code == 201, saved.text
+
+    for headers in (OWNER, BOB):
+        listed = client.get("/api/snapshots", params={"docId": child_id, "includePayload": "false"}, headers=headers)
+        assert listed.status_code == 200, listed.text
+        snapshots = listed.json()["snapshots"]
+        assert len(snapshots) == 1
+        assert snapshots[0]["id"] == "child-snap-1"
+        assert snapshots[0]["workspaceId"] == child_id
+        assert "payload" not in snapshots[0]
+        assert "state" not in snapshots[0]
+
+    denied_list = client.get("/api/snapshots", params={"docId": child_id, "includePayload": "false"}, headers=CAROL)
+    assert denied_list.status_code == 403
+    denied_get = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=CAROL)
+    assert denied_get.status_code == 403
+
+    owner_snap = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=OWNER)
+    assert owner_snap.status_code == 200
+    assert "owner-only" in owner_snap.text
+    assert "visible" in owner_snap.text
+
+    bob_snap = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=BOB)
+    assert bob_snap.status_code == 200
+    assert "visible" in bob_snap.text
+    assert "owner-only" not in bob_snap.text
+
+    missing = client.get("/api/snapshots/does-not-exist", params={"docId": child_id}, headers=BOB)
+    assert missing.status_code == 404
