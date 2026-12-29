@@ -185,4 +185,43 @@ describe('fetchShareBundle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(callbacks.onIncremental).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])('reads authorized chunks when the signed endpoint is available: %s', async (available) => {
+    const snapshots = await split(JSON.stringify(snapshot), chunkBytes);
+    const [hash] = snapshots.hashes;
+    const signedUrl = `https://cdn.example.test/chunks/${hash}.identity?signature=abc`;
+    const manifest = {
+      shareId: snapshot.share.id, workspaceId: snapshot.workspace.id, cursor: 10,
+      snapshotChunks: snapshots.hashes, opChunks: [],
+      snapshotBytes: snapshots.bytes, opBytes: 0, encoding: 'identity', chunkBytes, createdAt: 100,
+    };
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      if (input === signedUrl) {
+        expect(init?.headers).toBeUndefined();
+        expect(init).toMatchObject({ credentials: 'omit', referrerPolicy: 'no-referrer' });
+        if (!available) throw new TypeError('Failed to fetch');
+        return new Response(snapshots.chunks.get(hash));
+      }
+      const url = new URL(input);
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Token')).toBe(token);
+      expect(new Headers(init?.headers).get('X-InkOS-Share-Session')).toBe(sessionToken);
+      if (url.pathname === bundlePath) {
+        expect(url.searchParams.has('presign')).toBe(false);
+        return Response.json(manifest);
+      }
+      if (url.searchParams.get('presign') === '1') return Response.json({ direct: true, url: signedUrl });
+      return new Response(snapshots.chunks.get(hash));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const callbacks = { onSnapshot: vi.fn(), onIncremental: vi.fn() };
+    await expect(fetchShareBundle(serverUrl, token, sessionToken, undefined, callbacks))
+      .resolves.toEqual({ cursor: 10, source: 'bundle' });
+    expect(callbacks.onSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot);
+    const chunkUrl = `${serverUrl}${bundlePath}/chunk/${hash}?encoding=identity`;
+    const requests = [`${serverUrl}${bundlePath}?encoding=gzip`, `${chunkUrl}&presign=1`, signedUrl];
+    if (!available) requests.push(chunkUrl);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(requests);
+  });
 });
