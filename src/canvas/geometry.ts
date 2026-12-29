@@ -25,6 +25,11 @@ export const scaleAround = (pivot: Point, sx: number, sy = sx): Matrix => ({
 export const flipMatrix = (pivot: Point, axis: 'horizontal' | 'vertical'): Matrix =>
   scaleAround(pivot, axis === 'horizontal' ? -1 : 1, axis === 'vertical' ? -1 : 1);
 
+export function isTranslationOrUniformScale(m: Matrix): boolean {
+  return Math.abs(m.b) < 1e-6 && Math.abs(m.c) < 1e-6 && m.a > 1e-6
+    && Math.abs(m.a - m.d) <= 1e-5 * Math.max(1, Math.abs(m.a));
+}
+
 export function rotateAround(pivot: Point, radians: number): Matrix {
   const a = Math.cos(radians), b = Math.sin(radians);
   return { a, b, c: -b, d: a, e: pivot.x * (1 - a) + pivot.y * b, f: pivot.y * (1 - a) - pivot.x * b };
@@ -261,11 +266,13 @@ export function transformSelection(selection: InkSelection, m: Matrix, { scaleSt
       const shape = stroke.shape && transformShapeStroke(stroke.shape, m, widthScale, scaleStrokeWidth);
       const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) :
         stroke.points.map((p) => ({ ...p, ...applyMatrix(p, m) }));
+      const preserveTranscription = isTranslationOrUniformScale(m) && Boolean(stroke.transcription);
       const next = { ...stroke, shape, points,
         snappedShape: stroke.snappedShape && transformShape(stroke.snappedShape, m),
         rulerSnap: stroke.rulerSnap && { start: applyMatrix(stroke.rulerSnap.start, m), end: applyMatrix(stroke.rulerSnap.end, m) },
         brush: scaleStrokeWidth ? { ...stroke.brush, size: Math.max(.25, stroke.brush.size * widthScale) } : stroke.brush,
-        cluster_id: null, transcription: undefined, dirty: true, updatedAt: now };
+        cluster_id: preserveTranscription ? stroke.cluster_id : null,
+        transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: now };
       return { ...next, bbox: strokeBounds(next) };
     }),
     notes: selection.notes.map((note) => ({ ...object(note), updatedAt: now })),

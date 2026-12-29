@@ -60,17 +60,23 @@ function destroyInstance(instance?: CaptchaInstance) {
 }
 
 function suspendDialog(dialog: HTMLDialogElement | null) {
-  if (!dialog?.open) return () => undefined;
+  if (!dialog?.hasAttribute('open')) return () => undefined;
   const activeElement = document.activeElement;
   // The SDK mounts its popup in the document body, outside the native dialog's top layer.
-  dialog.close();
+  const canChangeModalState = typeof dialog.close === 'function' && typeof dialog.showModal === 'function';
+  if (canChangeModalState) dialog.close();
   dialog.dataset.cloudCaptcha = '';
-  dialog.show();
+  if (canChangeModalState) {
+    if (typeof dialog.show === 'function') dialog.show();
+    else dialog.setAttribute('open', '');
+  }
   return () => {
     delete dialog.dataset.cloudCaptcha;
-    if (!dialog.isConnected || !dialog.open) return;
-    dialog.close();
-    dialog.showModal();
+    if (!dialog.isConnected || !dialog.hasAttribute('open')) return;
+    if (canChangeModalState) {
+      dialog.close();
+      dialog.showModal();
+    }
     if (activeElement instanceof HTMLElement && dialog.contains(activeElement)) activeElement.focus();
   };
 }
