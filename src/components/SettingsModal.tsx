@@ -25,7 +25,7 @@ import { resolveBoardPaper, useInkStore } from '../store/useInkStore';
 import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, type SyncConfig } from '../sync/syncClient';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
-import { abortAccountWorkspaceSync, countPendingAccountSyncOps, listWorkspaceSnapshots, restoreWorkspaceSnapshot, saveWorkspaceSnapshot, type WorkspaceSnapshot } from '../sync/workspaceSync';
+import { abortAccountWorkspaceSync, countPendingAccountSyncOps, listWorkspaceSnapshots, restoreWorkspaceSnapshot, saveWorkspaceSnapshot, type WorkspaceSnapshotMetadata } from '../sync/workspaceSync';
 import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAction, StylusSettings, WorkspaceSettings } from '../types/ink';
 import { getOpticalTier, mountSpringLens, setOpticalTier, subscribeGlassTelemetry } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -551,7 +551,7 @@ function SnapshotSettings({ config }: { config: SyncConfig }) {
   const available = documents.filter((document) => document.trashedAt === null);
   const [selected, setSelected] = useState(activeTab ?? '');
   const id = available.some((document) => document.id === selected) ? selected : available[0]?.id;
-  const [result, setResult] = useState<{ id: string; snapshots: WorkspaceSnapshot[] }>();
+  const [result, setResult] = useState<{ id: string; snapshots: WorkspaceSnapshotMetadata[] }>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const { serverUrl, authToken } = config;
@@ -1132,11 +1132,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   }, [isMobile]);
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
-    if (isMobile) {
-      buttons.current[activeSection.id]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-    }
+    buttons.current[activeSection.id]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     railLens.current?.sync(true);
-  }, [activeSection.id, isMobile]);
+  }, [activeSection.id]);
   function renderSection(id: SettingsSectionId): ReactNode {
     switch (id) {
       case 'sync': return <SyncSettings syncStatus={syncStatus} onCloudAuth={onCloudAuth} onServerSwitch={setServerSwitch} />;

@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { APP_VERSION } from '../../runtime/appUpdater';
+import { t } from '../../i18n';
 import { defaultWorkspaceSettings } from '../../store/libraryState';
 import { useInkStore } from '../../store/useInkStore';
 import { SettingsModal } from '../SettingsModal';
@@ -80,7 +81,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
 
     const { container } = render(<SettingsModal onClose={onClose} />);
 
-    const tablist = screen.getByRole('tablist', { name: '设置分类' });
+    const tablist = screen.getByRole('tablist', { name: t('settings.categoriesAria') });
     expect(tablist.getAttribute('aria-orientation')).toBe('horizontal');
 
     expect(mountSpringLensMock).toHaveBeenCalledWith(
@@ -91,7 +92,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
       }),
     );
 
-    const closeButtons = screen.getAllByRole('button', { name: '关闭' });
+    const closeButtons = screen.getAllByRole('button', { name: t('app.close') });
     expect(closeButtons).toHaveLength(1);
     expect(container.querySelector('.settings-rail-head .ink-dialog-close-btn')).toBe(closeButtons[0]);
     expect(container.querySelector('.settings-header .ink-dialog-close-btn')).toBeNull();
@@ -101,11 +102,11 @@ describe('SettingsModal mobile vs desktop layout', () => {
     expect(container.querySelector('footer.settings-rail-version')).toBeNull();
 
     scrollIntoView.mockClear();
-    const syncTab = screen.getByRole('tab', { name: '同步与账号' });
+    const syncTab = screen.getByRole('tab', { name: t('settings.tabs.sync') });
     fireEvent.click(syncTab);
     expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
 
-    const aboutTab = screen.getByRole('tab', { name: '关于与许可证' });
+    const aboutTab = screen.getByRole('tab', { name: t('settings.tabs.about') });
     fireEvent.click(aboutTab);
     const panel = screen.getByRole('tabpanel');
     expect(panel.textContent).toContain(`v${APP_VERSION}`);
@@ -119,7 +120,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
 
     const { container } = render(<SettingsModal onClose={onClose} />);
 
-    const tablist = screen.getByRole('tablist', { name: '设置分类' });
+    const tablist = screen.getByRole('tablist', { name: t('settings.categoriesAria') });
     expect(tablist.getAttribute('aria-orientation')).toBe('vertical');
 
     expect(mountSpringLensMock).toHaveBeenCalledWith(
@@ -130,7 +131,7 @@ describe('SettingsModal mobile vs desktop layout', () => {
       }),
     );
 
-    const closeButtons = screen.getAllByRole('button', { name: '关闭' });
+    const closeButtons = screen.getAllByRole('button', { name: t('app.close') });
     expect(closeButtons).toHaveLength(1);
     expect(container.querySelector('.settings-header .ink-dialog-close-btn')).toBe(closeButtons[0]);
     expect(container.querySelector('.settings-rail-head .ink-dialog-close-btn')).toBeNull();
@@ -138,6 +139,34 @@ describe('SettingsModal mobile vs desktop layout', () => {
     const footer = container.querySelector('footer.settings-rail-version');
     expect(footer).not.toBeNull();
     expect(footer?.textContent).toContain(`v${APP_VERSION}`);
+  });
+
+  it('scrolls the active rail tab into view on desktop selection and keyboard navigation', () => {
+    createMockMatchMedia(false);
+    const previousScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      render(<SettingsModal initialTab="about" onClose={vi.fn()} />);
+      const aboutTab = screen.getByRole('tab', { name: t('settings.tabs.about') });
+      expect(aboutTab.getAttribute('aria-selected')).toBe('true');
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(aboutTab);
+
+      scrollIntoView.mockClear();
+      const syncTab = screen.getByRole('tab', { name: t('settings.tabs.sync') });
+      fireEvent.click(syncTab);
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(syncTab);
+
+      scrollIntoView.mockClear();
+      const tablist = screen.getByRole('tablist', { name: t('settings.categoriesAria') });
+      fireEvent.keyDown(tablist, { key: 'End' });
+      expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(aboutTab);
+    } finally {
+      Element.prototype.scrollIntoView = previousScrollIntoView;
+    }
   });
 
   it('switches cleanly between desktop and mobile across the 40rem breakpoint without losing the active tab', () => {

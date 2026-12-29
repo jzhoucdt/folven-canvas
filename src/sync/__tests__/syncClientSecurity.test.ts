@@ -7,6 +7,24 @@ const authToken = 'test-credential';
 afterEach(() => vi.unstubAllGlobals());
 
 describe('sync request credentials', () => {
+  it('supports docId metadata listing and on-demand snapshot detail queries', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ snapshots: [{ id: 'revision-1', workspaceId: 'doc-1', createdAt: 1 }] }))
+      .mockResolvedValueOnce(Response.json({ id: 'revision-1', workspaceId: 'doc-1', createdAt: 1, payload: { document: { id: 'doc-1' } } }));
+    vi.stubGlobal('fetch', fetch);
+    const client = createSyncClient({ serverUrl: trustedServerUrl, authToken });
+
+    await expect(client.listDiskSnapshots(undefined, { docId: 'doc-1', includePayload: false }))
+      .resolves.toMatchObject({ snapshots: [{ id: 'revision-1' }] });
+    await expect(client.getDiskSnapshot<{ document: { id: string } }>('revision-1', undefined, { docId: 'doc-1' }))
+      .resolves.toMatchObject({ payload: { document: { id: 'doc-1' } } });
+
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      `${trustedServerUrl}/api/snapshots?docId=doc-1&includePayload=false`,
+      `${trustedServerUrl}/api/snapshots/revision-1?docId=doc-1`,
+    ]);
+  });
+
   it('resolves deferred transfer retries against the active account configuration', () => {
     const release = setActiveSyncAccountResolver(() => ({ serverUrl: trustedServerUrl, authToken: 'fresh-token', accountId: 'fresh-account' }));
     try {

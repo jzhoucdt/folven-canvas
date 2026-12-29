@@ -1,7 +1,6 @@
-import katexCss from 'katex/dist/katex.min.css?raw';
 import { getSelectionBounds, objectCorners, type Point } from './geometry';
 import { groupLayerContent, visibleLayerContent } from './layerContent';
-import { escapeHtml, renderMarkdown } from './markdown';
+import { escapeHtml, renderMarkdownAsync } from './markdown';
 import { isDarkPaper, renderPaper } from './paperRenderer';
 import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { computePointsBBox } from '../engine/spatialIndex';
@@ -16,7 +15,6 @@ const attribute = 'data-inkos-clipboard';
 const maxSerializedLength = 64 * 1024 * 1024;
 const imageUrlPattern = /^data:image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,/i;
 const sha256Pattern = /^[a-f0-9]{64}$/i;
-const fontUrls = import.meta.glob('/node_modules/katex/dist/fonts/*.woff2', { eager: true, query: '?url', import: 'default' });
 let fallback: { serialized: string; text: string } | undefined;
 let svgMathCss: Promise<string> | undefined;
 
@@ -136,6 +134,7 @@ function applyPosition(context: CanvasRenderingContext2D, object: { x: number; y
 
 function mathStyles(): Promise<string> {
   svgMathCss ??= (async () => {
+    const { fontUrls, katexCss } = await import('./katexExportStyles');
     const faces = [...katexCss.matchAll(/@font-face\{([^{}]*?)src:url\(fonts\/([^()]+\.woff2)\)[^{}]*?\}/g)];
     const embedded = await Promise.all(faces.map(async ([, properties, name]) => {
       const url = fontUrls[`/node_modules/katex/dist/fonts/${name}`];
@@ -163,7 +162,7 @@ const noteExportStyles = `
   table{border-collapse:collapse}th,td{padding:3px 6px;border:1px solid #999}`;
 
 export async function renderNoteImage(note: MarkdownNote, width: number, height: number, color: string): Promise<HTMLImageElement | null> {
-  const html = renderMarkdown(note.content);
+  const html = await renderMarkdownAsync(note.content);
   const body = document.createElementNS('http://www.w3.org/1999/xhtml', 'div');
   body.setAttribute('class', 'note');
   body.setAttribute('style', `width:${width}px;height:${height}px;color:${color}`);
