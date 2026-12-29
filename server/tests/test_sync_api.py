@@ -1,9 +1,13 @@
+import asyncio
+from functools import partial
 import gzip
 import hashlib
 import json
+from threading import get_ident
 import tracemalloc
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from server.app.db import Database
@@ -643,6 +647,86 @@ def test_plain_snapshot_upload_stays_compatible(client):
     payload = {"id": "plain-a", "createdAt": 202, "state": {"strokes": []}}
 
     assert client.post(url, json=payload).json() == payload
+
+
+def test_gzip_snapshot_upload_supports_multimember_and_content_encodings(client, monkeypatch):
+    from server.app import main
+
+    url = "/api/documents/board-1/snapshots"
+    payload = {"id": "multi-a", "createdAt": 204, "state": {"strokes": [{"id": "s1"}]}}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    split = len(raw) // 2
+    multimember = gzip.compress(raw[:split]) + b"\0\0\0" + gzip.compress(raw[split:]) + b"\0\0"
+    saved = client.post(url, content=multimember, headers={"Content-Encoding": "gzip"})
+    assert saved.status_code == 201
+    assert saved.json() == payload
+
+    for encoding, encode in (("x-gzip", gzip.compress), ("identity", bytes)):
+        payload = {**payload, "id": f"{encoding}-a"}
+        saved = client.post(url, content=encode(json.dumps(payload).encode()), headers={"Content-Encoding": encoding})
+        assert saved.status_code == 201
+        assert saved.json() == payload
+
+    for invalid in (b"", gzip.compress(raw)[:-4]):
+        response = client.post(url, content=invalid, headers={"Content-Encoding": "gzip"})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid gzip snapshot body"
+
+    monkeypatch.setattr(main, "MAX_SNAPSHOT_BODY_BYTES", 32)
+    too_large = client.post(url, content=b'{"state":{"value":"' + b"x" * 64 + b'"}}')
+    assert too_large.status_code == 413
+    assert too_large.json()["detail"] == "Snapshot body too large"
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+def test_snapshot_upload_offloads_file_io_and_decompression(database, monkeypatch, encoding):
+    from server.app import main
+
+    app = create_app(database)
+    temporary_file = main.tempfile.TemporaryFile
+    decompressobj = main.zlib.decompressobj
+    payload = {"id": "offloaded", "state": {"strokes": []}, "createdAt": 207}
+    raw = json.dumps(payload).encode()
+
+    async def exercise():
+        event_loop_thread = get_ident()
+
+        def on_worker(function, *args, **kwargs):
+            assert get_ident() != event_loop_thread, f"{function.__name__} ran on the event loop"
+            return function(*args, **kwargs)
+
+        def tracked_file(*args, **kwargs):
+            file = on_worker(temporary_file, *args, **kwargs)
+            for name in ("write", "flush", "tell", "seek", "read", "close"):
+                setattr(file, name, partial(on_worker, getattr(file, name)))
+            return file
+
+        class TrackedInflater:
+            def __init__(self, *args):
+                self.inflater = on_worker(decompressobj, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.inflater, name)
+
+            def decompress(self, *args):
+                return on_worker(self.inflater.decompress, *args)
+
+        async with app.router.lifespan_context(app):
+            monkeypatch.setattr(main.tempfile, "TemporaryFile", tracked_file)
+            monkeypatch.setattr(main.zlib, "decompressobj", TrackedInflater)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            ) as client:
+                response = await client.post(
+                    "/api/documents/offload-doc/snapshots",
+                    content=gzip.compress(raw) if encoding == "gzip" else raw,
+                    headers={"Content-Encoding": encoding, "Accept-Encoding": "identity"},
+                )
+                assert response.status_code == 201
+                assert response.json() == payload
+                assert int(response.headers["Content-Length"]) == len(response.content)
+
+    asyncio.run(exercise())
 
 
 def test_wave3_snapshot_round_trip(client, wave3_workspace):

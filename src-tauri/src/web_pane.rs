@@ -1,10 +1,10 @@
 //! Desktop study panes are child webviews. Remote content never receives IPC
 //! privileges. Application webviews address their own panes, and selection
 //! drops can target the visible pane under the cursor.
+use crate::{net_policy, platform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     LogicalPosition, LogicalSize, Manager, State, Webview, WebviewUrl,
 };
-use url::{Host, Url};
+use url::Url;
 
 const FULLSCREEN_LOCK: &str = r#"
 (() => {
@@ -56,50 +56,13 @@ const FULLSCREEN_LOCK: &str = r#"
 })();
 "#;
 
-fn private_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || [a, b, c] == [192, 0, 0]
-        || (a == 198 && (18..=19).contains(&b))
-}
-
-fn allowed(url: &Url) -> bool {
-    if !matches!(url.scheme(), "https" | "http")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return false;
-    }
-    match url.host() {
-        Some(Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
-            host.contains('.')
-                && !host.ends_with(".localhost")
-                && !host.ends_with(".local")
-                && !host.ends_with(".internal")
-                && !host.ends_with(".home.arpa")
-        }
-        Some(Host::Ipv4(ip)) => !private_ipv4(ip),
-        Some(Host::Ipv6(ip)) => {
-            (ip.segments()[0] & 0xe000) == 0x2000 && ip.segments()[..2] != [0x2001, 0xdb8]
-        }
-        None => false,
-    }
-}
-
 fn validate_url(raw: &str) -> Result<Url, String> {
-    if raw.contains('\\') || raw.chars().any(char::is_control) {
+    if net_policy::has_control_or_backslash(raw) {
         return Err("Invalid characters in web pane address".into());
     }
     Url::parse(raw)
         .ok()
-        .filter(allowed)
+        .filter(net_policy::is_public_http_url)
         .ok_or_else(|| "Expected a public HTTP(S) URL".into())
 }
 
@@ -111,7 +74,7 @@ fn redirect_popup(
     if closing.load(Ordering::SeqCst) {
         return NewWindowResponse::Deny;
     }
-    if allowed(&url) {
+    if net_policy::is_public_http_url(&url) {
         navigate(url);
     }
     NewWindowResponse::Deny
@@ -675,7 +638,9 @@ pub(crate) async fn web_pane_open(
     let builder = WebviewBuilder::new(pane.label.clone(), WebviewUrl::External(url))
         .disable_drag_drop_handler()
         .data_directory(data_dir)
-        .on_navigation(move |url| !navigation_closing.load(Ordering::SeqCst) && allowed(url))
+        .on_navigation(move |url| {
+            !navigation_closing.load(Ordering::SeqCst) && net_policy::is_public_http_url(url)
+        })
         .on_new_window(move |url, _| {
             redirect_popup(&popup_pane.closing, url, |destination| {
                 if let Ok(view) = child(&owner, &popup_pane) {
@@ -690,7 +655,7 @@ pub(crate) async fn web_pane_open(
             }
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 #[cfg(not(windows))]
-                if allowed(payload.url()) {
+                if net_policy::is_public_http_url(payload.url()) {
                     let _ = on_navigation.send(NavigationState {
                         url: payload.url().to_string(),
                     });
@@ -760,7 +725,9 @@ pub(crate) async fn web_pane_open_external(
 ) -> Result<(), String> {
     let pane = registry.get(&pane_key(&webview, pane_id)?)?;
     let current = child(&webview, &pane)?.url().map_err(message)?;
-    tauri::async_runtime::spawn_blocking(move || open_current_url(&current, open_system_browser))
+    tauri::async_runtime::spawn_blocking(move || {
+        open_current_url(&current, platform::open_system_url)
+    })
         .await
         .map_err(message)?
 }
@@ -769,42 +736,10 @@ fn open_current_url(
     current: &Url,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !allowed(current) {
+    if !net_policy::is_public_http_url(current) {
         return Err("Expected a public HTTP(S) URL".into());
     }
     open(current.as_str())
-}
-
-#[cfg(windows)]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    use windows::{
-        core::{w, HSTRING},
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    };
-
-    let address = HSTRING::from(url);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
-    if result.0 as isize <= 32 {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "/usr/bin/open"
-    } else {
-        "xdg-open"
-    };
-    let status = std::process::Command::new(opener)
-        .arg(url)
-        .status()
-        .map_err(message)?;
-    if !status.success() {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -821,17 +756,66 @@ pub(crate) async fn web_pane_set_bounds(
     let view = child(&webview, &pane)?;
     if bounds.hidden() {
         view.hide().map_err(message)?;
+        parking::suspend_webview(&view);
     } else {
         view.set_position(bounds.position()).map_err(message)?;
         view.set_size(bounds.size()).map_err(message)?;
         if pane.bounds.hidden() {
             view.show().map_err(message)?;
+            parking::resume_webview(&view);
         }
     }
     if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
         entry.bounds = bounds;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod parking {
+    use super::*;
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+    };
+    use windows_core::Interface;
+
+    pub(super) fn suspend_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let handler = TrySuspendCompletedHandler::create(Box::new(|status, suspended| {
+                let _ = (status, suspended);
+                Ok(())
+            }));
+            let _ = core.TrySuspend(&handler);
+        });
+        let _ = result;
+    }
+
+    pub(super) fn resume_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let _ = core.Resume();
+        });
+        let _ = result;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod parking {
+    use super::Webview;
+
+    pub(super) fn suspend_webview(_view: &Webview) {}
+    pub(super) fn resume_webview(_view: &Webview) {}
 }
 
 #[tauri::command]

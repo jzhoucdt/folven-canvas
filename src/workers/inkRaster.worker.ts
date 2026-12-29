@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import '../polyfills';
 import { InkRasterCache, rasterizeInkTile } from './inkRaster';
 import type { InkRasterMessage, InkRasterResponse } from './inkRaster';
 
@@ -9,6 +10,10 @@ const cache = new InkRasterCache();
 scope.onmessage = ({ data }: MessageEvent<InkRasterMessage>) => {
   if ('kind' in data && data.kind === 'delete') {
     cache.remove(data.strokeIds);
+    return;
+  }
+  if ('kind' in data && data.kind === 'trim') {
+    cache.trim(data.maxEntries, data.maxGeometry);
     return;
   }
   const id = data.id;

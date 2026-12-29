@@ -1,9 +1,13 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import type { PdfiumRequest } from './pdfium.worker';
 
 type DrawParams = Parameters<PDFPageProxy['render']>[0];
+const PDFIUM_WASM_ESTIMATED_BYTES = 48 * 1024 * 1024;
 let worker: Worker | undefined;
 let loaded: Blob | undefined;
+let loadedBytes = 0;
+let inFlight = 0;
 let sequence = 0;
 let sourceId = 0;
 let idle: ReturnType<typeof setTimeout> | undefined;
@@ -16,6 +20,7 @@ function terminateWorker(target: Worker) {
     idle = undefined;
     worker = undefined;
     loaded = undefined;
+    loadedBytes = 0;
   }
 }
 
@@ -32,7 +37,27 @@ export function closePdfium(blob: Blob) {
   worker?.postMessage({ close: true });
   worker = undefined;
   loaded = undefined;
+  loadedBytes = 0;
 }
+
+function closeIdlePdfium(): number {
+  if (!worker || inFlight > 0) return 0;
+  const freed = PDFIUM_WASM_ESTIMATED_BYTES + loadedBytes;
+  clearTimeout(idle);
+  idle = undefined;
+  worker.postMessage({ close: true });
+  worker = undefined;
+  loaded = undefined;
+  loadedBytes = 0;
+  return freed;
+}
+
+canvasMemoryGovernor.register({
+  id: 'pdfium-worker',
+  tier: 2,
+  getBytes: () => (worker ? PDFIUM_WASM_ESTIMATED_BYTES + loadedBytes : 0),
+  evict: () => closeIdlePdfium(),
+});
 
 function deviceMatrix({ transform, viewport }: DrawParams): number[] {
   if (!transform) return viewport.transform;
@@ -72,6 +97,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
     target.onerror = null;
     target.onmessageerror = null;
   };
+  inFlight++;
   try {
     const pixels = await new Promise<ArrayBuffer>((resolve, reject) => {
       cancel = () => {
@@ -101,6 +127,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
       };
       target.postMessage(request);
       loaded = blob;
+      loadedBytes = blob.size;
     });
     if (signal.aborted) {
       aborted = true;
@@ -113,6 +140,7 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
     }
     throw error;
   } finally {
+    inFlight--;
     cleanup();
     scheduleIdleClose(target, blob);
   }
