@@ -77,6 +77,23 @@ class CanvasPrivacy:
             self._document_layers.values(),
         ) | set(self._document_entities.values())
 
+    def visibility_key(self) -> tuple:
+        """Fingerprint the visibility rules used when filtering a published snapshot."""
+        if not self.has_private:
+            return ()
+
+        def by_document(entry):
+            (document_id, *entity), _ = entry
+            return document_id is not None, document_id or "", entity
+
+        return (
+            tuple(sorted(self.private_layers.items())),
+            tuple(sorted(self.private_entities.items())),
+            tuple(sorted(self._known_documents)),
+            tuple(sorted(self._document_layers.items(), key=by_document)),
+            tuple(sorted(self._document_entities.items(), key=by_document)),
+        )
+
     @staticmethod
     def _remember(index, key, owner):
         if key in index and index[key] != owner:
