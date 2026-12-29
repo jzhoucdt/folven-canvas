@@ -468,7 +468,7 @@ class CanvasIndex:
             near = request.get("nearBbox", request.get("near"))
             result = self.find_free_rect(canvas_target_id, width, height, near=near,
                                          strategy=side_map[side], margin=margin,
-                                         exclude_layers=None, reserve_rects=reserved)
+                                         exclude_layers=exclude_layers, reserve_rects=reserved)
             if result["confidence"] != "high":
                 unplaced.append(index)
                 continue

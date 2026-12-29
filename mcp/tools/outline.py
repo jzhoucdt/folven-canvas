@@ -1,6 +1,7 @@
 """Compact semantic board outlines and ACL-scoped cross-board search."""
 
 from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 from threading import RLock
@@ -20,6 +21,12 @@ _CACHE_LIMIT = 32
 
 def _color(value):
     return normalize_ink_color(value)
+
+
+def _review_color(value):
+    if isinstance(value, str) and value.strip().casefold() in {"dark", "red", "orange", "green", "blue", "purple"}:
+        return value.strip().casefold()
+    return _color(value)
 
 
 def _bbox(box):
@@ -124,24 +131,27 @@ def _outline(store, owner, canvas, bbox, cursor, limit, budget_tokens, include_p
     if full is None:
         clusters = _cluster_records(store, owner, canvas)
         elements = []
-        for op in canvas.operations():
-            if op.get("collection") not in {"notes", "clips", "images", "pageFrames"}:
-                continue
-            value = op.get("value", {})
-            raw = value.get("bbox")
-            if not isinstance(raw, dict):
-                continue
-            box = (raw.get("minX", raw.get("x1", raw.get("x", 0))), raw.get("minY", raw.get("y1", raw.get("y", 0))),
-                   raw.get("maxX", raw.get("x2", raw.get("x", 0) + raw.get("width", 0))),
-                   raw.get("maxY", raw.get("y2", raw.get("y", 0) + raw.get("height", 0))))
-            if bbox is not None and not _intersects(box, (bbox["minX"], bbox["minY"], bbox["maxX"], bbox["maxY"])):
-                continue
-            kind = {"pageFrames": "pageFrame"}.get(op["collection"], op["collection"][:-1])
-            snippet = value.get("content") or value.get("text") or value.get("title") or value.get("label") or ""
-            elements.append({"id": op["entityId"], "kind": kind, "bbox": _bbox(box),
-                             "layerId": value.get("layerId") or "default", "createdAt": value.get("createdAt", op.get("timestamp", 0)),
-                             "updatedAt": value.get("updatedAt", op.get("timestamp", 0)),
-                             "snippet": frame_untrusted_text(str(snippet)[:240])})
+        non_strokes = live_entities(store, owner, ("notes", "clips", "images", "pageFrames"),
+                                    doc_id=canvas.doc_id, target_id=canvas.target)
+        for collection in ("notes", "clips", "images", "pageFrames"):
+            for _, timestamp, value in non_strokes.get(collection, ()):
+                if not canvas.visible_to_caller(value):
+                    continue
+                raw = value.get("bbox")
+                if not isinstance(raw, dict):
+                    continue
+                box = (raw.get("minX", raw.get("x1", raw.get("x", 0))), raw.get("minY", raw.get("y1", raw.get("y", 0))),
+                       raw.get("maxX", raw.get("x2", raw.get("x", 0) + raw.get("width", 0))),
+                       raw.get("maxY", raw.get("y2", raw.get("y", 0) + raw.get("height", 0))))
+                if bbox is not None and not _intersects(box, (bbox["minX"], bbox["minY"], bbox["maxX"], bbox["maxY"])):
+                    continue
+                kind = {"pageFrames": "pageFrame"}.get(collection, collection[:-1])
+                snippet = value.get("content") or value.get("text") or value.get("title") or value.get("label") or ""
+                elements.append({"id": value.get("id"), "kind": kind, "bbox": _bbox(box),
+                                 "layerId": value.get("layerId") or "default",
+                                 "createdAt": value.get("createdAt", timestamp),
+                                 "updatedAt": value.get("updatedAt", timestamp),
+                                 "snippet": frame_untrusted_text(str(snippet)[:240])})
         full = {"clusters": clusters, "elements": elements}
         with _CACHE_LOCK:
             _CACHE[cache_key] = full
@@ -225,20 +235,17 @@ def _search(store, owner, query, workspace_id, document_id, limit, cursor):
                 hits.append({"workspaceId": workspace.id, "docId": doc_id, "canvasTargetId": f"board:{doc_id}",
                              "kind": "document", "entityId": doc_id, "bbox": None, "createdAt": doc.get("createdAt", 0),
                              "updatedAt": doc.get("updatedAt", 0), "score": 3, "snippet": frame_untrusted_text(title)})
-            for op in canvas.operations():
-                collection = op.get("collection")
-                if collection not in {"notes", "clips", "spatialLinks"}:
-                    continue
-                entity_doc, timestamp, value = doc_id, op.get("timestamp", 0), op.get("value", {})
-                if op.get("action") != "put":
-                    continue
-                if collection in {"notes", "clips", "spatialLinks"}:
+            entities = live_entities(store, owner, ("notes", "clips"), doc_id=doc_id)
+            for collection in ("notes", "clips"):
+                for entity_doc, timestamp, value in entities.get(collection, ()):
+                    if not canvas.visible_to_caller(value):
+                        continue
                     fields = (value.get(key, "") for key in ("content", "text", "markdown", "title", "label", "name"))
                     combined = " ".join(str(part) for part in fields if part)
                     if needle in _norm(combined):
                         hit = {"workspaceId": workspace.id, "docId": entity_doc,
                                "canvasTargetId": value.get("targetId") or value.get("canvasTargetId") or f"board:{entity_doc}",
-                               "kind": collection[:-1], "entityId": op.get("entityId"), "bbox": value.get("bbox"),
+                               "kind": collection[:-1], "entityId": value.get("id"), "bbox": value.get("bbox"),
                                "createdAt": value.get("createdAt", timestamp), "updatedAt": value.get("updatedAt", timestamp),
                                "score": 2, "snippet": frame_untrusted_text(combined[:240])}
                         hits.append(hit)
@@ -280,17 +287,176 @@ def _search(store, owner, query, workspace_id, document_id, limit, cursor):
             "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE}
 
 
-def query_outline(operation: Literal["outline", "search"] = "outline", canvasTargetId: Id | None = None,
+def _date_millis(value, *, end=False):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("date filters must be ISO-8601 strings or epoch milliseconds")
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str):
+        raise ValueError("date filters must be ISO-8601 strings or epoch milliseconds")
+    try:
+        parsed = date.fromisoformat(value) if len(value) == 10 else datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("date filters must be valid ISO-8601 values") from exc
+    if isinstance(parsed, date) and not isinstance(parsed, datetime):
+        parsed = datetime.combine(parsed, datetime.max.time() if end else datetime.min.time(), tzinfo=timezone.utc)
+    elif parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _review_pack(store, owner, workspace_id, document_id, target_id, cluster_ids, query,
+                 date_from, date_to, color, tag, limit, cursor, include_guide):
+    generated = datetime.now(timezone.utc)
+    generated_ms = int(generated.timestamp() * 1000)
+    from_ms, to_ms = _date_millis(date_from), _date_millis(date_to, end=True)
+    if from_ms is not None and to_ms is not None and from_ms > to_ms:
+        raise ValueError("dateFrom must not be later than dateTo")
+    selected_ids = set(cluster_ids) if cluster_ids is not None else None
+    needle = _norm(query) if query else None
+    tag_needle = _norm(tag) if tag else None
+    normalized_color = _review_color(color) if color else None
+    matches = []
+    workspace_ids = []
+    for workspace in list_workspaces(store, owner):
+        if workspace_id and workspace.id != workspace_id:
+            continue
+        workspace_ids.append(workspace.id)
+        for doc_id in sorted(workspace.doc_ids):
+            if document_id and document_id != doc_id:
+                continue
+            document = workspace.documents.get(doc_id, {})
+            doc_title = str(document.get("title") or workspace.root.get("title") or doc_id)
+            clusters_for_doc = cached_clusters(store, owner, doc_id=doc_id)
+            possible_targets = {f"board:{doc_id}", *(cluster.target_id for cluster in clusters_for_doc)}
+            if target_id:
+                if target_id not in possible_targets:
+                    continue
+                possible_targets = {target_id}
+            for current_target in sorted(possible_targets):
+                canvas = Canvas(store, owner, current_target)
+                annotations = live_entities(store, owner, ("annotations",), doc_id=doc_id,
+                                            target_id=current_target).get("annotations", ())
+                visible_annotations = [value for _, _, value in annotations if canvas.visible_to_caller(value)]
+                for cluster in (cluster for cluster in clusters_for_doc if cluster.target_id == current_target):
+                    if not all(canvas.visible_to_caller(stroke) for stroke in cluster.strokes):
+                        continue
+                    if selected_ids is not None and cluster.cluster_id not in selected_ids:
+                        continue
+                    created_at = min((s.get("createdAt", 0) for s in cluster.strokes
+                                      if type(s.get("createdAt", 0)) is int), default=0)
+                    updated_at = max((s.get("updatedAt", 0) for s in cluster.strokes
+                                      if type(s.get("updatedAt", 0)) is int), default=cluster.updated_at)
+                    if from_ms is not None and created_at < from_ms or to_ms is not None and created_at > to_ms:
+                        continue
+                    colors = [_color(stroke.get("color")) for stroke in cluster.strokes]
+                    counts = {value: colors.count(value) for value in set(colors)}
+                    dominant = max(counts, key=counts.get) if counts else "dark"
+                    transcription = cluster.transcription() or {}
+                    texts, latex_values = [], []
+                    annotation_labels = []
+                    for stroke in cluster.strokes:
+                        for key in ("label", "annotationLabel"):
+                            if stroke.get(key):
+                                annotation_labels.append(str(stroke[key]))
+                        trans = stroke.get("transcription")
+                        if isinstance(trans, dict):
+                            if trans.get("text"):
+                                texts.append(str(trans["text"]))
+                            if trans.get("latex"):
+                                latex_values.append(str(trans["latex"]))
+                    if transcription.get("text"):
+                        texts.append(str(transcription["text"]))
+                    if transcription.get("latex"):
+                        latex_values.append(str(transcription["latex"]))
+                    raw_text = " ".join(dict.fromkeys(texts))
+                    raw_latex = " ".join(dict.fromkeys(latex_values))
+                    if normalized_color and normalized_color not in colors:
+                        continue
+                    for annotation in visible_annotations:
+                        raw_box = annotation.get("bbox")
+                        if not isinstance(raw_box, dict):
+                            continue
+                        annotation_box = (raw_box.get("minX", raw_box.get("x1", raw_box.get("x", 0))),
+                                          raw_box.get("minY", raw_box.get("y1", raw_box.get("y", 0))),
+                                          raw_box.get("maxX", raw_box.get("x2", raw_box.get("x", 0) + raw_box.get("width", 0))),
+                                          raw_box.get("maxY", raw_box.get("y2", raw_box.get("y", 0) + raw_box.get("height", 0))))
+                        if _intersects(annotation_box, cluster.bbox):
+                            for key in ("label", "text", "title"):
+                                if annotation.get(key):
+                                    annotation_labels.append(str(annotation[key]))
+                    searchable = _norm(f"{raw_text} {raw_latex} {' '.join(colors)} {' '.join(annotation_labels)}")
+                    if needle and needle not in searchable:
+                        continue
+                    if tag_needle and tag_needle not in searchable:
+                        continue
+                    bbox = _bbox(cluster.bbox)
+                    deep_link = (f"folvencanvas://workspace/{workspace.id}/board/{doc_id}#{cluster.cluster_id}"
+                                 if current_target == f"board:{doc_id}" else
+                                 f"folvencanvas://workspace/{workspace.id}/target/{current_target}#{cluster.cluster_id}")
+                    base = created_at if created_at > 0 else generated_ms
+                    schedule = []
+                    for stage, interval in enumerate((1, 3, 7, 14), 1):
+                        due = datetime.fromtimestamp(base / 1000, timezone.utc) + timedelta(days=interval)
+                        schedule.append({"intervalDays": interval, "stage": stage,
+                                         "dueDate": due.isoformat().replace("+00:00", "Z")})
+                    matches.append({"clusterId": cluster.cluster_id, "workspaceId": workspace.id, "docId": doc_id,
+                                    "docTitle": frame_untrusted_text(doc_title), "canvasTargetId": current_target,
+                                    "deepLink": deep_link,
+                                    "sourceAnchor": {"workspaceId": workspace.id, "docId": doc_id,
+                                                     "canvasTargetId": current_target, "clusterId": cluster.cluster_id,
+                                                     "bbox": bbox},
+                                    "bbox": bbox, "dominantColor": dominant, "strokeCount": len(cluster.strokes),
+                                    "text": frame_untrusted_text(raw_text),
+                                    "latex": frame_untrusted_text(raw_latex),
+                                    "confidence": transcription.get("confidence"), "createdAt": created_at,
+                                    "updatedAt": updated_at, "suggestedReviewSchedule": schedule})
+    matches.sort(key=lambda item: (item["workspaceId"], item["docId"], item["createdAt"], item["clusterId"]))
+    offset = 0
+    if cursor:
+        if not cursor.isdigit():
+            raise ValueError("Invalid review-pack cursor")
+        offset = int(cursor)
+    items = matches[offset:offset + limit]
+    end = offset + len(items)
+    workspace_values = sorted(set(workspace_ids))
+    return {"packVersion": "1.0", "schemaVersion": "1.0",
+            "generatedAt": generated.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "workspaceId": workspace_values[0] if len(workspace_values) == 1 else None,
+            "workspaceIds": workspace_values,
+            "filters": {"workspaceId": workspace_id, "documentId": document_id,
+                        "canvasTargetId": target_id, "clusterIds": cluster_ids, "query": query,
+                        "dateFrom": date_from, "dateTo": date_to, "color": normalized_color, "tag": tag},
+            "totalItems": len(matches), "items": items,
+            "nextCursor": str(end) if end < len(matches) else None,
+            "handoff": {"tool": "daily_create_task", "contract":
+                        {"title": "Review canvas cluster", "dueDate": "items[].suggestedReviewSchedule[].dueDate",
+                         "sourceAnchor": "items[].sourceAnchor", "deepLink": "items[].deepLink"},
+                        **({"createReviewBoardGuide": {"tools": ["manage_document", "author_diagram", "manage_links"],
+                                                       "spatialLinks": "link review items bidirectionally to source anchors"}}
+                           if include_guide else {})},
+            "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE}
+
+
+def query_outline(operation: Literal["outline", "search", "review_pack"] = "outline", canvasTargetId: Id | None = None,
                   documentId: Id | None = None, workspaceId: Id | None = None, bbox: Box | None = None,
                   cursor: str | None = None, limit: Annotated[int, Field(ge=1, le=100)] = 16,
                   budgetTokens: Annotated[int, Field(ge=64, le=20000)] = 2000, includePreview: bool = False,
-                  query: Annotated[str, Field(min_length=1, max_length=1000)] | None = None) -> dict:
+                  query: Annotated[str, Field(min_length=1, max_length=1000)] | None = None,
+                  clusterIds: list[Id] | None = None, dateFrom: str | int | None = None,
+                  dateTo: str | int | None = None, color: str | None = None, tag: str | None = None,
+                  includeReviewBoardGuide: bool = False) -> dict:
     """Return a paginated semantic board outline or search accessible boards."""
     with session() as (store, owner):
         if operation == "search":
             if query is None:
                 raise ValueError("search requires query")
             return _search(store, owner, query, workspaceId, documentId, limit, cursor)
+        if operation == "review_pack":
+            return _review_pack(store, owner, workspaceId, documentId, canvasTargetId, clusterIds,
+                                query, dateFrom, dateTo, color, tag, limit, cursor, includeReviewBoardGuide)
         if canvasTargetId is None:
             if documentId is None:
                 raise ValueError("outline requires canvasTargetId or documentId")
