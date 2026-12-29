@@ -54,7 +54,7 @@ describe('PDF byte ranges', () => {
     await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith({
       type: 'range', begin: 7, chunk: new Uint8Array([1, 2, 3]),
     }));
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${config.serverUrl}/api/blobs/hash`, expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${config.serverUrl}/api/blobs/hash?redirect=false`, expect.objectContaining({
       headers: new Headers({ Authorization: 'Bearer test-session', Range: 'bytes=7-9' }),
     }));
     expect(onChunkLoaded).toHaveBeenCalledExactlyOnceWith(3);
@@ -81,8 +81,8 @@ describe('PDF byte ranges', () => {
     source.rangeTransport.requestDataRange(7, 10);
     await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'range', begin: 7, chunk: new Uint8Array([1, 2, 3]) }));
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([edgeUrl, shareUrl,
-      edgeUrl + '/url?ttl=1800&purpose=pdf_range', shareUrl]);
-    expect(fetchMock).toHaveBeenLastCalledWith(shareUrl, expect.objectContaining({
+      edgeUrl + '/url?ttl=1800&purpose=pdf_range', `${shareUrl}?redirect=false`]);
+    expect(fetchMock).toHaveBeenLastCalledWith(`${shareUrl}?redirect=false`, expect.objectContaining({
       referrerPolicy: 'no-referrer', credentials: 'omit', headers: new Headers({ ...shareHeaders, Range: 'bytes=7-9' }),
     }));
   });
@@ -451,7 +451,7 @@ describe('PDF source in a share room', () => {
     source.rangeTransport.transportReady(listener);
     source.rangeTransport.requestDataRange(7, 10);
     await vi.waitFor(() => expect(listener).toHaveBeenCalledWith({ type: 'range', begin: 7, chunk: bytes.slice(7) }));
-    expect(fetchMock).toHaveBeenLastCalledWith(`${config.serverUrl}/api/blobs/${sha256}`, expect.objectContaining({
+    expect(fetchMock).toHaveBeenLastCalledWith(`${config.serverUrl}/api/blobs/${sha256}?redirect=false`, expect.objectContaining({
       headers: new Headers({ ...shareHeaders, Range: 'bytes=0-9' }),
     }));
     expect(await db.blobs.get(sha256)).toBeUndefined();

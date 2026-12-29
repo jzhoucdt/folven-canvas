@@ -28,7 +28,7 @@ import {
 import {
   createSyncClient, createSyncOperation, documentIdForTarget, isCursorGapError, isMissingSyncEndpoint,
   normalizeSyncUrl, resolveFreshSyncConfig, SyncHttpError,
-  type BlobDownloadProgress, type DiskSnapshotMetadata, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
+  type BlobDownloadProgress, type BlobDownloadPurpose, type DiskSnapshotMetadata, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
   type SyncEntityVersionMeta, type SyncOperation, type SyncSnapshot, type SyncVersion,
   type SyncProgress,
   type WorkspaceBootstrapResponse, type WorkspaceSyncResponse,
@@ -696,11 +696,12 @@ interface BlobDownloadOptions {
   backgroundCache?: boolean;
   totalBytes?: number;
   pdf?: boolean;
+  purpose?: BlobDownloadPurpose;
 }
 
 export async function downloadDocumentBlob(config: SyncConfig, hash: string, onProgress?: ProgressListener,
   options: BlobDownloadOptions = {}): Promise<Blob> {
-  const { signal, backgroundCache, documentId, name } = options;
+  const { signal, backgroundCache, documentId, name, purpose = 'view' } = options;
   const document = documentId ? await inkDb.documents.get(documentId) : undefined;
   const rootId = document?.parentWorkspaceId ?? document?.id;
   const root = rootId ? await inkDb.documents.get(rootId) : undefined;
@@ -718,7 +719,7 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
   }
   await assertWorkspaceSyncAccount(config);
   signal?.throwIfAborted();
-  const key = JSON.stringify([hash, normalizeSyncUrl(config.serverUrl), config.authToken?.trim() || '']);
+  const key = JSON.stringify([hash, normalizeSyncUrl(config.serverUrl), config.authToken?.trim() || '', purpose]);
   let download = blobDownloads.get(key);
   if (!download || download.controller.signal.aborted) {
     const listeners = new Set<ProgressListener>();
@@ -748,10 +749,10 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
         controller.signal.throwIfAborted();
         let blob: Blob;
         if (length) {
-          blob = await assemblePdf(inkDb, hash, length, client.createBlobRangeReader(hash, 'export', length),
+          blob = await assemblePdf(inkDb, hash, length, client.createBlobRangeReader(hash, purpose, length),
             controller.signal, report);
         } else {
-          blob = await client.downloadBlob(hash, report, { signal: controller.signal, priority: backgroundCache ? 'low' : undefined });
+          blob = await client.downloadBlob(hash, report, { purpose, signal: controller.signal, priority: backgroundCache ? 'low' : undefined });
           if (await sha256Bytes(await blob.arrayBuffer()) !== hash) throw new Error('文件校验失败，请重新下载');
         }
         controller.signal.throwIfAborted();

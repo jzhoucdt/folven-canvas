@@ -385,6 +385,9 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             run("""CREATE UNIQUE INDEX IF NOT EXISTS workspace_shares_unrevoked_workspace
                    ON workspace_shares(owner, workspace_id) WHERE revoked_at IS NULL""")
             self._migrate_collaboration(run)
+            run("""CREATE TABLE IF NOT EXISTS share_blob_revision (
+                id INTEGER PRIMARY KEY, revision BIGINT NOT NULL
+            )""")
             run("""
                 CREATE TABLE IF NOT EXISTS snapshots (
                     owner TEXT NOT NULL, doc_id TEXT NOT NULL, id TEXT NOT NULL,
@@ -513,6 +516,13 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             "previous_value": "TEXT", "ops_namespace": "TEXT DEFAULT 'personal'", "namespace_id": "TEXT",
         })
         run("CREATE INDEX IF NOT EXISTS operations_namespace ON operations(ops_namespace, namespace_id, cursor)")
+        run("""CREATE INDEX IF NOT EXISTS operations_shared_namespace_op_id
+               ON operations(namespace_id, op_id) WHERE ops_namespace = 'shared'""")
+        collection = self._operation_field("collection")
+        document = self._operation_field("documentId")
+        run(f"""CREATE INDEX IF NOT EXISTS operations_shared_blob_document
+                ON operations(namespace_id, ({document}))
+                WHERE ops_namespace = 'shared' AND {collection} IN ('images', 'clips')""")
         if not self.postgres:
             run("DROP INDEX IF EXISTS operations_batch")
         run("CREATE INDEX IF NOT EXISTS operations_batch_nonnull ON operations(author_user_id, batch_id, cursor) WHERE batch_id IS NOT NULL")
@@ -2034,6 +2044,26 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
         if workspace_id and cls.workspace_owner(run, workspace_id, None) == owner:
             return cls._sync_head(run)
         return run("SELECT COALESCE(MAX(cursor), 0) AS cursor FROM operations WHERE owner = ?", (owner,)).fetchone()["cursor"]
+
+    @classmethod
+    def share_blob_version(cls, run, owner, workspace_id):
+        # Every persisted operation advances this singleton cursor, including
+        # workspace documents and collaborator operations. Avoid touching the
+        # operations heap here so source-only blob lookups stay lightweight.
+        row = run("""SELECT s.cursor AS workspace_head,
+                     (SELECT revision FROM share_blob_revision WHERE id = 1) AS content_revision,
+                     (SELECT revision FROM acl_revision WHERE id = 1) AS acl_revision
+                   FROM sync_sequence s WHERE s.id = 1""").fetchone()
+        # An owner grant can expire without a write. This is also the condition
+        # used by read_share_annotation_winners to include collaborator ops.
+        includes_shared = cls.workspace_owner(run, workspace_id, None) == owner
+        return row["workspace_head"], row["content_revision"], row["acl_revision"], includes_shared
+
+    @staticmethod
+    def invalidate_share_blob_scopes(run):
+        """Advance the cache version in writes that rewrite or retire oplog rows."""
+        run("""INSERT INTO share_blob_revision (id, revision) VALUES (1, 1)
+               ON CONFLICT (id) DO UPDATE SET revision = share_blob_revision.revision + 1""")
 
     def read_share_entity_document(self, run, owner, collection, entity_id):
         document = self._operation_field("documentId")

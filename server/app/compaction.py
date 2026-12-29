@@ -138,7 +138,10 @@ def compact_superseded_operations(db, *, min_age_days=14, keep_tail_cursors=2000
                 run(f"INSERT INTO retired_operation_cursors(cursor) SELECT cursor FROM operations "
                     f"WHERE cursor IN ({marks}) ON CONFLICT(cursor) DO NOTHING", batch)
                 run(f"DELETE FROM private_canvas_operations WHERE cursor IN ({marks})", batch)
-                deleted += run(f"DELETE FROM operations WHERE cursor IN ({marks})", batch).rowcount
+                removed = run(f"DELETE FROM operations WHERE cursor IN ({marks})", batch).rowcount
+                if removed:
+                    db.invalidate_share_blob_scopes(run)
+                deleted += removed
             if sleep_ms and offset + batch_size < len(candidate_cursors):
                 time.sleep(sleep_ms / 1000)
         with db.transaction(write=True) as run:

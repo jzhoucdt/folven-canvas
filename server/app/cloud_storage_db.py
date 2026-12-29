@@ -610,6 +610,7 @@ class CloudStorageDatabaseMixin:
                         refs.update(blob_references(json.loads(row["payload"]).get("value")))
         else:
             run(delete, args)
+        self.invalidate_share_blob_scopes(run)
         collection = self._operation_field("collection")
         entity = self._operation_field("entityId")
         timestamp = self._operation_timestamp()

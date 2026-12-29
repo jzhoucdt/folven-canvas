@@ -926,7 +926,7 @@ describe('cloud sync', () => {
     expect(firstBlob.type).toBe('application/pdf');
     expect(await firstBlob.text()).toBe(contents);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][0]).toBe(`${config.serverUrl}/api/blobs/${hash}`);
+    expect(fetchMock.mock.calls[1][0]).toBe(`${config.serverUrl}/api/blobs/${hash}?redirect=false`);
     for (const callback of [firstProgress, secondProgress]) {
       expect(callback).toHaveBeenLastCalledWith({ loaded: bytes.byteLength, total: bytes.byteLength, percent: 100 });
     }
@@ -1053,7 +1053,7 @@ describe('cloud sync', () => {
       let finishBlob!: (response: Response) => void;
       const fetcher = vi.fn((url: string, { signal }: RequestInit) => new Promise<Response>((resolve, reject) => {
         if (url.includes('/api/blobs/book/url?')) resolve(Response.json({ direct: false }));
-        if (url.endsWith('/api/blobs/book')) finishBlob = resolve;
+        if (url.endsWith('/api/blobs/book?redirect=false')) finishBlob = resolve;
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
       }));
       vi.stubGlobal('fetch', fetcher);
