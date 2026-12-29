@@ -169,21 +169,8 @@ pub(crate) fn get_updater_config(app: AppHandle) -> UpdaterConfig {
 }
 
 fn https_url(raw: &str) -> Result<Url, String> {
-    let raw = raw.trim();
-    let valid_prefix = raw
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-    let url = Url::parse(raw).ok().filter(|url| {
-        valid_prefix
-            && !raw[8..].starts_with(['/', '?', '#'])
-            && !raw
-                .chars()
-                .any(|character| character.is_whitespace() || character == '\\')
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-    });
-    url.ok_or_else(|| "更新源和安装包必须使用有效且不含凭据的 HTTPS URL。".to_owned())
+    crate::net_policy::parse_strict_https_url(raw)
+        .ok_or_else(|| "更新源和安装包必须使用有效且不含凭据的 HTTPS URL。".to_owned())
 }
 
 fn trusted_release_url(raw: &str) -> Result<Url, String> {
@@ -206,20 +193,6 @@ fn trusted_release_url(raw: &str) -> Result<Url, String> {
     };
     if !trusted {
         return Err("更新源必须来自 素幅 · Folven Canvas 官方发布源".to_owned());
-    }
-    if let Ok(address) = host.parse::<std::net::IpAddr>() {
-        if address.is_loopback() || address.is_unspecified() || address.is_multicast() {
-            return Err("更新源不得使用本机或保留 IP 地址".to_owned());
-        }
-        if let std::net::IpAddr::V4(address) = address {
-            let octets = address.octets();
-            if octets[0] == 10
-                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 168)
-            {
-                return Err("更新源不得使用私有 IP 地址".to_owned());
-            }
-        }
     }
     Ok(url)
 }

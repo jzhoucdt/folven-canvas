@@ -311,7 +311,7 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding-right: 6px;
 }
 
@@ -368,21 +368,82 @@
   color: var(--ink-text-primary);
 }
 
-.tm-snapshot-delete {
+.tm-snapshot-delete-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tm-snapshot-delete-slot.is-separated {
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 0.5px solid var(--set-divider);
+}
+
+.tm-snapshot-delete,
+.tm-snapshot-confirm-btn {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   border: 0;
   border-radius: 50%;
   background: transparent;
   color: var(--ink-text-secondary);
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-.tm-snapshot-delete:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--tm-diff-removed) 10%, transparent);
-  color: color-mix(in srgb, var(--tm-diff-removed) 72%, var(--ink-text-primary));
+.tm-snapshot-delete:hover:not(:disabled),
+.tm-snapshot-confirm-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tm-diff-removed) 12%, transparent);
+  color: color-mix(in srgb, var(--tm-diff-removed) 78%, var(--ink-text-primary));
+}
+
+.tm-snapshot-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tm-diff-removed) 8%, var(--lg-well-bg));
+}
+
+.tm-snapshot-confirm-label {
+  color: color-mix(in srgb, var(--tm-diff-removed) 78%, var(--ink-text-primary));
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.tm-snapshot-confirm-btn.is-danger {
+  color: color-mix(in srgb, var(--tm-diff-removed) 78%, var(--ink-text-primary));
+}
+
+.tm-snapshot-confirm-btn:not(.is-danger):hover:not(:disabled) {
+  background: var(--lg-well-hover);
+  color: var(--ink-text-primary);
+}
+
+.tm-delete-dialog-body {
+  display: grid;
+  gap: 14px;
+  padding-block: 16px;
+}
+
+.tm-delete-dialog-copy {
+  margin: 0;
+  color: var(--ink-text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.tm-delete-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
 }
 
 .tm-auto-section {

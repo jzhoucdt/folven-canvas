@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { t } from '../../i18n';
 import { useCollabStore } from '../../store/collabStore';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
@@ -29,6 +30,7 @@ function snapshot(id: string, label: string, kind: SnapshotKind, createdAt: numb
 describe('Time Machine drawer', () => {
   let mount: HTMLDivElement;
   let root: Root;
+  const addedDialogMethods: ('showModal' | 'close')[] = [];
   const onRestore = vi.fn();
   const onClose = vi.fn();
   const backups = Array.from({ length: 5 }, (_, i) => snapshot(`backup-${i}`, `版本 ${i}`, i === 4 ? 'safety' : 'auto', i));
@@ -40,6 +42,16 @@ describe('Time Machine drawer', () => {
     useCollabStore.setState(useCollabStore.getInitialState(), true);
     onRestore.mockClear();
     onClose.mockClear();
+    addedDialogMethods.length = 0;
+    for (const method of ['showModal', 'close'] as const) {
+      if (!(method in HTMLDialogElement.prototype)) {
+        addedDialogMethods.push(method);
+        Object.defineProperty(HTMLDialogElement.prototype, method, {
+          configurable: true,
+          value(this: HTMLDialogElement) { this.open = method === 'showModal'; },
+        });
+      }
+    }
     mount = document.body.appendChild(document.createElement('div'));
     root = createRoot(mount);
   });
@@ -49,6 +61,9 @@ describe('Time Machine drawer', () => {
     await useInkStore.getState().flushPersistence();
     await inkDb.delete();
     mount.remove();
+    for (const method of addedDialogMethods) {
+      delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>)[method];
+    }
     vi.unstubAllGlobals();
   });
 
@@ -218,8 +233,15 @@ describe('Time Machine drawer', () => {
       button('预览 版本 4').click();
       await vi.waitFor(() => expect(useInkStore.getState().timeMachinePreview?.snapshot.id).toBe('backup-4'));
     });
+
+    await act(() => button(t('timeMachine.deleteSnapshot', { label: '版本 4' })).click());
+    expect(useInkStore.getState().workspaceSnapshots).toHaveLength(5);
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    await act(() => button(t('timeMachine.cancelDelete', { label: '版本 4' })).click());
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    await act(() => button(t('timeMachine.deleteSnapshot', { label: '版本 4' })).click());
     await act(async () => {
-      button('删除 版本 4').click();
+      button(t('timeMachine.confirmDelete', { label: '版本 4' })).click();
       await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(4));
     });
     expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeUndefined();
@@ -238,5 +260,27 @@ describe('Time Machine drawer', () => {
     });
     expect(useInkStore.getState().timeMachineOpen).toBe(false);
     expect(useInkStore.getState().timeMachinePreview?.snapshot.id).toBe('backup-0');
+  });
+
+  it('requires Dialog confirmation before deleting a named milestone', async () => {
+    const milestone = snapshot('milestone-delete', '定稿版本', 'manual', 10);
+    await render([milestone]);
+    const deleteLabel = t('timeMachine.deleteSnapshot', { label: milestone.label });
+    await act(() => button(deleteLabel).click());
+    const dialog = mount.querySelector<HTMLDialogElement>('dialog');
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.textContent).toContain(milestone.label);
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
+
+    await act(() => button(t('app.cancel')).click());
+    expect(mount.querySelector('dialog')).toBeNull();
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
+
+    await act(() => button(deleteLabel).click());
+    await act(async () => {
+      button(t('timeMachine.deletePermanently')).click();
+      await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(0));
+    });
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeUndefined();
   });
 });

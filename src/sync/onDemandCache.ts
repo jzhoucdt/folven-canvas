@@ -42,6 +42,31 @@ export async function recordOnDemandCacheAccess(workspaceId: string, sha256: str
   });
 }
 
+export async function recordOnDemandChunkCacheAccess(
+  workspaceId: string, sha256: string, now = Date.now(),
+): Promise<number> {
+  return inkDb.transaction('rw', [inkDb.kv, inkDb.documents, inkDb.blob_chunks], async () => {
+    const doc = await inkDb.documents.get(workspaceId);
+    if (!doc || doc.syncState !== 'cloud-only' || doc.pinnedOffline) return 0;
+    let bytes = 0;
+    await inkDb.blob_chunks
+      .where('[sha256+chunkIndex]')
+      .between([sha256, 0], [sha256, Infinity])
+      .each(({ data }) => { bytes += data.size; });
+    if (bytes <= 0) return 0;
+    const items = await registry();
+    const item = items.find((entry) => entry.sha256 === sha256);
+    if (item) {
+      item.workspaceIds = [...new Set([...item.workspaceIds, workspaceId])];
+      item.bytes = bytes;
+      item.lastOpenedAt = now;
+    } else items.push({ sha256, workspaceIds: [workspaceId], bytes, kind: 'pdf', lastOpenedAt: now, cachedAt: now });
+    await save(items);
+    await inkDb.documents.update(workspaceId, { onDemandCachedAt: now });
+    return bytes;
+  });
+}
+
 export async function touchWorkspaceOnDemandCache(workspaceId: string, now = Date.now()): Promise<void> {
   await inkDb.transaction('rw', inkDb.kv, async () => {
     const items = await registry();

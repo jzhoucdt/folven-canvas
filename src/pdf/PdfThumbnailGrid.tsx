@@ -3,6 +3,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { Dialog } from '../components/Dialog';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { LiquidPillButton, LiquidSelect, LiquidSlider, LiquidSurface, LiquidSwitch } from '../ui/glass';
 import { formatPageRange, mergePageSelections, needsImportConfirm, parsePageRange } from './pageFrameImport';
 import { retainPdfPage } from './pdfPageLifetime';
@@ -49,6 +50,12 @@ const fallbackLayout = { columns: 1, rowHeight: 232 };
 const bufferRows = 1;
 const maxConcurrentThumbnails = 3;
 const maxMemoryEntries = 84;
+const maxMemoryBytes = 16 * 1024 * 1024;
+let nextThumbnailGovernorId = 1;
+
+function estimateThumbnailBytes(image: string | null): number {
+  return image ? image.length * 2 + 64 : 64;
+}
 
 interface GridEntry extends OrderedPdfPage {
   number: number;
@@ -78,10 +85,27 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
   const session = useRef({
     wanted: [] as number[],
     highQuality: false,
-    completed: new Map<number, { image: string | null; highQuality: boolean }>(),
+    completed: new Map<number, { image: string | null; highQuality: boolean; bytes: number }>(),
+    completedBytes: 0,
     active: new Map<number, AbortController>(),
     pump: null as (() => void) | null,
   });
+
+  const evictThumbnails = useCallback((maxEntries: number, maxBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number => {
+    const queue = session.current;
+    let freed = 0;
+    if (queue.completed.size <= maxEntries && queue.completedBytes <= maxBytes) return 0;
+    const wantedSet = new Set(queue.wanted);
+    for (const [key, entry] of queue.completed) {
+      if (queue.completed.size <= maxEntries && queue.completedBytes <= maxBytes) break;
+      if (performance.now() >= deadlineMs) break;
+      if (wantedSet.has(key)) continue;
+      queue.completed.delete(key);
+      queue.completedBytes = Math.max(0, queue.completedBytes - entry.bytes);
+      freed += entry.bytes;
+    }
+    return freed;
+  }, []);
 
   const pump = useCallback(() => {
     const queue = session.current;
@@ -97,18 +121,20 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
       const options = highQuality ? { maxWidth: 640, maxHeight: 640, readPack } : { readPack };
       void loadPdfThumbnail(pdf, sha256, page, controller.signal, options).catch(() => null).then((image) => {
         if (controller.signal.aborted) return;
-        queue.completed.set(page, { image: image ?? queue.completed.get(page)?.image ?? null, highQuality });
-        if (queue.completed.size > maxMemoryEntries) {
-          const oldest = [...queue.completed.keys()].find((key) => !queue.wanted.includes(key));
-          if (oldest !== undefined) queue.completed.delete(oldest);
-        }
+        const previous = queue.completed.get(page);
+        const resolvedImage = image ?? previous?.image ?? null;
+        const nextBytes = estimateThumbnailBytes(resolvedImage);
+        queue.completedBytes += nextBytes - (previous?.bytes ?? 0);
+        queue.completed.delete(page);
+        queue.completed.set(page, { image: resolvedImage, highQuality, bytes: nextBytes });
+        evictThumbnails(maxMemoryEntries, maxMemoryBytes);
         setImages(new Map(queue.completed));
       }).finally(() => {
         queue.active.delete(page);
         queue.pump?.();
       });
     }
-  }, [concurrency, pdf, sha256, readPack]);
+  }, [concurrency, evictThumbnails, pdf, sha256, readPack]);
 
   const setWanted = useCallback((entries: readonly GridEntry[], highQuality: boolean) => {
     const queue = session.current;
@@ -129,14 +155,28 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
   useLayoutEffect(() => {
     const queue = session.current;
     queue.pump = pump;
+    const governorId = `pdf-thumbnails-${nextThumbnailGovernorId++}`;
+    const unregister = canvasMemoryGovernor.register({
+      id: governorId,
+      tier: 1,
+      getBytes: () => queue.completedBytes,
+      evict: (targetReductionBytes, _pressure, deadlineMs) => {
+        const targetBytes = Math.max(0, queue.completedBytes - targetReductionBytes);
+        const freed = evictThumbnails(maxMemoryEntries, targetBytes, deadlineMs);
+        if (freed > 0) setImages(new Map(queue.completed));
+        return freed;
+      },
+    });
     return () => {
+      unregister();
       queue.pump = null;
       for (const controller of queue.active.values()) controller.abort();
       queue.wanted = [];
       queue.completed.clear();
+      queue.completedBytes = 0;
       setImages(new Map());
     };
-  }, [pump]);
+  }, [evictThumbnails, pump]);
 
   return { images, setWanted };
 }
@@ -213,6 +253,10 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
   useLayoutEffect(() => {
     const element = scroll.current;
     if (!element) return;
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', readViewport);
+      return () => window.removeEventListener('resize', readViewport);
+    }
     const observer = new ResizeObserver(readViewport);
     observer.observe(element);
     return () => observer.disconnect();
