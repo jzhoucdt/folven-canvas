@@ -1,4 +1,5 @@
-import { canvasMemoryGovernor, type MemoryPressureLevel } from '../runtime/canvasMemoryGovernor';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { Stroke } from '../types/ink';
 import {
   compactPreparedGeometry,
@@ -68,8 +69,9 @@ export class StrokeGeometryCache {
   private readonly entries = new Map<string, StrokeGeometryCacheEntry>();
   private readonly keysByStroke = new Map<string, Set<string>>();
   private readonly pinnedStrokeIds = new Set<string>();
+  private readonly viewports = new Set<(strokeId: string) => boolean>();
   /** Ephemeral Path2D cache for explicit custom PreparedStrokeGeometry objects (e.g. segmented strokes). */
-  private readonly customGeometryPaths = new Map<PreparedStrokeGeometry, { path: Path2D; bytes: number }>();
+  private readonly customGeometryPaths = new Map<PreparedStrokeGeometry, { strokeId: string; path: Path2D; bytes: number }>();
   private totalBytes = 0;
   private maxBytes: number;
   private readonly maxVariantsPerStroke: number;
@@ -90,7 +92,7 @@ export class StrokeGeometryCache {
   setMaxBytes(maxBytes: number): void {
     this.maxBytes = Math.max(0, maxBytes);
     if (this.totalBytes > this.maxBytes) {
-      this.evictToBytes(this.maxBytes);
+      this.evict(this.maxBytes, Number.POSITIVE_INFINITY, false);
     }
   }
 
@@ -129,13 +131,26 @@ export class StrokeGeometryCache {
     this.pinnedStrokeIds.clear();
   }
 
+  registerViewport(containsStroke: (strokeId: string) => boolean): () => void {
+    this.viewports.add(containsStroke);
+    return () => { this.viewports.delete(containsStroke); };
+  }
+
+  isStrokePinned(strokeId: string): boolean {
+    if (this.pinnedStrokeIds.has(strokeId)) return true;
+    for (const containsStroke of this.viewports) {
+      if (containsStroke(strokeId)) return true;
+    }
+    return false;
+  }
+
   variantCountForStroke(stroke: Stroke): number {
     const keys = this.keysByStroke.get(stroke.id);
     if (!keys) return 0;
     let count = 0;
     for (const key of keys) {
       const entry = this.entries.get(key);
-      if (entry && entry.strokeRef === stroke && entry.geometry) count++;
+      if (entry?.geometry && isStrokeMetadataOnlyUpdate(entry.strokeRef, stroke)) count++;
     }
     return count;
   }
@@ -144,10 +159,11 @@ export class StrokeGeometryCache {
     const key = cacheKey(stroke.id, zoomBucket, previewLegacyWithV2);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    if (entry.strokeRef !== stroke) {
+    if (!isStrokeMetadataOnlyUpdate(entry.strokeRef, stroke)) {
       this.deleteEntry(key, entry);
       return undefined;
     }
+    entry.strokeRef = stroke;
     this.touch(key, entry);
     return entry.geometry;
   }
@@ -161,13 +177,14 @@ export class StrokeGeometryCache {
     const compacted = compactPreparedGeometry(geometry);
     const key = cacheKey(stroke.id, zoomBucket, previewLegacyWithV2);
     const existing = this.entries.get(key);
-    if (existing && existing.strokeRef !== stroke) {
+    if (existing && !isStrokeMetadataOnlyUpdate(existing.strokeRef, stroke)) {
       this.deleteEntry(key, existing);
     }
 
     const geometryBytes = estimatePreparedGeometryBytes(compacted);
     const current = this.entries.get(key);
     if (current) {
+      current.strokeRef = stroke;
       this.totalBytes -= current.geometryBytes;
       current.geometry = compacted;
       current.geometryBytes = geometryBytes;
@@ -189,7 +206,7 @@ export class StrokeGeometryCache {
     }
 
     if (this.totalBytes > this.maxBytes) {
-      this.evictToBytes(this.maxBytes);
+      this.evict(this.maxBytes, Number.POSITIVE_INFINITY, false);
     }
     return compacted;
   }
@@ -198,10 +215,11 @@ export class StrokeGeometryCache {
     const key = cacheKey(stroke.id, zoomBucket, previewLegacyWithV2);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    if (entry.strokeRef !== stroke) {
+    if (!isStrokeMetadataOnlyUpdate(entry.strokeRef, stroke)) {
       this.deleteEntry(key, entry);
       return undefined;
     }
+    entry.strokeRef = stroke;
     this.touch(key, entry);
     return entry.path;
   }
@@ -216,13 +234,14 @@ export class StrokeGeometryCache {
   ): void {
     const key = cacheKey(stroke.id, zoomBucket, previewLegacyWithV2);
     const existing = this.entries.get(key);
-    if (existing && existing.strokeRef !== stroke) {
+    if (existing && !isStrokeMetadataOnlyUpdate(existing.strokeRef, stroke)) {
       this.deleteEntry(key, existing);
     }
 
     const pathBytes = estimatePathBytes(stroke, geometry ?? existing?.geometry);
     const current = this.entries.get(key);
     if (current) {
+      current.strokeRef = stroke;
       this.totalBytes -= current.pathBytes;
       current.path = path;
       current.pathBytes = pathBytes;
@@ -253,7 +272,7 @@ export class StrokeGeometryCache {
     }
 
     if (this.totalBytes > this.maxBytes) {
-      this.evictToBytes(this.maxBytes);
+      this.evict(this.maxBytes, Number.POSITIVE_INFINITY, false);
     }
   }
 
@@ -272,10 +291,10 @@ export class StrokeGeometryCache {
       this.totalBytes -= existing.bytes;
       this.customGeometryPaths.delete(geometry);
     }
-    this.customGeometryPaths.set(geometry, { path, bytes });
+    this.customGeometryPaths.set(geometry, { strokeId: stroke.id, path, bytes });
     this.totalBytes += bytes;
     if (this.totalBytes > this.maxBytes) {
-      this.evictToBytes(this.maxBytes);
+      this.evict(this.maxBytes, Number.POSITIVE_INFINITY, false);
     }
   }
 
@@ -290,7 +309,8 @@ export class StrokeGeometryCache {
 
   deleteStrokes(strokes: readonly Stroke[]): void {
     for (let i = 0; i < strokes.length; i++) {
-      this.deleteStroke(strokes[i].id);
+      const { id } = strokes[i];
+      if (this.keysByStroke.has(id) && !this.isStrokePinned(id)) this.deleteStroke(id);
     }
   }
 
@@ -306,6 +326,10 @@ export class StrokeGeometryCache {
    * or `deadlineMs` is reached. Returns estimated bytes freed.
    */
   evictToBytes(targetBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
+    return this.evict(targetBytes, deadlineMs, true);
+  }
+
+  private evict(targetBytes: number, deadlineMs: number, protectViewports: boolean): number {
     const goal = Math.max(0, targetBytes);
     if (this.totalBytes <= goal) return 0;
     const before = this.totalBytes;
@@ -313,6 +337,7 @@ export class StrokeGeometryCache {
     // 1. Evict custom geometry paths first (they are ephemeral tile/segment views).
     for (const [geom, item] of this.customGeometryPaths) {
       if (this.totalBytes <= goal || performance.now() >= deadlineMs) break;
+      if (protectViewports && this.isStrokePinned(item.strokeId)) continue;
       this.customGeometryPaths.delete(geom);
       this.totalBytes = Math.max(0, this.totalBytes - item.bytes);
     }
@@ -320,7 +345,7 @@ export class StrokeGeometryCache {
     // 2. Evict unpinned LRU stroke geometry/Path2D entries.
     for (const [key, entry] of this.entries) {
       if (this.totalBytes <= goal || performance.now() >= deadlineMs) break;
-      if (this.pinnedStrokeIds.has(entry.strokeId)) continue;
+      if (protectViewports ? this.isStrokePinned(entry.strokeId) : this.pinnedStrokeIds.has(entry.strokeId)) continue;
       this.deleteEntry(key, entry);
     }
 
@@ -375,10 +400,9 @@ canvasMemoryGovernor.register({
   id: 'stroke-geometry-cache',
   tier: 1,
   getBytes: () => strokeGeometryCache.bytes,
-  evict: (targetReductionBytes: number, pressure: MemoryPressureLevel, deadlineMs: number) => {
+  evict: (targetReductionBytes, _pressure, deadlineMs) => {
     const current = strokeGeometryCache.bytes;
     if (current <= 0) return 0;
-    const targetBytes = pressure === 'critical' ? 0 : Math.max(0, current - targetReductionBytes);
-    return strokeGeometryCache.evictToBytes(targetBytes, deadlineMs);
+    return strokeGeometryCache.evictToBytes(current - targetReductionBytes, deadlineMs);
   },
 });

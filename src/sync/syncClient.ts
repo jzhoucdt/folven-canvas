@@ -25,6 +25,12 @@ export const SYNC_OPS_GZIP_MIN_BYTES = 4 * 1024;
 /** 会话状态只是小字段，但也不能被 15s 默认超时卡住整次同步。 */
 export const SESSION_STATE_TIMEOUT_MS = 30_000;
 
+const syncOpsGzipUnsupported = new Set<string>();
+
+export function resetSyncOpsGzipSupportForTest(): void {
+  syncOpsGzipUnsupported.clear();
+}
+
 export interface ShareAuthHeaders {
   'X-InkOS-Share-Token': string;
   'X-InkOS-Share-Session'?: string;
@@ -574,11 +580,10 @@ function phoneAuthPath(basePath: string, suffix: string): string {
  * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
  */
 async function encodeJsonBody(
-  value: unknown,
+  text: string,
   minBytes: number,
   strictGreater = false,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  const text = JSON.stringify(value);
   const headers = new Headers({ 'Content-Type': 'application/json' });
   const rawBytes = strictGreater ? new TextEncoder().encode(text).byteLength : text.length;
   const shouldCompress = strictGreater ? rawBytes > minBytes : rawBytes >= minBytes;
@@ -598,16 +603,16 @@ async function encodeJsonBody(
   return { body: text, headers, compressed: false, bytes: rawBytes };
 }
 
-export function encodeSnapshotBody(
+export async function encodeSnapshotBody(
   value: unknown,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  return encodeJsonBody(value, SNAPSHOT_GZIP_MIN_BYTES);
+  return encodeJsonBody(JSON.stringify(value), SNAPSHOT_GZIP_MIN_BYTES);
 }
 
-export function encodeSyncOpsBody(
+export async function encodeSyncOpsBody(
   value: unknown,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  return encodeJsonBody(value, SYNC_OPS_GZIP_MIN_BYTES, true);
+  return encodeJsonBody(JSON.stringify(value), SYNC_OPS_GZIP_MIN_BYTES, true);
 }
 
 let authenticatedRequests = new AbortController();
@@ -708,7 +713,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     return undefined;
   }
 
-  async function request(path: string, init?: RequestInit, sharedBlob = false): Promise<Response> {
+  async function request(path: string, init?: RequestInit, sharedBlob = false, plainSyncOpsBody?: string): Promise<Response> {
     const signal = sessionSignal(init?.signal);
     signal?.throwIfAborted();
     const headers = new Headers(init?.headers);
@@ -735,6 +740,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       ...(sharedBlob ? { referrerPolicy: 'no-referrer' } : {}),
     });
     signal?.throwIfAborted();
+    if (plainSyncOpsBody !== undefined && (response.status === 400 || response.status === 415) &&
+        !response.redirected && isSameTrustedOrigin(response.url || base, base)) {
+      syncOpsGzipUnsupported.add(base);
+      void response.body?.cancel().catch(() => undefined);
+      const retryHeaders = new Headers(headers);
+      retryHeaders.delete('Content-Encoding');
+      return request(path, { ...init, headers: retryHeaders, body: plainSyncOpsBody }, sharedBlob);
+    }
     if (!response.ok) {
       const errorText = await response.clone().text().catch(() => '');
       if ([407, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(response.status) || isHtmlPayload(errorText, response.headers.get('content-type'))) {
@@ -792,16 +805,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function json<Result>(
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
-    stage: SyncStage = 'pull', compressMinBytes?: number,
+    stage: SyncStage = 'pull', gzipSyncOps = false,
   ): Promise<Result> {
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
-      const encoded = body !== undefined && compressMinBytes !== undefined
-        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
-      const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
-      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
+      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', randomUuid());
       const response = await request(path, { method, signal: requestSignal, headers,
-        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       return parseApiJsonResponse<Result>(response, `${base}${path}`);
     }, timeoutMs);
     const requestId = randomUuid();
@@ -826,13 +836,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const encoded = body !== undefined && compressMinBytes !== undefined
-        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
+      const plainBody = body === undefined ? undefined : JSON.stringify(body);
+      const encoded = plainBody !== undefined && gzipSyncOps && !syncOpsGzipUnsupported.has(base)
+        ? await encodeJsonBody(plainBody, SYNC_OPS_GZIP_MIN_BYTES, true) : undefined;
       const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
-      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
+      const encodedBody = encoded?.body ?? plainBody;
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
-        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) }, false, encoded?.compressed ? plainBody : undefined);
       reset();
       assertApiResponseOrigin(response, `${base}${path}`);
       const reader = response.body?.getReader();
@@ -1234,7 +1245,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
     }),
     pushOperations: (operations: SyncOperation[], sessionState?: RemoteSessionState, signal?: AbortSignal) =>
-      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', SYNC_OPS_GZIP_MIN_BYTES).then((value) =>
+      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', true).then((value) =>
         validateSyncOpsPushResponse<{ cursors: number[]; sessionState?: RemoteSessionState }>(value)),
     pullOperations: (since: number, signal?: AbortSignal, until?: number, workspaceId?: string) => {
       const params = new URLSearchParams({ since: String(since), limit: '1000' });

@@ -13,6 +13,7 @@ import { computePointsBBox } from '../spatialIndex';
 import { getWorkspaceOcrProgress, resetWorkspaceOcrProgressForTest, useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
 import { hashClusterGeometry, hashStrokeIds } from '../transcriptionFingerprint';
 import { scaleAround, transformSelection, translate } from '../../canvas/geometry';
+import { performGeometryRequest, type GeometryRequest } from '../../workers/inkGeometry';
 
 const board = newDocument('board', 'Workspace OCR', 'workspace-ocr');
 const targetId = `board:${board.id}` as const;
@@ -232,6 +233,69 @@ describe('workspace OCR indexing', () => {
     expect(useInkStore.getState().strokesByTarget[targetId]?.filter(({ transcription }) => transcription?.text.startsWith('ocr:'))).toHaveLength(2);
   });
 
+  it('yields during a large dirty-region scan, aborts on writing, and clusters only the affected neighborhood', async () => {
+    const clean = Array.from({ length: 11_553 }, (_, index) => ({ ...stroke(`clean-${index}`,
+      [[(index + 1) * 300, 0], [(index + 1) * 300 + 12, 24]]), dirty: false }));
+    const pending = stroke('pending', [[0, 0], [12, 24]]);
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: [...clean, pending] },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false } }, true);
+    const cluster = vi.fn(performGeometryRequest);
+    vi.stubGlobal('Worker', class {
+      onmessage?: (event: { data: { response: ReturnType<typeof performGeometryRequest> } }) => void;
+      postMessage({ request }: { request: GeometryRequest }) {
+        queueMicrotask(() => this.onmessage?.({ data: { response: cluster(request) } }));
+      }
+      terminate() {}
+    });
+    const recognize = vi.fn(async ({ clusterId }: localOcr.OcrCluster) => ({ clusterId, text: 'updated', provider: 'web-backend' as const }));
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(cluster).not.toHaveBeenCalled();
+    enterWritingFreeze();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(cluster).not.toHaveBeenCalled();
+    expect(recognize).not.toHaveBeenCalled();
+    exitWritingFreeze();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    const { minX, minY, maxX, maxY } = pending.bbox;
+    expect(cluster).toHaveBeenCalledExactlyOnceWith({ kind: 'cluster', geometry: {
+      targetId, metrics: new Float64Array([minX, minY, maxX, maxY, pending.createdAt, 0]),
+      colorIndexes: new Uint32Array([0]), palette: [pending.brush.color],
+    } });
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(recognize.mock.calls[0][0].strokes).toEqual([pending]);
+  });
+
+  it('writes multiple reusable transcriptions with one store update', async () => {
+    const originals = [stroke('reuse-a', [[0, 0], [15, 24]]), stroke('reuse-b', [[400, 0], [415, 24]])];
+    const clean = originals.map((item) => ({ ...item, cluster_id: item.id, dirty: false, transcription: {
+      clusterId: item.id, text: item.id, bbox: item.bbox, updatedAt: 0, source: 'local-ocr' as const,
+      strokeCount: 1, strokeHash: hashStrokeIds([item.id]), geometryHash: hashClusterGeometry([item]),
+    } }));
+    const moved = transformSelection({ strokes: clean, notes: [], clips: [], images: [], pageFrames: [] }, translate(50, 20)).strokes;
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: moved },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false } }, true);
+    const batch = vi.spyOn(useInkStore.getState(), 'saveLocalTranscriptionsBatch');
+    const storeUpdate = vi.fn();
+    const unsubscribe = useInkStore.subscribe((state, previous) => {
+      if (state.strokesByTarget !== previous.strokesByTarget) storeUpdate();
+    });
+    try {
+      await act(() => root.render(<Workspace />));
+      await act(() => vi.advanceTimersByTimeAsync(950));
+      expect(batch).toHaveBeenCalledExactlyOnceWith(targetId, [
+        expect.objectContaining({ strokes: [moved[0]], transcription: expect.objectContaining({ bbox: moved[0].bbox }) }),
+        expect.objectContaining({ strokes: [moved[1]], transcription: expect.objectContaining({ bbox: moved[1].bbox }) }),
+      ]);
+      expect(storeUpdate).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('reports multi-cluster OCR progress and returns to idle on completion', async () => {
     const strokes = [
       stroke('progress-a', [[0, 0], [15, 24]]),
@@ -331,10 +395,12 @@ describe('workspace OCR indexing', () => {
 
   it.each([
     ['relative stroke movement', 'move', 1, 2],
+    ['movement with stale dirty metadata', 'stale', 1, 2],
     ['cluster merge', 'merge', 1, 2],
     ['cluster split', 'split', 2, 1],
     ['stroke addition', 'add', 1, 3],
     ['stroke deletion', 'delete', 1, 1],
+    ['same-count stroke replacement', 'replace', 1, 2],
   ] as const)('re-recognizes only affected groups after %s', async (_label, change, expectedCalls, expectedGroupSize) => {
     const a = stroke('member-a', [[0, 0], [8, 12]]);
     const b = stroke('member-b', [[15, 0], [23, 12]]);
@@ -363,14 +429,24 @@ describe('workspace OCR indexing', () => {
       bbox: { ...item.bbox, minX: item.bbox.minX + dx, maxX: item.bbox.maxX + dx }, dirty: true, updatedAt: 101 });
     let edited = initialStrokes;
     if (change === 'move') edited = [move(initialStrokes[0], 3), initialStrokes[1]];
+    if (change === 'stale') edited = [{ ...move(initialStrokes[0], 3), dirty: false, updatedAt: 100 }, initialStrokes[1]];
     if (change === 'merge') edited = [initialStrokes[0], move(initialStrokes[1], -285)];
     if (change === 'split') edited = [initialStrokes[0], move(initialStrokes[1], 300)];
     if (change === 'add') edited = [...initialStrokes, { ...stroke('member-new', [[9, 0], [14, 12]]), dirty: true, updatedAt: 101 }];
     if (change === 'delete') edited = [initialStrokes[0]];
+    if (change === 'replace') edited = [initialStrokes[0], { ...initialStrokes[1], id: 'member-replaced' }];
     await act(() => useInkStore.setState((state) => ({ strokesByTarget: { ...state.strokesByTarget, [targetId]: edited } })));
     await act(() => vi.advanceTimersByTimeAsync(950));
     expect(recognize).toHaveBeenCalledTimes(expectedCalls);
     expect(recognize.mock.calls.map(([request]) => request.strokes.length)).toEqual(
       change === 'split' ? [expectedGroupSize, expectedGroupSize] : [expectedGroupSize]);
+    if (change === 'split') {
+      const splitStrokes = useInkStore.getState().strokesByTarget[targetId];
+      expect(new Set(splitStrokes.map(({ cluster_id }) => cluster_id)).size).toBe(2);
+      enterWritingFreeze();
+      exitWritingFreeze();
+      await act(() => vi.advanceTimersByTimeAsync(1450));
+      expect(recognize).toHaveBeenCalledTimes(expectedCalls);
+    }
   });
 });

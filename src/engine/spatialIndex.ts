@@ -311,6 +311,13 @@ export class StrokeSpatialIndex {
     return handle === undefined ? undefined : this.strokes[handle - 1];
   }
 
+  /** Refreshes an object reference after an edit that leaves indexed geometry and mask state unchanged. */
+  replaceStrokeReference(previous: Stroke, next: Stroke): void {
+    if (this.compactStore || previous.id !== next.id) return;
+    const handle = this.idToHandle.get(previous.id);
+    if (handle !== undefined && this.strokes[handle - 1] === previous) this.strokes[handle - 1] = next;
+  }
+
   getBounds(id: string): BBox | undefined {
     const handle = this.getHandle(id);
     if (handle === undefined) return undefined;

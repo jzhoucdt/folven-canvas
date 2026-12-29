@@ -64,6 +64,52 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('reuses tile bitmaps for same-position transcription updates and rerasterizes visual edits', () => {
+  vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+  const cache = new InkTileCache();
+  const context = makeContext() as unknown as CanvasRenderingContext2D;
+  const camera = { x: 0, y: 0, zoom: 1 };
+  const first = makeStrokeAt('first', 100, 100);
+  const second = makeStrokeAt('second', 180, 100);
+  const base = { order: new Map([['first', 0], ['second', 1]]), layers: new Set(['main']), hidden: new Set<string>(), darkPaper: false };
+  const initial = [first, second];
+  cache.setContent({ ...base, strokes: initial, index: new StrokeSpatialIndex(initial) });
+  cache.paint(context, camera, 1, 1, vi.fn());
+  const revision = cache['contentRevision'];
+  const tiles = [...cache['tiles'].values()];
+  expect(tiles.some(({ bitmap }) => bitmap)).toBe(true);
+
+  const updated: Stroke = { ...first, cluster_id: 'ocr:first', updatedAt: 42, transcription: {
+    clusterId: 'ocr:first', text: 'first', source: 'local-ocr', updatedAt: 42, bbox: first.bbox,
+  } };
+  const metadataOnly = [updated, second];
+  const index = new StrokeSpatialIndex(metadataOnly);
+  let allowReorder = false;
+  const strokes = new Proxy(metadataOnly, { get(target, key, receiver) {
+    if (!allowReorder && (key === 'map' || key === 'flatMap')) throw new Error('Unexpected full ordering rebuild');
+    return Reflect.get(target, key, receiver);
+  } });
+  expect(cache.setContent({ ...base, strokes, index }, { removed: [first], inserted: [updated] })).toEqual([]);
+  expect(cache['content']?.index.get(first.id)).toBe(updated);
+  expect(cache['orderedStrokes'][0]).toBe(updated);
+  expect(cache['contentRevision']).toBe(revision);
+  expect([...cache['tiles'].values()].every((tile, position) => tile === tiles[position])).toBe(true);
+  vi.mocked(drawStroke).mockClear();
+  cache.paint(context, camera, 1, 1, vi.fn());
+  expect(drawStroke).not.toHaveBeenCalled();
+
+  const visual = { ...updated, brush: { ...updated.brush, color: '#d30f00' } };
+  const next = [visual, second];
+  allowReorder = true;
+  const dirty = cache.setContent({ ...base, strokes: next, index: new StrokeSpatialIndex(next) },
+    { removed: [updated], inserted: [visual] });
+  expect(dirty).not.toEqual([]);
+  expect(cache['contentRevision']).toBeGreaterThan(revision);
+  cache.paint(context, camera, 1, 1, vi.fn());
+  expect(drawStroke).toHaveBeenCalled();
+  cache.clear();
+});
+
 it('damages only changed v2 rings between an identical prefix and suffix', () => {
   const stroke = makeStroke();
   const first = [[0, 0], [1, 0], [0, 1]];
