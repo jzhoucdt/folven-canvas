@@ -132,8 +132,11 @@ describe('safe offline return', () => {
   it('preserves the connection on a partial attachment network failure and supports retry', async () => {
     await db.documents.bulkPut([{ ...newDocument('pdf', 'First', 'first'), sourceSha256: hashA },
       { ...newDocument('pdf', 'Second', 'second'), sourceSha256: hashB }]);
-    vi.mocked(deps.downloadBlob).mockResolvedValueOnce(new Blob(['first'])).mockRejectedValueOnce(new Error('Network unavailable'));
-    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toThrow('下载未完成，请检查网络后重试。Network unavailable');
+    const cause = new Error('Network unavailable');
+    vi.mocked(deps.downloadBlob).mockResolvedValueOnce(new Blob(['first'])).mockRejectedValueOnce(cause);
+    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toMatchObject({
+      message: '下载未完成，请检查网络后重试。', cause,
+    });
     expect(deps.detach).not.toHaveBeenCalled();
     expect(deps.snapshot).not.toHaveBeenCalled();
     expect(await db.documents.count()).toBe(2);
@@ -145,7 +148,9 @@ describe('safe offline return', () => {
   it('rejects incomplete payload verification even when the network pull resolves', async () => {
     await db.documents.put({ ...newDocument('board', 'Incomplete', 'incomplete'), syncState: 'cloud-only' });
     deps.hydrateWorkspace = vi.fn(async () => undefined);
-    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toThrow('工作区内容尚未完整下载');
+    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toMatchObject({
+      cause: { message: expect.stringContaining('工作区内容尚未完整下载') },
+    });
     expect(deps.detach).not.toHaveBeenCalled();
   });
 
@@ -153,7 +158,9 @@ describe('safe offline return', () => {
     await db.documents.put({ ...newDocument('board', 'Metadata unavailable', 'missing-metadata'), syncState: 'cloud-only' });
     deps.workspaceState = vi.fn(async () => 'ready');
     deps.hydrateWorkspace = vi.fn(async () => false);
-    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toThrow('工作区内容尚未完整下载');
+    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toMatchObject({
+      cause: { message: expect.stringContaining('工作区内容尚未完整下载') },
+    });
     expect(deps.detach).not.toHaveBeenCalled();
     expect((await db.documents.get('missing-metadata'))?.syncState).toBe('cloud-only');
   });
@@ -188,7 +195,9 @@ describe('safe offline return', () => {
   it('fails closed when the safety checkpoint cannot be saved', async () => {
     await db.documents.put(newDocument('board', 'Local', 'local'));
     deps.snapshot = vi.fn(async () => { throw new Error('Disk full'); });
-    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toThrow('Disk full');
+    await expect(executeSafeOfflineDetach({ ...options, mode: 'download-all' })).rejects.toMatchObject({
+      cause: { message: 'Disk full' },
+    });
     expect(deps.detach).not.toHaveBeenCalled();
   });
 

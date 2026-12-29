@@ -70,7 +70,7 @@ def test_streamable_http_tools_and_native_image(tmp_path, monkeypatch):
         }, token)
         assert response.json()["result"]["serverInfo"]["name"] == "inkos"
         listed = rpc(client, "tools/list", token=token).json()["result"]["tools"]
-        assert len(listed) == len(TOOLS) == 20
+        assert len(listed) == len(TOOLS) == 21
         assert {tool["name"] for tool in listed} == set(TOOLS)
         stdio = {tool["name"]: tool for tool in dispatch("tools/list", {})["tools"]}
         for tool in listed:
