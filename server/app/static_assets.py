@@ -2,6 +2,8 @@
 
 from email.utils import parsedate_to_datetime
 from datetime import timezone
+import gzip
+import io
 import mimetypes
 import os
 from pathlib import Path
@@ -10,8 +12,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
-from starlette.datastructures import Headers
-from starlette.middleware.gzip import GZipResponder
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
@@ -77,30 +78,94 @@ def _accepts_encoding(accept_encoding: str, coding_name: str) -> bool:
     return 0.0 < quality <= 1.0
 
 
-class _SelectiveGZipResponder(GZipResponder):
-    """Starlette's gzip responder with status and media-type exclusions."""
+class _SelectiveGZipResponder:
+    """Version-independent ASGI gzip responder with status and media-type exclusions."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int, compresslevel: int = 6) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+        self.send: Send
+        self.initial_message: Message = {}
+        self.started = False
+        self.excluded = False
+        self.gzip_buffer: io.BytesIO | None = None
+        self.gzip_file: gzip.GzipFile | None = None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self.send = send
+        try:
+            await self.app(scope, receive, self.send_with_gzip)
+        finally:
+            if self.gzip_file is not None and not self.gzip_file.closed:
+                self.gzip_file.close()
 
     async def send_with_gzip(self, message: Message) -> None:
-        if message["type"] == "http.response.start":
+        message_type = message["type"]
+        if message_type == "http.response.start":
             self.initial_message = message
             status = message.get("status", 200)
             headers = Headers(raw=self.initial_message["headers"])
             content_type = headers.get("content-type", "")
-            self.content_encoding_set = "content-encoding" in headers
-            self.content_type_is_excluded = (
-                self.content_encoding_set
+            self.excluded = (
+                "content-encoding" in headers
                 or status < 200
                 or status in {204, 206, 304}
                 or not _is_compressible_content_type(content_type)
             )
-            if self.content_type_is_excluded:
+            if self.excluded:
                 self.started = True
                 await self.send(message)
             return
-        if self.content_type_is_excluded:
+
+        if message_type != "http.response.body" or self.excluded:
             await self.send(message)
             return
-        await super().send_with_gzip(message)
+
+        body = message.get("body", b"")
+        more_body = message.get("more_body", False)
+
+        if not self.started and not more_body:
+            self.started = True
+            if len(body) < self.minimum_size:
+                await self.send(self.initial_message)
+                await self.send(message)
+                return
+            compressed = gzip.compress(body, compresslevel=self.compresslevel)
+            headers = MutableHeaders(raw=self.initial_message["headers"])
+            headers["Content-Encoding"] = "gzip"
+            headers["Content-Length"] = str(len(compressed))
+            headers.add_vary_header("Accept-Encoding")
+            await self.send(self.initial_message)
+            await self.send({"type": "http.response.body", "body": compressed, "more_body": False})
+            return
+
+        if not self.started:
+            self.started = True
+            headers = MutableHeaders(raw=self.initial_message["headers"])
+            headers["Content-Encoding"] = "gzip"
+            if "content-length" in headers:
+                del headers["content-length"]
+            headers.add_vary_header("Accept-Encoding")
+            self.gzip_buffer = io.BytesIO()
+            self.gzip_file = gzip.GzipFile(
+                mode="wb",
+                fileobj=self.gzip_buffer,
+                compresslevel=self.compresslevel,
+            )
+            await self.send(self.initial_message)
+
+        assert self.gzip_file is not None and self.gzip_buffer is not None
+        if body:
+            self.gzip_file.write(body)
+        if not more_body:
+            self.gzip_file.close()
+        else:
+            self.gzip_file.flush()
+        chunk = self.gzip_buffer.getvalue()
+        self.gzip_buffer.seek(0)
+        self.gzip_buffer.truncate()
+        await self.send({"type": "http.response.body", "body": chunk, "more_body": more_body})
 
 
 class CompressibleGZipMiddleware:
@@ -112,7 +177,7 @@ class CompressibleGZipMiddleware:
         self.compresslevel = compresslevel
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] != "http" or scope.get("method") == "HEAD":
             await self.app(scope, receive, send)
             return
 
