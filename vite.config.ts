@@ -5,6 +5,10 @@ import { copyPdfjsLicensesPlugin } from './scripts/vite-pdfjs-licenses.mjs';
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), copyPdfjsLicensesPlugin()],
+  build: {
+    target: ['es2020', 'chrome83'],
+    cssTarget: 'chrome83',
+  },
   server: {
     port: 5173,
     strictPort: true,
