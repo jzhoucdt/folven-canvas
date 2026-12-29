@@ -16,20 +16,46 @@ import type {
   UpdateInstallProgress,
 } from './appUpdater';
 
-export type SidecarOcrEngine = 'rapidocr' | 'pix2text';
+export type SidecarOcrEngine = 'rapidocr' | 'pix2text' | 'rapid-latex-ocr' | 'auto';
 export type SidecarOcrMode = 'auto' | 'formula' | 'text';
+export type SidecarMathEvalStatus =
+  | 'ok'
+  | 'unsolvable'
+  | 'timeout'
+  | 'syntax_error'
+  | 'uncomputable'
+  | 'parse_error'
+  | 'exact'
+  | 'numeric'
+  | 'symbolic';
+
+export interface SidecarMathEvalResult {
+  exact?: string | null;
+  numeric?: string | null;
+  latex?: string | null;
+  approximate?: boolean;
+  evalStatus?: SidecarMathEvalStatus;
+  evalError?: string | null;
+}
 
 export interface SidecarOcrRequest {
   clusterId: string;
   engine: SidecarOcrEngine;
   imageBase64: string;
   mode?: SidecarOcrMode;
+  evaluate?: boolean;
 }
 
 export interface SidecarOcrResponse {
   clusterId: string;
+  engine?: SidecarOcrEngine;
   text: string;
   latex?: string | null;
+  available?: boolean;
+  detail?: string | null;
+  evaluated?: SidecarMathEvalResult | Record<string, unknown> | null;
+  evalStatus?: SidecarMathEvalStatus;
+  evalError?: string | null;
 }
 
 export interface RegisterDirectStreamRequest {

@@ -1,26 +1,38 @@
 import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl, isTauriLocalOrigin } from '../config/tauriOrigin';
-import { invokeTauri, isTauriRuntime, type SidecarOcrRequest } from '../runtime/tauriIpc';
+import { invokeTauri, isTauriRuntime } from '../runtime/tauriIpc';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import type { ShareAuthHeaders } from '../sync/syncClient';
 import type { BBox, Stroke, WorkspaceSettings } from '../types/ink';
 import { guestMathServiceNotice } from './mathNotes';
 import { strokePaths } from './spatialIndex';
 
-export type OcrEngine = 'rapidocr' | 'pix2text';
+export type OcrEngine = 'rapidocr' | 'pix2text' | 'rapid-latex-ocr' | 'auto';
 export type OcrMode = 'auto' | 'formula' | 'text';
 export type MathEvalStatus = 'ok' | 'unsolvable' | 'timeout' | 'syntax_error' | 'uncomputable' | 'parse_error' | 'exact' | 'numeric' | 'symbolic';
+
+export interface MathEvalResult {
+  exact?: string | null;
+  numeric?: string | null;
+  latex?: string | null;
+  approximate?: boolean;
+  evalStatus?: MathEvalStatus;
+  evalError?: string | null;
+}
 
 export interface OcrCluster {
   clusterId: string;
   strokes: readonly Stroke[];
 }
 
-interface OcrPayload {
+export interface OcrPayload {
   clusterId: string;
+  engine?: OcrEngine;
   text: string;
-  latex?: string;
-  evaluated?: Record<string, unknown> | null;
+  latex?: string | null;
+  available?: boolean;
+  detail?: string | null;
+  evaluated?: MathEvalResult | Record<string, unknown> | null;
   evalStatus?: MathEvalStatus;
   evalError?: string | null;
 }
@@ -43,7 +55,7 @@ interface LocalOcrOptions {
   evaluate?: boolean;
 }
 
-interface OcrRequest {
+export interface OcrRequest {
   clusterId: string;
   engine: OcrEngine;
   imageBase64: string;
@@ -182,7 +194,7 @@ function heuristic({ clusterId, strokes }: OcrCluster): OcrTranscription {
   return { clusterId, provider: 'heuristic', text };
 }
 
-function parsePayload(value: unknown, clusterId: string): OcrPayload {
+export function parseOcrPayload(value: unknown, clusterId: string): OcrPayload {
   if (!value || typeof value !== 'object' || !('clusterId' in value) || value.clusterId !== clusterId ||
       !('text' in value) || typeof value.text !== 'string' ||
       ('latex' in value && value.latex != null && typeof value.latex !== 'string')) {
@@ -191,19 +203,22 @@ function parsePayload(value: unknown, clusterId: string): OcrPayload {
   const fields = value as Record<string, unknown>;
   return {
     clusterId,
+    engine: 'engine' in fields && typeof fields.engine === 'string'
+      ? fields.engine as OcrEngine
+      : undefined,
     text: (fields.text as string).trim(),
-    latex: 'latex' in fields && typeof fields.latex === 'string' ? fields.latex.trim() : undefined,
-    evaluated: 'evaluated' in fields ? (fields.evaluated as Record<string, unknown> | null) : undefined,
-    evalStatus: ('evalStatus' in fields && typeof fields.evalStatus === 'string'
-      ? fields.evalStatus
-      : 'eval_status' in fields && typeof fields.eval_status === 'string'
-        ? fields.eval_status
-        : undefined) as MathEvalStatus | undefined,
-    evalError: ('evalError' in fields
-      ? (fields.evalError as string | null)
-      : 'eval_error' in fields
-        ? (fields.eval_error as string | null)
-        : undefined),
+    latex: 'latex' in fields
+      ? typeof fields.latex === 'string' ? fields.latex.trim() : fields.latex === null ? null : undefined
+      : undefined,
+    available: 'available' in fields && typeof fields.available === 'boolean' ? fields.available : undefined,
+    detail: 'detail' in fields && (typeof fields.detail === 'string' || fields.detail === null)
+      ? fields.detail as string | null
+      : undefined,
+    evaluated: 'evaluated' in fields ? (fields.evaluated as MathEvalResult | Record<string, unknown> | null) : undefined,
+    evalStatus: 'evalStatus' in fields && typeof fields.evalStatus === 'string'
+      ? (fields.evalStatus as MathEvalStatus)
+      : undefined,
+    evalError: 'evalError' in fields ? (fields.evalError as string | null) : undefined,
   };
 }
 
@@ -322,7 +337,7 @@ export function getWorkspaceMathEvalEndpoints(settings: WorkspaceOcrSettings): {
 
 function availablePayload(result: unknown, clusterId: string): OcrPayload | undefined {
   if (result && typeof result === 'object' && 'available' in result && result.available === false) return;
-  const payload = parsePayload(result, clusterId);
+  const payload = parseOcrPayload(result, clusterId);
   if (payload.text.trim() || payload.latex?.trim()) return payload;
 }
 
@@ -339,17 +354,14 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
         if (!native && !endpoint) return heuristic(cluster);
         const imageBase64 = renderCluster(cluster.strokes);
         if (!imageBase64) return heuristic(cluster);
-        const sidecarRequest: SidecarOcrRequest = {
+        const request: OcrRequest = {
           clusterId: cluster.clusterId, engine: options.engine, imageBase64,
           ...(options.mode ? { mode: options.mode } : {}),
-        };
-        const request: OcrRequest = {
-          ...sidecarRequest,
           ...(options.evaluate ? { evaluate: true } : {}),
         };
         if (native && (!endpoint || Date.now() >= (sidecarRetryAt.get(options.engine) ?? 0))) {
           try {
-            const result = await invokeTauri('run_local_ocr_cluster', { request: sidecarRequest });
+            const result = await invokeTauri('run_local_ocr_cluster', { request });
             signal?.throwIfAborted();
             const payload = availablePayload(result, cluster.clusterId);
             if (payload) {

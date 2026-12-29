@@ -32,7 +32,10 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": false,
     "icon": ["icons/icon.png", "icons/icon.ico"],
-    "resources": { "../sidecar/ocr_worker.py": "sidecar/ocr_worker.py" },
+    "resources": {
+      "../sidecar/*.py": "sidecar/",
+      "../sidecar/protocol.schema.json": "sidecar/protocol.schema.json"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
