@@ -81,6 +81,7 @@ from .compute.queue import ComputeJobQueue, build_compute_queue_from_env
 from .compute.router import register_compute_routes
 from .db import SHARE_ANNOTATIONS, OperationConflictError, SNAPSHOT_COLLECTION, Database, SeatLimitError, SnapshotConflict
 from .p2p_signaling import P2PSignalingHub, register_p2p_routes
+from .realtime_broker import RealtimeBroker, build_realtime_broker_from_env
 from .share_rooms import (
     SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes, share_signed_url_ttl_seconds,
 )
@@ -411,6 +412,7 @@ def create_app(
     snapshot_dir: Path | str | None = None,
     upload_ttl_seconds: float | None = None,
     p2p_hub: P2PSignalingHub | None = None,
+    realtime_broker: RealtimeBroker | None = None,
     acl_service: AclService | None = None,
     sync_service_class=SyncService,
     room_hub_class=ShareRoomHub,
@@ -419,7 +421,9 @@ def create_app(
 ) -> FastAPI:
     db = database or getattr(acl_service, "db", None) or Database(snapshot_dir=snapshot_dir)
     acl = acl_service if acl_service is not None else TreeAclService(db, allow_unregistered=True)
-    hub = room_hub_class()
+    broker = realtime_broker if realtime_broker is not None else build_realtime_broker_from_env()
+    hub = room_hub_class(broker=broker) if room_hub_class is ShareRoomHub else room_hub_class()
+    signaling = p2p_hub if p2p_hub is not None else P2PSignalingHub(broker=broker)
     mcp_app = None
     mcp_session_manager = None
     try:
@@ -515,15 +519,27 @@ def create_app(
         try:
             blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             db.initialize()
-            share_service.event_loop = asyncio.get_running_loop()
             if os.environ.get("INKOS_OCR_PREWARM", "").lower() in {"1", "true", "yes"}:
                 try:
                     await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
                 except Exception as exc:
                     logger.warning("OCR prewarm failed: %s", exc)
             async with AsyncExitStack() as stack:
+                stack.push_async_callback(broker.close)
+                await broker.start()
+                if isinstance(hub, ShareRoomHub):
+                    stack.push_async_callback(hub.shutdown)
+                    await hub.start()
+                    session_key = await broker.room_session_key()
+                    if session_key is not None:
+                        share_service.set_session_key(session_key)
+                if isinstance(signaling, P2PSignalingHub):
+                    await signaling.start()
                 if mcp_session_manager is not None:
                     await stack.enter_async_context(mcp_session_manager.run())
+                stack.push_async_callback(compute_queue.close)
+                stack.push_async_callback(share_service.shutdown)
+                share_service.event_loop = asyncio.get_running_loop()
                 stop = asyncio.Event()
                 collector = asyncio.create_task(collect_media(stop))
                 watcher = asyncio.create_task(watch_mcp_writes(stop)) if isinstance(hub, ShareRoomHub) else None
@@ -534,8 +550,6 @@ def create_app(
                     stop.set()
                     if watcher:
                         await watcher
-                    await share_service.shutdown()
-                    await compute_queue.close()
                     await collector
         finally:
             db.close()
@@ -549,6 +563,7 @@ def create_app(
     app.state.acl_service = acl
     app.state.sync_service = sync
     app.state.room_hub = hub
+    app.state.realtime_broker = broker
     app.state.verify_mcp_token = lambda raw_token: verify_mcp_token(raw_token, db, acl)
     auth_attempts: dict[str, deque[float]] = defaultdict(deque)
     auth_attempts_lock = Lock()
@@ -602,7 +617,7 @@ def create_app(
     app.state.init_chunked_upload = uploads.init
     app.state.put_chunked_upload_part = uploads.put_chunk
     app.state.complete_chunked_upload = uploads.complete
-    app.state.p2p_hub = p2p_hub if p2p_hub is not None else P2PSignalingHub()
+    app.state.p2p_hub = signaling
     # Registered before CORSMiddleware and SharePrivacyMiddleware so Starlette's
     # LIFO stack wraps compression inside both, keeping CORS and share privacy headers intact.
     app.add_middleware(
