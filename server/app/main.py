@@ -2014,10 +2014,17 @@ def create_app(
         account: Annotated[str, Depends(owner)], workspaceId: str | None = None,
         docId: str | None = None, includePayload: bool = False,
     ):
-        workspace = workspaceId or docId
-        source, _ = workspace_reader(account, workspace) if workspace else (account, None)
-        payload = {"snapshots": db.list_workspace_snapshots(source, workspace, include_payload=includePayload)}
-        return viewer_canvas(source, workspace).filter_snapshot(payload, account)
+        target = workspaceId or docId
+        if workspaceId:
+            source, acl_workspace = workspace_reader(account, workspaceId)
+        elif docId:
+            source, acl_workspace = document_reader(account, docId)
+        else:
+            source, acl_workspace = account, None
+        payload = {"snapshots": db.list_workspace_snapshots(source, target, include_payload=includePayload)}
+        if not includePayload:
+            return payload
+        return viewer_canvas(source, acl_workspace or target).filter_snapshot(payload, account)
 
     @app.post("/api/snapshots", status_code=201)
     def save_workspace_snapshot(body: WorkspaceSnapshot, account: Annotated[str, Depends(owner)]):
@@ -2029,13 +2036,20 @@ def create_app(
 
     @app.get("/api/snapshots/{snapshot_id:path}")
     def get_workspace_snapshot(
-        snapshot_id: str, account: Annotated[str, Depends(owner)], workspaceId: str | None = None,
+        snapshot_id: str, account: Annotated[str, Depends(owner)],
+        workspaceId: str | None = None, docId: str | None = None,
     ):
-        source, _ = workspace_reader(account, workspaceId) if workspaceId else (account, None)
-        snapshot = db.get_workspace_snapshot(source, snapshot_id, workspaceId)
+        target = workspaceId or docId
+        if workspaceId:
+            source, acl_workspace = workspace_reader(account, workspaceId)
+        elif docId:
+            source, acl_workspace = document_reader(account, docId)
+        else:
+            source, acl_workspace = account, None
+        snapshot = db.get_workspace_snapshot(source, snapshot_id, target)
         if snapshot is None:
             raise HTTPException(404, "Snapshot not found")
-        return viewer_canvas(source, workspaceId or snapshot["workspaceId"]).filter_snapshot(snapshot, account)
+        return viewer_canvas(source, acl_workspace or target or snapshot["workspaceId"]).filter_snapshot(snapshot, account)
 
     @app.delete("/api/snapshots/{snapshot_id:path}")
     def delete_workspace_snapshot(
