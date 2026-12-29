@@ -86,9 +86,14 @@ function squaredDistanceToSegment(point: Point, start: Point, end: Point): numbe
 export class StrokeSpatialIndex {
   private readonly tree = new RBush<IndexedStroke>();
   private readonly items = new Map<string, IndexedStroke>();
+  private _maskCount = 0;
 
   constructor(strokes: readonly Stroke[] = [], private readonly boundsFor: (stroke: Stroke) => BBox = (stroke) => stroke.bbox) {
     this.load(strokes);
+  }
+
+  get maskCount(): number {
+    return this._maskCount;
   }
 
   /** Adds a stroke or updates the indexed geometry for an existing ID. */
@@ -97,17 +102,22 @@ export class StrokeSpatialIndex {
     const item = { ...this.boundsFor(stroke), stroke };
     this.items.set(stroke.id, item);
     this.tree.insert(item);
+    if (stroke.shape?.maskReveal) this._maskCount += 1;
   }
 
   /** Bulk-adds strokes, replacing any existing entries with the same IDs. */
   load(strokes: readonly Stroke[]): void {
     this.tree.clear();
     this.items.clear();
+    this._maskCount = 0;
     const entries = new Map<string, IndexedStroke>();
     for (const stroke of strokes) {
       entries.set(stroke.id, { ...this.boundsFor(stroke), stroke });
     }
-    for (const [id, item] of entries) this.items.set(id, item);
+    for (const [id, item] of entries) {
+      this.items.set(id, item);
+      if (item.stroke.shape?.maskReveal) this._maskCount += 1;
+    }
     this.tree.load([...entries.values()]);
   }
 
@@ -116,6 +126,7 @@ export class StrokeSpatialIndex {
     if (item) {
       this.tree.remove(item);
       this.items.delete(id);
+      if (item.stroke.shape?.maskReveal) this._maskCount -= 1;
     }
   }
 
@@ -130,6 +141,7 @@ export class StrokeSpatialIndex {
   clear(): void {
     this.tree.clear();
     this.items.clear();
+    this._maskCount = 0;
   }
 
   queryViewport(bbox: BBox): Stroke[] {
