@@ -85,6 +85,25 @@ describe('workspace FTS', () => {
     expect(await searchFts('alpha', { db })).toEqual([]);
   });
 
+  it('leaves the existing FTS entries intact when indexing is interrupted during a database read', async () => {
+    const targetId = 'board:fts' as const;
+    const original = { id: 'original', targetId, docId: 'fts', source: 'markdown' as const, text: 'Original terms', updatedAt: 1 };
+    const replacement = { ...original, id: 'replacement', text: 'Replacement terms', updatedAt: 2 };
+    await indexFtsEntries([original], db);
+    let blocked = false;
+    const blockOnRead = () => { blocked = true; };
+    db.ftsEntries.hook('reading', blockOnRead);
+    try {
+      await replaceTargetFts(targetId, 'markdown', [replacement], db, () => !blocked);
+    } finally {
+      db.ftsEntries.hook('reading').unsubscribe(blockOnRead);
+    }
+    expect(blocked).toBe(true);
+    expect(await searchFts('terms', { db })).toEqual([original]);
+    await replaceTargetFts(targetId, 'markdown', [replacement], db);
+    expect(await searchFts('terms', { db })).toEqual([replacement]);
+  });
+
   it('validates handwriting cluster fingerprints and legacy transcription IDs', () => {
     const targetId = 'board:fts' as const;
     const bbox = { minX: 0, minY: 0, maxX: 10, maxY: 10 };

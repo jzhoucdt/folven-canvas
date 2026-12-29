@@ -269,7 +269,7 @@ def test_shared_pdf_and_image_use_targeted_blob_queries(room_client, large_unsha
     assert share_queries == []
     assert client.get(f"{url}/{image}").content == b"shared image"
     assert client.get(f"{url}/{private}").status_code == 404
-    assert len(share_queries) == 2
+    assert len(share_queries) == 1
     for sql, (owner, document_ids), matched in share_queries:
         assert owner == "owner" and json.loads(document_ids) == [WORKSPACE]
         assert "json_extract(payload, '$.collection') IN ('images', 'clips')" in sql

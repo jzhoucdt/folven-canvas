@@ -186,6 +186,212 @@ describe('VideoWorkspace', () => {
     expect(videoWorkspaceCss).toMatch(/\.video-workspace \.video-controls\s*\{[^}]*position:\s*absolute;/s);
   });
 
+  describe('paused controls', () => {
+    const idleDelay = 1800;
+    const advance = (ms = idleDelay) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    function showReadyPaused() {
+      const { container, video } = show();
+      fireEvent.canPlay(video);
+      const stage = container.querySelector<HTMLElement>('.video-workspace')!;
+      const controls = container.querySelector<HTMLElement>('.video-controls')!;
+      return { video, stage, controls, isHidden: () => stage.hasAttribute('data-controls-hidden') };
+    }
+
+    beforeEach(() => { vi.useFakeTimers(); });
+
+    it('hides after 1800ms paused and restarts the idle delay when clicking the video to play and pause', async () => {
+      const { video, isHidden } = showReadyPaused();
+      expect(video.paused).toBe(true);
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+
+      fireEvent.click(video);
+      expect(video.paused).toBe(false);
+      expect(isHidden()).toBe(false);
+      await advance(1500);
+      fireEvent.click(video);
+      expect(video.paused).toBe(true);
+      expect(isHidden()).toBe(false);
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+    });
+
+    it.each(['video', 'controls'] as const)('hides immediately on pane exit after the pointer was over the %s', async (target) => {
+      const { video, stage, controls, isHidden } = showReadyPaused();
+      fireEvent.pointerEnter(target === 'video' ? video : controls, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(false);
+      fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(true);
+
+      fireEvent.pointerEnter(video, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(false);
+      await advance();
+      expect(isHidden()).toBe(true);
+    });
+
+    it('keeps controls visible while hovered and resumes the idle delay on return to the video', async () => {
+      const { video, controls, isHidden } = showReadyPaused();
+      fireEvent.pointerEnter(controls, { pointerType: 'mouse' });
+      await advance(2 * idleDelay);
+      expect(isHidden()).toBe(false);
+
+      fireEvent.pointerLeave(controls, { relatedTarget: video, pointerType: 'mouse' });
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+    });
+
+    it.each(['mouse', 'pen'])('hides controls after a %s click focuses Pause', async (pointerType) => {
+      const { video, stage, controls, isHidden } = showReadyPaused();
+      fireEvent.click(video);
+      const pauseButton = screen.getByRole('button', { name: '暂停' });
+      fireEvent.pointerEnter(controls, { pointerType });
+      fireEvent.pointerDown(pauseButton, { pointerType });
+      // fireEvent does not perform the browser's default focus action.
+      act(() => { pauseButton.focus(); });
+      fireEvent.pointerUp(pauseButton, { pointerType });
+      fireEvent.click(pauseButton);
+      expect(video.paused).toBe(true);
+      expect(document.activeElement).toBe(pauseButton);
+
+      fireEvent.pointerLeave(controls, { relatedTarget: video, pointerType });
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+
+      fireEvent.pointerMove(video, { pointerType });
+      expect(isHidden()).toBe(false);
+      fireEvent.pointerLeave(stage, { pointerType });
+      expect(isHidden()).toBe(true);
+      expect(document.activeElement).toBe(pauseButton);
+    });
+
+    it('keeps controls visible while scrubbing outside the pane and resumes the idle delay after release', async () => {
+      const { video, stage, isHidden } = showReadyPaused();
+      const slider = screen.getByRole('slider', { name: '播放进度' });
+      fireEvent.pointerDown(slider, { pointerType: 'mouse' });
+      fireEvent.change(slider, { target: { value: '20' } });
+      fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+      await advance(2 * idleDelay);
+      expect(video.currentTime).toBe(20);
+      expect(isHidden()).toBe(false);
+
+      fireEvent.pointerUp(window);
+      await advance();
+      expect(isHidden()).toBe(true);
+    });
+
+    it('keeps controls visible for the open speed menu and resumes the idle delay after closing', async () => {
+      const { stage, isHidden } = showReadyPaused();
+      const speed = screen.getByRole('combobox', { name: '播放速度' });
+      fireEvent.click(speed);
+      expect(screen.getByRole('listbox', { name: '播放速度' })).toBeTruthy();
+      act(() => { stage.focus(); });
+      await advance(0);
+      fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+      await advance(2 * idleDelay);
+      expect(isHidden()).toBe(false);
+
+      fireEvent.pointerDown(stage, { pointerType: 'mouse' });
+      expect(screen.queryByRole('listbox')).toBeNull();
+      await advance(0);
+      await advance();
+      expect(isHidden()).toBe(true);
+    });
+
+    it('hides controls after mouse selection in the speed menu leaves the trigger focused', async () => {
+      const { video, stage, isHidden } = showReadyPaused();
+      const speed = screen.getByRole('combobox', { name: '播放速度' });
+      fireEvent.keyDown(stage, { key: 'Tab' });
+      act(() => { speed.focus(); });
+      fireEvent.keyDown(speed, { key: 'Enter' });
+      const option = screen.getByRole('option', { name: '1.5×' });
+      await advance(0);
+
+      fireEvent.pointerDown(option, { pointerType: 'mouse' });
+      fireEvent.click(option);
+      expect(video.playbackRate).toBe(1.5);
+      expect(document.activeElement).toBe(speed);
+      await advance(0);
+
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+
+      fireEvent.pointerMove(video, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(false);
+      fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(true);
+      expect(document.activeElement).toBe(speed);
+    });
+
+    it('reveals controls on keyboard focus and holds them until focus leaves the controls', async () => {
+      const { stage, isHidden } = showReadyPaused();
+      const playButton = screen.getByRole('button', { name: '播放' });
+      const muteButton = screen.getByRole('button', { name: '静音' });
+      fireEvent.pointerDown(stage, { pointerType: 'mouse' });
+      await advance();
+      expect(isHidden()).toBe(true);
+
+      fireEvent.keyDown(stage, { key: 'Tab' });
+      act(() => { playButton.focus(); });
+      expect(isHidden()).toBe(false);
+      fireEvent.pointerLeave(stage, { pointerType: 'mouse' });
+      await advance(2 * idleDelay);
+      expect(isHidden()).toBe(false);
+
+      fireEvent.keyDown(playButton, { key: 'Tab' });
+      act(() => { muteButton.focus(); });
+      await advance(2 * idleDelay);
+      expect(isHidden()).toBe(false);
+
+      act(() => { stage.focus(); });
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+    });
+
+    it('reveals controls for pointer movement, touch or pen contact, and a video shortcut', async () => {
+      const { video, stage, isHidden } = showReadyPaused();
+      act(() => { stage.focus(); });
+      await advance();
+      expect(isHidden()).toBe(true);
+
+      fireEvent.pointerMove(video, { pointerType: 'mouse' });
+      expect(isHidden()).toBe(false);
+      await advance(1500);
+      fireEvent.pointerMove(video, { pointerType: 'mouse' });
+      await advance(idleDelay - 1);
+      expect(isHidden()).toBe(false);
+      await advance(1);
+      expect(isHidden()).toBe(true);
+
+      for (const pointerType of ['touch', 'pen']) {
+        fireEvent.pointerDown(video, { pointerType });
+        fireEvent.pointerUp(video, { pointerType });
+        if (pointerType === 'touch') fireEvent.pointerLeave(stage, { pointerType });
+        expect(isHidden()).toBe(false);
+        await advance();
+        expect(isHidden()).toBe(true);
+      }
+
+      fireEvent.keyDown(stage, { key: 'ArrowRight', code: 'ArrowRight' });
+      expect(video.currentTime).toBe(5);
+      expect(isHidden()).toBe(false);
+      await advance();
+      expect(isHidden()).toBe(true);
+    });
+  });
+
   it('requests and exits section fullscreen with the action button', async () => {
     const { container } = show();
     const section = container.querySelector('.video-workspace') as HTMLElement & { requestFullscreen: () => Promise<void> };

@@ -1592,7 +1592,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
     if (pdf) onPdfDownload?.(true);
     try {
       return await downloadDocumentBlob({ serverUrl, authToken, accountId }, hash, undefined,
-        { documentId: doc.id, name: doc.title, pdf });
+        { documentId: doc.id, name: doc.title, pdf, purpose: 'export' });
     } finally {
       if (pdf) onPdfDownload?.(false);
     }
@@ -1649,7 +1649,7 @@ export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (ac
     let blob = (await inkDb.blobs.get(blobId))?.blob;
     if (!blob && sync) {
       const { downloadDocumentBlob } = await import('../sync/workspaceSync');
-      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label });
+      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label, purpose: 'export' });
     }
     if (!blob) throw new Error(`《${label}》缺少原始文件`);
     sources.set(blobId, blob);

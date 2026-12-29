@@ -50,14 +50,12 @@ import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
-import { canvasBackingDpr } from './canvasBackingDpr';
+import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
-import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
-import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
+import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
-import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
@@ -71,7 +69,7 @@ import { appendLaserPoint, paintLaserTrails, type LaserTrail } from './laserTrai
 import { LiveInkLayer } from './liveInk';
 import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer, DismissMathAnswerButton,
   MathAnswerConfirmation, toggleMathAnswerPreview } from './mathAnswerBubble';
-import type { MathAnswer, MathAnswerContext } from './mathAnswerBubble';
+import type { MathAnswer, MathAnswerContext, ResolvedMathAnswer } from './mathAnswerBubble';
 import { handwrittenMathOptions, MathAnswerEditor } from './MathAnswerEditor';
 import { notePlacementOnPaper } from './notePaper';
 import { isPalmRejectionActive, TouchNavigation } from './palmRejection';
@@ -1072,13 +1070,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const finiteViewport = finite ? finiteWindow ?? finiteSize : undefined;
   const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
   const [deviceDpr, setDeviceDpr] = useState(() => window.devicePixelRatio || 1);
-  const [memoryPressure, setMemoryPressure] = useState(() => canvasMemoryGovernor.getPressure());
-  useEffect(() => canvasMemoryGovernor.subscribePressure(setMemoryPressure), []);
+  const [reduceBackingDpr, setReduceBackingDpr] = useState(false);
+  useEffect(() => subscribeCanvasBackingDprPressure(setReduceBackingDpr), []);
   const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
   const viewport = useMemo(() => ({
     width: viewportWidth, height: viewportHeight,
-    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure),
-  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure]);
+    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr ? 'critical' : 'normal'),
+  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr]);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const roundBackingSize = finiteViewport ? Math.ceil : Math.round;
@@ -1216,8 +1214,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
   }, [stack, tilesReady]);
   useLayoutEffect(() => {
-    for (const entry of stack) if (entry.kind === 'ink') setTileCacheVisibility(entry.cache, offscreen);
-  }, [stack, offscreen]);
+    for (const entry of stack) if (entry.kind === 'ink') {
+      setTileCacheVisibility(entry.cache, offscreen || (entry.singleLayerId !== undefined && !visibleLayers.has(entry.singleLayerId)));
+    }
+  }, [stack, offscreen, visibleLayers]);
   useLayoutEffect(() => () => {
     for (const [id, cleanup] of tileCacheCleanups.current) {
       cleanup();
@@ -2674,10 +2674,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     setPendingEquals(equalsBounds);
   }
 
-  function acceptMathAnswer(answer = mathAnswerRef.current, learn = true): void {
+  function acceptMathAnswer(answer: ResolvedMathAnswer): void {
     if (editsBlockedRef.current) return;
     dismissMathAnswer();
-    if (answer?.kind !== 'resolved' || !mathInputIsCurrent(answer.input, answer.layerId)) return;
+    if (!mathInputIsCurrent(answer.input, answer.layerId)) return;
     const { addStroke, addNote, workspaceSettings } = useInkStore.getState();
     if (answer.strokes.length) {
       const added = answer.strokes.map((stroke) => addStroke(stroke, answer.layerId));
@@ -2688,7 +2688,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         width: 160, height: 64, content: answer.result, collapsed: false, createdAt: now, updatedAt: now });
       if (added !== false) onUserInteract?.(liveCamera.current);
     }
-    if (learn && workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
+    if (workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
       void learnHandwritingFromAcceptedMath(answer.expression, answer.expressionStrokes).catch(() => undefined);
     }
   }
@@ -2845,17 +2845,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       restoreOverlayCanvas(activeCanvas.current);
 
       // Auto-dismiss any unaccepted auto-suggested math bubble when starting a new stroke
-      const answer = mathAnswerRef.current;
-      if (answer && !editingMath && !lastCanvasPointer.current?.maskId) {
-        const padding = 3 / zoom;
-        // If starting to draw outside the resolved answer bounds, accept it; otherwise dismiss
-        if (answer.kind === 'resolved' &&
-          (at.x < answer.bounds.minX - padding || at.x > answer.bounds.maxX + padding ||
-          at.y < answer.bounds.minY - padding || at.y > answer.bounds.maxY + padding)) {
-          acceptMathAnswer(answer, false);
-        } else {
-          dismissMathAnswer();
-        }
+      if (mathAnswerRef.current && !editingMath && !lastCanvasPointer.current?.maskId) {
+        dismissMathAnswer();
       }
 
       const now = Date.now();
@@ -3081,7 +3072,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const session = pointerDragSessionRef.current;
     if (!session || session.pointerId !== event.pointerId) return;
     pointerDragSessionRef.current = null;
-    await endPointerDragPreview();
     if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
     gesture.current = null;
     pointerId.current = null;
@@ -3092,24 +3082,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     liftStaged.current = null;
     clearSelectionHoldAtB();
     stopSelectionTracking();
-    const pane = hitTestVisibleWebPane(event.clientX, event.clientY);
     try {
-      if (pane && session.stagedId) {
-        await dropPngIntoWebPane({ label: pane.label, stagedId: session.stagedId, localX: pane.localX, localY: pane.localY });
+      const releasePoint = await endPointerDragPreview({ clientX: event.clientX, clientY: event.clientY,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+      const point = releasePoint ?? { screenX: event.screenX, screenY: event.screenY };
+      const stagedId = session.stagedId ?? (await stageSelectionNativeDrag(session.blob))?.stagedId;
+      if (stagedId && await dropPngIntoAnyWebPaneAtCursor({ stagedId, ...point })) {
         notify('已发送选区图片到内置浏览器');
         return;
       }
-      if (!pane && session.stagedId) {
-        const droppedCrossWindow = await dropPngIntoAnyWebPaneAtCursor({
-          stagedId: session.stagedId, screenX: event.screenX, screenY: event.screenY,
-        });
-        if (droppedCrossWindow) {
-          notify('已发送选区图片到内置浏览器');
-          return;
-        }
-      }
       if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
-        if (session.stagedId) await copyDragPngToClipboard(session.stagedId);
+        if (stagedId) await copyDragPngToClipboard(stagedId);
         else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
         }
@@ -3128,12 +3111,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     pointerDragSessionRef.current = session;
     const started = await beginPointerDragPreview({ stagedId: staged?.stagedId, blob, clientX, clientY, originClientX, originClientY,
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, previewWidth, previewHeight, dpr: window.devicePixelRatio || 1 });
-    if (!started) {
-      if (pointerDragSessionRef.current === session) pointerDragSessionRef.current = null;
-      return false;
-    }
-    if (pointerDragSessionRef.current !== session) {
-      await endPointerDragPreview();
+    if (!started && pointerDragSessionRef.current === session) {
+      pointerDragSessionRef.current = null;
       return false;
     }
     return true;
@@ -3229,7 +3208,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
           originScreenX: (window.screenX + rectCenterX) * dpr, originScreenY: (window.screenY + rectCenterY) * dpr,
           previewWidth: region.maxX - region.minX, previewHeight: region.maxY - region.minY, dpr });
-        if (result === 'copied') notify('已复制选区图片，可直接粘贴');
+        if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
+        else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
       } catch {
         if (!controller.signal.aborted) notify('无法分享选区图片');
       } finally {
@@ -3696,7 +3676,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
             originScreenX: originClientX !== undefined ? (window.screenX + originClientX) * dpr : undefined,
             originScreenY: originClientY !== undefined ? (window.screenY + originClientY) * dpr : undefined,
             previewWidth: currentBox.maxX - currentBox.minX, previewHeight: currentBox.maxY - currentBox.minY, dpr });
-          if (result === 'copied') notify('已复制选区图片，可直接粘贴');
+          if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
+          else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
         } catch {
           if (!controller.signal.aborted) notify('无法分享选区图片');
         } finally {
@@ -4132,6 +4113,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         e.stopPropagation();
         if (editingMath) setEditingMath(false);
         else dismissMathAnswer();
+      } else if ((e.key === 'Tab' || e.key === 'Enter') && e.target === e.currentTarget && !editingMath &&
+        !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && mathAnswerRef.current?.kind === 'resolved') {
+        e.preventDefault();
+        e.stopPropagation();
+        acceptMathAnswer(mathAnswerRef.current);
       } else if (e.key === 'Tab' && mathAnswerRef.current) e.stopPropagation();
     }}
     onDoubleClickCapture={(e) => {

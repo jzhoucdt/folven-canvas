@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { exportDocuments } from '../../export/exportEngine';
 import type { InkDocument } from '../../types/ink';
 import { ExportModal } from '../ExportModal';
 import exportModalCss from '../exportModal.css?raw';
@@ -48,5 +49,30 @@ describe('ExportModal flex scrolling', () => {
     expect(exportModalCss).toMatch(/\.ink-export-dialog \.ink-dialog-body,\s*\.export-form\s*\{[^}]*flex: 1 1 auto;[^}]*overflow: hidden;/s);
     expect(exportModalCss).toMatch(/\.export-body\s*\{[^}]*flex: 1 1 auto;[^}]*overflow-y: auto;/s);
     expect(exportModalCss).toMatch(/\.export-fieldset\s*\{[^}]*display: flex;[^}]*gap: 16px;/s);
+  });
+
+  it('wires AbortSignal and progress updates and cancels cleanly without showing an error', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let reportProgress: ((p: number) => void) | undefined;
+    vi.mocked(exportDocuments).mockImplementation((_docs, opts) => new Promise((_resolve, reject) => {
+      capturedSignal = opts.signal;
+      reportProgress = opts.onProgress;
+      opts.signal?.addEventListener('abort', () => {
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    }));
+
+    const { getByRole, getAllByRole, queryByRole } = render(<ExportModal documents={[makeDocument()]} onClose={vi.fn()} />);
+    fireEvent.click(getByRole('button', { name: '导出' }));
+
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+
+    reportProgress?.(0.45);
+    await waitFor(() => expect(getByRole('status').textContent).toContain('45%'));
+
+    fireEvent.click(getAllByRole('button', { name: '取消导出' })[1]);
+    await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+    await waitFor(() => expect(queryByRole('alert')).toBeNull());
   });
 });

@@ -8,7 +8,7 @@ import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } fr
 import { enqueueLegacyStrokeIdsForCleanup } from './legacyStrokeCleanup';
 
 export const FTS_INDEX_DEBOUNCE_MS = 2500;
-export const FTS_INDEX_MAX_WAIT_MS = 3000;
+export const FTS_INDEX_MAX_WAIT_MS = 15_000;
 
 type FtsSource = 'markdown' | 'handwriting';
 
@@ -44,11 +44,16 @@ export function useWorkspaceIndex(ready: boolean): void {
     const runRebuild = (state: PendingIndex) => {
       if (disposed || state.running) return;
       state.running = true;
+      const interrupted = () => {
+        if (isWritingFrozen()) state.pendingRerun = true;
+        return disposed || state.pendingRerun;
+      };
       void (async () => {
         const current = useInkStore.getState();
         let entries: FtsEntry[];
         if (state.source === 'markdown') {
           const notes = current.notesByTarget[state.targetId] ?? await inkDb.notes.where('targetId').equals(state.targetId).toArray();
+          if (interrupted()) return;
           entries = notes.map(markdownFtsEntry);
         } else {
           let strokes = current.strokesByTarget[state.targetId];
@@ -59,12 +64,13 @@ export function useWorkspaceIndex(ready: boolean): void {
               if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
               streamed.push(stripLegacyTranscriptionStrokeIds(stroke));
             });
+            if (interrupted()) return;
             if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(inkDb, legacyIds);
             strokes = streamed;
           }
           entries = handwritingFtsEntries(state.targetId, strokes);
         }
-        if (!disposed) await replaceTargetFts(state.targetId, state.source, entries);
+        if (!interrupted()) await replaceTargetFts(state.targetId, state.source, entries, inkDb, () => !interrupted());
       })().catch(console.error).finally(() => {
         state.running = false;
         if (disposed) return;

@@ -4,6 +4,7 @@ import { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { newDocument } from '../../store/library';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
 import { useInkStore } from '../../store/useInkStore';
 import * as clipBlobStorage from '../../sync/clipBlobStorage';
 import type { PdfClipCard, Stroke } from '../../types/ink';
@@ -12,6 +13,7 @@ import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasIntera
 import { strokeBounds } from '../geometry';
 import { InkCanvas } from '../InkCanvas';
 import * as strokeRenderer from '../strokeRenderer';
+import { strokeGeometryCache } from '../strokeGeometryCache';
 import * as tileCacheModule from '../tileCache';
 import { getTileCacheStats, InkTileCache } from '../tileCache';
 
@@ -148,6 +150,24 @@ describe('persistent ref-backed InkTileCache pool', () => {
     makeStroke('gel-1', 'tool:gel', 'gel', '#17243a', [[40, 140], [220, 140]]),
     makeStroke('pencil-1', 'tool:pencil', 'pencil', '#334155', [[40, 220], [220, 220]]),
   ];
+
+  it('preserves visible Path2Ds under pressure and releases out-of-view paths', () => {
+    const visible = sampleStrokes()[0];
+    const outside = makeStroke('outside', visible.layerId, 'highlighter', visible.brush.color, [[3000, 60], [3200, 60]]);
+    const harness = mountInkCanvas([visible, outside]);
+    try {
+      const path = new Path2D();
+      strokeGeometryCache.setPath(visible, path);
+      strokeGeometryCache.setPath(outside, new Path2D());
+
+      canvasMemoryGovernor.triggerPressure('high', 0);
+
+      expect(strokeGeometryCache.getPath(visible)).toBe(path);
+      expect(strokeGeometryCache.getPath(outside)).toBeUndefined();
+    } finally {
+      harness.unmount();
+    }
+  });
 
   it('keeps the memoized object layer and PDF clip render idle on stroke commits', () => {
     const harness = mountInkCanvas(sampleStrokes());

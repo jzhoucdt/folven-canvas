@@ -202,11 +202,19 @@ impl Anchor {
 struct Pane {
     label: String,
     bounds: Bounds,
+    #[cfg(windows)]
+    owner_hwnd: Option<usize>,
     profile_id: String,
     page: Arc<Mutex<PageState>>,
     closing: Arc<AtomicBool>,
     #[cfg(windows)]
     history_tokens: Arc<Mutex<Option<HistoryTokens>>>,
+}
+
+impl Pane {
+    fn is_drop_candidate(&self) -> bool {
+        !self.bounds.hidden() && !self.closing.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(windows)]
@@ -276,6 +284,8 @@ impl WebPaneRegistry {
         let pane = Pane {
             label: format!("study-{}-{}", key.0, key.1),
             bounds,
+            #[cfg(windows)]
+            owner_hwnd: None,
             profile_id,
             page: Arc::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -306,14 +316,34 @@ impl WebPaneRegistry {
             .collect()
     }
 
+    #[cfg(any(test, not(windows)))]
     fn drop_candidates(&self) -> Vec<(String, Pane)> {
         self.panes
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, pane)| !pane.bounds.hidden() && !pane.closing.load(Ordering::SeqCst))
+            .filter(|(_, pane)| pane.is_drop_candidate())
             .map(|((owner, _), pane)| (owner.clone(), pane.clone()))
             .collect()
+    }
+
+    #[cfg(windows)]
+    fn pane_at_windows_position(
+        &self,
+        root: usize,
+        cursor: (f64, f64),
+        origin: (f64, f64),
+        scale: f64,
+    ) -> Option<(String, String, (f64, f64))> {
+        // OLE calls this on its drag thread. This lock only guards in-memory data.
+        let panes = self.panes.lock().ok()?;
+        panes.iter().find_map(|((owner, _), pane)| {
+            if pane.owner_hwnd != Some(root) || !pane.is_drop_candidate() {
+                return None;
+            }
+            let local = pane_position(cursor, origin, pane.bounds, scale)?;
+            Some((owner.clone(), pane.label.clone(), local))
+        })
     }
 
     fn get(&self, key: &PaneKey) -> Result<Pane, String> {
@@ -390,7 +420,7 @@ fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result
     let x = local_x.to_string();
     let y = local_y.to_string();
     Ok(format!(
-        r#"(() => {{
+        r#"(async () => {{
   const base64 = {encoded};
   const x = {x}, y = {y};
   const binary = atob(base64);
@@ -416,23 +446,52 @@ fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result
     input.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return;
   }}
+  const rich = '[contenteditable="true"], [contenteditable=""], .ql-editor, [role="textbox"]:not(input):not(textarea)';
+  const editable = rich + ', textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])';
+  const visible = element => !!element?.getClientRects().length &&
+    (!element.checkVisibility || element.checkVisibility({{ visibilityProperty: true, opacityProperty: true }}));
+  const findVisible = selector => Array.from(document.querySelectorAll(selector)).find(visible);
+  const active = document.activeElement;
+  const activeEditor = active?.matches(editable) && visible(active) ? active : null;
+  const hitEditor = hit.closest?.(editable);
+  const richEditor = activeEditor?.matches(rich) ? activeEditor : findVisible(rich);
+  const geminiEditor = location.hostname === 'gemini.google.com'
+    ? findVisible('.ql-editor') || richEditor : null;
+  const dropZone = hit.closest?.('canvas, [data-dropzone]');
+  const pasteFirst = geminiEditor || (visible(hitEditor) ? hitEditor : null) || (!dropZone && richEditor);
+  const dispatchHandled = async (element, event) => {{
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]'), input => [input, input.files]);
+    let changed = false;
+    const observer = new MutationObserver(() => {{ changed = true; }});
+    observer.observe(document, {{ subtree: true, childList: true, characterData: true }});
+    try {{
+      element.dispatchEvent(event);
+      if (event.defaultPrevented) return true;
+      await Promise.resolve();
+      return changed || observer.takeRecords().length > 0 || inputs.some(([input, files]) => input.files !== files);
+    }} finally {{
+      observer.disconnect();
+    }}
+  }};
+  const paste = target => {{
+    target.focus({{ preventScroll: true }});
+    const pasteDt = makeTransfer();
+    const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
+    if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
+    return dispatchHandled(target, pasteEvent);
+  }};
+  // Gemini attaches via its composer even when its paste listener does not cancel the event.
+  if (pasteFirst && (await paste(pasteFirst) || pasteFirst === geminiEditor)) return;
   const dropDt = makeTransfer();
   hit.dispatchEvent(new DragEvent('dragenter', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
   hit.dispatchEvent(new DragEvent('dragover', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
   const dropEvent = new DragEvent('drop', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }});
-  hit.dispatchEvent(dropEvent);
-  if (dropEvent.defaultPrevented) return;
-  const editable = element => element?.matches?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
-  const visible = element => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
-  let target = hit.closest?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
-  if (!editable(target) && editable(document.activeElement)) target = document.activeElement;
-  if (!editable(target)) target = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')).find(visible) || null;
-  if (!target) return;
-  target.focus({{ preventScroll: true }});
-  const pasteDt = makeTransfer();
-  const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
-  if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
-  target.dispatchEvent(pasteEvent);
+  const pasteFallback = !pasteFirst && (activeEditor || richEditor || findVisible('textarea'));
+  if (!pasteFallback) {{
+    hit.dispatchEvent(dropEvent);
+    return;
+  }}
+  if (!(await dispatchHandled(hit, dropEvent))) await paste(pasteFallback);
 }})()"#
     ))
 }
@@ -451,7 +510,7 @@ pub(crate) async fn drop_png_into_web_pane(
     }
     let _guard = registry.lifecycle.lock().await;
     let pane = registry.get_for_owner_and_label(webview.window().label(), &label)?;
-    if pane.bounds.hidden() || pane.closing.load(Ordering::SeqCst) {
+    if !pane.is_drop_candidate() {
         return Err("Web pane is not visible".into());
     }
     let view = child(&webview, &pane)?;
@@ -496,6 +555,57 @@ fn physical_to_pane_position(
     Some(((cursor_x - left) / scale, (cursor_y - top) / scale))
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_web_pane_at_point(
+    registry: &WebPaneRegistry,
+    point: windows::Win32::Foundation::POINT,
+) -> Option<(String, String, (f64, f64))> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{
+                GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+            },
+        },
+    };
+    let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
+    let hit = unsafe { WindowFromPoint(point) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let root = if root.0.is_null() { hit } else { root };
+    let mut origin = POINT::default();
+    if root.0.is_null()
+        || !unsafe { IsWindowVisible(root) }.as_bool()
+        || unsafe { IsIconic(root) }.as_bool()
+        || !unsafe { ClientToScreen(root, &mut origin) }.as_bool()
+    {
+        return None;
+    }
+    let scale = f64::from(unsafe { GetDpiForWindow(root) }) / 96.0;
+    let cursor = (f64::from(point.x), f64::from(point.y));
+    let origin = (f64::from(origin.x), f64::from(origin.y));
+
+    registry.pane_at_windows_position(root.0 as usize, cursor, origin, scale)
+}
+
+fn pane_position(
+    cursor: (f64, f64),
+    origin: (f64, f64),
+    bounds: Bounds,
+    scale: f64,
+) -> Option<(f64, f64)> {
+    let left = origin.0 + bounds.x * scale;
+    let top = origin.1 + bounds.y * scale;
+    let rect = (
+        left,
+        top,
+        left + bounds.width * scale,
+        top + bounds.height * scale,
+    );
+    physical_to_pane_position(cursor, rect, scale)
+}
+
 fn web_pane_at_cursor(
     webview: &Webview,
     registry: &WebPaneRegistry,
@@ -503,75 +613,45 @@ fn web_pane_at_cursor(
 ) -> Option<(tauri::Window, Webview, (f64, f64))> {
     let screen = screen.filter(|(x, y)| x.is_finite() && y.is_finite());
     #[cfg(windows)]
-    let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
-    #[cfg(windows)]
-    let (cursor, hit_root) = {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT},
-        };
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            let (x, y) = screen?;
-            point = POINT {
+    {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
+        let point = if let Some((x, y)) = screen {
+            POINT {
                 x: x.round() as i32,
                 y: y.round() as i32,
-            };
-        }
-        // The frontend dismisses the drag preview before requesting a drop.
-        // A different root here means the pane is covered by another window.
-        let hit = unsafe { WindowFromPoint(point) };
-        let root = unsafe { GetAncestor(hit, GA_ROOT) };
-        let root = if root.0.is_null() { hit } else { root };
-        ((f64::from(point.x), f64::from(point.y)), root)
-    };
-    #[cfg(not(windows))]
-    let screen = screen?;
-
-    registry
-        .drop_candidates()
-        .into_iter()
-        .filter_map(|(owner_label, pane)| {
-            let owner = webview.app_handle().get_window(&owner_label)?;
-            if !owner.is_visible().ok()? || owner.is_minimized().ok()? {
-                return None;
             }
-            let scale = owner.scale_factor().ok()?;
-            #[cfg(windows)]
-            let origin = {
-                use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
-                let hwnd = owner.hwnd().ok()?;
-                if !hit_root.0.is_null() && hit_root != hwnd {
+        } else {
+            let mut point = POINT::default();
+            unsafe { GetCursorPos(&mut point) }.ok()?;
+            point
+        };
+        let (owner_label, pane_label, local) = windows_web_pane_at_point(registry, point)?;
+        let owner = webview.app_handle().get_window(&owner_label)?;
+        let view = webview.get_webview(&pane_label)?;
+        Some((owner, view, local))
+    }
+    #[cfg(not(windows))]
+    {
+        let screen = screen?;
+        registry
+            .drop_candidates()
+            .into_iter()
+            .filter_map(|(owner_label, pane)| {
+                let owner = webview.app_handle().get_window(&owner_label)?;
+                if !owner.is_visible().ok()? || owner.is_minimized().ok()? {
                     return None;
                 }
-                let mut point = POINT::default();
-                if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
-                    return None;
-                }
-                (f64::from(point.x), f64::from(point.y))
-            };
-            #[cfg(not(windows))]
-            let (cursor, origin) = {
+                let scale = owner.scale_factor().ok()?;
                 let position = owner.inner_position().ok()?;
-                (
-                    (screen.0 * scale, screen.1 * scale),
-                    (f64::from(position.x), f64::from(position.y)),
-                )
-            };
-            let bounds = pane.bounds;
-            let left = origin.0 + bounds.x * scale;
-            let top = origin.1 + bounds.y * scale;
-            let rect = (
-                left,
-                top,
-                left + bounds.width * scale,
-                top + bounds.height * scale,
-            );
-            let local = physical_to_pane_position(cursor, rect, scale)?;
-            let view = child(webview, &pane).ok()?;
-            Some((owner, view, local))
-        })
-        .max_by_key(|(owner, _, _)| owner.is_focused().unwrap_or(false))
+                let cursor = (screen.0 * scale, screen.1 * scale);
+                let origin = (f64::from(position.x), f64::from(position.y));
+                let local = pane_position(cursor, origin, pane.bounds, scale)?;
+                let view = child(webview, &pane).ok()?;
+                Some((owner, view, local))
+            })
+            .max_by_key(|(owner, _, _)| owner.is_focused().unwrap_or(false))
+    }
 }
 
 #[tauri::command]
@@ -627,6 +707,8 @@ pub(crate) async fn web_pane_open(
         return Err("Web pane has no visible area".into());
     }
     let profile = profile_id(profile_scope.as_deref());
+    #[cfg(windows)]
+    let owner_hwnd = webview.window().hwnd().map_err(message)?.0 as usize;
     let data_dir = web_panes_root(&webview)?.join(&profile);
     std::fs::create_dir_all(&data_dir).map_err(message)?;
     let _guard = registry.lifecycle.lock().await;
@@ -675,6 +757,10 @@ pub(crate) async fn web_pane_open(
             registry.remove(&key);
             message(error)
         })?;
+    #[cfg(windows)]
+    if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
+        entry.owner_hwnd = Some(owner_hwnd);
+    }
     #[cfg(windows)]
     if let Err(error) = history::watch(&view, &pane, on_navigation).await {
         let _ = teardown_pane(&view, &pane).await;
@@ -1494,28 +1580,121 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn drop_script_dispatches_file_input_drop_and_guarded_paste_fallback() {
+    fn windows_drop_checks_the_hit_root_before_pane_bounds() {
+        let registry = WebPaneRegistry::default();
+        let main = ("main".to_owned(), "study".to_owned());
+        let popout = ("popout-b".to_owned(), "study".to_owned());
+        for (key, hwnd) in [(&main, 1), (&popout, 2)] {
+            registry
+                .insert(key.clone(), bounds(), profile_id(None))
+                .unwrap();
+            registry
+                .panes
+                .lock()
+                .unwrap()
+                .get_mut(key)
+                .unwrap()
+                .owner_hwnd = Some(hwnd);
+        }
+        let hit = |root| registry.pane_at_windows_position(root, (-1110., 105.), (-1200., 0.), 1.5);
+        assert_eq!(
+            hit(1),
+            Some((main.0.clone(), "study-main-study".into(), (20., 20.)))
+        );
+        assert_eq!(
+            hit(2),
+            Some((popout.0.clone(), "study-popout-b-study".into(), (20., 20.)))
+        );
+        assert_eq!(
+            hit(3),
+            None,
+            "an overlapping external root gets the native drop"
+        );
+        registry
+            .panes
+            .lock()
+            .unwrap()
+            .get_mut(&popout)
+            .unwrap()
+            .bounds
+            .width = 0.;
+        assert_eq!(
+            hit(2),
+            None,
+            "an overlapping Folven window can hide the pane underneath it"
+        );
+    }
+
+    #[test]
+    fn drop_script_delivers_direct_or_labeled_file_input_without_paste_or_drop() {
         let script = build_drop_png_script("aGVsbG8=", 12.5, 20.0).unwrap();
         assert!(script.contains("new File([bytes], 'folven-selection.png'"));
-        assert!(script.contains("input[type=\"file\"]"));
-        assert!(script.contains("input.files = makeTransfer().files"));
-        assert!(script.contains("dispatchEvent(new Event('input'"));
-        assert!(script.contains("dispatchEvent(new Event('change'"));
+        assert!(script.contains("const x = 12.5, y = 20"));
+        assert!(script.contains("element?.matches?.('input[type=\"file\"]')"));
+        assert!(script.contains("label.control?.matches?.('input[type=\"file\"]')"));
+        assert!(script.contains("label.querySelector('input[type=\"file\"]')"));
+        let input_branch = script
+            .split_once("if (input) {")
+            .unwrap()
+            .1
+            .split_once("const rich =")
+            .unwrap()
+            .0;
+        let assign = input_branch
+            .find("input.files = makeTransfer().files")
+            .unwrap();
+        let input = input_branch
+            .find("dispatchEvent(new Event('input'")
+            .unwrap();
+        let change = input_branch
+            .find("dispatchEvent(new Event('change'")
+            .unwrap();
+        let end = input_branch.find("return;").unwrap();
+        assert!(assign < input && input < change && change < end);
+    }
+
+    #[test]
+    fn drop_script_prefers_visible_composer_paste_with_an_exclusive_gemini_route() {
+        let script = build_drop_png_script("aGVsbG8=", 0.0, 0.0).unwrap();
+        assert!(script.contains("location.hostname === 'gemini.google.com'"));
+        assert!(script.contains("findVisible('.ql-editor') || richEditor"));
+        assert!(script.contains("target.focus({ preventScroll: true })"));
+        assert!(script.contains("new ClipboardEvent('paste'"));
+        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
+        let paste = script
+            .find("if (pasteFirst && (await paste(pasteFirst) || pasteFirst === geminiEditor)) return;")
+            .unwrap();
+        assert!(paste < script.find("'dragenter'").unwrap());
+    }
+
+    #[test]
+    fn drop_script_preserves_dropzones_and_falls_back_to_paste_only_once() {
+        let script = build_drop_png_script("aGVsbG8=", 0.0, 0.0).unwrap();
+        assert!(script.contains("hit.closest?.('canvas, [data-dropzone]')"));
+        assert!(script.contains("(!dropZone && richEditor)"));
         let enter = script.find("'dragenter'").unwrap();
         let over = script.find("'dragover'").unwrap();
         let drop = script.find("'drop'").unwrap();
-        assert!(enter < over && over < drop);
-        assert!(script.contains("if (dropEvent.defaultPrevented) return;"));
-        assert!(script.contains("new ClipboardEvent('paste'"));
-        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
-        assert!(script.contains("const x = 12.5, y = 20"));
+        let fallback = script
+            .find("const pasteFallback = !pasteFirst && (activeEditor || richEditor || findVisible('textarea'));")
+            .unwrap();
+        assert!(enter < over && over < drop && drop < fallback);
+        assert!(script
+            .contains("if (!(await dispatchHandled(hit, dropEvent))) await paste(pasteFallback);"));
+        assert!(script.contains("if (event.defaultPrevented) return true;"));
+        assert!(script.contains("observer.takeRecords().length > 0"));
+        assert!(script.contains("input.files !== files"));
     }
 
     #[test]
     fn drop_script_rejects_invalid_base64_and_coordinates() {
+        assert!(build_drop_png_script("", 0.0, 0.0).is_err());
         assert!(build_drop_png_script("abc;alert(1)", 0.0, 0.0).is_err());
+        assert!(build_drop_png_script("=YWJj", 0.0, 0.0).is_err());
         assert!(build_drop_png_script("YWJj", f64::NAN, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", 0.0, f64::INFINITY).is_err());
         assert!(build_drop_png_script("YWJj", 0.0, -1.0).is_err());
     }
 
