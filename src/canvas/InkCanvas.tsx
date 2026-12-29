@@ -50,9 +50,8 @@ import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
-import { canvasBackingDpr } from './canvasBackingDpr';
+import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
-import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
 import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
@@ -1071,13 +1070,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const finiteViewport = finite ? finiteWindow ?? finiteSize : undefined;
   const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
   const [deviceDpr, setDeviceDpr] = useState(() => window.devicePixelRatio || 1);
-  const [memoryPressure, setMemoryPressure] = useState(() => canvasMemoryGovernor.getPressure());
-  useEffect(() => canvasMemoryGovernor.subscribePressure(setMemoryPressure), []);
+  const [reduceBackingDpr, setReduceBackingDpr] = useState(false);
+  useEffect(() => subscribeCanvasBackingDprPressure(setReduceBackingDpr), []);
   const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
   const viewport = useMemo(() => ({
     width: viewportWidth, height: viewportHeight,
-    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure),
-  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure]);
+    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr ? 'critical' : 'normal'),
+  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr]);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const roundBackingSize = finiteViewport ? Math.ceil : Math.round;
@@ -1215,8 +1214,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
   }, [stack, tilesReady]);
   useLayoutEffect(() => {
-    for (const entry of stack) if (entry.kind === 'ink') setTileCacheVisibility(entry.cache, offscreen);
-  }, [stack, offscreen]);
+    for (const entry of stack) if (entry.kind === 'ink') {
+      setTileCacheVisibility(entry.cache, offscreen || (entry.singleLayerId !== undefined && !visibleLayers.has(entry.singleLayerId)));
+    }
+  }, [stack, offscreen, visibleLayers]);
   useLayoutEffect(() => () => {
     for (const [id, cleanup] of tileCacheCleanups.current) {
       cleanup();

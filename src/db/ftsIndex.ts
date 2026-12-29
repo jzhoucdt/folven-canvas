@@ -52,17 +52,25 @@ export async function indexFtsEntries(entries: FtsEntry[], db = inkDb): Promise<
   });
 }
 
-export async function replaceTargetFts(targetId: CanvasTargetId, source: FtsEntry['source'], entries: FtsEntry[], db = inkDb): Promise<void> {
+export async function replaceTargetFts(
+  targetId: CanvasTargetId, source: FtsEntry['source'], entries: FtsEntry[], db = inkDb, shouldContinue?: () => boolean,
+): Promise<void> {
   await db.transaction('rw', db.ftsEntries, async () => {
+    if (shouldContinue?.() === false) return;
     const previousIds = await db.ftsEntries.where('[targetId+source]').equals([targetId, source]).primaryKeys();
+    if (shouldContinue?.() === false) return;
     const previous = await db.ftsEntries.bulkGet(previousIds);
+    if (shouldContinue?.() === false) return;
     const byId = new Map(previous.filter((entry): entry is IndexedFtsEntry => Boolean(entry)).map((entry) => [entry.id, entry]));
     const currentIds = new Set(entries.map(({ id }) => id));
-    await db.ftsEntries.bulkDelete(previousIds.filter((id) => !currentIds.has(String(id))));
-    await db.ftsEntries.bulkPut(entries.filter((entry) => {
+    const removed = previousIds.filter((id) => !currentIds.has(String(id)));
+    const changed = entries.flatMap((entry) => {
       const old = byId.get(entry.id);
-      return shouldReplace(entry, old) && (!old || JSON.stringify(indexEntry(entry)) !== JSON.stringify(old));
-    }).map(indexEntry));
+      if (!shouldReplace(entry, old)) return [];
+      const indexed = indexEntry(entry);
+      return !old || JSON.stringify(indexed) !== JSON.stringify(old) ? [indexed] : [];
+    });
+    await Promise.all([db.ftsEntries.bulkDelete(removed), db.ftsEntries.bulkPut(changed)]);
   });
 }
 

@@ -161,6 +161,11 @@ interface Positioned<T> {
   index: number;
 }
 
+export interface LocalTranscriptionUpdate {
+  strokes: readonly Stroke[];
+  transcription: InkTranscription;
+}
+
 type TargetEdit<K extends InkCollection = InkCollection> = {
   [Name in K]: {
     collection: Name;
@@ -479,6 +484,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   addStroke(stroke: Stroke, explicitLayerId?: LayerId): boolean;
   toggleShapeMaskReveal(targetId: CanvasTargetId, strokeId: string): void;
   saveLocalTranscription(strokes: readonly Stroke[], transcription: InkTranscription): boolean;
+  saveLocalTranscriptionsBatch(targetId: CanvasTargetId, updates: readonly LocalTranscriptionUpdate[]): boolean;
   eraseStrokeIds(targetId: CanvasTargetId, ids: Iterable<string>): void;
   replaceStrokeWithSlices(targetId: CanvasTargetId, strokeId: string, slices: Stroke[]): void;
   addNote(note: MarkdownNote, explicitLayerId?: LayerId): boolean;
@@ -2129,7 +2135,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
       const previous = state.strokesByTarget[targetId];
-      const next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
+      let next: Stroke[];
+      if (previous && removed.length > 0 && removed.length === inserted.length && removed.every(({ entity, index }, i) =>
+        previous[index] === entity && inserted[i].index === index && inserted[i].entity.id === entity.id)) {
+        next = previous.slice();
+        for (const { entity, index } of inserted) next[index] = entity;
+      } else {
+        next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
+      }
       recordIncrementalStrokeChange(previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
       return {
         strokesByTarget: {
@@ -4100,16 +4113,39 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       commit(targetId, { collection: 'strokesByTarget', removed: [{ entity: stroke, index }], inserted: [{ entity, index }] });
     },
     saveLocalTranscription: (strokes, transcription) => {
-      if (!canEditWorkspaceContent()) return false;
-      transcription = sanitizeInkTranscription(transcription);
       const targetId = strokes[0]?.targetId;
-      if (!targetId) return false;
-      const snapshot = new Set(strokes);
-      const removed = (get().strokesByTarget[targetId] ?? []).flatMap((entity, index) =>
-        snapshot.has(entity) ? [{ entity, index }] : []);
-      if (removed.length !== snapshot.size) return false;
-      const inserted = removed.map(({ entity, index }) => ({ entity: { ...entity, transcription,
-        cluster_id: transcription.clusterId, updatedAt: transcription.updatedAt }, index }));
+      return targetId ? get().saveLocalTranscriptionsBatch(targetId, [{ strokes, transcription }]) : false;
+    },
+    saveLocalTranscriptionsBatch: (targetId, updates) => {
+      if (!canEditWorkspaceContent()) return false;
+      const source = get().strokesByTarget[targetId];
+      if (!source?.length || !updates.length) return false;
+      const requested = new Set(updates.flatMap(({ strokes }) => [...strokes]));
+      const positions = new Map<Stroke, number>();
+      source.forEach((stroke, index) => {
+        if (requested.has(stroke)) positions.set(stroke, index);
+      });
+      const accepted = new Map<number, InkTranscription>();
+      for (const { strokes, transcription } of updates) {
+        const indexes: number[] = [];
+        for (const stroke of strokes) {
+          const index = positions.get(stroke);
+          if (index === undefined || accepted.has(index)) break;
+          indexes.push(index);
+        }
+        // Reject a stale cluster as a unit while allowing unrelated clusters to be saved.
+        if (indexes.length !== strokes.length) continue;
+        const sanitized = sanitizeInkTranscription(transcription);
+        for (const index of indexes) accepted.set(index, sanitized);
+      }
+      if (!accepted.size) return false;
+      const removed: Positioned<Stroke>[] = [];
+      const inserted: Positioned<Stroke>[] = [];
+      for (const [index, transcription] of accepted) {
+        const entity = source[index];
+        removed.push({ entity, index });
+        inserted.push({ entity: { ...entity, transcription, cluster_id: transcription.clusterId, updatedAt: transcription.updatedAt }, index });
+      }
       set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }]));
       schedulePersistence();
       return true;
