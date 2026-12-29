@@ -334,6 +334,25 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
   animation: pdf-toast-in 240ms ease;
 }
 
+.pdf-stream-reconnect {
+  position: absolute;
+  z-index: 20;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 24px);
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: normal;
+  animation: pdf-toast-in 240ms ease;
+}
+
 @keyframes pdf-toast-in {
   from {
     opacity: 0;
@@ -360,6 +379,24 @@ button.pdf-center-cursor-pill:is(:hover, :focus-visible) { color: var(--accent);
 }
 
 .pdf-virtual-toast button:hover {
+  background: var(--lg-well-hover);
+}
+
+.pdf-stream-reconnect button {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 999px;
+  background: var(--lg-well-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pdf-stream-reconnect button:hover {
   background: var(--lg-well-hover);
 }
 
@@ -593,6 +630,7 @@ html.dark .pdf-workspace :is(
   .pdf-clip-size,
   .pdf-clip-error,
   .pdf-virtual-toast,
+  .pdf-stream-reconnect,
   .pdf-thumbnail-open
 ) {
   background: rgba(20, 22, 28, 0.80);
@@ -602,6 +640,7 @@ html.dark .pdf-workspace :is(
 
 html.dark .pdf-quick-jump :is(input, button),
 html.dark .pdf-virtual-toast button,
+html.dark .pdf-stream-reconnect button,
 html.dark .pdf-clip-mode-banner :is(.pdf-link-mode-btn, .pdf-clip-mode-hint) {
   color: inherit;
 }
@@ -609,6 +648,7 @@ html.dark .pdf-clip-mode-banner :is(.pdf-link-mode-btn, .pdf-clip-mode-hint) {
 html.dark .pdf-center-cursor[data-scrolling] .pdf-center-cursor-pill,
 html.dark .pdf-quick-jump :is(input, button):is(:hover, :focus-visible),
 html.dark .pdf-virtual-toast button:is(:hover, :focus-visible),
+html.dark .pdf-stream-reconnect button:is(:hover, :focus-visible),
 html.dark .pdf-clip-mode-banner .pdf-link-mode-btn:is(:hover, :focus-visible, [aria-pressed='true']),
 html.dark .pdf-workspace .pdf-thumbnail-open:is(:hover, :focus-visible, [aria-expanded='true']) {
   color: #fff;
