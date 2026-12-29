@@ -1,6 +1,6 @@
 import { strokeBounds } from '../canvas/geometry';
 import { useCollabStore } from '../store/collabStore';
-import type { ShareAuthHeaders } from '../sync/syncClient';
+import { isSameTrustedOrigin, type ShareAuthHeaders } from '../sync/syncClient';
 import type { BBox, BrushPreset, CanvasTargetId, LayerId, Stroke } from '../types/ink';
 import { answerGlyphs, glyphs, type Glyph } from './handwrittenGlyphs';
 import { createLocalOcrProvider, getWorkspaceMathEvalEndpoints, isGuestMathAvailable, reportGuestMathServiceResponse, type getWorkspaceOcrBackend,
@@ -804,7 +804,11 @@ export async function evaluateMathWithBackend(
     let payload: unknown;
     try {
       const headers = new Headers({ ...guestHeaders, 'Content-Type': 'application/json' });
-      if (!guest && !guestHeaders && index === 0 && authToken) headers.set('Authorization', 'Bearer ' + authToken);
+      if (!guest && !guestHeaders && index === 0 && authToken) {
+        headers.set('Authorization', 'Bearer ' + authToken);
+      } else if (guest && configured.authToken && configured.trustedServerUrl && isSameTrustedOrigin(endpoint, configured.trustedServerUrl)) {
+        headers.set('Authorization', 'Bearer ' + configured.authToken);
+      }
       const timeout = AbortSignal.timeout(10_000);
       const response = await fetchImpl(endpoint, {
         method: 'POST', headers, body: JSON.stringify({ latex }), credentials: 'omit', redirect: 'error',
