@@ -75,6 +75,7 @@ const utf8Encoder = new TextEncoder();
 export const LAGGING_BOOTSTRAP_CURSOR_GAP = 2000;
 export const METADATA_RECONCILE_VERSION = 1;
 const blobKeyPattern = /^[a-f0-9]{64}$/;
+export const BLOB_RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
 const activeScopes = new Map<string, { generation: number; accountId?: string }>();
 
 function isContiguousPushAcknowledgement(previousCursor: number, cursors: unknown, pushedCount: number): cursors is number[] {
@@ -107,6 +108,7 @@ interface SyncState {
   overflowCount?: number;
   /** 单篇文档快照上传失败的可诊断记录；不阻断整次同步，等下一轮重试。 */
   snapshotFailures?: Record<string, { at: number; opId: string; message: string }>;
+  blobReconciledAt?: number;
 }
 
 export type SyncFailureCode = 'cursor_expired' | 'cursor_ahead' | 'needs_replay' | 'queue_overflow'
@@ -518,7 +520,7 @@ export function waitForBlobRetry(attempt: number, signal?: AbortSignal, retryAft
 }
 
 async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob,
-  owner: NamedBlobOwner, signal?: AbortSignal): Promise<void> {
+  owner: NamedBlobOwner, signal?: AbortSignal): Promise<boolean> {
   if (source.size <= 0) throw new BlobUploadError([{ sha256: hash, workspaceId: owner.workspaceId,
     documentId: owner.documentId, reason: 'Local blob is empty.' }], { retryable: false });
   for (let attempt = 1; attempt <= BLOB_UPLOAD_MAX_ATTEMPTS; attempt++) {
@@ -527,14 +529,14 @@ async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob
       const name = owner.name || (typeof File !== 'undefined' && source instanceof File ? source.name : undefined);
       const result = await uploadBlobSmart(config, { ...owner, sha256: hash, blob: source, name, signal });
       if (result.skipped) {
-        if (await isBlobUploadBlocked(owner)) return;
+        if (await isBlobUploadBlocked(owner)) return false;
         throw new Error('Blob upload was skipped while its operation remained queued.');
       }
       const terminal = Object.values(useTransferStore.getState().items).some((item) => item.sha256 === hash && item.terminal &&
         item.workspaceId === owner.workspaceId && item.documentId === owner.documentId && item.resourceId === owner.resourceId);
       if (terminal) throw new BlobUploadError([{ sha256: hash, workspaceId: owner.workspaceId,
         documentId: owner.documentId, reason: 'Server rejected the blob upload.' }], { retryable: false });
-      return;
+      return true;
     } catch (error) {
       if (error instanceof BlobUploadError) throw error;
       signal?.throwIfAborted();
@@ -548,6 +550,7 @@ async function uploadRequiredBlob(config: SyncConfig, hash: string, source: Blob
       await waitForBlobRetry(attempt, signal, rateLimited ? error.retryAfterMs : undefined, rateLimited);
     }
   }
+  return false;
 }
 
 export async function uploadDocumentBlobs(config: SyncConfig, client: Client, documents: unknown[], signal?: AbortSignal): Promise<void> {
@@ -672,6 +675,107 @@ export async function uploadEntityImageBlobs(config: SyncConfig, client: Client,
       await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal);
     });
   });
+}
+
+async function reconcileMissingCloudBlobs(config: SyncConfig, client: Client, signal: AbortSignal): Promise<number> {
+  const accountId = authenticatedAccountId(config);
+  const documents = await inkDb.documents.toArray();
+  const localOnly = localOnlyDocumentIds(documents);
+  const trashed = trashedDocumentIds(documents);
+  let propagated = true;
+  while (propagated) {
+    propagated = false;
+    for (const document of documents) {
+      if (!document.parentWorkspaceId) continue;
+      if (localOnly.has(document.parentWorkspaceId) && !localOnly.has(document.id)) {
+        localOnly.add(document.id);
+        propagated = true;
+      }
+      if (trashed.has(document.parentWorkspaceId) && !trashed.has(document.id)) {
+        trashed.add(document.id);
+        propagated = true;
+      }
+    }
+  }
+  const foreign = new Set(documents.filter((document) => !belongsToSyncAccount(document, accountId)).map(({ id }) => id));
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const document of documents) {
+      if (document.parentWorkspaceId && foreign.has(document.parentWorkspaceId) && !foreign.has(document.id)) {
+        foreign.add(document.id);
+        grew = true;
+      }
+    }
+  }
+  const eligible = new Map(documents.filter((document) => !localOnly.has(document.id) && !trashed.has(document.id) &&
+    !foreign.has(document.id)).map((document) => [document.id, document]));
+  const ownersByHash = new Map<string, NamedBlobOwner[]>();
+  const add = (hash: unknown, owner: NamedBlobOwner) => {
+    if (typeof hash !== 'string' || !blobKeyPattern.test(hash)) return;
+    const owners = ownersByHash.get(hash);
+    if (owners) {
+      if (!owners.some((item) => item.documentId === owner.documentId && item.resourceId === owner.resourceId)) owners.push(owner);
+    } else ownersByHash.set(hash, [owner]);
+  };
+  for (const document of eligible.values()) {
+    const workspaceId = document.parentWorkspaceId ?? document.id;
+    const owner: NamedBlobOwner = { workspaceId, documentId: document.id, name: document.title?.trim() };
+    if (!document.sourceLocalOnly) {
+      add(document.sourceSha256, owner);
+      add(document.workspace?.detachedSourceSha256, owner);
+      const packs = document.thumbnailPacks;
+      add(packs?.pdfSha256, owner);
+      for (const hash of packs?.batches ?? []) add(hash, owner);
+    }
+    if (isCoverBlobHash(document.coverBlobSha256) && !hasLocalCoverSources(document)) add(document.coverBlobSha256, owner);
+    for (const resource of document.workspace?.resources ?? []) {
+      if (resource.externalSource || resource.sourceLocalOnly) continue;
+      if (resource.docId && (localOnly.has(resource.docId) || trashed.has(resource.docId) || foreign.has(resource.docId))) continue;
+      const resourceOwner: NamedBlobOwner = { workspaceId, documentId: resource.docId && eligible.has(resource.docId) ? resource.docId : undefined,
+        resourceId: resource.id, name: resource.label };
+      add(resource.blobId, resourceOwner);
+      add(resource.originalSourceSha256, resourceOwner);
+    }
+  }
+
+  const docIds = new Set(eligible.keys());
+  const [clips, images] = await Promise.all([inkDb.clips.toArray(), inkDb.images.toArray()]);
+  for (const entity of [...clips, ...images]) {
+    if ((entity as { deleted?: boolean }).deleted === true) continue;
+    const documentId = documentIdForTarget(entity.targetId);
+    const document = eligible.get(documentId);
+    if (!document || document.sourceLocalOnly || !docIds.has(documentId)) continue;
+    const owner = { workspaceId: document.parentWorkspaceId ?? document.id, documentId, name: document.title?.trim() };
+    add(entity.imageSha256, owner);
+    add(entity.imageBlobHash, owner);
+  }
+
+  const candidates = [...ownersByHash.keys()];
+  if (!candidates.length) return 0;
+  const cached = new Set(await inkDb.blobs.where('sha256').anyOf(candidates).primaryKeys());
+  const hashes = candidates.filter((hash) => cached.has(hash));
+  let repairedBlobs = 0;
+  for (let start = 0; start < hashes.length; start += BLOB_CHECK_BATCH_SIZE) {
+    signal.throwIfAborted();
+    const { missing } = await client.checkBlobs(hashes.slice(start, start + BLOB_CHECK_BATCH_SIZE), signal);
+    await runWorkerPool([...new Set(missing)], MAX_CONCURRENT_BLOB_UPLOADS, signal, async (hash, _index, workerSignal) => {
+      await withBlobUploadSlot(workerSignal, async () => {
+        workerSignal.throwIfAborted();
+        const source = await inkDb.blobs.get(hash);
+        if (!source?.blob || source.blob.size <= 0) return;
+        for (const owner of ownersByHash.get(hash) ?? []) {
+          workerSignal.throwIfAborted();
+          if (await isBlobUploadBlocked(owner)) continue;
+          if (await uploadRequiredBlob(config, hash, source.blob, owner, workerSignal)) {
+            repairedBlobs++;
+            break;
+          }
+        }
+      });
+    });
+  }
+  return repairedBlobs;
 }
 
 type ProgressListener = (progress: BlobDownloadProgress) => void;
@@ -2074,8 +2178,14 @@ export async function snapshotIfDue(config: SyncConfig, client: Client, scope: s
   }
 }
 
+interface WorkspaceSyncResult {
+  cursor: number;
+  changed: boolean;
+  repairedBlobs?: number;
+}
+
 let activeSync: { db: InkOSDB; scope: string; token?: string; controller: AbortController;
-  promise: Promise<{ cursor: number; changed: boolean }> } | undefined;
+  forceBlobReconcile: boolean; promise: Promise<WorkspaceSyncResult> } | undefined;
 const pullCatchupListeners = new Set<() => void>();
 
 export function isSyncPullCatchingUp(): boolean {
@@ -2194,8 +2304,9 @@ export async function syncWorkspace(
     signal?: AbortSignal;
     onProgress?: (progress: SyncProgress) => void;
     finishOpenWorkspace?: () => Promise<void>;
+    forceBlobReconcile?: boolean;
   } = {},
-): Promise<{ cursor: number; changed: boolean }> {
+): Promise<WorkspaceSyncResult> {
   const generation = accountSessionGeneration();
   const scope = await scopeFor(config);
   const token = config.authToken?.trim();
@@ -2203,7 +2314,8 @@ export async function syncWorkspace(
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   const { onProgress } = options;
   while (activeSync) {
-    if (activeSync.scope === scope && activeSync.token === token) return activeSync.promise;
+    if (activeSync.scope === scope && activeSync.token === token &&
+        (!options.forceBlobReconcile || activeSync.forceBlobReconcile)) return activeSync.promise;
     await activeSync.promise.catch(() => undefined);
   }
   const preview = new WorkspacePullPreview();
@@ -2260,6 +2372,24 @@ export async function syncWorkspace(
     } else if (await readState(scope)) {
       result.cursor = (await readState(scope))!.cursor;
     }
+    const latestState = (await readState(scope))!;
+    const shouldReconcileBlobs = options.forceBlobReconcile === true ||
+      Date.now() - (latestState.blobReconciledAt ?? 0) >= BLOB_RECONCILE_INTERVAL_MS;
+    let repairedBlobs = 0;
+    if (shouldReconcileBlobs) {
+      try {
+        repairedBlobs = await reconcileMissingCloudBlobs(config, client, signal);
+        await inkDb.transaction('rw', inkDb.kv, async () => {
+          const next = (await readState(scope))!;
+          next.blobReconciledAt = Date.now();
+          await writeState(scope, next);
+        });
+      } catch (error) {
+        if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+        if (options.forceBlobReconcile) throw error;
+        console.warn('[sync] missing blob reconciliation failed, will retry later', error);
+      }
+    }
     onProgress?.({ stage: 'snapshot' });
     await snapshotIfDue(config, client, scope, config.snapshotIntervalMinutes ?? 0, signal);
     if (hasForeignAccountCache()) {
@@ -2280,7 +2410,7 @@ export async function syncWorkspace(
     signal.throwIfAborted();
     await recordLocalSyncOutcome(scope, { ok: true });
     onProgress?.({ stage: pending ? 'pending' : 'done', cursor: result.cursor });
-    return result;
+    return options.forceBlobReconcile || repairedBlobs > 0 ? { ...result, repairedBlobs } : result;
   };
   const lock = globalThis.navigator?.locks;
   let lockTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2301,7 +2431,7 @@ export async function syncWorkspace(
       activeSync = undefined;
       for (const listener of pullCatchupListeners) listener();
     });
-  activeSync = { db: inkDb, scope, token, controller, promise };
+  activeSync = { db: inkDb, scope, token, controller, forceBlobReconcile: options.forceBlobReconcile === true, promise };
   return promise;
 }
 

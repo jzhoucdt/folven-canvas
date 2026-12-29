@@ -47,6 +47,7 @@ function defaultBudgetScale(): number {
 }
 
 type PressureListener = (pressure: MemoryPressureLevel) => void;
+type UsageListener = (totalBytes: number, softBudgetBytes: number, hardBudgetBytes: number) => void;
 
 /**
  * Coordinates memory budgets and tiered, time-sliced pressure eviction across
@@ -55,6 +56,7 @@ type PressureListener = (pressure: MemoryPressureLevel) => void;
 export class CanvasMemoryGovernor {
   private readonly subsystems = new Map<string, MemorySubsystem>();
   private readonly listeners = new Set<PressureListener>();
+  private readonly usageListeners = new Set<UsageListener>();
   private softBudgetBytes: number;
   private hardBudgetBytes: number;
   private readonly writingTimeSliceMs: number;
@@ -63,6 +65,7 @@ export class CanvasMemoryGovernor {
   private forcedPressure: MemoryPressureLevel | null = null;
   private pendingPressure?: { level: MemoryPressureLevel; since: number };
   private pressureCheckTimer?: ReturnType<typeof setTimeout>;
+  private lastCriticalCheckBytes?: number;
 
   constructor(options: CanvasMemoryGovernorOptions = {}) {
     const scale = defaultBudgetScale();
@@ -85,6 +88,13 @@ export class CanvasMemoryGovernor {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  subscribeUsage(listener: UsageListener): () => void {
+    this.usageListeners.add(listener);
+    return () => {
+      this.usageListeners.delete(listener);
     };
   }
 
@@ -138,6 +148,7 @@ export class CanvasMemoryGovernor {
       after = this.totalBytes();
     }
     this.updatePressure(after, now ?? performance.now(), now === undefined);
+    this.emitUsage(after);
     return freed;
   }
 
@@ -162,9 +173,11 @@ export class CanvasMemoryGovernor {
     );
     const reduction = Math.max(0, total - desiredRemaining);
     const freed = this.runEvictionPass(reduction, level, total >= this.hardBudgetBytes, true);
-    this.updatePressure(this.totalBytes(), now ?? performance.now(), now === undefined);
+    const after = this.totalBytes();
+    this.updatePressure(after, now ?? performance.now(), now === undefined);
     this.forcedPressure = override;
     if (this.getPressure() !== level) this.emitPressure();
+    this.emitUsage(after);
     return freed;
   }
 
@@ -197,12 +210,18 @@ export class CanvasMemoryGovernor {
     }, delayMs);
   }
 
+  private scheduleCriticalCheck(totalBytes: number): void {
+    if (totalBytes === this.lastCriticalCheckBytes) return;
+    this.lastCriticalCheckBytes = totalBytes;
+    this.schedulePressureCheck(PRESSURE_RECOVERY_DELAY_MS);
+  }
+
   private updatePressure(totalBytes: number, now: number, recheck: boolean): void {
     const level = this.computePressure(totalBytes);
     if (level === this.pressure) {
       if (this.pendingPressure) this.cancelPressureCheck();
       this.pendingPressure = undefined;
-      if (recheck && level === 'critical') this.schedulePressureCheck(PRESSURE_RECOVERY_DELAY_MS);
+      if (recheck && level === 'critical') this.scheduleCriticalCheck(totalBytes);
       return;
     }
     if (level !== 'critical') {
@@ -222,8 +241,19 @@ export class CanvasMemoryGovernor {
     this.pendingPressure = undefined;
     const before = this.getPressure();
     this.pressure = level;
-    if (recheck && level === 'critical') this.schedulePressureCheck(PRESSURE_RECOVERY_DELAY_MS);
+    if (level !== 'critical') this.lastCriticalCheckBytes = undefined;
+    else if (recheck) this.scheduleCriticalCheck(totalBytes);
     if (this.getPressure() !== before) this.emitPressure();
+  }
+
+  private emitUsage(totalBytes: number): void {
+    for (const listener of this.usageListeners) {
+      try {
+        listener(totalBytes, this.softBudgetBytes, this.hardBudgetBytes);
+      } catch {
+        // Isolate subscriber errors from memory reclamation.
+      }
+    }
   }
 
   private emitPressure(): void {

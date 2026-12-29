@@ -2,6 +2,13 @@ import { createContext, useContext } from 'react';
 import { createStore, useStore } from 'zustand';
 import type { SyncProgressState } from './syncProgress';
 
+export interface ManualSyncResult {
+  repairedBlobs?: number;
+  pendingChanges?: number;
+}
+
+export type ManualSyncHandler = () => void | string | ManualSyncResult | Promise<void | string | ManualSyncResult>;
+
 interface SyncDisplay {
   status?: string;
   progress?: SyncProgressState;

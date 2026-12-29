@@ -141,7 +141,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   onAutoplayHandled }: VideoWorkspaceProps & { poolKey: string }) {
   const workspace = useRef<HTMLElement>(null);
   const host = useRef<HTMLDivElement>(null);
-  const controls = useRef<HTMLElement>(null);
+  const controls = useRef<HTMLDivElement>(null);
   const player = useRef<HTMLVideoElement | null>(null);
   const pooled = useRef<ReturnType<typeof acquireVideoElement> | null>(null);
   const standby = useRef<HTMLVideoElement | null>(null);
@@ -194,6 +194,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   const [b, setB] = useState<number>();
   const [loop, setLoop] = useState(false);
   const [controlsHidden, setControlsHidden] = useState(false);
+  const hiddenControls = useRef(false);
   const [overlayHovered, setOverlayHovered] = useState(false);
   const [controlsFocused, setControlsFocused] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
@@ -606,7 +607,8 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     if (player.current?.readyState) jump(player.current);
   });
 
-  function updateBuffered(video: HTMLVideoElement) {
+  const updateBuffered = useCallback((video: HTMLVideoElement, force = false) => {
+    if (hiddenControls.current && !force) return;
     const ranges = video.buffered;
     const total = Number.isFinite(video.duration) ? video.duration : 0;
     const next = Array.from({ length: ranges.length }, (_, i) => ({
@@ -614,7 +616,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     })).filter(({ start, end }) => start < end);
     setBuffered((previous) => previous.length === next.length && previous.every(({ start, end }, i) =>
       start === next[i].start && end === next[i].end) ? previous : next);
-  }
+  }, []);
 
   function updateTime(video: HTMLVideoElement, forceSave = false) {
     if (loop && a !== undefined && b !== undefined && video.currentTime >= b) {
@@ -622,7 +624,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       video.currentTime = a;
       if (ended) play(video);
     }
-    setTime(video.currentTime);
+    if (!hiddenControls.current || forceSave) setTime(video.currentTime);
     persistPosition(video.currentTime, video.duration, forceSave);
   }
 
@@ -775,6 +777,17 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
 
   const canHideControls = hasSource && !error && !desktopRequired && !loading.visible && !scrubbing && !speedOpen && !controlsFocused;
   const autoHide = canHideControls && !overlayHovered;
+  const hidden = autoHide && controlsHidden;
+  useLayoutEffect(() => {
+    const wasHidden = hiddenControls.current;
+    hiddenControls.current = hidden;
+    const video = player.current;
+    if (wasHidden && !hidden && video) {
+      setTime(video.currentTime);
+      updateBuffered(video);
+    }
+  }, [hidden, updateBuffered]);
+
   const scheduleControlsHide = useCallback(() => {
     window.clearTimeout(controlsTimer.current);
     controlsTimer.current = window.setTimeout(() => setControlsHidden(true), AUTO_HIDE_MS);
@@ -874,7 +887,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       case 'seeked':
         window.clearTimeout(stallTimer.current);
         updateTime(target, true);
-        updateBuffered(target);
+        updateBuffered(target, true);
         if (target.readyState >= (target.paused ? HTMLMediaElement.HAVE_CURRENT_DATA : HTMLMediaElement.HAVE_FUTURE_DATA)) clearLoading();
         if (target.paused && !autoplayPending.current) target.preload = 'metadata';
         break;
@@ -1000,7 +1013,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       player.current = null;
       pooled.current = null;
     };
-  }, [captureResumeTime, clearLoading, play, poolKey, resumeKeys, showLoading]);
+  }, [captureResumeTime, clearLoading, play, poolKey, resumeKeys, showLoading, updateBuffered]);
 
   useLayoutEffect(() => {
     if (!onAutoplayHandled) return;
@@ -1172,7 +1185,6 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     showOsd(video.muted ? osdCopy.muted : osdCopy.unmuted(Math.round(video.volume * 100)));
   }
 
-  const hidden = autoHide && controlsHidden;
   const downloadDesktop = () => {
     const url = import.meta.env.VITE_DESKTOP_DOWNLOAD_URL || 'https://github.com/jzhoucdt/folven-canvas/releases/latest';
     void openExternalUrl(url).catch(() => setFeedback('无法打开下载页面，请重试'));
@@ -1191,12 +1203,12 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         data-stage={loading.stage} role={loading.visible ? 'status' : undefined} aria-hidden={!loading.visible || undefined}>
         <div className="video-loading-indicator"><LoaderCircle aria-hidden="true" /><span>{copy[loading.stage]}</span></div>
       </div>}
-      {provider && !desktopRequired && <LiquidSurface tier="control" className="video-source-badge" darkTone
+      {provider && !desktopRequired && <div className="video-source-badge" data-glass-tone="dark"
         onPointerEnter={startOverlayHover} onPointerLeave={stopOverlayHover}
         title="从外部云盘流式播放，零占用 素幅 云存储">
         <Cloud aria-hidden="true" />
         <span>{provider === 'baidu' ? '百度网盘流式' : 'WebDAV 流式'}</span>
-      </LiquidSurface>}
+      </div>}
       {desktopRequired && <LiquidSurface as="section" tier="modal" bucket="lg-refract-card"
         className="video-desktop-handoff" aria-labelledby={handoffTitle}>
         <LiquidSurface tier="control" className="video-desktop-icon">
@@ -1244,7 +1256,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       </span>}
       {feedback && <span className="video-feedback" role="status">{feedback}</span>}
     </div>
-    <LiquidSurface ref={controls} className="video-controls" darkTone
+    <div ref={controls} className="video-controls" data-glass-tone="dark"
       onPointerEnter={startOverlayHover} onPointerLeave={stopOverlayHover}
       onPointerDownCapture={() => {
         pointerInteractionRef.current = true;
@@ -1354,6 +1366,6 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
           {fullscreen ? <Minimize /> : <Maximize />}
         </button>
       </div>
-    </LiquidSurface>
+    </div>
   </section>;
 }

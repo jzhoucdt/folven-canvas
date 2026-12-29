@@ -10,7 +10,8 @@ import { useInkStore } from '../../store/useInkStore';
 import type { MarkdownNote, Stroke } from '../../types/ink';
 import * as localOcr from '../localOcr';
 import { computePointsBBox } from '../spatialIndex';
-import { getWorkspaceOcrProgress, resetWorkspaceOcrProgressForTest, useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
+import { getWorkspaceOcrProgress, resetWorkspaceOcrCooldownsForTest, resetWorkspaceOcrProgressForTest,
+  subscribeWorkspaceOcrProgress, useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
 import { hashClusterGeometry, hashStrokeIds } from '../transcriptionFingerprint';
 import { scaleAround, transformSelection, translate } from '../../canvas/geometry';
 import { performGeometryRequest, type GeometryRequest } from '../../workers/inkGeometry';
@@ -41,13 +42,14 @@ describe('workspace OCR indexing', () => {
     resetWritingFreezeForTest();
     vi.useRealTimers();
     resetWorkspaceOcrProgressForTest();
+    resetWorkspaceOcrCooldownsForTest();
     await useInkStore.getState().flushPersistence();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  function Workspace() {
-    useWorkspaceOcr(targetId, false, true);
+  function Workspace({ writing = false }: { writing?: boolean }) {
+    useWorkspaceOcr(targetId, writing, true);
     return null;
   }
 
@@ -294,6 +296,117 @@ describe('workspace OCR indexing', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('repairs a colliding saved cluster across 68 and 160 strokes exactly once', async () => {
+    const first = Array.from({ length: 68 }, (_, index) => stroke(`split-a-${index}`, [[0, 0], [15, 24]]));
+    const second = Array.from({ length: 160 }, (_, index) => stroke(`split-b-${index}`, [[400, 0], [415, 24]]));
+    const stored = { clusterId: 'merged-cluster', text: 'keep existing text', bbox: first[0].bbox,
+      updatedAt: 10, source: 'local-ocr' as const, strokeCount: first.length,
+      strokeHash: hashStrokeIds(first.map(({ id }) => id)), geometryHash: hashClusterGeometry(first) };
+    const strokes = [...first, ...second].map((item) => ({ ...item, cluster_id: stored.clusterId,
+      transcription: stored, updatedAt: stored.updatedAt }));
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text' } }, true);
+    const recognize = vi.fn(async ({ clusterId }: localOcr.OcrCluster) => ({
+      clusterId, text: 'new result', provider: 'web-backend' as const,
+    }));
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
+    const batch = vi.spyOn(useInkStore.getState(), 'saveLocalTranscriptionsBatch');
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+
+    const updated = useInkStore.getState().strokesByTarget[targetId];
+    const firstCluster = 'ocr:split-a-0';
+    const secondCluster = 'ocr:split-b-0';
+    expect(recognize).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ clusterId: secondCluster }), expect.any(AbortSignal));
+    expect(batch).toHaveBeenCalledTimes(2);
+    expect(updated.slice(0, first.length)).toEqual(first.map(() => expect.objectContaining({
+      cluster_id: firstCluster, dirty: false,
+      transcription: expect.objectContaining({ clusterId: firstCluster, text: stored.text, strokeCount: first.length }),
+    })));
+    expect(updated.slice(first.length)).toEqual(second.map(() => expect.objectContaining({
+      cluster_id: secondCluster, dirty: false,
+      transcription: expect.objectContaining({ clusterId: secondCluster, text: 'new result', strokeCount: second.length }),
+    })));
+    const updatedAt = updated.map((item) => [item.updatedAt, item.transcription?.updatedAt]);
+    batch.mockClear();
+    recognize.mockClear();
+
+    await act(() => root.render(<Workspace writing />));
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+
+    expect(batch).not.toHaveBeenCalled();
+    expect(recognize).not.toHaveBeenCalled();
+    expect(useInkStore.getState().strokesByTarget[targetId]).toBe(updated);
+    expect(updated.map((item) => [item.updatedAt, item.transcription?.updatedAt])).toEqual(updatedAt);
+  });
+
+  it('backs off failed requests across OCR reruns and admits a changed stroke hash immediately', async () => {
+    const recognize = setupDirtyStroke();
+    const failedAt: number[] = [];
+    recognize.mockImplementation(async () => {
+      failedAt.push(Date.now());
+      throw new Error('ConnectTimeout');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const activeProgress = vi.fn();
+    const unsubscribeProgress = subscribeWorkspaceOcrProgress(() => {
+      if (getWorkspaceOcrProgress().active) activeProgress();
+    });
+    async function rerunAt(time: number) {
+      await act(() => root.render(<Workspace writing />));
+      vi.setSystemTime(time - 950);
+      await act(() => root.render(<Workspace />));
+      await act(() => vi.advanceTimersByTimeAsync(950));
+    }
+
+    try {
+      await act(() => root.render(<Workspace />));
+      await act(() => vi.advanceTimersByTimeAsync(950));
+      expect(recognize).toHaveBeenCalledOnce();
+      for (const delay of [60_000, 120_000, 240_000, 300_000, 300_000]) {
+        const retryAt = failedAt[failedAt.length - 1] + delay;
+        const previousCalls = failedAt.length;
+        activeProgress.mockClear();
+        await rerunAt(retryAt - 1);
+        expect(recognize).toHaveBeenCalledTimes(previousCalls);
+        expect(activeProgress).not.toHaveBeenCalled();
+        expect(getWorkspaceOcrProgress().active).toBe(false);
+        await rerunAt(retryAt);
+        expect(recognize).toHaveBeenCalledTimes(previousCalls + 1);
+        expect(activeProgress).toHaveBeenCalled();
+      }
+
+      recognize.mockResolvedValueOnce({ clusterId: 'ocr:pending', text: 'recovered', provider: 'web-backend' });
+      const added = stroke('pending-extra', [[2, 0], [17, 24]]);
+      await act(() => useInkStore.setState((state) => ({ strokesByTarget: {
+        ...state.strokesByTarget, [targetId]: [...state.strokesByTarget[targetId], added],
+      } })));
+      await act(() => vi.advanceTimersByTimeAsync(950));
+      expect(recognize).toHaveBeenCalledTimes(failedAt.length + 1);
+      expect(recognize.mock.lastCall?.[0].strokes).toHaveLength(2);
+      expect(useInkStore.getState().strokesByTarget[targetId].map(({ transcription }) => transcription?.text))
+        .toEqual(['recovered', 'recovered']);
+    } finally {
+      unsubscribeProgress();
+    }
+  });
+
+  it('does not cool down an aborted provider request', async () => {
+    const recognize = setupDirtyStroke();
+    recognize.mockRejectedValueOnce(new DOMException('Cancelled', 'AbortError'));
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(recognize).toHaveBeenCalledOnce();
+
+    await act(() => root.render(<Workspace writing />));
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(recognize).toHaveBeenCalledTimes(2);
+    expect(useInkStore.getState().strokesByTarget[targetId][0].transcription?.text).toBe('fresh');
   });
 
   it('reports multi-cluster OCR progress and returns to idle on completion', async () => {

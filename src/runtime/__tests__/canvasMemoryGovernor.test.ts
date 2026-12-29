@@ -204,6 +204,34 @@ describe('CanvasMemoryGovernor', () => {
     }
   });
 
+  it('checks critical pressure once per change in resident bytes', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const governor = new CanvasMemoryGovernor({ softBudgetBytes: 640 * 1024 ** 2, hardBudgetBytes: 896 * 1024 ** 2 });
+      let bytes = 940 * 1024 ** 2;
+      const evict = vi.fn(() => 0);
+      governor.register({ id: 'resident', tier: 1, getBytes: () => bytes, evict });
+      governor.enforceBudget();
+      expect(governor.getPressure()).toBe('critical');
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(12_000);
+      expect(evict).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+
+      governor.enforceBudget();
+      expect(vi.getTimerCount()).toBe(0);
+      bytes++;
+      governor.enforceBudget();
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(12_000);
+      expect(governor.getPressure()).toBe('critical');
+      expect(evict).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('pins visible PDF raster surfaces while evicting background/overscan surfaces', async () => {
     const pool = new PdfRasterPool(2, 10_000, 2_000);
     const visible: PdfRasterSurface = { priority: PdfRasterPriority.Visible };

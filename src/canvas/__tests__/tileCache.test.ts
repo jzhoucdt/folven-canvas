@@ -5,6 +5,7 @@ import type { Stroke } from '../../types/ink';
 import { prepareStrokeGeometry } from '../../workers/inkGeometry';
 import * as rasterClient from '../../workers/inkRasterClient';
 import { strokeBounds } from '../geometry';
+import { strokeGeometryCache } from '../strokeGeometryCache';
 import { drawStroke } from '../strokeRenderer';
 import { InkTileCache, overlayDamage, registerTileCache, setTileCacheVisibility, tilePyramidLevel, tileWorldSizeForLevel } from '../tileCache';
 
@@ -581,26 +582,124 @@ describe('static ink tiles', () => {
       paint();
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(queueRaster).toHaveBeenCalledOnce();
-
       vi.mocked(drawStroke).mockClear();
+
       ctx.drawImage.mockClear();
       index.insert(appended);
       order.set(appended.id, 1);
       cache.setContent({ ...content, strokes: [first, appended] }, { removed: [], inserted: [appended] });
       paint();
 
-      expect(queueRaster).toHaveBeenCalledTimes(2);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(queueRaster).toHaveBeenCalledOnce();
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual([appended.id]);
       ctx.drawImage.mockClear();
       paint();
-      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke.id)).toEqual([appended.id]);
-      const appendedBitmap = ctx.drawImage.mock.calls[0][0];
-      expect(appendedBitmap).toBe(appendedWorkerBitmap);
+      expect(vi.mocked(drawStroke)).toHaveBeenCalledOnce();
       expect(workerBitmap.close).toHaveBeenCalledOnce();
       cache.clear();
     } finally {
       canRasterize.mockRestore();
       queueRaster.mockRestore();
+    }
+  });
+
+  it('keeps a lower-layer edit bitmap as a stale worker placeholder', async () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const workerBitmap = { width: 576, height: 576, close: vi.fn() } as unknown as ImageBitmap;
+    let finishRaster!: (bitmap: ImageBitmap) => void;
+    const worker = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const queueRaster = vi.spyOn(rasterClient, 'rasterizeInkTileIncrementally').mockImplementation(() =>
+      new Promise((resolve) => { finishRaster = resolve as (bitmap: ImageBitmap) => void; }));
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const gel = { ...makeStrokeAt('gel', 100, 100), layerId: 'gel' };
+    const highlighter = { ...makeStrokeAt('highlighter', 100, 150), layerId: 'highlighter',
+      brush: { ...gel.brush, kind: 'highlighter' as const } };
+    const index = new StrokeSpatialIndex([gel]);
+    const order = new Map([[gel.id, 0]]);
+    const base = { index, order, layers: new Set(['gel', 'highlighter']), hidden: new Set<string>(), darkPaper: false,
+      layerOrder: new Map([['highlighter', 0], ['gel', 1]]) };
+    try {
+      cache.setContent({ ...base, strokes: [gel] });
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      finishRaster(workerBitmap);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const tile = cache['tiles'].values().next().value!;
+      expect(tile.bitmap?.canvas).toBe(workerBitmap);
+
+      index.insert(highlighter);
+      order.set(highlighter.id, 1);
+      cache.setContent({ ...base, strokes: [gel, highlighter] }, { removed: [], inserted: [highlighter] });
+      expect(tile.bitmap?.canvas).toBe(workerBitmap);
+      expect(tile.stale).toBe(true);
+      ctx.drawImage.mockClear();
+      const directPass = vi.mocked(drawStroke);
+      directPass.mockClear();
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+
+      expect(queueRaster).toHaveBeenCalledTimes(2);
+      expect(ctx.drawImage.mock.calls.some(([bitmap]) =>
+        bitmap as unknown as ImageBitmap === workerBitmap)).toBe(true);
+      expect(directPass).not.toHaveBeenCalled();
+      expect(tile.bitmap?.canvas).toBe(workerBitmap);
+      cache.clear();
+    } finally {
+      worker.mockRestore();
+      queueRaster.mockRestore();
+    }
+  });
+
+  it('does not enter synchronous tile fallback while a worker tile is pending', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const worker = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const queueRaster = vi.spyOn(rasterClient, 'rasterizeInkTileIncrementally')
+      .mockReturnValue(new Promise(() => {}));
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const strokes = Array.from({ length: 80 }, (_, index) => makeStrokeAt('worker-' + index, 20, 20));
+    setContent(cache, strokes);
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+      expect(queueRaster).toHaveBeenCalledOnce();
+      expect(drawStroke).not.toHaveBeenCalled();
+      expect(ctx.drawImage).not.toHaveBeenCalled();
+      expect(cache['mainThreadRaster']).toBeUndefined();
+    } finally {
+      worker.mockRestore();
+      queueRaster.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it('bounds main-thread raster slices when visible geometry exceeds a tiny cache budget', async () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    vi.stubGlobal('Worker', undefined);
+    const previousMaxBytes = strokeGeometryCache.stats().maxBytes;
+    strokeGeometryCache.setMaxBytes(256);
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const strokes = Array.from({ length: 1200 }, (_, index) => makeStrokeAt('slice-' + index, 20 + index % 4, 20));
+    setContent(cache, strokes);
+    const ready = vi.fn();
+    try {
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 0.5 }, 1, 0.5, ready);
+      await vi.waitFor(() => {
+        expect(cache['pending']).toBe(false);
+        expect(cache['attemptedGeomIds'].size).toBeGreaterThan(0);
+      });
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 0.5 }, 1, 0.5, ready);
+      expect(cache['mainThreadRaster']).toBeDefined();
+      const afterFirstSlice = cache['mainThreadRaster']!.next;
+      expect(afterFirstSlice).toBeGreaterThan(0);
+      expect(afterFirstSlice).toBeLessThan(strokes.length);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 0.5 }, 1, 0.5, ready);
+      expect(cache['mainThreadRaster']).toBeDefined();
+      expect(cache['mainThreadRaster']!.next).toBeGreaterThan(afterFirstSlice);
+      expect(cache['mainThreadRaster']!.next).toBeLessThan(strokes.length);
+    } finally {
+      cache.clear();
+      strokeGeometryCache.setMaxBytes(previousMaxBytes);
     }
   });
 

@@ -4,6 +4,7 @@ import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 import { normalizeLayers } from '../store/layers';
 import { documentContent as readDocumentContent, documentSourceForExport, workspaceTransfer } from '../store/library';
 import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
@@ -105,20 +106,36 @@ export function getTargetContent(targetId: CanvasTargetId, includeHidden = false
   return includeHidden ? content : visibleLayerContent(content, layers ? normalizeLayers(layers) : selectDocumentLayers(state, documentIdForTarget(targetId)));
 }
 
-export async function captureBoardCover(document: InkDocument): Promise<string | null> {
-  const state = useInkStore.getState();
-  const targetId = resolveBoardCanvasTarget(document);
-  const owner = state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
-  const paper = targetId.startsWith('pdf-scratch-doc:') ? resolveScratchpadPaper(state, owner) : resolveBoardPaper(state, owner);
-  const layers = normalizeLayers(owner.layers ?? state.layers);
-  const content = getTargetContent(targetId, false, layers);
-  const artboard = targetId.startsWith('board:') ? getArtboardBounds(owner.artboard) : null;
-  const bounds = artboard ?? computeContentBounds(content, 24);
-  if (!bounds) return null;
-  const { width, height } = area(bounds);
-  const scale = 320 / Math.max(width, height);
-  const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale);
-  return dataUrl(await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview }));
+export async function captureBoardCover(document: InkDocument, externalSignal?: AbortSignal): Promise<string | null> {
+  if (isWritingFrozen() || externalSignal?.aborted) return null;
+  const controller = new AbortController();
+  const abort = () => { if (!controller.signal.aborted) controller.abort(); };
+  const onExternalAbort = () => abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const unsubscribeWriting = subscribeWritingFreeze(() => { if (isWritingFrozen()) abort(); });
+  try {
+    const state = useInkStore.getState();
+    const targetId = resolveBoardCanvasTarget(document);
+    const owner = state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
+    const paper = targetId.startsWith('pdf-scratch-doc:') ? resolveScratchpadPaper(state, owner) : resolveBoardPaper(state, owner);
+    const layers = normalizeLayers(owner.layers ?? state.layers);
+    const content = getTargetContent(targetId, false, layers);
+    const artboard = targetId.startsWith('board:') ? getArtboardBounds(owner.artboard) : null;
+    const bounds = artboard ?? computeContentBounds(content, 24);
+    if (!bounds || controller.signal.aborted) return null;
+    const { width, height } = area(bounds);
+    const scale = 320 / Math.max(width, height);
+    const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, controller.signal);
+    if (controller.signal.aborted) return null;
+    const blob = await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview, signal: controller.signal });
+    if (controller.signal.aborted) return null;
+    return await dataUrl(blob);
+  } catch {
+    return null;
+  } finally {
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+    unsubscribeWriting();
+  }
 }
 
 const toBlob = (bytes: Uint8Array, type: string) => new Blob([new Uint8Array(bytes)], { type });

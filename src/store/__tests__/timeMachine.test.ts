@@ -6,12 +6,13 @@ import { collectSnapshotMediaGarbage, encodeStoredWorkspaceSnapshot } from '../s
 import * as snapshotMedia from '../snapshotMedia';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import { createSyncOperation } from '../../sync/syncClient';
-import type { CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, MarkdownNote, PdfClipCard, SpatialLink, Stroke } from '../../types/ink';
+import type { CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, MarkdownNote, PdfClipCard, SnapshotKind, SpatialLink, Stroke } from '../../types/ink';
 import { flushLibrary, newDocument, refreshLibrary, updateWorkspaceConfig } from '../library';
 import {
   AUTO_SNAPSHOT_MAX_COUNT, AUTO_SNAPSHOT_MIN_EDITS, AUTO_SNAPSHOT_MIN_INTERVAL_MS, captureWorkspaceSnapshot, computeTargetStrokeDiff,
   deleteWorkspaceSnapshot, formatSnapshotSummary, listWorkspaceSnapshots, MAX_AUTO_SNAPSHOTS, planEntityRestore, previewWorkspaceSnapshot,
-  pruneAllWorkspaceSnapshots, recordWorkspaceEditForAutoSnapshot, restoreWorkspaceSnapshot, type RestoreProgress,
+  pruneAllWorkspaceSnapshots, recordWorkspaceEditForAutoSnapshot, removeWorkspaceSnapshotIds, removeWorkspaceSnapshotRows,
+  resetDiskSnapshotSyncThrottleForTest, restoreWorkspaceSnapshot, syncWorkspaceDiskSnapshots, type RestoreProgress,
 } from '../timeMachine';
 import { useInkStore } from '../useInkStore';
 
@@ -24,6 +25,21 @@ const canvas = 'workspace-canvas:root:diagram';
 const foreignTarget = 'board:foreign';
 const bbox = { minX: 0, minY: 0, maxX: 10, maxY: 10 };
 const state = useInkStore.getState;
+const diskSnapshotConfig = { serverUrl: 'https://time-machine.example.test', authToken: 'test-token' };
+
+function cloudSnapshot(id: string, kind: SnapshotKind | 'bundle' = 'manual', workspaceId = root.id) {
+  return { id, workspaceId, kind: kind as SnapshotKind, label: id, createdAt: 1, storageSource: 'cloud', cloudOnly: true } as const;
+}
+
+function mockDiskSnapshotsFetch(snapshots: ReturnType<typeof cloudSnapshot>[], deleteSnapshot?: () => Response) {
+  const fetchMock = vi.fn(async (input: string, request?: RequestInit) => {
+    if (request?.method === 'GET' && new URL(input).pathname === '/api/snapshots') return Response.json({ snapshots });
+    if (request?.method === 'DELETE' && deleteSnapshot) return deleteSnapshot();
+    throw new Error(`Unexpected snapshot request ${request?.method} ${input}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
 
 async function hash(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
@@ -58,6 +74,7 @@ function link(id: string, workspaceId: string, from: CanvasTargetId, to: CanvasT
 
 describe('workspace Time Machine', () => {
   beforeEach(async () => {
+    resetDiskSnapshotSyncThrottleForTest();
     useInkStore.setState(useInkStore.getInitialState(), true);
     await inkDb.open();
     await inkDb.documents.bulkPut([root, child, foreign]);
@@ -67,6 +84,7 @@ describe('workspace Time Machine', () => {
     resetWritingFreezeForTest();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     await flushLibrary();
     await state().flushPersistence();
     await inkDb.delete();
@@ -306,6 +324,105 @@ describe('workspace Time Machine', () => {
     await deleteWorkspaceSnapshot(manual.id);
     expect(await inkDb.workspaceSnapshots.get(manual.id)).toBeUndefined();
     expect(await inkDb.syncOps.filter(({ collection }) => collection === 'workspaceSnapshots').count()).toBe(0);
+  });
+
+  it('ignores internal bundles from the remote list and removes legacy bundle rows and metadata', async () => {
+    const cached = [cloudSnapshot('bundle-cached'), cloudSnapshot('cached-internal', 'bundle', foreign.id)];
+    const remote = [cloudSnapshot('bundle-remote'), cloudSnapshot('remote-internal', 'bundle'), cloudSnapshot('remote-auto', 'auto')];
+    const manual = cloudSnapshot('remote-manual');
+    await inkDb.workspaceSnapshots.bulkPut(cached);
+    await inkDb.kv.bulkPut(cached.map((snapshot) => ({ key: snapshotMedia.snapshotMetaKey(snapshot.id), value: snapshot })));
+    const fetchMock = mockDiskSnapshotsFetch([...remote, ...cached, manual]);
+
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, root.id, true);
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, undefined, true);
+
+    expect(await inkDb.workspaceSnapshots.toArray()).toEqual([manual]);
+    const ignoredMetaKeys = [...cached, ...remote].map(({ id }) => snapshotMedia.snapshotMetaKey(id));
+    expect((await inkDb.kv.bulkGet(ignoredMetaKeys)).every((row) => row === undefined)).toBe(true);
+    expect(await inkDb.kv.where('key').startsWith('snapshot-delete:').count()).toBe(0);
+    expect(fetchMock.mock.calls.map(([, request]) => request?.method)).toEqual(['GET', 'GET']);
+  });
+
+  it('clears bundle and already-absent deletion tombstones without sending DELETE requests', async () => {
+    const pending = [
+      { key: 'snapshot-delete:bundle-old', value: root.id },
+      { key: 'snapshot-delete:bundle-foreign', value: foreign.id },
+      { key: 'snapshot-delete:remote-internal', value: root.id },
+      { key: 'snapshot-delete:missing', value: root.id },
+    ];
+    const foreignPending = { key: 'snapshot-delete:outside-scoped-list', value: foreign.id };
+    await inkDb.kv.bulkPut([...pending, foreignPending]);
+    const fetchMock = mockDiskSnapshotsFetch([cloudSnapshot('bundle-old'), cloudSnapshot('remote-internal', 'bundle')]);
+
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, root.id, true);
+
+    expect(await inkDb.kv.where('key').startsWith('snapshot-delete:').toArray()).toEqual([foreignPending]);
+    expect(await inkDb.workspaceSnapshots.count()).toBe(0);
+    expect(fetchMock.mock.calls.map(([, request]) => request?.method)).toEqual(['GET']);
+  });
+
+  it.each(['HTTP response', 'status object'])('clears a pending deletion after a 404 %s', async (errorSource) => {
+    const id = 'vanished-during-sync';
+    const key = `snapshot-delete:${id}`;
+    await inkDb.kv.put({ key, value: root.id });
+    const deleteSnapshot = vi.fn(() => {
+      if (errorSource === 'status object') throw { status: 404 };
+      return new Response(null, { status: 404 });
+    });
+    const fetchMock = mockDiskSnapshotsFetch([cloudSnapshot(id)], deleteSnapshot);
+
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, undefined, true);
+
+    expect(await inkDb.kv.get(key)).toBeUndefined();
+    expect(await inkDb.workspaceSnapshots.get(id)).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledWith(`${diskSnapshotConfig.serverUrl}/api/snapshots/${id}?workspaceId=${root.id}`,
+      expect.objectContaining({ method: 'DELETE' }));
+
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, undefined, true);
+
+    expect(deleteSnapshot).toHaveBeenCalledTimes(1);
+    expect(await inkDb.kv.get(key)).toBeUndefined();
+  });
+
+  it('keeps a pending deletion after a server error and clears it after a successful retry', async () => {
+    const id = 'retry-deletion';
+    const tombstone = { key: `snapshot-delete:${id}`, value: root.id };
+    await inkDb.kv.put(tombstone);
+    const deleteSnapshot = vi.fn(() => Response.json({ deleted: true, id }))
+      .mockImplementationOnce(() => new Response(null, { status: 500 }));
+    mockDiskSnapshotsFetch([cloudSnapshot(id)], deleteSnapshot);
+
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, undefined, true);
+    expect(await inkDb.kv.get(tombstone.key)).toEqual(tombstone);
+    await syncWorkspaceDiskSnapshots(diskSnapshotConfig, undefined, true);
+
+    expect(deleteSnapshot).toHaveBeenCalledTimes(2);
+    expect(await inkDb.kv.get(tombstone.key)).toBeUndefined();
+  });
+
+  it.each(['prune', 'remove rows', 'remove by ID'])('only records a safety snapshot tombstone when using %s', async (method) => {
+    const removed = [cloudSnapshot('old-auto', 'auto'), cloudSnapshot('old-safety', 'safety'),
+      cloudSnapshot('bundle-old', 'safety'), cloudSnapshot('internal', 'bundle')];
+    await inkDb.workspaceSnapshots.bulkPut(removed);
+    await inkDb.kv.bulkPut(removed.map((snapshot) => ({ key: snapshotMedia.snapshotMetaKey(snapshot.id), value: snapshot })));
+
+    if (method === 'prune') {
+      await inkDb.workspaceSnapshots.bulkPut(Array.from({ length: AUTO_SNAPSHOT_MAX_COUNT }, (_, index) => ({
+        ...cloudSnapshot(`new-backup-${index}`, 'auto'), createdAt: index + 2,
+      })));
+      await pruneAllWorkspaceSnapshots();
+    } else if (method === 'remove rows') {
+      await removeWorkspaceSnapshotRows(removed);
+    } else {
+      await removeWorkspaceSnapshotIds(removed.map(({ id }) => id));
+    }
+
+    expect(await inkDb.workspaceSnapshots.bulkGet(removed.map(({ id }) => id))).toEqual(removed.map(() => undefined));
+    expect(await inkDb.kv.bulkGet(removed.map(({ id }) => snapshotMedia.snapshotMetaKey(id)))).toEqual(removed.map(() => undefined));
+    expect(await inkDb.kv.where('key').startsWith('snapshot-delete:').toArray()).toEqual([
+      { key: 'snapshot-delete:old-safety', value: root.id },
+    ]);
   });
 
   it('deduplicates large clip and canvas image data and previews and restores exact pixels', async () => {
