@@ -6,21 +6,69 @@ type PenEvent = Pick<PointerEvent, 'pointerType' | 'pointerId' | 'type' | 'butto
 type TouchEventPoint = Pick<PointerEvent, 'pointerId' | 'clientX' | 'clientY'>;
 type TouchSettings = Pick<StylusSettings, 'palmRejection' | 'allowMouseAndTouchDraw'>;
 
+export const STYLUS_SEEN_SESSION_KEY = 'folven.stylus-seen';
+export const PALM_REJECTION_HINT_COOLDOWN_MS = 60_000;
+
+let fallbackStylusSeen = false;
+
+export function readStylusSeenSession(): boolean {
+  try {
+    if (typeof globalThis.sessionStorage !== 'undefined') {
+      return globalThis.sessionStorage.getItem(STYLUS_SEEN_SESSION_KEY) === '1';
+    }
+  } catch {
+    // Keep session state in memory when browser storage is unavailable.
+  }
+  return fallbackStylusSeen;
+}
+
+export function writeStylusSeenSession(seen: boolean): void {
+  fallbackStylusSeen = seen;
+  try {
+    if (typeof globalThis.sessionStorage === 'undefined') return;
+    if (seen) globalThis.sessionStorage.setItem(STYLUS_SEEN_SESSION_KEY, '1');
+    else globalThis.sessionStorage.removeItem(STYLUS_SEEN_SESSION_KEY);
+  } catch {
+    // The in-memory value remains available when storage is restricted.
+  }
+}
+
+export function isPalmRejectionActive(settings: Pick<StylusSettings, 'palmRejection'>, stylusSeen: boolean): boolean {
+  return settings.palmRejection && stylusSeen;
+}
+
+export function isTouchBlockedBySettings(settings: TouchSettings, stylusSeen: boolean): boolean {
+  return isPalmRejectionActive(settings, stylusSeen) || !settings.allowMouseAndTouchDraw;
+}
+
 /** Shared by sibling canvas surfaces so a palm on the next page cannot draw there. */
 export class PalmRejectionController {
   private readonly pens = new Set<number>();
   private readonly touchCancellations = new Set<() => void>();
+  private readonly stylusSeenListeners = new Set<() => void>();
   private cooldownUntil = -Infinity;
+  private _stylusSeen: boolean;
 
-  constructor(private readonly cooldownMs = 350) {}
+  constructor(private readonly cooldownMs = 350, initialStylusSeen = false) {
+    this._stylusSeen = initialStylusSeen;
+  }
 
   onPenContact(cancelTouch: () => void): () => void {
     this.touchCancellations.add(cancelTouch);
     return () => { this.touchCancellations.delete(cancelTouch); };
   }
 
+  onStylusSeen(listener: () => void): () => void {
+    this.stylusSeenListeners.add(listener);
+    return () => { this.stylusSeenListeners.delete(listener); };
+  }
+
   observe(event: PenEvent, now = performance.now()): void {
     if (event.pointerType !== 'pen') return;
+    if (!this._stylusSeen) {
+      this._stylusSeen = true;
+      for (const listener of this.stylusSeenListeners) listener();
+    }
     const active = this.pens.has(event.pointerId);
     if (isPenContact(event, active)) {
       if (active) return;
@@ -37,13 +85,32 @@ export class PalmRejectionController {
   }
 
   get penActive(): boolean { return this.pens.size > 0; }
+  get stylusSeen(): boolean { return this._stylusSeen; }
 
   route(event: Pick<PointerEvent, 'pointerType'>, settings: TouchSettings, now = performance.now()) {
     if (event.pointerType !== 'touch') return 'tool';
     // Freeze the camera under a writing nib. After lift, navigation can resume immediately.
     if (this.penActive) return 'ignore';
-    if (now < this.cooldownUntil || settings.palmRejection || !settings.allowMouseAndTouchDraw) return 'navigate';
+    if (now < this.cooldownUntil || isTouchBlockedBySettings(settings, this._stylusSeen)) return 'navigate';
     return 'tool';
+  }
+}
+
+/** Throttles and remembers dismissal of the palm-rejection recovery pill for this viewport session. */
+export class PalmRejectionHintController {
+  private dismissed = false;
+  private lastShownAt = -Infinity;
+
+  constructor(private readonly cooldownMs = PALM_REJECTION_HINT_COOLDOWN_MS) {}
+
+  tryShow(now = Date.now()): boolean {
+    if (this.dismissed || now - this.lastShownAt < this.cooldownMs) return false;
+    this.lastShownAt = now;
+    return true;
+  }
+
+  dismiss(): void {
+    this.dismissed = true;
   }
 }
 
