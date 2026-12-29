@@ -7,7 +7,7 @@ import { getRoomBlobCache } from './roomBlobCache';
 import { createSyncClient, SyncHttpError, type BlobDownloadProgress, type ShareAuthHeaders, type SyncConfig } from './syncClient';
 import { RANGE_STREAM_THRESHOLD } from './transferConstants';
 import { assertWorkspaceSyncAccount, downloadDocumentBlob } from './workspaceSync';
-import { recordOnDemandCacheAccess, touchWorkspaceOnDemandCache, evictOnDemandCacheLru } from './onDemandCache';
+import { recordOnDemandCacheAccess, recordOnDemandChunkCacheAccess, touchWorkspaceOnDemandCache, evictOnDemandCacheLru } from './onDemandCache';
 import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 
@@ -136,15 +136,26 @@ export async function openPdfSourceWithWaterfall(sync: SyncConfig, options: Open
   };
 
   const canUseCachedRange = headNetworkFailure && cachedLength != null;
-  if ((!cloudOnly || canUseCachedRange) && totalLength != null &&
+  if (totalLength != null &&
       (totalLength > (shared || roomCache ? 0 : RANGE_STREAM_THRESHOLD) || canUseCachedRange) &&
       ((head?.exists && head.acceptRanges) || canUseCachedRange)) {
     const fetchBytes = client.createBlobRangeReader(sha256, 'pdf_range', totalLength);
     const db = shared ? roomCache?.db : inkDb;
     const read = db ? cachedPdfReader(db, sha256, totalLength, fetchBytes) : fetchBytes;
-    const rangeTransport = new InkPdfRangeTransport(totalLength, (begin, end, rangeSignal, priority) => {
+    const rangeTransport = new InkPdfRangeTransport(totalLength, async (begin, end, rangeSignal, priority) => {
       const chunkSignal = requestSignal ? AbortSignal.any([requestSignal, rangeSignal]) : rangeSignal;
-      return read(begin, end, chunkSignal, priority);
+      const bytes = await read(begin, end, chunkSignal, priority);
+      if (cloudOnly && !shared) {
+        const id = workspaceId ?? docId;
+        await recordOnDemandChunkCacheAccess(id, sha256).catch(() => undefined);
+        const settings = useInkStore.getState().workspaceSettings;
+        void evictOnDemandCacheLru({
+          maxBytes: settings.onDemandCacheMaxBytes,
+          ttlDays: settings.onDemandCacheTtlDays,
+          activeWorkspaceId: id,
+        }).catch(() => undefined);
+      }
+      return bytes;
     });
     roomCache?.markSource('range', name);
     clearZombieDownload(sha256);

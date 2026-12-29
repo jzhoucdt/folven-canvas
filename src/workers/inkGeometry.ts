@@ -15,10 +15,89 @@ export interface PreparedCenterlinePart {
 export interface PreparedStrokeGeometry {
   points?: StrokePoint[];
   outline?: number[][];
+  outlineFlat?: Float32Array;
   outlineSubpaths?: number[][][];
+  outlineSubpathsFlat?: Float32Array[];
   outlineMode?: 'midpoint-quadratic' | 'polyline';
   centerline?: StrokePoint[];
   centerlineParts?: PreparedCenterlinePart[];
+}
+
+/** Packs a ring of [x, y] pairs into a flat interleaved Float32Array [x0, y0, x1, y1, ...]. */
+export function flattenOutlineRing(ring: readonly (readonly number[])[]): Float32Array {
+  const flat = new Float32Array(ring.length * 2);
+  for (let i = 0; i < ring.length; i++) {
+    const pt = ring[i];
+    flat[i * 2] = pt[0];
+    flat[i * 2 + 1] = pt[1];
+  }
+  return flat;
+}
+
+/** Packs multiple outline rings into flat Float32Array buffers. */
+export function flattenOutlineSubpaths(subpaths: readonly (readonly (readonly number[])[])[]): Float32Array[] {
+  const result = new Array<Float32Array>(subpaths.length);
+  for (let i = 0; i < subpaths.length; i++) {
+    result[i] = flattenOutlineRing(subpaths[i]);
+  }
+  return result;
+}
+
+/**
+ * Converts nested JS `number[][]` / `number[][][]` outlines into flat `Float32Array` buffers
+ * and drops the nested arrays so cached geometry retains minimal V8 heap.
+ */
+export function compactPreparedGeometry(geometry: PreparedStrokeGeometry): PreparedStrokeGeometry {
+  const hasOutline = Boolean(geometry.outline && !geometry.outlineFlat);
+  const hasSubpaths = Boolean(geometry.outlineSubpaths && !geometry.outlineSubpathsFlat);
+  if (!hasOutline && !hasSubpaths) return geometry;
+  const compacted: PreparedStrokeGeometry = {
+    outlineMode: geometry.outlineMode,
+  };
+  if (geometry.points) compacted.points = geometry.points;
+  if (geometry.centerline) compacted.centerline = geometry.centerline;
+  if (geometry.centerlineParts) compacted.centerlineParts = geometry.centerlineParts;
+  if (geometry.outlineFlat) {
+    compacted.outlineFlat = geometry.outlineFlat;
+  } else if (geometry.outline) {
+    compacted.outlineFlat = flattenOutlineRing(geometry.outline);
+  }
+  if (geometry.outlineSubpathsFlat) {
+    compacted.outlineSubpathsFlat = geometry.outlineSubpathsFlat;
+  } else if (geometry.outlineSubpaths) {
+    compacted.outlineSubpathsFlat = flattenOutlineSubpaths(geometry.outlineSubpaths);
+  }
+  return compacted;
+}
+
+/** Estimates retained heap bytes for a PreparedStrokeGeometry instance. */
+export function estimatePreparedGeometryBytes(geometry: PreparedStrokeGeometry | undefined): number {
+  if (!geometry) return 0;
+  let bytes = 64;
+  if (geometry.outlineFlat) bytes += geometry.outlineFlat.byteLength + 32;
+  if (geometry.outline) bytes += geometry.outline.length * 64 + 32;
+  if (geometry.outlineSubpathsFlat) {
+    bytes += geometry.outlineSubpathsFlat.length * 40 + 32;
+    for (let i = 0; i < geometry.outlineSubpathsFlat.length; i++) {
+      bytes += geometry.outlineSubpathsFlat[i].byteLength;
+    }
+  }
+  if (geometry.outlineSubpaths) {
+    bytes += geometry.outlineSubpaths.length * 40 + 32;
+    for (let i = 0; i < geometry.outlineSubpaths.length; i++) {
+      bytes += geometry.outlineSubpaths[i].length * 64;
+    }
+  }
+  if (geometry.points) bytes += geometry.points.length * 64 + 32;
+  if (geometry.centerline && geometry.centerline !== geometry.points) {
+    bytes += geometry.centerline.length * 64 + 32;
+  }
+  if (geometry.centerlineParts) {
+    for (let i = 0; i < geometry.centerlineParts.length; i++) {
+      bytes += geometry.centerlineParts[i].points.length * 64 + 48;
+    }
+  }
+  return bytes;
 }
 
 export interface PrepareStrokeOptions {

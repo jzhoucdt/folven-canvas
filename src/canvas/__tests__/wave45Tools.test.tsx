@@ -134,8 +134,13 @@ describe('Wave 4.5 canvas tools', () => {
     const wheelZoom = interaction!.getCanvasCamera(targetId)!.zoom;
     expect(wheelZoom).toBeGreaterThan(1);
     act(() => interaction.zoomCanvas(targetId, 1.25));
+    frame(16);
+    expect(interaction!.getCanvasCamera(targetId)!.zoom).toBeGreaterThan(wheelZoom);
+    expect(interaction!.getCanvasCamera(targetId)!.zoom).toBeLessThan(wheelZoom * 1.25);
+    for (let t = 32; t <= 800; t += 16) frame(t);
     expect(interaction!.getCanvasCamera(targetId)?.zoom).toBeCloseTo(wheelZoom * 1.25);
     act(() => interaction.fitCanvas(targetId));
+    for (let t = 816; t <= 1600; t += 16) frame(t);
     expect(interaction!.getCanvasCamera(targetId)).toEqual({ x: 0, y: 0, zoom: 1 });
   });
 
