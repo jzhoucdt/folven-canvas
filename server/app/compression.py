@@ -61,13 +61,28 @@ def _is_skipped_path(path: str) -> bool:
     return path.startswith("/api/blobs/") or bool(_SHARE_BLOB_PATH_RE.match(path))
 
 
+_COMPRESSIBLE_MEDIA_TYPES = frozenset({
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "application/manifest+json",
+    "application/wasm",
+    "application/x-ndjson",
+    "application/xhtml+xml",
+    "application/xml",
+    "image/svg+xml",
+})
+
+
 def _is_compressible_media_type(content_type: str | None) -> bool:
     if not content_type:
         return False
     media_type = content_type.split(";", 1)[0].strip().lower()
-    if media_type == "text/event-stream":
+    if not media_type or media_type == "text/event-stream":
         return False
-    return media_type == "application/json" or media_type.startswith("text/")
+    if media_type.startswith("text/") or media_type in _COMPRESSIBLE_MEDIA_TYPES:
+        return True
+    return media_type.endswith(("+json", "+xml"))
 
 
 def _weaken_etag(headers: MutableHeaders) -> None:

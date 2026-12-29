@@ -33,7 +33,7 @@ import orjson
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -54,7 +54,7 @@ from .compression import (
     configured_gzip_minimum_size,
 )
 from .ocr_upstream import load_upstream, validate_png_base64
-from .config import API_VERSION, SERVER_VERSION
+from .config import API_VERSION, SERVER_VERSION, static_cdn_base_url
 from .access_guard import (
     AccessError, AccessGuard, AccessTransport, SlidingWindowRateLimiter, configured_max_upload_bytes, raw_user_id,
 )
@@ -83,6 +83,7 @@ from .share_rooms import SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub,
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
 from .snapshot_store import InvalidSnapshotId, SnapshotStore
+from .static_assets import register_static_routes
 from .storage import MediaStorage, create_storage
 
 Id = Annotated[str, Field(min_length=1, max_length=512)]
@@ -1758,26 +1759,7 @@ def create_app(
     )
     static_dir_value = os.environ.get("INKOS_STATIC_DIR", "").strip()
     if static_dir_value:
-        static_root = Path(static_dir_value).resolve()
-        static_index = static_root / "index.html"
-        if static_root.is_dir() and static_index.is_file():
-            @app.api_route("/{static_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-            def serve_static(static_path: str, request: Request):
-                request_path = request.url.path
-                if (request_path == "/api" or request_path.startswith(("/api/", "/mcp", "/ws"))
-                        or request_path == "/health"):
-                    raise HTTPException(404, "Not found")
-                relative_path = static_path.lstrip("/")
-                candidate = (static_root / relative_path).resolve()
-                try:
-                    candidate.relative_to(static_root)
-                except ValueError:
-                    raise HTTPException(404, "Not found") from None
-                if candidate.is_dir():
-                    candidate = candidate / "index.html"
-                if not candidate.is_file():
-                    candidate = static_index
-                return FileResponse(candidate)
+        register_static_routes(app, static_dir_value, cdn_base_url=static_cdn_base_url())
     if mcp_app is not None:
         app.add_route("/mcp", mcp_app, methods=["GET", "POST", "DELETE"])
         app.mount("/mcp", mcp_app)
