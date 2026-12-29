@@ -17,9 +17,11 @@ export function OcrProgressPill() {
     : `正在识别笔迹 ${progress.completed}/${progress.total}`;
   return <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ocr-progress-pill" role="status" aria-live="polite" aria-label={label}>
     <div className="ocr-progress-pill-copy">
-      <LoaderCircle className="ocr-progress-pill-spinner" size={13} strokeWidth={1.7} aria-hidden="true" />
+      <LoaderCircle className="ocr-progress-pill-icon" size={13} strokeWidth={1.7} aria-hidden="true" />
       <span className="ocr-progress-pill-label font-mono-tabular">{label}</span>
     </div>
-    <progress className="ocr-progress-pill-bar" value={progress.completed} max={progress.total} aria-hidden="true" />
+    <div className="ocr-progress-pill-bar" aria-hidden="true">
+      <div style={{ width: `${100 * progress.completed / progress.total}%` }} />
+    </div>
   </LiquidSurface>;
 }

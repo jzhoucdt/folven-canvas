@@ -528,7 +528,9 @@ const boundedIntegralPattern = new RegExp(
 );
 
 function boundedIntegral(expression: string): FormattedResult | undefined {
-  const match = boundedIntegralPattern.exec(expression);
+  const withLatexLimits = expression.replace(/^∫\s*([₀-₉₊₋]+)\s*([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)/,
+    (_, lower: string, upper: string) => `∫_{${lower.normalize('NFKC')}}^{${upper.normalize('NFKC')}}`);
+  const match = boundedIntegralPattern.exec(withLatexLimits);
   if (!match) return;
   const [, lowerBraced, lowerToken, upperBraced, upperToken, bodySource, variable] = match;
   const lower = scalar(parse(lowerBraced ?? lowerToken));
@@ -601,8 +603,19 @@ function symbolic(expression: Extract<Expression, { kind: 'call' }>): Expression
   return Number.isFinite(solution) ? binary('=', variable, number(solution)) : invalid();
 }
 
+function referencesX(expression: Expression): boolean {
+  switch (expression.kind) {
+    case 'symbol': return expression.name === 'x';
+    case 'negative': return referencesX(expression.value);
+    case 'binary': return referencesX(expression.left) || referencesX(expression.right);
+    case 'call': return expression.args.some(referencesX);
+    case 'list': return expression.items.some(referencesX);
+    case 'number': return false;
+  }
+}
+
 function isPlot(expression: Expression): expression is Extract<Expression, { kind: 'binary' }> {
-  if (expression.kind !== 'binary' || expression.op !== '=') return false;
+  if (expression.kind !== 'binary' || expression.op !== '=' || !referencesX(expression.right)) return false;
   const { left } = expression;
   return (left.kind === 'symbol' && left.name === 'y')
     || (left.kind === 'call' && left.name === 'f' && left.args.length === 1
@@ -628,8 +641,17 @@ function splitTopLevelEqualities(source: string): string[] {
   return segments;
 }
 
-function isPlainConstantOrNumber(segment: string): boolean {
-  return /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(segment.trim());
+function isPlainConstantOrNumber(expression: Expression): boolean {
+  while (expression.kind === 'negative') expression = expression.value;
+  return expression.kind === 'number' || (expression.kind === 'symbol' && (expression.name === 'pi' || expression.name === 'e'));
+}
+
+function isPlainConstantSegment(segment: string): boolean {
+  try {
+    return isPlainConstantOrNumber(parse(normalizeLatex(stripMathDelimiters(segment))));
+  } catch {
+    return false;
+  }
 }
 
 function isSingleLhsIdentifier(segment: string): boolean {
@@ -646,22 +668,21 @@ function selectEvaluationSegment(source: string): { expression: string; triggere
   if (nonEmpty.length >= 3) {
     const last = nonEmpty.at(-1)!;
     const previous = nonEmpty.at(-2)!;
-    const expression = isPlainConstantOrNumber(last)
-      && !isPlainConstantOrNumber(previous) && !isSingleLhsIdentifier(previous) ? previous : last;
+    const expression = isPlainConstantSegment(last)
+      && !isPlainConstantSegment(previous) && !isSingleLhsIdentifier(previous) ? previous : last;
     return { expression, triggered: true };
   }
 
   const [left, right] = nonEmpty;
-  if (!isSingleLhsIdentifier(left) || left.replaceAll(' ', '') === right.replaceAll(' ', '')) {
-    return { expression: left, triggered: true };
-  }
+  if (isSingleLhsIdentifier(left)) return { expression: right, triggered: true };
   try {
-    return Number.isFinite(scalar(parse(normalizeLatex(right))))
-      ? { expression: right, triggered: true }
-      : { expression: left, triggered: false };
+    if (Number.isFinite(scalar(parse(normalizeLatex(stripMathDelimiters(right)))))) {
+      return { expression: left, triggered: true };
+    }
   } catch {
-    return { expression: left, triggered: false };
+    // OCR may append a matrix, comma-separated values, or other unrelated text.
   }
+  return { expression: '', triggered: false };
 }
 
 /** Evaluate a complete Math Note without running user input as JavaScript. */
@@ -677,11 +698,11 @@ export function evaluateMathNote(input: string, preferredFormat: MathResultForma
     const integral = boundedIntegral(normalized);
     if (integral) return buildMathNoteResult({ expression, ...integral, preferDecimalByDefault: false, preferredFormat });
     if (!value.includes('=')) return null;
-    let result = parse(normalized);
+    let result: Expression;
     let plotPoints: MathNoteResult['plotPoints'];
     let original: Expression | undefined;
     try {
-      original = parse(normalizeLatex(value.endsWith('=') ? value.slice(0, -1) : value));
+      original = parse(normalizeLatex(value.endsWith('=') ? value.slice(0, -1) : value), 'x');
     } catch {
       // The ignored left-hand side of an assignment may contain unsupported symbols.
     }
@@ -695,6 +716,8 @@ export function evaluateMathNote(input: string, preferredFormat: MathResultForma
       if (!plotPoints.length) return null;
     } else {
       if (!triggered) return null;
+      result = parse(normalized);
+      if (isPlainConstantOrNumber(result)) return null;
       if (result.kind === 'call' && ['solve', 'diff', 'integrate'].includes(result.name)) result = symbolic(result);
       else {
         const rational = evaluateRational(result);

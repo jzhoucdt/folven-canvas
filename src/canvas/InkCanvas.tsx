@@ -41,6 +41,7 @@ import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } f
 import type { ArtboardConfig, BBox, BrushPreset, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, InkSelection, InkTool, LayerId, LayerMeta,
   MarkdownNote, PaperConfig, PdfClipCard, ShapeStrokeData, ShapeToolConfig, SnappedShape, Stroke, StrokePoint, WorkspaceSettings } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { useI18n } from '../i18n';
 import { detectStylusHardware } from '../runtime/adapter';
 import { canShowStylusHint, coolDownStylusHint, permanentlyDismissStylusHint, readStylusHintPreference,
   shouldOfferWindowsInkHint, STYLUS_ALLOW_HINT_STORAGE_KEY, StylusHintTracker, WINDOWS_INK_HINT } from './stylusHint';
@@ -49,14 +50,12 @@ import { useInkWritingLock } from '../ui/glass/useInkWritingLock';
 import { acquireActiveLasso, getActiveLassoOwner, isOtherLassoActive, releaseActiveLasso } from './activeLassoLock';
 import { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
-import { canvasBackingDpr } from './canvasBackingDpr';
+import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
-import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
 import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
-import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, dropPngIntoWebPane, endPointerDragPreview, isNativeSelectionDragActive,
+import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
-import { hitTestVisibleWebPane } from '../web/nativePane';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
@@ -70,10 +69,10 @@ import { appendLaserPoint, paintLaserTrails, type LaserTrail } from './laserTrai
 import { LiveInkLayer } from './liveInk';
 import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer, DismissMathAnswerButton,
   MathAnswerConfirmation, toggleMathAnswerPreview } from './mathAnswerBubble';
-import type { MathAnswer, MathAnswerContext } from './mathAnswerBubble';
+import type { MathAnswer, MathAnswerContext, ResolvedMathAnswer } from './mathAnswerBubble';
 import { handwrittenMathOptions, MathAnswerEditor } from './MathAnswerEditor';
 import { notePlacementOnPaper } from './notePaper';
-import { TouchNavigation } from './palmRejection';
+import { isPalmRejectionActive, TouchNavigation } from './palmRejection';
 import { createPaperSnapResolver, getArtboardBounds, isDarkPaper, renderArtboard, renderPaper, resolvePaperForTheme } from './paperRenderer';
 import { applyModifierSelection, areaSelectionIds, areaSpatialAnchorIds, backgroundCardsInPaintOrder, foregroundSelectionIds, getSpatialSelectionBounds, selectedElementIds,
   spatialAnchorSelectionId, transformSpatialSelection } from './selection';
@@ -317,7 +316,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const releasePen = useRef<(() => void) | undefined>(undefined);
   const offscreen = offscreenProp || paneOffscreen;
   const { active, register, setActiveTarget, setWriting, spaceHeld, onOpenPdf, notify, searchFocus, clearSearchFocus,
-    reportSelection, selectionBrushDraft, palm } = useCanvasTargetInteraction(targetId);
+    reportSelection, selectionBrushDraft, palm, palmHint } = useCanvasTargetInteraction(targetId);
+  const { t } = useI18n();
+  const palmRejectionEnabled = useInkStore((s) => s.stylusSettings.palmRejection);
+  const [palmRejectionHintVisible, setPalmRejectionHintVisible] = useState(false);
+  const palmRejectionHintTimer = useRef(0);
+  const showPalmRejectionHint = useCallback(() => {
+    if (!palmHint.tryShow()) return;
+    setPalmRejectionHintVisible(true);
+    window.clearTimeout(palmRejectionHintTimer.current);
+    palmRejectionHintTimer.current = window.setTimeout(() => setPalmRejectionHintVisible(false), 7000);
+  }, [palmHint]);
+  const hidePalmRejectionHint = useCallback(() => {
+    window.clearTimeout(palmRejectionHintTimer.current);
+    setPalmRejectionHintVisible(false);
+  }, []);
+  useEffect(() => () => window.clearTimeout(palmRejectionHintTimer.current), []);
   const timeMachinePreview = useInkStore((s) => {
     const preview = s.timeMachinePreview;
     return preview && targetBelongsToWorkspace(targetId, preview.workspaceId, collectWorkspaceDocIds(preview.workspaceId, s.documents))
@@ -464,7 +478,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [workspaceId]);
   const sendLiveInk = useCallback((stroke: Stroke, phase: 'start' | 'move' | 'end' | 'cancel', points: readonly StrokePoint[] = []) => {
     const { kind, color, size, opacity } = stroke.brush;
-    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
+    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, layerId: stroke.layerId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
       points: points.map(({ x, y, pressure, timestamp }) => ({ x, y, p: pressure, t: timestamp })) });
   }, [liveRoom, targetId]);
   const linkingDraft = useInkStore((s) => !finite && s.linkingDraft?.workspaceId === workspaceId ? s.linkingDraft : null);
@@ -651,6 +665,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (liftGhostUrl && !liftGhostExiting && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
   }, [liftGhostUrl, liftGhostExiting]);
   const pointerId = useRef<number | null>(null);
+  const activeTouchPoint = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
   const lassoOwner = useRef(Symbol(targetId)).current;
   const selectionTracking = useRef<AbortController | null>(null);
   const buttonLassoPreviousIds = useRef<readonly string[] | undefined>(undefined);
@@ -1055,13 +1070,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const finiteViewport = finite ? finiteWindow ?? finiteSize : undefined;
   const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
   const [deviceDpr, setDeviceDpr] = useState(() => window.devicePixelRatio || 1);
-  const [memoryPressure, setMemoryPressure] = useState(() => canvasMemoryGovernor.getPressure());
-  useEffect(() => canvasMemoryGovernor.subscribePressure(setMemoryPressure), []);
+  // InkCanvasTarget is keyed by targetId, so each target starts with a fresh DPR latch.
+  const [reduceBackingDpr, setReduceBackingDpr] = useState(false);
+  useEffect(() => subscribeCanvasBackingDprPressure(setReduceBackingDpr), []);
   const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
   const viewport = useMemo(() => ({
     width: viewportWidth, height: viewportHeight,
-    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure),
-  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, memoryPressure]);
+    dpr: canvasBackingDpr(viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr ? 'critical' : 'normal'),
+  }), [viewportWidth, viewportHeight, deviceDpr, finite, finiteCanvasCount, reduceBackingDpr]);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const roundBackingSize = finiteViewport ? Math.ceil : Math.round;
@@ -1199,8 +1215,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
   }, [stack, tilesReady]);
   useLayoutEffect(() => {
-    for (const entry of stack) if (entry.kind === 'ink') setTileCacheVisibility(entry.cache, offscreen);
-  }, [stack, offscreen]);
+    for (const entry of stack) if (entry.kind === 'ink') {
+      setTileCacheVisibility(entry.cache, offscreen || (entry.singleLayerId !== undefined && !visibleLayers.has(entry.singleLayerId)));
+    }
+  }, [stack, offscreen, visibleLayers]);
   useLayoutEffect(() => () => {
     for (const [id, cleanup] of tileCacheCleanups.current) {
       cleanup();
@@ -2657,10 +2675,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     setPendingEquals(equalsBounds);
   }
 
-  function acceptMathAnswer(answer = mathAnswerRef.current, learn = true): void {
+  function acceptMathAnswer(answer: ResolvedMathAnswer): void {
     if (editsBlockedRef.current) return;
     dismissMathAnswer();
-    if (answer?.kind !== 'resolved' || !mathInputIsCurrent(answer.input, answer.layerId)) return;
+    if (!mathInputIsCurrent(answer.input, answer.layerId)) return;
     const { addStroke, addNote, workspaceSettings } = useInkStore.getState();
     if (answer.strokes.length) {
       const added = answer.strokes.map((stroke) => addStroke(stroke, answer.layerId));
@@ -2671,7 +2689,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         width: 160, height: 64, content: answer.result, collapsed: false, createdAt: now, updatedAt: now });
       if (added !== false) onUserInteract?.(liveCamera.current);
     }
-    if (learn && workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
+    if (workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
       void learnHandwritingFromAcceptedMath(answer.expression, answer.expressionStrokes).catch(() => undefined);
     }
   }
@@ -2828,17 +2846,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       restoreOverlayCanvas(activeCanvas.current);
 
       // Auto-dismiss any unaccepted auto-suggested math bubble when starting a new stroke
-      const answer = mathAnswerRef.current;
-      if (answer && !editingMath && !lastCanvasPointer.current?.maskId) {
-        const padding = 3 / zoom;
-        // If starting to draw outside the resolved answer bounds, accept it; otherwise dismiss
-        if (answer.kind === 'resolved' &&
-          (at.x < answer.bounds.minX - padding || at.x > answer.bounds.maxX + padding ||
-          at.y < answer.bounds.minY - padding || at.y > answer.bounds.maxY + padding)) {
-          acceptMathAnswer(answer, false);
-        } else {
-          dismissMathAnswer();
-        }
+      if (mathAnswerRef.current && !editingMath && !lastCanvasPointer.current?.maskId) {
+        dismissMathAnswer();
       }
 
       const now = Date.now();
@@ -3064,7 +3073,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const session = pointerDragSessionRef.current;
     if (!session || session.pointerId !== event.pointerId) return;
     pointerDragSessionRef.current = null;
-    await endPointerDragPreview();
     if (session.captureTarget.hasPointerCapture?.(session.pointerId)) session.captureTarget.releasePointerCapture?.(session.pointerId);
     gesture.current = null;
     pointerId.current = null;
@@ -3075,24 +3083,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     liftStaged.current = null;
     clearSelectionHoldAtB();
     stopSelectionTracking();
-    const pane = hitTestVisibleWebPane(event.clientX, event.clientY);
     try {
-      if (pane && session.stagedId) {
-        await dropPngIntoWebPane({ label: pane.label, stagedId: session.stagedId, localX: pane.localX, localY: pane.localY });
+      const releasePoint = await endPointerDragPreview({ clientX: event.clientX, clientY: event.clientY,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+      const point = releasePoint ?? { screenX: event.screenX, screenY: event.screenY };
+      const stagedId = session.stagedId ?? (await stageSelectionNativeDrag(session.blob))?.stagedId;
+      if (stagedId && await dropPngIntoAnyWebPaneAtCursor({ stagedId, ...point })) {
         notify('已发送选区图片到内置浏览器');
         return;
       }
-      if (!pane && session.stagedId) {
-        const droppedCrossWindow = await dropPngIntoAnyWebPaneAtCursor({
-          stagedId: session.stagedId, screenX: event.screenX, screenY: event.screenY,
-        });
-        if (droppedCrossWindow) {
-          notify('已发送选区图片到内置浏览器');
-          return;
-        }
-      }
       if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
-        if (session.stagedId) await copyDragPngToClipboard(session.stagedId);
+        if (stagedId) await copyDragPngToClipboard(stagedId);
         else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
         }
@@ -3111,12 +3112,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     pointerDragSessionRef.current = session;
     const started = await beginPointerDragPreview({ stagedId: staged?.stagedId, blob, clientX, clientY, originClientX, originClientY,
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, previewWidth, previewHeight, dpr: window.devicePixelRatio || 1 });
-    if (!started) {
-      if (pointerDragSessionRef.current === session) pointerDragSessionRef.current = null;
-      return false;
-    }
-    if (pointerDragSessionRef.current !== session) {
-      await endPointerDragPreview();
+    if (!started && pointerDragSessionRef.current === session) {
+      pointerDragSessionRef.current = null;
       return false;
     }
     return true;
@@ -3212,7 +3209,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
           originScreenX: (window.screenX + rectCenterX) * dpr, originScreenY: (window.screenY + rectCenterY) * dpr,
           previewWidth: region.maxX - region.minX, previewHeight: region.maxY - region.minY, dpr });
-        if (result === 'copied') notify('已复制选区图片，可直接粘贴');
+        if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
+        else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
       } catch {
         if (!controller.signal.aborted) notify('无法分享选区图片');
       } finally {
@@ -3283,6 +3281,21 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       e.target.matches('.ink-selection-interior, .ink-transform-handle');
     if (disabled || (e.target !== root.current && !selectionPan) || (e.pointerType !== 'pen' && e.button === 2)) return;
     if (e.pointerType === 'pen' && pointerId.current === e.pointerId) { move(e); return; }
+    if (e.pointerType === 'touch' && pointerId.current !== null && pointerId.current !== e.pointerId &&
+      activeTouchPoint.current?.pointerId === pointerId.current) {
+      const firstTouch = activeTouchPoint.current;
+      activeTouchPoint.current = null;
+      pointerId.current = null;
+      finish(undefined, true);
+      touches.clear();
+      touches.start(firstTouch);
+      if (!touches.start(e.nativeEvent)) return;
+      root.current!.focus({ preventScroll: true });
+      setActiveTarget(targetId);
+      lastCanvasPointer.current = null;
+      capturePointer(e.pointerId);
+      return;
+    }
     if (pointerId.current !== null) return;
     const state = useInkStore.getState();
     const settings = state.stylusSettings;
@@ -3291,6 +3304,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const { event } = latest;
     const p = local(event);
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
+    if (e.pointerType === 'touch' && !readOnly && !hasSelection &&
+      (brushKinds.has(tool) || tool === 'shape') && isPalmRejectionActive(settings, palm.stylusSeen) &&
+      settings.allowMouseAndTouchDraw) showPalmRejectionHint();
     if (e.pointerType === 'touch' && (readOnly || touches.size || palm.route(e, settings) === 'navigate')) {
       if (!touches.start(event)) return;
       panVelocityRef.current.reset(performance.now());
@@ -3317,12 +3333,20 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const { action, changed } = pen && !readOnly ? penButton(e.nativeEvent, contact, p) : { action: null, changed: false };
     if (action === 'undo' && changed) state.undo(targetId);
     positionNib(e, p, action);
-    if (contact) begin(e, latest, p, offset, action);
+    if (contact) {
+      activeTouchPoint.current = e.pointerType === 'touch'
+        ? { pointerId: e.pointerId, clientX: event.clientX, clientY: event.clientY }
+        : null;
+      begin(e, latest, p, offset, action);
+    }
   }
 
   function move(e: ReactPointerEvent<HTMLDivElement>): void {
     const eventStartedAt = import.meta.env.VITE_INKOS_DIAGNOSTICS === '1' ? performance.now() : 0;
     if (disabled) return;
+    if (e.pointerType === 'touch' && activeTouchPoint.current?.pointerId === e.pointerId) {
+      activeTouchPoint.current = { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY };
+    }
     if (pointerId.current !== null && pointerId.current !== e.pointerId) return;
     if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
       movePointerDragPreview({ clientX: e.clientX, clientY: e.clientY, viewportWidth: window.innerWidth,
@@ -3653,7 +3677,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
             originScreenX: originClientX !== undefined ? (window.screenX + originClientX) * dpr : undefined,
             originScreenY: originClientY !== undefined ? (window.screenY + originClientY) * dpr : undefined,
             previewWidth: currentBox.maxX - currentBox.minX, previewHeight: currentBox.maxY - currentBox.minY, dpr });
-          if (result === 'copied') notify('已复制选区图片，可直接粘贴');
+          if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
+          else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
         } catch {
           if (!controller.signal.aborted) notify('无法分享选区图片');
         } finally {
@@ -4013,11 +4038,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       flushCameraFrame();
       flushWheelTransform();
       if (e.target instanceof Element && e.target.closest('.ink-math-answer')) return;
-      if ((e.pointerType === 'touch' && palm.penActive) || (pointerId.current !== null && pointerId.current !== e.pointerId)) {
+      const secondTouch = e.pointerType === 'touch' && !palm.penActive && pointerId.current !== null &&
+        pointerId.current !== e.pointerId && activeTouchPoint.current?.pointerId === pointerId.current;
+      if ((e.pointerType === 'touch' && palm.penActive) ||
+        (pointerId.current !== null && pointerId.current !== e.pointerId && !secondTouch)) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
+      if (secondTouch) return;
       const maskTool = tool === 'shape' || tool === 'pan' || isSelect(tool) || (brushKinds.has(tool) && tool !== 'eraser');
       const maskTarget = e.target === root.current || (e.target instanceof Element && e.target.matches('.ink-selection-interior'));
       const maskId = !editsBlocked && maskTool && maskTarget && e.button === 0 && !spaceHeld.current && isValidCoalescedPoint(e.nativeEvent)
@@ -4046,6 +4075,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     onPointerUpCapture={(e) => {
       trackZoomPointer(e);
       trackCanvasPointerMovement(e);
+      if (activeTouchPoint.current?.pointerId === e.pointerId) activeTouchPoint.current = null;
     }}
     onPointerCancelCapture={(e) => {
       trackZoomPointer(e, false);
@@ -4084,6 +4114,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         e.stopPropagation();
         if (editingMath) setEditingMath(false);
         else dismissMathAnswer();
+      } else if ((e.key === 'Tab' || e.key === 'Enter') && e.target === e.currentTarget && !editingMath &&
+        !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && mathAnswerRef.current?.kind === 'resolved') {
+        e.preventDefault();
+        e.stopPropagation();
+        acceptMathAnswer(mathAnswerRef.current);
       } else if (e.key === 'Tab' && mathAnswerRef.current) e.stopPropagation();
     }}
     onDoubleClickCapture={(e) => {
@@ -4130,7 +4165,18 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest}
           worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget || !worldOverscanBounds} pinnedBounds={focus?.bbox} />
       </div>}
-    {roomConnected && <CollabOverlay targetId={targetId} camera={camera} />}
+    {roomConnected && <CollabOverlay targetId={targetId} camera={camera} darkPaper={darkPaper} />}
+    {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
+      className="ink-palm-rejection-hint" role="status" data-palm-rejection-hint="true"
+      onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+      <span className="ink-palm-rejection-hint-text">{t('canvas.palmHint')}</span>
+      <button type="button" className="ink-palm-rejection-hint-action" onClick={() => {
+        useInkStore.getState().setStylusSettings({ palmRejection: false });
+        hidePalmRejectionHint();
+      }}>{t('canvas.palmHintAction')}</button>
+      <button type="button" className="ink-palm-rejection-hint-close" aria-label={t('canvas.palmHintClose')} title={t('canvas.palmHintClose')}
+        onClick={() => { palmHint.dismiss(); hidePalmRejectionHint(); }}>×</button>
+    </LiquidSurface>}
     {stylusHint && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-stylus-hint" role="status">
       <span>{stylusHint === 'ink-hint' ? WINDOWS_INK_HINT : `鼠标绘制已关闭。${WINDOWS_INK_HINT}`}</span>
       {stylusHint === 'allow-hint' && <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={() => {

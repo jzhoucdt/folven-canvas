@@ -269,6 +269,7 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
   const unavailableIds = documents.filter((doc) => doc.trashedAt !== null).map(({ id }) => id);
   for (const { id } of previous.documents) if (!currentIds.has(id)) unavailableIds.push(id);
   if (unavailableIds.length) cancelBlobUploadsForDocuments(new Set(unavailableIds));
+  const changedLayersByDoc = new Map<string, Set<string>>();
   store.setState((state) => {
     const active = new Set(documents.filter((doc) => doc.trashedAt === null && isTopLevelWorkspace(doc)).map((doc) => doc.id));
     const openTabIds = state.openTabIds.filter((id) => active.has(id));
@@ -283,6 +284,28 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
     });
     const unchanged = nextDocuments.length === state.documents.length
       && nextDocuments.every((doc, index) => doc === state.documents[index]);
+    if (!unchanged) {
+      const nextIds = new Set(nextDocuments.map((doc) => doc.id));
+      for (const next of nextDocuments) {
+        const before = previousDocuments.get(next.id);
+        if (!before || sameValue(before.layers, next.layers)) continue;
+        const beforeLayers = new Map((before.layers ?? []).map((layer) => [layer.id, layer]));
+        const afterLayers = new Map((next.layers ?? []).map((layer) => [layer.id, layer]));
+        const changed = new Set<string>();
+        for (const [id, layer] of beforeLayers) {
+          if (!afterLayers.has(id) || !sameValue(layer, afterLayers.get(id))) changed.add(id);
+        }
+        for (const id of afterLayers.keys()) {
+          if (!beforeLayers.has(id)) changed.add(id);
+        }
+        if (changed.size) changedLayersByDoc.set(next.id, changed);
+      }
+      for (const [id, before] of previousDocuments) {
+        if (!nextIds.has(id) && before.layers?.length) {
+          changedLayersByDoc.set(id, new Set(before.layers.map((layer) => layer.id)));
+        }
+      }
+    }
     const sameFolders = sameValue(state.folders, folders);
     if (unchanged && sameFolders && sameValue(openTabIds, state.openTabIds)
       && sameValue(recentIds, state.recentIds) && activeTabId === state.activeTabId) return state;
@@ -294,6 +317,7 @@ async function reloadLibrary(upgradeWheel: boolean, canApply: () => boolean): Pr
       activeTabId,
     };
   });
+  if (changedLayersByDoc.size) store.getState().pruneLayerHistory(changedLayersByDoc);
   const activeId = store.getState().activeTabId;
   const before = previous.documents.find(({ id }) => id === previous.activeTabId)?.toolWheel;
   const after = documents.find(({ id }) => id === activeId)?.toolWheel;
@@ -1568,7 +1592,7 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
     if (pdf) onPdfDownload?.(true);
     try {
       return await downloadDocumentBlob({ serverUrl, authToken, accountId }, hash, undefined,
-        { documentId: doc.id, name: doc.title, pdf });
+        { documentId: doc.id, name: doc.title, pdf, purpose: 'export' });
     } finally {
       if (pdf) onPdfDownload?.(false);
     }
@@ -1625,7 +1649,7 @@ export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (ac
     let blob = (await inkDb.blobs.get(blobId))?.blob;
     if (!blob && sync) {
       const { downloadDocumentBlob } = await import('../sync/workspaceSync');
-      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label });
+      blob = await downloadDocumentBlob(sync, blobId, undefined, { documentId: workspaceId, name: label, purpose: 'export' });
     }
     if (!blob) throw new Error(`《${label}》缺少原始文件`);
     sources.set(blobId, blob);

@@ -254,7 +254,7 @@ export function drawStroke(
   ctx.globalAlpha = opaqueComposite ? 1 : style.opacity * layerOpacity * (dimmed ? .34 : 1);
   if (!opaqueComposite && brush.kind === 'highlighter' && !shape) ctx.globalCompositeOperation = isDarkSurface ? 'screen' : 'multiply';
   let path = cache
-    ? (geometry ? strokeGeometryCache.getCustomGeometryPath(geometry) : strokeGeometryCache.getPath(stroke, 1, previewLegacyWithV2))
+    ? (geometry ? strokeGeometryCache.getPathForGeometry(stroke, geometry) : strokeGeometryCache.getPath(stroke, 1, previewLegacyWithV2))
     : undefined;
   const pencilGrain = !opaqueComposite && brush.kind === 'pencil' && !snappedShape && !shape;
   let prepared = geometry ?? (cache ? strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2) : undefined);
@@ -267,13 +267,7 @@ export function drawStroke(
     traceStroke(path, stroke, prepared);
     if (cache) {
       if (geometry) {
-        strokeGeometryCache.setCustomGeometryPath(stroke, geometry, path);
-        if (compactGeometryAfterPathCache) {
-          geometry.outlineSubpaths = undefined;
-          geometry.outlineSubpathsFlat = undefined;
-          geometry.outline = undefined;
-          geometry.outlineFlat = undefined;
-        }
+        strokeGeometryCache.setPathForGeometry(stroke, geometry, path, compactGeometryAfterPathCache);
       } else {
         strokeGeometryCache.setPath(stroke, path, 1, previewLegacyWithV2, prepared, compactGeometryAfterPathCache);
       }

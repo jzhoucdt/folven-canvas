@@ -1,6 +1,8 @@
-import { maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, trimRasterCache } from './inkRaster';
+import { maxCachedRasterStrokes, packRasterStrokes, trimRasterCache } from './inkRaster';
 import type { InkRasterMessage, InkRasterRequest, InkRasterResponse, InkRasterTileRequest } from './inkRaster';
+import { strokeGeometryCache } from '../canvas/strokeGeometryCache';
 import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { Stroke } from '../types/ink';
 
 export type { InkRasterRequest, InkRasterTileRequest } from './inkRaster';
@@ -51,6 +53,20 @@ function deleteSyncedStroke(strokeId: string): void {
   }
 }
 
+function isSyncedStroke(stroke: Stroke): boolean {
+  const synced = syncedStrokes.get(stroke.id);
+  return synced !== undefined && isStrokeMetadataOnlyUpdate(synced, stroke);
+}
+
+function deleteWorkerStrokes(strokeIds: string[]): void {
+  if (!worker || !strokeIds.length) return;
+  try {
+    worker.postMessage({ kind: 'delete', strokeIds } satisfies InkRasterMessage);
+  } catch {
+    disableWorker('worker-post-failed');
+  }
+}
+
 function protectedPendingStrokeIds(): Set<string> {
   const protectedIds = new Set<string>();
   for (const operation of pending.values()) {
@@ -97,23 +113,18 @@ canvasMemoryGovernor.register({
   id: 'ink-raster-worker',
   tier: 2,
   getBytes: () => (worker ? totalSyncedBytes : 0),
-  evict: (targetReductionBytes, pressure) => {
+  evict: (targetReductionBytes, _pressure, deadlineMs) => {
     if (!worker || syncedStrokes.size === 0 || targetReductionBytes <= 0) return 0;
     const before = totalSyncedBytes;
     const protectedIds = protectedPendingStrokeIds();
-    const maxEntries = pressure === 'critical'
-      ? protectedIds.size
-      : Math.max(
-          protectedIds.size,
-          Math.floor(syncedStrokes.size * Math.max(0, 1 - targetReductionBytes / Math.max(1, before))),
-        );
-    const maxGeometry = pressure === 'critical' ? 0 : Math.floor(maxCachedRasterGeometry * 0.25);
-    trimSyncedStrokes(maxEntries);
-    try {
-      worker.postMessage({ kind: 'trim', maxEntries, maxGeometry } satisfies InkRasterMessage);
-    } catch {
-      disableWorker('worker-post-failed');
+    const strokeIds: string[] = [];
+    for (const id of syncedStrokes.keys()) {
+      if (before - totalSyncedBytes >= targetReductionBytes || performance.now() >= deadlineMs) break;
+      if (protectedIds.has(id) || strokeGeometryCache.isStrokePinned(id)) continue;
+      deleteSyncedStroke(id);
+      strokeIds.push(id);
     }
+    deleteWorkerStrokes(strokeIds);
     return Math.max(0, before - totalSyncedBytes);
   },
 });
@@ -146,7 +157,7 @@ function getWorker(): Worker | null {
         const operation = pending.get(data.id);
         if (!operation || typeof operation === 'function') return;
         pending.delete(data.id);
-        if (operation.request.strokes.some((stroke) => syncedStrokes.get(stroke.id) !== stroke) ||
+        if (operation.request.strokes.some((stroke) => !isSyncedStroke(stroke)) ||
           operation.attempts >= 2 || !data.strokeIds?.length) {
           operation.resolve(undefined);
           trimSyncedStrokes();
@@ -168,7 +179,7 @@ function getWorker(): Worker | null {
       pending.delete(data.id);
       if (operation) {
         if (typeof operation === 'function') operation(data.bitmap);
-        else if (operation.request.strokes.every((stroke) => syncedStrokes.get(stroke.id) === stroke)) {
+        else if (operation.request.strokes.every(isSyncedStroke)) {
           operation.resolve(data.bitmap);
         } else {
           data.bitmap.close();
@@ -210,20 +221,15 @@ export function rasterizeInkTileInWorker(request: InkRasterRequest): Promise<Ima
   });
 }
 
-export function releaseRasterStrokes(removed: readonly Stroke[]): void {
+export function releaseRasterStrokes(removed: readonly Stroke[], protectViewports = false): void {
   if (!worker || !syncedStrokes.size || !removed.length) return;
   const strokeIds: string[] = [];
   for (const stroke of removed) {
-    if (syncedStrokes.get(stroke.id) !== stroke) continue;
+    if (!isSyncedStroke(stroke) || (protectViewports && strokeGeometryCache.isStrokePinned(stroke.id))) continue;
     deleteSyncedStroke(stroke.id);
     strokeIds.push(stroke.id);
   }
-  if (!strokeIds.length) return;
-  try {
-    worker.postMessage({ kind: 'delete', strokeIds } satisfies InkRasterMessage);
-  } catch {
-    disableWorker('worker-post-failed');
-  }
+  deleteWorkerStrokes(strokeIds);
 }
 
 function sendIncremental(operation: PendingIncremental, missing?: ReadonlySet<string>): void {
@@ -235,7 +241,7 @@ function sendIncremental(operation: PendingIncremental, missing?: ReadonlySet<st
   const strokeIds: string[] = [];
   for (const stroke of strokes) {
     strokeIds.push(stroke.id);
-    if (missing?.has(stroke.id) || syncedStrokes.get(stroke.id) !== stroke) changed.push(stroke);
+    if (missing?.has(stroke.id) || !isSyncedStroke(stroke)) changed.push(stroke);
     setSyncedStroke(stroke);
   }
   trimSyncedStrokes();

@@ -6,6 +6,7 @@ import { InkCanvas } from '../canvas/InkCanvas';
 import { renderRegionCopyPng } from '../canvas/clipboard';
 import { isDarkPaper, renderPaper, resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmRejection';
 import { stopFollowingViewport } from '../canvas/collabViewport';
 import { ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { useCollabStore } from '../store/collabStore';
@@ -560,7 +561,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   }
 
   function startClip(event: PointerEvent<HTMLDivElement>) {
-    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current || (event.pointerType === 'touch' && (palmRejection || !allowTouch))) return;
+    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current ||
+      (event.pointerType === 'touch' && isTouchBlockedBySettings({ palmRejection, allowMouseAndTouchDraw: allowTouch }, readStylusSeenSession()))) return;
     event.preventDefault();
     setClipError(false);
     setActiveTarget(targetId);

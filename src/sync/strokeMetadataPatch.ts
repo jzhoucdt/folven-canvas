@@ -1,6 +1,7 @@
 import type { Stroke } from '../types/ink';
 
 const strokeMetadataFields = ['cluster_id', 'dirty', 'transcription', 'transcriptionFingerprint', 'updatedAt'] as const;
+const strokeMetadataKeys = new Set<string>(strokeMetadataFields);
 
 export function mergeStrokeMetadata(stroke: Stroke, patch: Record<string, unknown>): Stroke {
   const metadata: Record<string, unknown> = {};
@@ -38,10 +39,13 @@ export function strokeMetadataPatchValue(stroke: Stroke): Record<string, unknown
 }
 
 export function isStrokeMetadataOnlyUpdate(previous: Stroke, next: Stroke): boolean {
-  const metadata = new Set(['cluster_id', 'dirty', 'transcription', 'transcriptionFingerprint', 'updatedAt']);
-  const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
-  for (const key of keys) {
-    if (!metadata.has(key) && !Object.is(previous[key as keyof Stroke], next[key as keyof Stroke])) return false;
+  if (previous === next) return true;
+  // Compare every other field, including optional and legacy fields, without reading points or other geometry arrays.
+  for (const key of Object.keys(previous) as (keyof Stroke)[]) {
+    if (!strokeMetadataKeys.has(key) && !Object.is(previous[key], next[key])) return false;
   }
-  return previous.id === next.id && previous.targetId === next.targetId;
+  for (const key of Object.keys(next) as (keyof Stroke)[]) {
+    if (!strokeMetadataKeys.has(key) && !Object.hasOwn(previous, key) && !Object.is(previous[key], next[key])) return false;
+  }
+  return true;
 }
