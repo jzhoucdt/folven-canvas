@@ -260,6 +260,18 @@ export class CompactStrokeStore {
     return { minX, minY, maxX, maxY };
   }
 
+  hasMaskReveal(handle: number): boolean {
+    return Boolean(this.extras.get(handle)?.shape?.maskReveal);
+  }
+
+  countMaskReveal(): number {
+    let count = 0;
+    for (const extra of this.extras.values()) {
+      if (extra.shape?.maskReveal) count++;
+    }
+    return count;
+  }
+
   /** Zero-allocation iteration over a stroke's points. */
   forEachPoint(
     handle: number,

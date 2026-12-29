@@ -64,4 +64,29 @@ describe('workspace index writing freeze', () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(fts.replaceTargetFts).not.toHaveBeenCalled();
   });
+
+  it('flushes a continuously updated target at maxWait and starts another cycle', async () => {
+    renderHook(() => useWorkspaceIndex(true));
+    let current = stroke;
+    useInkStore.setState({ strokesByTarget: { [targetId]: [current] } });
+    for (let index = 0; index < 21; index += 1) {
+      await vi.advanceTimersByTimeAsync(200);
+      current = { ...current, transcription: { ...current.transcription!, text: `recognized ${index}`, updatedAt: index + 2 } };
+      useInkStore.setState({ strokesByTarget: { [targetId]: [current] } });
+    }
+    expect(fts.replaceTargetFts).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(fts.replaceTargetFts).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps maxWait deferred throughout an active writing freeze', async () => {
+    renderHook(() => useWorkspaceIndex(true));
+    enterWritingFreeze();
+    useInkStore.setState({ strokesByTarget: { [targetId]: [stroke] } });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fts.replaceTargetFts).not.toHaveBeenCalled();
+    exitWritingFreeze();
+    await vi.advanceTimersByTimeAsync(501);
+    expect(fts.replaceTargetFts).toHaveBeenCalledOnce();
+  });
 });

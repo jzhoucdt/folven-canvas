@@ -8,6 +8,14 @@ import { strokeGeometryCache } from './strokeGeometryCache';
 
 const darkSurfaceColors = new Map<string, string>();
 
+export function getCachedStrokeGeometry(stroke: Stroke, previewLegacyWithV2 = false): PreparedStrokeGeometry | undefined {
+  return strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2);
+}
+
+export function setCachedStrokeGeometry(stroke: Stroke, geometry: PreparedStrokeGeometry, previewLegacyWithV2 = false): void {
+  strokeGeometryCache.setGeometry(stroke, 1, geometry, previewLegacyWithV2);
+}
+
 function arrow(path: StrokePath, start: Point, end: Point, size: number): void {
   const direction = Math.atan2(end.y - start.y, end.x - start.x);
   const length = Math.min(size * 4, Math.hypot(end.x - start.x, end.y - start.y) * .6);

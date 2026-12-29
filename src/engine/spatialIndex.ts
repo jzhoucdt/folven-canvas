@@ -128,6 +128,7 @@ export class StrokeSpatialIndex {
   private readonly freeHandles: number[] = [];
   private slotCount = 0;
   private activeCount = 0;
+  private _maskCount = 0;
   private compactStore: CompactStrokeStore | null = null;
   private readonly boundsFor: (stroke: Stroke) => BBox;
   private readonly usesDefaultBounds: boolean;
@@ -176,6 +177,7 @@ export class StrokeSpatialIndex {
     this.freeHandles.length = 0;
     this.slotCount = 0;
     this.activeCount = 0;
+    this._maskCount = store.countMaskReveal();
     this.compactStore = store;
 
     const handles = store.activeHandles();
@@ -202,12 +204,20 @@ export class StrokeSpatialIndex {
     }
   }
 
+  get maskCount(): number {
+    return this._maskCount;
+  }
+
   /** Adds a stroke or updates the indexed geometry for an existing ID. */
   insert(stroke: Stroke): void {
     if (this.compactStore) {
       const existing = this.compactStore.getHandle(stroke.id);
-      if (existing !== undefined) this.tree.remove(existing);
+      if (existing !== undefined) {
+        if (this.compactStore.hasMaskReveal(existing)) this._maskCount -= 1;
+        this.tree.remove(existing);
+      }
       const handle = this.compactStore.append(stroke);
+      if (stroke.shape?.maskReveal) this._maskCount += 1;
       if (this.usesDefaultBounds) {
         this.bboxes = this.compactStore.bboxes;
         this.tree.bboxes = this.bboxes;
@@ -239,6 +249,7 @@ export class StrokeSpatialIndex {
     this.strokes[slot] = stroke;
     this.idToHandle.set(stroke.id, handle);
     this.activeCount++;
+    if (stroke.shape?.maskReveal) this._maskCount += 1;
     this.tree.insert(handle);
   }
 
@@ -251,6 +262,7 @@ export class StrokeSpatialIndex {
     this.freeHandles.length = 0;
     this.slotCount = 0;
     this.activeCount = 0;
+    this._maskCount = 0;
 
     if (strokes.length === 0) return;
 
@@ -279,6 +291,7 @@ export class StrokeSpatialIndex {
       this.bboxes[base + 3] = box.maxY;
       this.strokes[slot] = stroke;
       this.idToHandle.set(id, handle);
+      if (stroke.shape?.maskReveal) this._maskCount += 1;
       handles[slot] = handle;
       slot++;
     }
@@ -291,6 +304,7 @@ export class StrokeSpatialIndex {
     if (this.compactStore) {
       const handle = this.compactStore.getHandle(id);
       if (handle !== undefined) {
+        if (this.compactStore.hasMaskReveal(handle)) this._maskCount -= 1;
         this.tree.remove(handle);
         this.compactStore.remove(handle);
       }
@@ -298,6 +312,8 @@ export class StrokeSpatialIndex {
     }
     const handle = this.idToHandle.get(id);
     if (handle !== undefined) {
+      const existing = this.strokes[handle - 1];
+      if (existing?.shape?.maskReveal) this._maskCount -= 1;
       this.tree.remove(handle);
       this.idToHandle.delete(id);
       this.strokes[handle - 1] = undefined;
@@ -331,6 +347,7 @@ export class StrokeSpatialIndex {
     this.freeHandles.length = 0;
     this.slotCount = 0;
     this.activeCount = 0;
+    this._maskCount = 0;
     this.compactStore = null;
   }
 

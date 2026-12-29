@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import '../polyfills';
 import { InkRasterCache, rasterizeInkTile } from './inkRaster';
 import type { InkRasterMessage, InkRasterResponse } from './inkRaster';
 

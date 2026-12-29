@@ -116,6 +116,10 @@ export class CanvasStrokeIndex {
     this.order = this.compactOrder;
   }
 
+  get maskCount(): number {
+    return this.index.maskCount;
+  }
+
   setSource(strokes: readonly Stroke[], preview?: Replacements, previewLegacyWithV2 = false): void {
     const previous = this.source;
     const previewChanged = previewLegacyWithV2 !== this.previewLegacyWithV2;
