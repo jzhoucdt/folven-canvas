@@ -6,12 +6,21 @@ import math
 from typing import Any
 
 
+COMPACT_COORDINATE_SCALE = 100
+
+
 def _quantize(value: Any, scale: int, default: float | int = 0) -> int:
     if value is None:
         value = default
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("Stroke sample must be a finite number")
+    if type(value) is int:
+        return value * scale
     return math.floor(value * scale + 0.5)
+
+
+def quantize_stroke_coordinate(value: float) -> int:
+    return _quantize(value, COMPACT_COORDINATE_SCALE)
 
 
 def encode_compact_points(points: list[dict[str, Any]]) -> dict[str, Any]:
@@ -26,8 +35,8 @@ def encode_compact_points(points: list[dict[str, Any]]) -> dict[str, Any]:
         if "x" not in point or "y" not in point:
             raise ValueError("Stroke points require x and y coordinates")
         quantized.append((
-            _quantize(point.get("x"), 100),
-            _quantize(point.get("y"), 100),
+            quantize_stroke_coordinate(point.get("x")),
+            quantize_stroke_coordinate(point.get("y")),
             _quantize(point.get("pressure"), 1000, 0.5),
             _quantize(point.get("timestamp"), 1),
             _quantize(point.get("tiltX"), 10),
@@ -47,40 +56,72 @@ def encode_compact_points(points: list[dict[str, Any]]) -> dict[str, Any]:
     return compact
 
 
-def decode_compact_points(compact: dict[str, Any]) -> list[dict[str, Any]]:
-    """Decode compact v1 points into the canonical point dictionary shape."""
-    if not isinstance(compact, dict) or compact.get("v") != 1:
+def _compact_streams(compact):
+    if not isinstance(compact, dict) or type(compact.get("v")) is not int or compact["v"] != 1:
         raise ValueError("Unsupported compact stroke version")
     deltas = compact.get("d")
     if not isinstance(deltas, list) or not deltas or len(deltas) % 4:
         raise ValueError("Malformed compact stroke deltas")
-    if any(type(value) is not int for value in deltas):
-        raise ValueError("Compact stroke deltas must be integers")
     tilt = compact.get("tilt")
-    if tilt is not None and (not isinstance(tilt, list) or len(tilt) != len(deltas) // 2
-                             or any(type(value) is not int for value in tilt)):
+    if "tilt" in compact and (not isinstance(tilt, list) or len(tilt) != len(deltas) // 2):
         raise ValueError("Malformed compact stroke tilt")
     for name in ("x0", "y0", "t0"):
         if type(compact.get(name)) is not int:
             raise ValueError(f"Compact stroke {name} must be an integer")
+    return deltas, tilt
 
+
+def translate_compact_points(compact, dx, dy):
+    """Shift validated wire geometry and return the actual quantized displacement."""
+    _compact_streams(compact)
+    x_shift, y_shift = quantize_stroke_coordinate(dx), quantize_stroke_coordinate(dy)
+    x0, y0 = compact["x0"] + x_shift, compact["y0"] + y_shift
+    try:
+        if not all(map(math.isfinite, (x0, y0, compact["t0"]))):
+            raise ValueError("Compact stroke origins must be finite")
+    except OverflowError as exc:
+        raise ValueError("Compact stroke origins must be finite") from exc
+    compact.update(x0=x0, y0=y0)
+    return x_shift / COMPACT_COORDINATE_SCALE, y_shift / COMPACT_COORDINATE_SCALE
+
+
+def _compact_samples(compact):
+    deltas, tilt = _compact_streams(compact)
     x, y, timestamp = compact["x0"], compact["y0"], compact["t0"]
-    points = []
-    for index in range(0, len(deltas), 4):
-        dx, dy, pressure, dt = deltas[index:index + 4]
-        x += dx
-        y += dy
-        timestamp += dt
-        point_index = index // 4
-        points.append({
-            "x": x / 100,
-            "y": y / 100,
-            "pressure": pressure / 1000,
-            "tiltX": tilt[point_index * 2] / 10 if tilt is not None else 0,
-            "tiltY": tilt[point_index * 2 + 1] / 10 if tilt is not None else 0,
-            "timestamp": timestamp,
-        })
-    return points
+    try:
+        for index in range(0, len(deltas), 4):
+            dx, dy, pressure, dt = deltas[index:index + 4]
+            tilt_x, tilt_y = tilt[index // 2:index // 2 + 2] if tilt is not None else (0, 0)
+            if any(type(value) is not int for value in (dx, dy, pressure, dt, tilt_x, tilt_y)):
+                raise ValueError("Compact stroke samples must be integers")
+            x += dx
+            y += dy
+            timestamp += dt
+            if not all(map(math.isfinite, (x, y, timestamp, dx, dy, pressure, dt, tilt_x, tilt_y))):
+                raise ValueError("Compact stroke samples must be finite")
+            yield x, y, pressure, tilt_x, tilt_y, timestamp
+    except OverflowError as exc:
+        raise ValueError("Compact stroke samples must be finite") from exc
+
+
+def compact_points_bounds(compact):
+    """Validate the stream and calculate its point extents without expanding it."""
+    samples = _compact_samples(compact)
+    left, top, *_ = next(samples)
+    right, bottom = left, top
+    for x, y, *_ in samples:
+        left, top, right, bottom = min(left, x), min(top, y), max(right, x), max(bottom, y)
+    return tuple(bound / COMPACT_COORDINATE_SCALE for bound in (left, top, right, bottom))
+
+
+def decode_compact_points(compact: dict[str, Any]) -> list[dict[str, Any]]:
+    """Decode compact v1 points into the canonical point dictionary shape."""
+    return [
+        {"x": x / COMPACT_COORDINATE_SCALE, "y": y / COMPACT_COORDINATE_SCALE,
+         "pressure": pressure / 1000, "tiltX": tilt_x / 10, "tiltY": tilt_y / 10,
+         "timestamp": timestamp}
+        for x, y, pressure, tilt_x, tilt_y, timestamp in _compact_samples(compact)
+    ]
 
 
 def compact_stroke_value(value: dict[str, Any]) -> dict[str, Any]:
