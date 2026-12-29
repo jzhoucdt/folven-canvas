@@ -205,8 +205,18 @@ export function selectionPng(selection: InkSelection, options: SelectionRenderOp
   return renderPng(selection, options);
 }
 
+export function renderWorkspaceCoverPreview(selection: InkSelection,
+  options: SelectionRenderOptions & { bounds: BBox; scale: number }): Promise<HTMLCanvasElement> {
+  const dark = options.darkPaper ?? (options.paper ? isDarkPaper(options.paper) : false);
+  const groups = options.layers ? groupLayerContent(selection, options.layers) : [{ content: selection, opacity: 1 }];
+  const width = Math.max(1, options.bounds.maxX - options.bounds.minX);
+  const height = Math.max(1, options.bounds.maxY - options.bounds.minY);
+  const scale = Math.min(options.scale, 1600 / Math.max(width, height));
+  return renderSelectionCanvas(groups, options.bounds, 0, scale, dark, options, scale, 4);
+}
+
 export function renderBoardCoverPng(selection: InkSelection,
-  options: Pick<SelectionRenderOptions, 'paper' | 'layers' | 'pageFramePreview'> & { bounds: BBox; scale: number }): Promise<Blob> {
+  options: Pick<SelectionRenderOptions, 'paper' | 'layers' | 'pageFramePreview' | 'signal'> & { bounds: BBox; scale: number }): Promise<Blob> {
   const { bounds, scale } = options;
   const { strokes, images, clips } = selection;
   const strokeLimit = 4000;
@@ -225,7 +235,7 @@ export function renderBoardCoverPng(selection: InkSelection,
   candidates.sort((a, b) => b.area - a.area);
   const visibleImages = new Set(candidates.slice(0, 16).map(({ item }) => item));
   return renderPng({ ...selection, strokes: sampled, images: images.filter((item) => visibleImages.has(item)),
-    clips: clips.filter((item) => visibleImages.has(item)) }, { ...options, padding: 0, fitSingleCanvas: true }, scale);
+    clips: clips.filter((item) => visibleImages.has(item)) }, { ...options, padding: 0, fitSingleCanvas: true }, scale, 4);
 }
 
 const DEFAULT_MAX_SINGLE_CANVAS_DIM = 8192;
@@ -341,7 +351,9 @@ async function renderTiledPng(
           maxX: (colX + curW) / scale - x,
           maxY: (stripY + curH) / scale - y,
         };
-        drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale, tileWorldBox);
+        for (const _ of drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale, tileWorldBox)) {
+          // Advance the generator to completion for each tile.
+        }
         context.restore();
 
         const tileData = context.getImageData(0, 0, curW, curH).data;
@@ -381,7 +393,7 @@ async function renderTiledPng(
   }
 }
 
-async function renderPng(selection: InkSelection, options: SelectionRenderOptions, coverScale?: number): Promise<Blob> {
+async function renderPng(selection: InkSelection, options: SelectionRenderOptions, coverScale?: number, sliceMs?: number): Promise<Blob> {
   options.signal?.throwIfAborted();
   const bounds = options.bounds ?? selectionBounds(selection, options.layers);
   if (!bounds) throw new Error('No objects selected');
@@ -405,7 +417,25 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
   const scale = options.fitSingleCanvas
     ? Math.min(requestedScale, maxDim / Math.max(width, height), Math.sqrt(maxPixels / (width * height)))
     : requestedScale;
+  const canvas = await renderSelectionCanvas(groups, bounds, padding, scale, dark, options, coverScale, sliceMs);
+  try {
+    options.signal?.throwIfAborted();
+    let blob = await canvasBlob(canvas);
+    if (options.dpi) blob = await setPngResolution(blob, options.dpi);
+    options.onProgress?.(1);
+    return blob;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+async function renderSelectionCanvas(groups: readonly PaintGroup[], bounds: BBox, padding: number, scale: number,
+  dark: boolean, options: SelectionRenderOptions, coverScale?: number, sliceMs?: number): Promise<HTMLCanvasElement> {
+  options.signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
+  const width = Math.max(1, bounds.maxX - bounds.minX + padding * 2);
+  const height = Math.max(1, bounds.maxY - bounds.minY + padding * 2);
   canvas.width = Math.max(1, Math.ceil(width * scale));
   canvas.height = Math.max(1, Math.ceil(height * scale));
   try {
@@ -423,6 +453,7 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
     }
     if (options.substrate) {
       const substrate = await decodeImage(options.substrate.imageDataUrl);
+      options.signal?.throwIfAborted();
       context.save();
       context.globalAlpha = options.substrate.opacity ?? 1;
       context.drawImage(substrate, (options.substrate.bounds.minX + x) * scale, (options.substrate.bounds.minY + y) * scale,
@@ -435,18 +466,25 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
     const prepared = await preparePaintAssets(groups, dark, options, options.signal);
     try {
       options.signal?.throwIfAborted();
-      drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale);
+      if (sliceMs === undefined) {
+        drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale).next();
+      } else {
+        let deadline = performance.now() + sliceMs;
+        for (const _ of drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale,
+          undefined, () => performance.now() >= deadline)) {
+          await yieldToMainThread();
+          options.signal?.throwIfAborted();
+          deadline = performance.now() + sliceMs;
+        }
+      }
     } finally {
       prepared.release();
     }
-    options.signal?.throwIfAborted();
-    let blob = await canvasBlob(canvas);
-    if (options.dpi) blob = await setPngResolution(blob, options.dpi);
-    options.onProgress?.(1);
-    return blob;
-  } finally {
+    return canvas;
+  } catch (error) {
     canvas.width = 0;
     canvas.height = 0;
+    throw error;
   }
 }
 
@@ -533,7 +571,7 @@ async function preparePaintAssets(
   }
 }
 
-function drawPreparedSelection(
+function* drawPreparedSelection(
   context: CanvasRenderingContext2D,
   groups: readonly PaintGroup[],
   assets: readonly PaintAssets[],
@@ -541,6 +579,7 @@ function drawPreparedSelection(
   { drawStroke: paintStroke, pageFramePreview, previewLegacyWithV2 }: CopyOptions,
   coverScale?: number,
   clipWorldBox?: BBox,
+  shouldYield?: () => boolean,
 ) {
   const colors = dark ? { surface: '#17181B', header: '#1D1E22', text: '#ECEDEF', border: '#34363D' }
     : { surface: '#FFFFFF', header: '#F6F6F8', text: '#16171A', border: '#D5D7DE' };
@@ -668,6 +707,7 @@ function drawPreparedSelection(
     .map((frame) => ({ frame, opacity: group.opacity, groupIndex })));
   frameEntries.sort((a, b) => a.frame.z - b.frame.z || a.groupIndex - b.groupIndex);
   for (const { frame, opacity, groupIndex } of frameEntries) {
+    if (shouldYield?.()) yield;
     if (clipWorldBox && !boxesIntersect(objectCullBox({ x: frame.x, y: frame.y, width: frame.w, height: frame.h, rotation: frame.rotation }), clipWorldBox)) continue;
     const sortedFrames = [...groups[groupIndex].content.pageFrames].sort((a, b) => a.z - b.z);
     const frameIndex = sortedFrames.findIndex(({ id }) => id === frame.id);
@@ -675,8 +715,12 @@ function drawPreparedSelection(
   }
 
   const overview = coverScale === undefined ? undefined : createOverviewStrokeBatch(context, coverScale, dark);
-  const drawStrokes = (strokes: readonly Stroke[], opacity: number, mask: boolean) => {
+  function* drawStrokes(strokes: readonly Stroke[], opacity: number, mask: boolean) {
     for (const stroke of strokes) {
+      if (shouldYield?.()) {
+        overview?.flush();
+        yield;
+      }
       if (Boolean(stroke.shape?.maskReveal) !== mask) continue;
       if (clipWorldBox) {
         const box = strokeCullBox(stroke);
@@ -687,21 +731,24 @@ function drawPreparedSelection(
       else drawStroke(context, stroke, dark, !overview, undefined, opacity, false, false, previewLegacyWithV2);
     }
     overview?.flush();
-  };
+  }
 
   for (const [groupIndex, { content, opacity }] of groups.entries()) {
     const objects = [...content.images, ...content.clips];
     for (const [index, object] of objects.entries()) {
+      if (shouldYield?.()) yield;
       if (clipWorldBox && !boxesIntersect(objectCullBox(object), clipWorldBox)) continue;
       const image = assets[groupIndex].images[index];
       if (image || 'sourcePage' in object) drawObject(object, image, opacity);
     }
     for (const [index, card] of (content.docRefs ?? []).entries()) {
+      if (shouldYield?.()) yield;
       if (clipWorldBox && !boxesIntersect(objectCullBox(card), clipWorldBox)) continue;
       drawCard(card, assets[groupIndex].covers[index], opacity);
     }
-    drawStrokes(content.strokes, opacity, false);
+    yield* drawStrokes(content.strokes, opacity, false);
     for (const [index, note] of content.notes.entries()) {
+      if (shouldYield?.()) yield;
       const noteHeight = note.collapsed ? 32 : note.height;
       if (clipWorldBox && !boxesIntersect(objectCullBox({ ...note, height: noteHeight }), clipWorldBox)) continue;
       drawNote(note, assets[groupIndex].notes[index], opacity);
@@ -709,7 +756,7 @@ function drawPreparedSelection(
   }
 
   for (const { content, opacity } of groups) {
-    drawStrokes(content.strokes, opacity, true);
+    yield* drawStrokes(content.strokes, opacity, true);
   }
 }
 function textFromSelection(selection: InkSelection) {

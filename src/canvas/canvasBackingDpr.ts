@@ -3,6 +3,12 @@ import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreez
 
 const CRITICAL_DPR_DELAY_MS = 1000;
 
+function isLowRamMobileDevice(): boolean {
+  const deviceMemory = typeof navigator === 'undefined' ? undefined :
+    (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return deviceMemory !== undefined && deviceMemory <= 4;
+}
+
 export function canvasBackingDpr(width: number, height: number, deviceDpr: number, finite: boolean, canvasCount: number, pressure: MemoryPressureLevel = 'normal'): number {
   const pressureScale = pressure === 'critical' ? 0.25 : 1;
   const maxDpr = pressure === 'critical' ? Math.min(deviceDpr, 1) : deviceDpr;
@@ -13,45 +19,58 @@ export function canvasBackingDpr(width: number, height: number, deviceDpr: numbe
     Math.sqrt(aggregateBudget / (area * Math.max(1, canvasCount))), 8192 / Math.max(1, width, height));
 }
 
-export function subscribeCanvasBackingDprPressure(onChange: (critical: boolean) => void, governor = canvasMemoryGovernor): () => void {
+export function subscribeCanvasBackingDprPressure(
+  onChange: (reduced: boolean) => void,
+  governor = canvasMemoryGovernor,
+  options?: { allowDesktopReduction?: boolean },
+): () => void {
+  if (!options?.allowDesktopReduction && !isLowRamMobileDevice()) return () => {};
+
   let reduced = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancel = () => {
     clearTimeout(timer);
     timer = undefined;
   };
-  const reconcile = () => {
+  const reconcileUsage = (totalBytes: number, softBudgetBytes: number, hardBudgetBytes: number) => {
     if (isWritingFrozen()) {
       cancel();
       return;
     }
-    if (governor.getPressure() !== 'critical') {
-      cancel();
-      if (reduced) {
+    const pressure = governor.getPressure();
+    if (reduced) {
+      if (pressure === 'normal' && totalBytes < softBudgetBytes * 0.5) {
         reduced = false;
         onChange(false);
       }
       return;
     }
-    if (reduced || timer !== undefined) return;
+    if (pressure !== 'critical' || totalBytes < hardBudgetBytes) {
+      cancel();
+      return;
+    }
+    if (timer !== undefined) return;
     timer = setTimeout(() => {
       timer = undefined;
       if (isWritingFrozen() || governor.getPressure() !== 'critical') return;
       const { totalBytes, hardBudgetBytes } = governor.snapshot();
-      if (totalBytes < hardBudgetBytes) {
-        reconcile();
-        return;
-      }
+      if (totalBytes < hardBudgetBytes) return;
       reduced = true;
       onChange(true);
     }, CRITICAL_DPR_DELAY_MS);
   };
+  const reconcile = () => {
+    const { totalBytes, softBudgetBytes, hardBudgetBytes } = governor.snapshot();
+    reconcileUsage(totalBytes, softBudgetBytes, hardBudgetBytes);
+  };
   const unsubscribePressure = governor.subscribePressure(reconcile);
+  const unsubscribeUsage = governor.subscribeUsage(reconcileUsage);
   const unsubscribeWriting = subscribeWritingFreeze(reconcile);
   reconcile();
   return () => {
     cancel();
     unsubscribePressure();
+    unsubscribeUsage();
     unsubscribeWriting();
   };
 }
