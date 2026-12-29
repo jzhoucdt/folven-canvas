@@ -1,5 +1,5 @@
-import katex from 'katex';
 import { Check, Pencil } from 'lucide-react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { buildAnswerStrokes } from '../engine/handwrittenMath';
 import { getCachedPersonalGlyphBank } from '../engine/personalGlyphBank';
 import { formatMathResultForDisplay, resolveMathResultFormat } from '../engine/mathNotes';
@@ -7,6 +7,7 @@ import type { MathNoteResult, MathResultFormat } from '../engine/mathNotes';
 import type { BBox, BrushPreset, CanvasTargetId, LayerId, Stroke } from '../types/ink';
 import { emptySelection, getSelectionBounds, screen } from './geometry';
 import type { Camera } from './geometry';
+import { isKatexLoaded, loadKatex, renderKatexToString, subscribeKatexLoaded } from './katexLoader';
 import { expressionToLatex } from './markdown';
 
 export type MathAnswerContext = {
@@ -113,9 +114,24 @@ export function DismissMathAnswerButton({ onDismiss }: { onDismiss(): void }) {
 
 const katexOptions = { throwOnError: false, trust: false };
 
-function renderMathAnswerResult(answer: ResolvedMathAnswer): string {
+function KatexSpan({ className, latex, fallback, dataValue }: {
+  className: string;
+  latex: string;
+  fallback: string;
+  dataValue?: string;
+}) {
+  const katexReady = useSyncExternalStore(subscribeKatexLoaded, isKatexLoaded, isKatexLoaded);
+  const html = katexReady ? renderKatexToString(latex, katexOptions) : null;
+  useEffect(() => {
+    if (!katexReady) void loadKatex().catch(() => undefined);
+  }, [katexReady]);
+  if (html === null) return <span className={className} data-value={dataValue}>{fallback}</span>;
+  return <span className={className} data-value={dataValue} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function mathAnswerResultLatex(answer: ResolvedMathAnswer): { latex: string; fallback: string } {
   const { text, latex } = formatMathResultForDisplay(answer, answer.displayFormat);
-  return katex.renderToString(expressionToLatex(latex || text), katexOptions);
+  return { latex: expressionToLatex(latex || text), fallback: text };
 }
 
 export function MathAnswerConfirmation({ answer, onToggle, onAccept, onEdit, onDismiss }: {
@@ -126,22 +142,18 @@ export function MathAnswerConfirmation({ answer, onToggle, onAccept, onEdit, onD
   onDismiss(): void;
 }) {
   const resolved = answer.kind === 'resolved';
+  const result = resolved ? mathAnswerResultLatex(answer) : null;
   return <>
-    {resolved ? <span className="ink-math-answer-text">
-      <span className="ink-math-expr" dangerouslySetInnerHTML={{
-        __html: katex.renderToString(expressionToLatex(answer.expression), katexOptions),
-      }} />
+    {resolved && result ? <span className="ink-math-answer-text">
+      <KatexSpan className="ink-math-expr" latex={expressionToLatex(answer.expression)} fallback={answer.expression} />
       <span className="ink-math-eq">=</span>
-      <span className="ink-math-result" data-value={answer.result} dangerouslySetInnerHTML={{
-        __html: renderMathAnswerResult(answer),
-      }} />
+      <KatexSpan className="ink-math-result" latex={result.latex} fallback={result.fallback} dataValue={answer.result} />
     </span> : <span className="ink-math-answer-text ink-math-fallback-msg">
-      {answer.recognizedExpression ? <>
-        <span className="ink-math-expr" dangerouslySetInnerHTML={{
-          __html: katex.renderToString(expressionToLatex(answer.recognizedExpression), katexOptions),
-        }} />
+      {!resolved && answer.recognizedExpression ? <>
+        <KatexSpan className="ink-math-expr" latex={expressionToLatex(answer.recognizedExpression)}
+          fallback={answer.recognizedExpression} />
         <span className="ink-math-fallback-status">{answer.message}</span>
-      </> : answer.message}
+      </> : !resolved ? answer.message : null}
     </span>}
     {resolved && answer.hasAlternateFormat && <button type="button" className="ink-math-sd"
       aria-label="切换分数与小数格式" aria-pressed={answer.displayFormat === 'decimal'}

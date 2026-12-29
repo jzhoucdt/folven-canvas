@@ -15,7 +15,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .common import build_folder_tree, classify_supported_kind, guess_content_type
+from .common import (
+    build_folder_tree, classify_supported_kind, guess_content_type, resolve_safe_stream_headers,
+)
 from .crypto import decrypt_secret, encrypt_secret, sign_token, verify_token
 
 _BLOCKED_HOSTS = {"metadata.google.internal", "metadata.goog", "metadata.azure.internal", "instance-data"}
@@ -532,10 +534,9 @@ def register_webdav_routes(app, *, db, authenticated, access_guard, transport=No
         for name in ("Content-Range", "Content-Length"):
             if name in response.headers:
                 response_headers[name] = response.headers[name]
-        if download:
-            response_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
-        content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
-        if not content_type or content_type == "application/octet-stream":
-            content_type = guess_content_type(filename, content_type or None)
+        content_type, security_headers = resolve_safe_stream_headers(
+            response.headers.get("Content-Type"), filename, download=download,
+        )
+        response_headers.update(security_headers)
         return StreamingResponse(_iter_upstream(client, response, is_async), status_code=response.status_code,
                                  media_type=content_type, headers=response_headers)

@@ -1,11 +1,8 @@
 import mammoth from 'mammoth';
 import './docxContent.css';
-import contentStyles from './docxContent.css?raw';
+import { DOCX_CONTENT_STYLES, DOCX_PAGE_HEIGHT, DOCX_PAGE_PADDING, DOCX_PAGE_WIDTH } from './docxLayout';
 
-export const DOCX_PAGE_WIDTH = 794;
-export const DOCX_PAGE_HEIGHT = 1123;
-export const DOCX_PAGE_PADDING = 56;
-export const DOCX_CONTENT_STYLES = contentStyles;
+export { DOCX_CONTENT_STYLES, DOCX_PAGE_HEIGHT, DOCX_PAGE_PADDING, DOCX_PAGE_WIDTH };
 
 export interface ConvertedDocx {
   pages: string[];
@@ -21,7 +18,27 @@ const discardTags = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SV
 const rasterType = /^image\/(?:png|jpe?g|gif|webp|bmp)$/i;
 const rasterUrl = /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const pageBreakClass = 'ink-docx-break';
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+let wordSegmenter: Intl.Segmenter | null | undefined;
+
+function getWordSegmenter(): Intl.Segmenter | null {
+  if (wordSegmenter === undefined) {
+    wordSegmenter = null;
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      try {
+        wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+      } catch {
+        // Use the same fallback when the native constructor is unavailable.
+      }
+    }
+  }
+  return wordSegmenter;
+}
+
+function* fallbackWordSegments(text: string) {
+  for (const match of text.matchAll(/\s+|\S+/g)) {
+    yield { index: match.index, segment: match[0] };
+  }
+}
 
 function safeAttribute(element: Element, attribute: Attr): boolean {
   const { name, value } = attribute;
@@ -113,10 +130,12 @@ function forcedBreaks(block: HTMLElement): Array<HTMLElement | null> {
 
 function flowBreakpoints(block: HTMLElement): Breakpoint[] {
   const candidates: Breakpoint[] = [];
+  const segmenter = getWordSegmenter();
   const walker = document.createTreeWalker(block, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node instanceof Text) {
-      for (const { index, segment } of segmenter.segment(node.data)) {
+      const segments = segmenter ? segmenter.segment(node.data) : fallbackWordSegments(node.data);
+      for (const { index, segment } of segments) {
         // A long unbroken run still wraps in the page and needs possible split points.
         for (let offset = 64; offset < segment.length; offset += 64) {
           if (!/[\uDC00-\uDFFF]/u.test(segment[offset])) candidates.push({ node, offset: index + offset });

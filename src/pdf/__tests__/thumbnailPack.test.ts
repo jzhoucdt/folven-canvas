@@ -61,6 +61,20 @@ it('hands the worker the imported Blob and discards partial results after an err
   expect(terminate).toHaveBeenCalledOnce();
 });
 
+it('returns an empty array without rejecting when Worker construction throws synchronously', async () => {
+  const source = new Blob(['local PDF']);
+  const optionsSeen: unknown[] = [];
+  vi.stubGlobal('OffscreenCanvas', class {});
+  vi.stubGlobal('Worker', class {
+    constructor(_url: unknown, options?: unknown) {
+      optionsSeen.push(options);
+      throw new Error('Worker construction blocked');
+    }
+  });
+  await expect(generateThumbnailPacks(source)).resolves.toEqual([]);
+  expect(optionsSeen).toEqual([undefined]);
+});
+
 it('renders 51 local pages as two 320 by 440 WebP batches at quality 0.75', async () => {
   const render = vi.fn(() => ({ promise: Promise.resolve() }));
   const cleanup = vi.fn();
