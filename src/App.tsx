@@ -54,6 +54,7 @@ import { findGroup, listAllGroups } from './store/dockLayout';
 import { addBoard, addSource, addResourceToWorkspace, closeDockTab, restoreWorkspacePackage, createStudyWorkspace, flushLibrary, focusOrOpenDockResource, initializeLibrary, openDockTarget, openTab,
   addNamedCanvasToWorkspace, convertQuickPdf, openWorkspaceResourceInNextPane, refreshLibrary, removeWorkspaceResource, showLibrary,
   updateDocument, updateReadingState, type BackupSyncIntent } from './store/library';
+import { stopThumbnailPackBackfill } from './store/thumbnailPackBackfill';
 import { hasActiveUploads, useTransferStore } from './store/transferStore';
 import { resolveBoardPaper, resolveScratchpadPaper, selectActiveLayers, subscribeMultiWindowPersistence, useInkStore } from './store/useInkStore';
 import { collectWorkspaceDocIds, dockTabForResource, getDockResources, isTopLevelWorkspace, resolveBoardCanvasTarget, resolveDockTabTargetId,
@@ -1552,6 +1553,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
     const unsubscribe = installAccountSessionGuard();
     const stopErrors = subscribeAuthenticatedSyncError((error, config) => { revokeAccountSession(error, config); });
     const unregisterSync = registerAccountDisconnector(async () => {
+      stopThumbnailPackBackfill();
       const { abortAccountWorkspaceSync } = await import('./sync/workspaceSync');
       await abortAccountWorkspaceSync();
     });
