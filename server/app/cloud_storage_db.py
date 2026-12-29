@@ -30,6 +30,7 @@ _FIELD_PATTERNS = tuple(f"%{marker}%" for marker in _FIELD_MARKERS)
 _JSON_TOKEN = re.compile(rb'"(?:[^"\\]++|\\.)*+"|[\[\]{}:,]')
 _JSON_FIELD = re.compile(rb'"(?:' + b"|".join(field.encode() for field in sorted(_REFERENCE_FIELDS)) + rb')"\s*:')
 _ORPHAN = """NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM workspace_blobs w WHERE w.sha256 = blobs.sha256)
     AND NOT EXISTS (SELECT 1 FROM blob_uploads u WHERE u.sha256 = blobs.sha256 AND u.expires_at > ?)"""
 _TRASH_FIELDS = ("trashedAt", "deletedAt", "trashed_at", "deleted_at")
 _WORKSPACE_KINDS = "('documents', 'workspaces', 'pages')"
@@ -177,6 +178,7 @@ class CloudStorageDatabaseMixin:
                )""")
         run("CREATE INDEX IF NOT EXISTS workspace_blobs_owner_workspace ON workspace_blobs(owner, workspace_id)")
         run("CREATE INDEX IF NOT EXISTS workspace_blobs_owner_sha256 ON workspace_blobs(owner, sha256)")
+        run("CREATE INDEX IF NOT EXISTS workspace_blobs_sha256_idx ON workspace_blobs(sha256)")
         run("""CREATE TABLE IF NOT EXISTS user_preferences (
                    owner TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}',
                    updated_at BIGINT NOT NULL DEFAULT 0
@@ -563,7 +565,8 @@ class CloudStorageDatabaseMixin:
     def sync_blob_orphans(self, now):
         with self.transaction(write=True) as run:
             rescued = run("""UPDATE blobs SET unreferenced_since = NULL WHERE unreferenced_since IS NOT NULL
-                             AND EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)""").rowcount
+                             AND (EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)
+                                  OR EXISTS (SELECT 1 FROM workspace_blobs w WHERE w.sha256 = blobs.sha256))""").rowcount
             marked = run(f"UPDATE blobs SET unreferenced_since = ? WHERE unreferenced_since IS NULL AND {_ORPHAN}",
                          (now, now)).rowcount
         return {"marked_unreferenced": marked, "rescued": rescued}
@@ -585,7 +588,8 @@ class CloudStorageDatabaseMixin:
                 return False
             delete_physical(sha256, row["storage_backend"], row["storage_key"])
             run("""DELETE FROM blob_contents WHERE sha256 = ?
-                   AND NOT EXISTS (SELECT 1 FROM blob_owners WHERE sha256 = ?)""", (sha256, sha256))
+                   AND NOT EXISTS (SELECT 1 FROM blob_owners WHERE sha256 = ?)
+                   AND NOT EXISTS (SELECT 1 FROM workspace_blobs WHERE sha256 = ?)""", (sha256, sha256, sha256))
             return bool(run(f"DELETE FROM blobs WHERE sha256 = ? AND {_ORPHAN}", (sha256, now)).rowcount)
 
     def _retire_operations(self, run, predicate, args, *, collect_blob_refs=False):
