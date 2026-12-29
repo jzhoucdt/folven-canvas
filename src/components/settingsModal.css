@@ -527,3 +527,13 @@
   border-top: 0.5px solid var(--set-divider);
   background: var(--lg-well-bg);
 }
+
+.settings-language-sync-note {
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 36px;
+  color: var(--ink-text-secondary);
+  font-size: var(--ink-fs-xs);
+}
+
+.settings-language-sync-note svg { flex: none; }
