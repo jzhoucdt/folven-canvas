@@ -141,6 +141,7 @@ export interface InkTranscription {
   updatedAt: number;
   strokeCount?: number;
   strokeHash?: string;
+  geometryHash?: string;
   /** @deprecated Legacy payloads are stripped on read and write. */
   strokeIds?: string[];
 }
@@ -656,6 +657,8 @@ export interface TimeMachinePreviewState {
 export interface WorkspaceToolWheel {
   wheelSlots: WheelSlotConfig[];
   brushSlots: BrushPreset[];
+  quickInkSlots?: { writing: string[]; highlighter: string[] };
+  activeQuickInkIndices?: { writing: number; highlighter: number };
   activeTool: InkTool;
   activeBrushId: string;
   activeWheelSlotIndex?: number;
@@ -755,5 +758,9 @@ export interface InkPreferences {
   wheelPosition: WheelPosition | null;
   /** Most recent colors first, normalized `#RRGGBB`, at most six. */
   recentColors: string[];
+  /** Optional backward-compatible fixed 3-slot quick ink palettes for writing brushes vs highlighter. */
+  quickInkSlots?: { writing: string[]; highlighter: string[] };
+  /** Active quick ink slot index (0..2) per brush group. */
+  activeQuickInkIndices?: { writing: number; highlighter: number };
   workspaceSettings: WorkspaceSettings;
 }

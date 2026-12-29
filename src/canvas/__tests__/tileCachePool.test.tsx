@@ -5,7 +5,8 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
-import type { Stroke } from '../../types/ink';
+import * as clipBlobStorage from '../../sync/clipBlobStorage';
+import type { PdfClipCard, Stroke } from '../../types/ink';
 import * as inkRasterClient from '../../workers/inkRasterClient';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasInteraction';
 import { strokeBounds } from '../geometry';
@@ -147,6 +148,34 @@ describe('persistent ref-backed InkTileCache pool', () => {
     makeStroke('gel-1', 'tool:gel', 'gel', '#17243a', [[40, 140], [220, 140]]),
     makeStroke('pencil-1', 'tool:pencil', 'pencil', '#334155', [[40, 220], [220, 220]]),
   ];
+
+  it('keeps the memoized object layer and PDF clip render idle on stroke commits', () => {
+    const harness = mountInkCanvas(sampleStrokes());
+    const clip: PdfClipCard = {
+      id: 'clip', targetId, layerId: 'tool:images', sourceDocId: 'pdf', sourcePage: 1,
+      sourceRect: { minX: 0, minY: 0, maxX: 100, maxY: 100 },
+      x: 20, y: 20, width: 100, height: 100, imageDataUrl: 'data:image/png;base64,AA==', createdAt: 0,
+    };
+    const renderImage = vi.spyOn(clipBlobStorage, 'useEntityImageState');
+    try {
+      act(() => useInkStore.setState({ clipsByTarget: { [targetId]: [clip] } }));
+      const clipCard = harness.mount.querySelector('.ink-pdf-clip');
+      expect(clipCard).not.toBeNull();
+      expect(renderImage).toHaveBeenCalledWith(clip);
+      renderImage.mockClear();
+
+      const stroke = makeStroke('new-stroke', 'tool:gel', 'gel', '#17243a', [[40, 190], [220, 190]]);
+      act(() => { useInkStore.getState().addStroke(stroke, stroke.layerId); });
+      expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(4);
+      expect(harness.mount.querySelector('.ink-pdf-clip')).toBe(clipCard);
+      expect(renderImage).not.toHaveBeenCalled();
+
+      act(() => useInkStore.getState().updateClipCard(targetId, clip.id, { x: 80 }));
+      expect(renderImage).toHaveBeenCalledWith(expect.objectContaining({ id: clip.id, x: 80 }));
+    } finally {
+      harness.unmount();
+    }
+  });
 
   it('allocates zero new InkTileCache instances on layer rename and lock toggle', () => {
     const harness = mountInkCanvas(sampleStrokes());

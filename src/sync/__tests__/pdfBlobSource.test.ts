@@ -4,7 +4,7 @@ import { inkDb, InkOSDB } from '../../db/inkDb';
 import { useCollabStore } from '../../store/collabStore';
 import { useTransferStore } from '../../store/transferStore';
 import { CollabRoomClient, type CollabEvents } from '../collabClient';
-import { InkPdfRangeTransport, openPdfSourceWithWaterfall } from '../pdfBlobSource';
+import { createLocalPdfRangeSource, InkPdfRangeTransport, openPdfSourceWithWaterfall } from '../pdfBlobSource';
 import { bindRoomBlobCache, getRoomBlobCache } from '../roomBlobCache';
 import { createSyncClient, SyncHttpError } from '../syncClient';
 import { RANGE_STREAM_THRESHOLD } from '../transferConstants';
@@ -140,12 +140,34 @@ describe('PDF source waterfall', () => {
     await inkDb.delete();
   });
 
-  it('returns local bytes without calling the server', async () => {
+  it('streams local PDF Blob slices without reading the full Blob or calling the server', async () => {
     const { bytes, sha256, options } = await makePdf(12);
-    await inkDb.blobs.put({ sha256, blob: new Blob([bytes]) });
+    const blob = new Blob([bytes]);
+    const slice = vi.spyOn(blob, 'slice');
+    const fullRead = vi.spyOn(blob, 'arrayBuffer');
+    const direct = createLocalPdfRangeSource(blob)!;
+    const directChunk = deferred<unknown>();
+    direct.rangeTransport.transportReady(directChunk.resolve);
+    direct.rangeTransport.requestDataRange(3, 8);
+    expect(await directChunk.promise).toEqual({ type: 'range', begin: 3, chunk: bytes.slice(3, 8) });
+    expect(slice).toHaveBeenCalledExactlyOnceWith(3, 8);
+    expect(fullRead).not.toHaveBeenCalled();
+    await inkDb.blobs.put({ sha256, blob });
     const fetchMock = pdfServer(bytes);
-    expect(await openPdfSourceWithWaterfall(config, options)).toEqual({ mode: 'bytes', channel: 'local', bytes });
+    const source = await openPdfSourceWithWaterfall(config, options);
+    expect(source.mode).toBe('range');
+    if (source.mode !== 'range') throw new Error('Expected a local Blob range source');
+    const chunk = deferred<unknown>();
+    source.rangeTransport.transportReady(chunk.resolve);
+    source.rangeTransport.requestDataRange(3, 8);
+    expect(await chunk.promise).toEqual({ type: 'range', begin: 3, chunk: bytes.slice(3, 8) });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to byte mode when Blob range transport construction is unavailable', () => {
+    const blob = new Blob([new Uint8Array([1, 2, 3])]);
+    vi.stubGlobal('Blob', undefined);
+    expect(createLocalPdfRangeSource(blob)).toBeUndefined();
   });
 
   it('clears a zombie download error when opening a local PDF source', async () => {
@@ -154,7 +176,7 @@ describe('PDF source waterfall', () => {
     useTransferStore.getState().startTransfer({ id: 'zombie', sha256, name: options.name,
       direction: 'download', channel: 'direct', loadedBytes: 0, totalBytes: bytes.length });
     useTransferStore.getState().failTransfer('zombie', 'Failed to fetch');
-    await expect(openPdfSourceWithWaterfall(config, options)).resolves.toMatchObject({ mode: 'bytes', channel: 'local' });
+    await expect(openPdfSourceWithWaterfall(config, options)).resolves.toMatchObject({ mode: 'range', channel: 'range' });
     expect(useTransferStore.getState().items.zombie).toBeUndefined();
   });
 
@@ -326,7 +348,7 @@ describe('PDF source in a share room', () => {
     await db.blobs.put({ sha256, blob: new Blob([bytes]) });
     const fetchMock = pdfServer(bytes);
     const request = { ...options, workspaceId };
-    await expect(openPdfSourceWithWaterfall(shared, request)).resolves.toEqual({ mode: 'bytes', channel: 'local', bytes });
+    await expect(openPdfSourceWithWaterfall(shared, request)).resolves.toMatchObject({ mode: 'range', channel: 'range' });
     expect(useCollabStore.getState().lastBlobSource).toMatchObject({ channel: 'local', sha256 });
     expect(fetchMock).not.toHaveBeenCalled();
   });

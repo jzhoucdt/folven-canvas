@@ -5,11 +5,11 @@ import { shapeFromDrag, shapeStrokePoints } from '../../engine/shapeStroke';
 import type { ShapeToolKind, Stroke, StrokePoint } from '../../types/ink';
 import { performGeometryRequest, prepareStrokeGeometry, type PreparedStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
-import { adaptStrokeColorForSurface, drawStroke, traceStroke } from '../strokeRenderer';
+import { adaptStrokeColorForSurface, createOverviewStrokeBatch, drawStroke, traceStroke } from '../strokeRenderer';
 
 function makeStroke(points: StrokePoint[], kind: Stroke['brush']['kind'] = 'fountain'): Stroke {
   const stroke: Stroke = {
-    id: 'ink', targetId: 'board:test', layerId: 'main',
+    id: 'ink', targetId: 'board:test', layerId: 'main', engineVersion: 1,
     brush: { id: kind, name: kind, kind, color: '#202124', size: 4, opacity: .8, smoothing: .65 },
     pointerType: 'pen', pressureGamma: .8, points,
     bbox: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
@@ -37,6 +37,26 @@ const samples: StrokePoint[] = Array.from({ length: 8 }, (_, i) => ({
 }));
 
 describe('live and committed stroke geometry', () => {
+  it('batches compatible global-overview strokes and flushes before a special stroke', () => {
+    const calls: string[] = [];
+    const ctx = {
+      beginPath: () => calls.push('begin'), moveTo: () => calls.push('move'), lineTo: () => calls.push('line'),
+      stroke: () => calls.push('stroke'), save: () => {}, restore: () => {},
+      set strokeStyle(_value: string) {}, set globalAlpha(_value: number) {}, set lineWidth(_value: number) {},
+      set lineCap(_value: CanvasLineCap) {}, set lineJoin(_value: CanvasLineJoin) {},
+    } as unknown as CanvasRenderingContext2D;
+    const batch = createOverviewStrokeBatch(ctx, .2);
+    const first = makeStroke(samples.slice(0, 2), 'engineering');
+    const second = { ...makeStroke(samples.slice(2, 4), 'engineering'), id: 'second' };
+    expect(batch.add(first)).toBe(true);
+    expect(batch.add(second)).toBe(true);
+    expect(calls.filter((call) => call === 'begin')).toHaveLength(1);
+    const special = { ...makeStroke(samples, 'highlighter'), id: 'highlight' };
+    expect(batch.add(special)).toBe(false);
+    expect(calls.filter((call) => call === 'stroke')).toHaveLength(1);
+    batch.flush();
+    expect(calls.filter((call) => call === 'stroke')).toHaveLength(1);
+  });
   it.each([.75, 1, 1.3])('traces the exact same outline after commit at zoom %s', (zoom) => {
     const live = makeStroke(samples);
     const committed = makeStroke([...samples]);
@@ -156,6 +176,28 @@ describe('neon glow', () => {
     expect(strokes.at(-1)!.width).toBeLessThan(stroke.brush.size / 2);
     expect(stroke.bbox.maxY - 30).toBeGreaterThan(strokes[0].blur / 2 + strokes[0].width / 2);
     expect(context.restore).toHaveBeenCalledOnce();
+  });
+});
+
+describe('cached static paths', () => {
+  it('releases retained outline arrays after path compilation and reuses the compiled path', () => {
+    vi.stubGlobal('Path2D', TestPath);
+    const stroke = makeStroke(samples);
+    const geometry = prepareStrokeGeometry(stroke, 1);
+    const pathCalls: unknown[] = [];
+    const context = {
+      save: vi.fn(), restore: vi.fn(), globalAlpha: 1, fillStyle: '', strokeStyle: '',
+      globalCompositeOperation: 'source-over', fill: vi.fn((path: unknown) => pathCalls.push(path)),
+      stroke: vi.fn(), setLineDash: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
+    expect(geometry.outline).toBeUndefined();
+    expect(geometry.outlineSubpaths).toBeUndefined();
+    drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
+
+    expect(pathCalls).toHaveLength(2);
+    expect(pathCalls[1]).toBe(pathCalls[0]);
   });
 });
 

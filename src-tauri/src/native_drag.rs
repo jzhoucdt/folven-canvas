@@ -45,7 +45,7 @@ static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(windows)]
 struct PointerPreviewSession {
     _preview: PreviewWindowGuard,
-    _window: tauri::WebviewWindow,
+    _window: tauri::Window,
 }
 
 struct StagedFile {
@@ -141,13 +141,13 @@ fn client_origin_to_physical_offset_for_viewport(
 }
 
 #[cfg(windows)]
-struct DpiAwarenessGuard {
+pub(crate) struct DpiAwarenessGuard {
     previous: DPI_AWARENESS_CONTEXT,
 }
 
 #[cfg(windows)]
 impl DpiAwarenessGuard {
-    fn per_monitor_v2() -> Self {
+    pub(crate) fn per_monitor_v2() -> Self {
         Self {
             previous: unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -294,6 +294,14 @@ fn cache() -> &'static Mutex<VecDeque<StagedFile>> {
     STAGED.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+fn evict_staged_files(entries: &mut VecDeque<StagedFile>) {
+    while entries.len() > 4 {
+        if let Some(evicted) = entries.pop_front() {
+            let _ = std::fs::remove_file(evicted.path);
+        }
+    }
+}
+
 pub(crate) fn get_staged_file(staged_id: &str) -> Option<(PathBuf, Vec<u8>)> {
     cache()
         .lock()
@@ -322,9 +330,7 @@ fn stage_bytes(bytes: Vec<u8>) -> Result<StagedNativeDrag, String> {
         path: path.clone(),
         png_bytes: bytes,
     });
-    while entries.len() > 4 {
-        entries.pop_front();
-    }
+    evict_staged_files(&mut entries);
     Ok(StagedNativeDrag {
         staged_id: id,
         path: path.to_string_lossy().into_owned(),
@@ -338,7 +344,7 @@ pub fn stage_native_selection_drag(png_base64: String) -> Result<StagedNativeDra
 
 #[tauri::command]
 pub fn begin_pointer_drag_preview(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     request: BeginPointerDragPreviewRequest,
 ) -> Result<(), String> {
     if !request.client_x.is_finite() || !request.client_y.is_finite() {
@@ -450,7 +456,7 @@ pub fn begin_pointer_drag_preview(
 
 #[tauri::command]
 pub fn move_pointer_drag_preview(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     client_x: f64,
     client_y: f64,
     viewport_width: Option<f64>,
@@ -496,7 +502,7 @@ pub fn move_pointer_drag_preview(
 }
 
 #[tauri::command]
-pub fn end_pointer_drag_preview(window: tauri::WebviewWindow) -> Result<(), String> {
+pub fn end_pointer_drag_preview(window: tauri::Window) -> Result<(), String> {
     #[cfg(windows)]
     {
         end_pointer_drag_preview_internal();
@@ -578,10 +584,10 @@ pub async fn copy_drag_png_to_clipboard(staged_id: String) -> Result<(), String>
 
 struct DragGuard {
     #[cfg(windows)]
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
 }
 impl DragGuard {
-    fn acquire(#[cfg(windows)] window: tauri::WebviewWindow) -> Option<Self> {
+    fn acquire(#[cfg(windows)] window: tauri::Window) -> Option<Self> {
         DRAG_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -605,7 +611,7 @@ impl Drop for DragGuard {
 
 #[tauri::command]
 pub async fn start_native_selection_drag(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     request: StartNativeDragRequest,
 ) -> Result<NativeDragResult, String> {
     let Some(_guard) = DragGuard::acquire(
@@ -2204,6 +2210,27 @@ mod tests {
         assert!(decode_and_validate_png("").is_err());
         assert!(decode_and_validate_png("%%%bad%%%").is_err());
         assert!(decode_and_validate_png(&encode(b"no png")).is_err());
+    }
+
+    #[test]
+    fn staging_queue_eviction_unlinks_temp_png() {
+        let dir = temp_dir("eviction");
+        fs::create_dir_all(&dir).expect("create test staging directory");
+        let mut entries = VecDeque::new();
+        for index in 0..5 {
+            let path = dir.join(format!("{index}.png"));
+            fs::write(&path, sample_png()).expect("write staged test PNG");
+            entries.push_back(StagedFile { id: index.to_string(), path, png_bytes: sample_png() });
+        }
+        let evicted_path = entries.front().expect("oldest staged file").path.clone();
+        evict_staged_files(&mut entries);
+        assert!(!evicted_path.exists());
+        assert_eq!(entries.len(), 4);
+        for entry in &entries {
+            assert!(entry.path.exists());
+            let _ = std::fs::remove_file(&entry.path);
+        }
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[cfg(windows)]

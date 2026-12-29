@@ -11,8 +11,9 @@ import type { MarkdownNote, Stroke } from '../../types/ink';
 import * as localOcr from '../localOcr';
 import { evaluateMathNote } from '../mathNotes';
 import { computePointsBBox } from '../spatialIndex';
-import { useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
-import { hashStrokeIds } from '../transcriptionFingerprint';
+import { getWorkspaceOcrProgress, resetWorkspaceOcrProgressForTest, useWorkspaceOcr, WorkspaceOcrSubscription } from '../workspaceOcr';
+import { hashClusterGeometry, hashStrokeIds } from '../transcriptionFingerprint';
+import { scaleAround, transformSelection, translate } from '../../canvas/geometry';
 
 const board = newDocument('board', 'Workspace OCR', 'workspace-ocr');
 const targetId = `board:${board.id}` as const;
@@ -39,6 +40,7 @@ describe('workspace OCR math notes', () => {
     await act(() => root.unmount());
     resetWritingFreezeForTest();
     vi.useRealTimers();
+    resetWorkspaceOcrProgressForTest();
     await useInkStore.getState().flushPersistence();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -161,18 +163,21 @@ describe('workspace OCR math notes', () => {
     expect(evaluateMathNote(notes[0].content)?.plotPoints).toHaveLength(201);
   });
 
-  it('skips automatic OCR for oversized clusters', async () => {
-    const strokes = Array.from({ length: 121 }, (_, index) => stroke(`stroke-${index}`, [[0, 0], [15, 24]]));
+  it('recognizes intact clusters above 120 strokes', async () => {
+    const strokes = Array.from({ length: 150 }, (_, index) => stroke(`stroke-${index}`, [[0, 0], [15, 24]]));
     const initial = useInkStore.getInitialState();
     useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
       workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false },
     }, true);
-    const recognize = vi.fn(async ({ clusterId }: { clusterId: string }) => ({ clusterId, text: 'ignored', provider: 'web-backend' as const }));
+    const recognize = vi.fn(async ({ clusterId }: localOcr.OcrCluster) => ({
+      clusterId, text: 'recognized', provider: 'web-backend' as const,
+    }));
     vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
     await act(() => root.render(<Workspace />));
     await act(() => vi.advanceTimersByTimeAsync(950));
-    expect(recognize).not.toHaveBeenCalled();
-    expect(useInkStore.getState().strokesByTarget[targetId]?.every(({ transcription }) => !transcription)).toBe(true);
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(recognize.mock.calls[0][0].strokes).toHaveLength(150);
+    expect(useInkStore.getState().strokesByTarget[targetId]?.every(({ transcription }) => transcription?.text === 'recognized')).toBe(true);
   });
 
   it('short-circuits disabled OCR without traversing the stroke collection', async () => {
@@ -197,9 +202,11 @@ describe('workspace OCR math notes', () => {
   it('processes only dirty clusters and keeps remaining same-generation tasks alive after writeback', async () => {
     const first = stroke('first', [[0, 0], [10, 10]]);
     const second = stroke('second', [[200, 0], [210, 10]]);
-    const clean = { ...stroke('clean', [[400, 0], [410, 10]]), dirty: false,
-      transcription: { clusterId: 'clean-cluster', text: 'already indexed', bbox: stroke('clean', [[400, 0], [410, 10]]).bbox,
-        updatedAt: Date.now(), source: 'local-ocr' as const } };
+    const cleanStroke = stroke('clean', [[400, 0], [410, 10]]);
+    const clean = { ...cleanStroke, dirty: false,
+      transcription: { clusterId: 'clean-cluster', text: 'already indexed', bbox: cleanStroke.bbox,
+        updatedAt: Date.now(), source: 'local-ocr' as const, strokeCount: 1,
+        strokeHash: hashStrokeIds(['clean']), geometryHash: hashClusterGeometry([cleanStroke]) } };
     const strokes = [first, second, clean];
     const initial = useInkStore.getInitialState();
     useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
@@ -215,6 +222,148 @@ describe('workspace OCR math notes', () => {
     expect(recognize).toHaveBeenCalledTimes(2);
     expect(recognize.mock.calls.map(([request]) => request.clusterId)).toEqual(['ocr:first', 'ocr:second']);
     expect(useInkStore.getState().strokesByTarget[targetId]?.filter(({ transcription }) => transcription?.text.startsWith('ocr:'))).toHaveLength(2);
+  });
+
+  it('reports multi-cluster OCR progress and returns to idle on completion', async () => {
+    const strokes = [
+      stroke('progress-a', [[0, 0], [15, 24]]),
+      stroke('progress-b', [[200, 0], [215, 24]]),
+      stroke('progress-c', [[400, 0], [415, 24]]),
+    ];
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false },
+    }, true);
+    const deferred: Array<(value: localOcr.OcrTranscription) => void> = [];
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({
+      recognize: vi.fn<localOcr.OcrProvider['recognize']>(() => new Promise<localOcr.OcrTranscription>((resolve) => {
+        deferred.push(resolve);
+      })),
+    });
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: true, completed: 0, total: 3, targetId });
+    await act(() => deferred.shift()?.({ clusterId: 'ocr:progress-a', text: 'a', provider: 'web-backend' }));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: true, completed: 1, total: 3, targetId });
+    await act(() => deferred.shift()?.({ clusterId: 'ocr:progress-b', text: 'b', provider: 'web-backend' }));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: true, completed: 2, total: 3, targetId });
+    await act(() => deferred.shift()?.({ clusterId: 'ocr:progress-c', text: 'c', provider: 'web-backend' }));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: false, completed: 0, total: 0, targetId: null });
+  });
+
+  it('clears progress immediately when writing freeze aborts an active run', async () => {
+    const strokes = [stroke('abort-a', [[0, 0], [15, 24]]), stroke('abort-b', [[200, 0], [215, 24]])];
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: strokes },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false },
+    }, true);
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({
+      recognize: vi.fn(() => new Promise<localOcr.OcrTranscription>(() => undefined)),
+    });
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(getWorkspaceOcrProgress().active).toBe(true);
+    enterWritingFreeze();
+    expect(getWorkspaceOcrProgress()).toEqual({ active: false, completed: 0, total: 0, targetId: null });
+  });
+
+  it('does not activate for clean clusters and clears an active run when OCR is disabled', async () => {
+    const clean = { ...stroke('clean-progress', [[0, 0], [15, 24]]), dirty: false };
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: [clean] },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false },
+    }, true);
+    await act(() => root.render(<Workspace />));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: false, completed: 0, total: 0, targetId: null });
+
+    const pending = [stroke('disabled-a', [[0, 0], [15, 24]]), stroke('disabled-b', [[200, 0], [215, 24]])];
+    useInkStore.setState((state) => ({ strokesByTarget: { ...state.strokesByTarget, [targetId]: pending } }));
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({
+      recognize: vi.fn(() => new Promise<localOcr.OcrTranscription>(() => undefined)),
+    });
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(getWorkspaceOcrProgress().active).toBe(true);
+    await act(() => useInkStore.setState((state) => ({
+      workspaceSettings: { ...state.workspaceSettings, ocrProvider: 'disabled' },
+    })));
+    expect(getWorkspaceOcrProgress()).toEqual({ active: false, completed: 0, total: 0, targetId: null });
+  });
+
+  it.each([
+    ['translation', translate(80, 35)],
+    ['uniform scaling', scaleAround({ x: 0, y: 0 }, 2)],
+  ])('reuses transcription geometry after %s without OCR and updates its bbox', async (_name, matrix) => {
+    const original = [stroke('geo-a', [[0, 0], [8, 12]]), stroke('geo-b', [[15, 0], [23, 12]])];
+    const ids = original.map(({ id }) => id).sort();
+    const transcription = { clusterId: 'saved-geometry', text: 'x+y', bbox: {
+      minX: 0, minY: 0, maxX: 23, maxY: 12 }, updatedAt: 10, source: 'local-ocr' as const,
+      strokeCount: ids.length, strokeHash: hashStrokeIds(ids), geometryHash: hashClusterGeometry(original) };
+    const clean = original.map((item) => ({ ...item, cluster_id: transcription.clusterId, dirty: false, updatedAt: 10, transcription }));
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: clean },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false } }, true);
+    const recognize = vi.fn<localOcr.OcrProvider['recognize']>().mockResolvedValue({
+      clusterId: 'unexpected', text: 'unexpected', provider: 'web-backend',
+    });
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
+    await act(() => root.render(<Workspace />));
+    const moved = transformSelection({ strokes: clean, notes: [], clips: [], images: [], pageFrames: [] }, matrix).strokes;
+    await act(() => useInkStore.setState((state) => ({ strokesByTarget: { ...state.strokesByTarget, [targetId]: moved } })));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(recognize).not.toHaveBeenCalled();
+    const updated = useInkStore.getState().strokesByTarget[targetId] ?? [];
+    expect(updated.map(({ transcription: value }) => value?.bbox)).toEqual([
+      expect.objectContaining({ minX: moved[0].bbox.minX, minY: moved[0].bbox.minY,
+        maxX: moved[1].bbox.maxX, maxY: moved[1].bbox.maxY }),
+      expect.objectContaining({ minX: moved[0].bbox.minX, minY: moved[0].bbox.minY,
+        maxX: moved[1].bbox.maxX, maxY: moved[1].bbox.maxY }),
+    ]);
+  });
+
+  it.each([
+    ['relative stroke movement', 'move', 1, 2],
+    ['cluster merge', 'merge', 1, 2],
+    ['cluster split', 'split', 2, 1],
+    ['stroke addition', 'add', 1, 3],
+    ['stroke deletion', 'delete', 1, 1],
+  ] as const)('re-recognizes only affected groups after %s', async (_label, change, expectedCalls, expectedGroupSize) => {
+    const a = stroke('member-a', [[0, 0], [8, 12]]);
+    const b = stroke('member-b', [[15, 0], [23, 12]]);
+    const distant = stroke('member-c', [[300, 0], [308, 12]]);
+    const saveCluster = (members: Stroke[], clusterId: string): Stroke[] => {
+      const ids = members.map(({ id }) => id).sort();
+      const bbox = members.reduce((box, item) => ({ minX: Math.min(box.minX, item.bbox.minX),
+        minY: Math.min(box.minY, item.bbox.minY), maxX: Math.max(box.maxX, item.bbox.maxX),
+        maxY: Math.max(box.maxY, item.bbox.maxY) }), members[0].bbox);
+      const transcription = { clusterId, text: `text-${clusterId}`, bbox, updatedAt: 100, source: 'local-ocr' as const,
+        strokeCount: ids.length, strokeHash: hashStrokeIds(ids), geometryHash: hashClusterGeometry(members) };
+      return members.map((item) => ({ ...item, cluster_id: clusterId, dirty: false, updatedAt: 100, transcription }));
+    };
+    const firstCluster = saveCluster(change === 'merge' ? [a] : [a, b], 'group-a');
+    const secondCluster = change === 'merge' ? saveCluster([distant], 'group-b') : [];
+    let initialStrokes = [...firstCluster, ...secondCluster];
+    if (change === 'delete') initialStrokes = firstCluster;
+    const initial = useInkStore.getInitialState();
+    useInkStore.setState({ ...initial, documents: [board], strokesByTarget: { [targetId]: initialStrokes },
+      workspaceSettings: { ...initial.workspaceSettings, ocrProvider: 'pix2text', mathAutoEval: false } }, true);
+    const recognize = vi.fn(async ({ clusterId }: localOcr.OcrCluster) => ({ clusterId, text: 'updated', provider: 'web-backend' as const }));
+    vi.spyOn(localOcr, 'createLocalOcrProvider').mockReturnValue({ recognize });
+    await act(() => root.render(<Workspace />));
+
+    const move = (item: Stroke, dx: number) => ({ ...item, points: item.points.map((point) => ({ ...point, x: point.x + dx })),
+      bbox: { ...item.bbox, minX: item.bbox.minX + dx, maxX: item.bbox.maxX + dx }, dirty: true, updatedAt: 101 });
+    let edited = initialStrokes;
+    if (change === 'move') edited = [move(initialStrokes[0], 3), initialStrokes[1]];
+    if (change === 'merge') edited = [initialStrokes[0], move(initialStrokes[1], -285)];
+    if (change === 'split') edited = [initialStrokes[0], move(initialStrokes[1], 300)];
+    if (change === 'add') edited = [...initialStrokes, { ...stroke('member-new', [[9, 0], [14, 12]]), dirty: true, updatedAt: 101 }];
+    if (change === 'delete') edited = [initialStrokes[0]];
+    await act(() => useInkStore.setState((state) => ({ strokesByTarget: { ...state.strokesByTarget, [targetId]: edited } })));
+    await act(() => vi.advanceTimersByTimeAsync(950));
+    expect(recognize).toHaveBeenCalledTimes(expectedCalls);
+    expect(recognize.mock.calls.map(([request]) => request.strokes.length)).toEqual(
+      change === 'split' ? [expectedGroupSize, expectedGroupSize] : [expectedGroupSize]);
   });
 
   it.each(['= 2+3', '= diff(x^2, x)'])('keeps creating a scalar card for %s', async (text) => {

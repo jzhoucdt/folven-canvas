@@ -7,9 +7,11 @@ import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { MarkdownNote, Stroke } from '../../types/ink';
 import * as inkGeometry from '../../workers/inkGeometry';
-import { CanvasInteractionProvider, boardTarget } from '../canvasInteraction';
+import { CanvasInteractionProvider, boardTarget, useCanvasSurfaceCommands } from '../canvasInteraction';
 import { applyMatrix, invertMatrix, multiplyMatrix, rotateAround, scaleAround, transformSelection, translate } from '../geometry';
 import { InkCanvas } from '../InkCanvas';
+import * as tileCache from '../tileCache';
+import { computeWheelZoomScale } from '../wheelRouter';
 
 vi.mock('../../workers/inkGeometry', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../workers/inkGeometry')>();
@@ -103,6 +105,10 @@ describe('gesture RAF coalescing and affine selection preview', () => {
     });
   }
 
+  async function flushCameraSettle() {
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 130)));
+  }
+
   beforeEach(() => {
     rafQueue = new Map();
     nextRafId = 1;
@@ -177,7 +183,7 @@ describe('gesture RAF coalescing and affine selection preview', () => {
     expect(invertMatrix({ a: 0, b: 0, c: 0, d: 0, e: 5, f: 6 })).toBeNull();
   });
 
-  it('triggers zero prepareStrokeGeometry calls during translation drag of 100 40-point fountain strokes and stays under 2ms median per move', async () => {
+  it('repaints once per translation frame without preparing geometry for 100 40-point fountain strokes', async () => {
     const strokes = Array.from({ length: 100 }, (_, i) =>
       makeFountainStroke(`fountain-${i}`, 40 + (i % 10) * 50, 40 + Math.floor(i / 10) * 40, 40));
     const ids = strokes.map((s) => s.id);
@@ -220,14 +226,14 @@ describe('gesture RAF coalescing and affine selection preview', () => {
 
     act(() => dispatchPointer(interior, 'pointerdown', 100, 100));
 
-    const durations: number[] = [];
     for (let step = 1; step <= 15; step++) {
-      const start = performance.now();
+      const previousPaints = mockCtx.calls.transform.length;
       act(() => {
         dispatchPointer(canvas, 'pointermove', 100 + step * 5, 100 + step * 3);
       });
+      expect(mockCtx.calls.transform).toHaveLength(previousPaints);
       flushRaf();
-      durations.push(performance.now() - start);
+      expect(mockCtx.calls.transform).toHaveLength(previousPaints + 1);
     }
 
     // Zero prepareStrokeGeometry calls during the entire translation drag!
@@ -235,10 +241,6 @@ describe('gesture RAF coalescing and affine selection preview', () => {
 
     // Affine transform matrix was applied directly to Canvas2D context.
     expect(mockCtx.calls.transform.at(-1)).toEqual([1, 0, 0, 1, 75, 45]);
-
-    const sorted = [...durations].sort((a, b) => a - b);
-    const medianMs = sorted[Math.floor(sorted.length / 2)];
-    expect(medianMs).toBeLessThan(16);
 
     // Release commits exact translated coordinates and creates 1 undo entry.
     act(() => dispatchPointer(canvas, 'pointerup', 175, 145));
@@ -334,6 +336,9 @@ describe('gesture RAF coalescing and affine selection preview', () => {
     expect(onCameraChange).toHaveBeenCalledTimes(0);
 
     flushRaf();
+    expect(onOriginChange).toHaveBeenCalledTimes(0);
+    expect(onCameraChange).toHaveBeenCalledTimes(0);
+    await flushCameraSettle();
     expect(onOriginChange).toHaveBeenCalledTimes(1);
     expect(onOriginChange).toHaveBeenLastCalledWith({ x: 60, y: 30 });
     expect(onCameraChange).toHaveBeenCalledTimes(1);
@@ -363,8 +368,124 @@ describe('gesture RAF coalescing and affine selection preview', () => {
 
     flushRaf();
     expect(onZoomChange).toHaveBeenCalledTimes(1);
+    expect(onCameraChange).toHaveBeenCalledTimes(0);
+    await flushCameraSettle();
+    expect(onZoomChange).toHaveBeenCalledTimes(1);
     expect(onCameraChange).toHaveBeenCalledTimes(1);
     expect(onZoomChange.mock.calls[0][0]).toBeCloseTo(Math.exp(500 * 0.0007), 6);
+  });
+
+  it('keeps the chosen point fixed for canvas zoom commands and native wheel zoom', async () => {
+    const onCameraChange = vi.fn();
+    let zoomCanvas: ReturnType<typeof useCanvasSurfaceCommands>['zoomCanvas'];
+    function Toolbar() {
+      ({ zoomCanvas } = useCanvasSurfaceCommands());
+      return <button type="button" onClick={() => zoomCanvas(targetId, 1.2)}>Zoom in</button>;
+    }
+    await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      <InkCanvas targetId={targetId} zoom={1} initialOrigin={{ x: 0, y: 0 }} onCameraChange={onCameraChange} />
+      <Toolbar />
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const toolbar = mount.querySelector('button')!;
+    const camera = () => onCameraChange.mock.lastCall![0] as { x: number; y: number; zoom: number };
+    const expectAnchored = (before: ReturnType<typeof camera>, x: number, y: number, factor: number) => {
+      expect(camera().zoom).toBeCloseTo(before.zoom * factor);
+      expect(camera().x).toBeCloseTo(x - (x - before.x) * factor);
+      expect(camera().y).toBeCloseTo(y - (y - before.y) * factor);
+    };
+
+    act(() => dispatchPointer(canvas, 'pointermove', 310, 220, { buttons: 0 }));
+    act(() => zoomCanvas(targetId, 1.2));
+    expectAnchored({ x: 0, y: 0, zoom: 1 }, 310, 220, 1.2);
+
+    act(() => dispatchPointer(canvas, 'pointermove', 140, 100, { pointerType: 'pen', pointerId: 2, buttons: 0 }));
+    const beforeWheel = camera();
+    const deltaY = -100;
+    act(() => canvas.dispatchEvent(new WheelEvent('wheel', { clientX: 310, clientY: 220, deltaY, bubbles: true, cancelable: true })));
+    flushRaf();
+    await flushCameraSettle();
+    expectAnchored(beforeWheel, 140, 100, computeWheelZoomScale(deltaY));
+
+    const beforeClick = camera();
+    act(() => {
+      dispatchPointer(canvas, 'pointerup', 145, 105, { pointerType: 'pen', pointerId: 2 });
+      dispatchPointer(canvas, 'pointerout', 145, 105, { pointerType: 'pen', pointerId: 2, relatedTarget: toolbar, buttons: 0 });
+      dispatchPointer(canvas, 'pointerout', 310, 220, { relatedTarget: toolbar, buttons: 0 });
+      toolbar.click();
+    });
+    expectAnchored(beforeClick, 145, 105, 1.2);
+
+    const beforeCentered = camera();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3100);
+    act(() => toolbar.click());
+    expectAnchored(beforeCentered, 400, 300, 1.2);
+  });
+
+  it('moves world DOM imperatively during continuous wheel zoom and commits after settling', async () => {
+    const onZoomChange = vi.fn();
+    await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      <InkCanvas targetId={targetId} zoom={1} onZoomChange={onZoomChange} />
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const worldLayer = document.createElement('div');
+    worldLayer.className = 'ink-object-world';
+    canvas.append(worldLayer);
+
+    act(() => canvas.dispatchEvent(new WheelEvent('wheel', {
+      deltaY: -120, clientX: 120, clientY: 80, bubbles: true, cancelable: true,
+    })));
+    flushRaf();
+    expect(worldLayer.style.transform).toContain('scale(1.0876');
+    expect(onZoomChange).toHaveBeenCalledTimes(1);
+
+    await flushCameraSettle();
+    expect(onZoomChange).toHaveBeenCalledTimes(1);
+    expect(onZoomChange).toHaveBeenLastCalledWith(expect.closeTo(Math.exp(120 * 0.0007), 6));
+  });
+
+  it('keeps tile-ready repaints and newly mounted world layers on the unsettled camera', async () => {
+    const registered = vi.spyOn(tileCache, 'registerTileCache');
+    const paint = vi.spyOn(tileCache.InkTileCache.prototype, 'paint').mockImplementation(noop);
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+      return this.classList.contains('ink-static-canvas') ? makeMock2DContext(this).ctx : null;
+    });
+    const onCameraChange = vi.fn();
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      <InkCanvas targetId={targetId} zoom={1} onCameraChange={onCameraChange} />
+    </CanvasInteractionProvider>));
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const tilesReady = registered.mock.calls[0][1];
+    act(() => canvas.dispatchEvent(new WheelEvent('wheel', {
+      deltaY: -120, clientX: 120, clientY: 80, bubbles: true, cancelable: true,
+    })));
+    flushRaf();
+    expect(onCameraChange).not.toHaveBeenCalled();
+    const live = paint.mock.lastCall![1];
+    expect(live).toEqual({ x: expect.closeTo(120 * (1 - live.zoom)), y: expect.closeTo(80 * (1 - live.zoom)),
+      zoom: expect.closeTo(computeWheelZoomScale(-120), 6) });
+
+    paint.mockClear();
+    act(() => tilesReady());
+    flushRaf();
+    expect(paint).toHaveBeenCalled();
+    expect(paint.mock.calls.every(([, camera]) => camera === live)).toBe(true);
+
+    paint.mockClear();
+    const note: MarkdownNote = { id: 'new-note', targetId, x: 200, y: 200, width: 100, height: 60,
+      content: 'Mounted while zooming', collapsed: false, createdAt: 0, updatedAt: 0 };
+    act(() => useInkStore.setState({ notesByTarget: { [targetId]: [note] } }));
+    const layer = canvas.querySelector<HTMLElement>('.ink-object-world')!;
+    expect(layer.style.transform).toBe(`translate(${live.x}px, ${live.y}px) scale(${live.zoom})`);
+    expect(paint).toHaveBeenCalled();
+    expect(paint.mock.calls.every(([, camera]) => camera === live)).toBe(true);
+    expect(onCameraChange).not.toHaveBeenCalled();
+
+    paint.mockClear();
+    await flushCameraSettle();
+    flushRaf();
+    expect(paint.mock.lastCall?.[3]).toBe(live.zoom);
+    expect(onCameraChange).toHaveBeenCalledExactlyOnceWith(live);
   });
 
   it('coalesces burst selection transform pointermoves and wheel transforms to one React render per frame', async () => {

@@ -1,6 +1,7 @@
 """Typed canvas mutations translated to ordinary InkOS sync operations."""
 
 import json
+import math
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from server.app.services.acl_service import PermissionDeniedError
 from server.app.services.spatial_index import element_bbox, element_kind, normalize_bbox
 from server.app.services.sync_service import ConflictError
+from server.app.stroke_codec import decode_compact_points, encode_compact_points, translate_compact_points
 from ..ink_store import append_operations, make_operation, millis
 from .common import (Box, Canvas, Id, UNTRUSTED_CONTENT_NOTICE, Version, ai_layer, batch_id,
                      box_value, check_document, frame_untrusted_fields, history, ink_box, session)
@@ -95,7 +97,7 @@ _mutation = TypeAdapter(Mutation)
 
 
 _RAW_GEOMETRY_FIELDS = frozenset({
-    "points", "rawPoints", "pt", "pts", "pressure", "pressures", "tilt", "timestamps",
+    "points", "compactPoints", "rawPoints", "pt", "pts", "pressure", "pressures", "tilt", "timestamps",
 })
 
 
@@ -187,32 +189,64 @@ def _ensure_ai_layer(canvas, operations):
     append_operations(store, canvas.owner, [layer_operation(canvas, [*layers, layer])])
 
 
-def _transform(value, change):
-    old = element_bbox(value)
-    if not old:
-        raise ValueError("Cannot transform an element without geometry")
-    box = normalize_bbox(box_value(change.newBbox))
-    if change.operation == "move":
-        box.update(width=old["width"], height=old["height"])
-    if min(box["width"], box["height"]) <= 0:
-        raise ValueError("Expected positive width and height")
-    if change.collection != "strokes":
-        w, h = ("w", "h") if change.collection == "pageFrames" else ("width", "height")
-        value.update(x=value["x"] + box["x"] - old["x"], y=value["y"] + box["y"] - old["y"])
-        if change.operation == "resize":
-            value.update({w: box["width"], h: box["height"]})
-        return
-    if not old["width"] or not old["height"]:
-        raise ValueError("Degenerate stroke bounds")
+def _resize_snapped_ellipse(shape, sx, sy):
+    rx, ry = shape["rx"], shape["ry"]
+    angle = shape.get("angle", 0)
+    if not angle or sx == sy:
+        rx, ry = rx * sx, ry * sy
+    else:
+        c, s = math.cos(angle), math.sin(angle)
+        u, v = sx * c * rx, sy * s * rx
+        a, b = -sx * s * ry, sy * c * ry
+        xx, yy, xy = u * u + a * a, v * v + b * b, u * v + a * b
+        rx = math.sqrt((xx + yy + math.hypot(xx - yy, 2 * xy)) / 2)
+        ry = abs(u * b - v * a) / rx if rx else 0
+        shape["angle"] = math.atan2(2 * xy, xx - yy) / 2
+    shape.update(rx=rx, ry=ry, kind="circle" if abs(rx - ry) < .001 else "ellipse")
 
-    def mapped(axis, coordinate):
-        length = "width" if axis == "x" else "height"
-        return box[axis] + (coordinate - old[axis]) * box[length] / old[length]
+
+def _transform_stroke(value, box, moving):
+    compact = "compactPoints" in value
+    decoded = None
+    old = None
+    if compact:
+        if moving and value.get("bbox") is not None:
+            try:
+                old = normalize_bbox(value["bbox"])
+            except ValueError:
+                pass
+        elif not moving:
+            decoded = decode_compact_points(value["compactPoints"])
+    if old is None:
+        source = value
+        if decoded is not None:
+            source = {**value, "points": [*decoded, *(value.get("points") or [])]}
+            source.pop("compactPoints")
+        old = element_bbox(source, pad_degenerate=not compact)
+    if old is None:
+        raise ValueError("Cannot transform a stroke without geometry")
+
+    if moving:
+        dx, dy = box["x"] - old["x"], box["y"] - old["y"]
+        if compact:
+            dx, dy = translate_compact_points(value["compactPoints"], dx, dy)
+        offsets = {"x": dx, "y": dy}
+
+        def mapped(axis, coordinate):
+            return coordinate + offsets[axis]
+    else:
+        def mapped(axis, coordinate):
+            length = "width" if axis == "x" else "height"
+            fraction = (coordinate - old[axis]) / old[length] if old[length] else 0
+            return box[axis] + fraction * box[length]
 
     def point(p):
         return {**p, "x": mapped("x", p["x"]), "y": mapped("y", p["y"])}
 
-    value["points"] = [point(p) for p in value["points"]]
+    if decoded is not None:
+        value["compactPoints"] = encode_compact_points([point(p) for p in decoded])
+    if value.get("points"):
+        value["points"] = [point(p) for p in value["points"]]
     if shape := value.get("shape"):
         for key in ("x1", "x2", "y1", "y2"):
             shape[key] = mapped(key[0], shape[key])
@@ -220,14 +254,38 @@ def _transform(value, change):
         snapped["points"] = [point(p) for p in snapped["points"]]
         if snapped.get("center"):
             snapped["center"] = point(snapped["center"])
+        if not moving and "rx" in snapped and "ry" in snapped:
+            sx = box["width"] / old["width"] if old["width"] else 0
+            sy = box["height"] / old["height"] if old["height"] else 0
+            _resize_snapped_ellipse(snapped, sx, sy)
     if value.get("rulerSnap"):
         value["rulerSnap"] = {key: point(p) for key, p in value["rulerSnap"].items()}
-    value["bbox"] = ink_box(box)
-    if value.get("transcription"):
-        value["transcription"]["bbox"] = value["bbox"]
+    def mapped_box(bounds):
+        return ink_box([mapped(key[0], bounds[key]) for key in ("x1", "y1", "x2", "y2")])
+
+    value["bbox"] = mapped_box(old) if moving else ink_box(box)
+    if (transcription := value.get("transcription")) and transcription.get("bbox") is not None:
+        transcription["bbox"] = mapped_box(normalize_bbox(transcription["bbox"]))
 
 
-def _validate_geometry(canvas, collection, value):
+def _transform(value, change):
+    box = normalize_bbox(box_value(change.newBbox))
+    moving = change.operation == "move"
+    if not moving and min(box["width"], box["height"]) <= 0:
+        raise ValueError("Expected positive width and height")
+    if change.collection == "strokes":
+        _transform_stroke(value, box, moving)
+        return
+    old = element_bbox(value)
+    if not old:
+        raise ValueError("Cannot transform an element without geometry")
+    w, h = ("w", "h") if change.collection == "pageFrames" else ("width", "height")
+    value.update(x=value["x"] + box["x"] - old["x"], y=value["y"] + box["y"] - old["y"])
+    if not moving:
+        value.update({w: box["width"], h: box["height"]})
+
+
+def _validate_geometry(canvas, collection, value, *, transformed_compact=False):
     if collection in ("docRefs", "pageFrames"):
         source = value.get("docId")
         if not isinstance(source, str) or not source:
@@ -236,21 +294,30 @@ def _validate_geometry(canvas, collection, value):
         if collection == "pageFrames" and (type(value.get("page")) is not int or value["page"] < 1):
             raise ValueError("pageFrames require a one-based page number")
     if collection == "strokes":
-        if not isinstance(value.get("points"), list) or not value["points"]:
-            raise ValueError("A stroke requires points")
-        if not all(isinstance(point, dict) for point in value["points"]):
-            raise ValueError("Stroke points must have x and y coordinates")
+        if "compactPoints" not in value:
+            if not isinstance(value.get("points"), list) or not value["points"]:
+                raise ValueError("A stroke requires points or compactPoints")
+            if not all(isinstance(point, dict) for point in value["points"]):
+                raise ValueError("Stroke points must have x and y coordinates")
         value.setdefault("brush", {"id": "ink-gel", "kind": "gel", "name": "Gel", "size": 2,
                                    "color": "#222222", "opacity": 1, "smoothing": 0})
         value.setdefault("dirty", False)
         value.setdefault("cluster_id", None)
+        if transformed_compact:
+            # The transform shifted existing wire origins or encoded freshly mapped points.
+            normalize_bbox(value["bbox"])
+            return
     if collection == "notes":
         value.setdefault("width", 320)
         value.setdefault("height", 120)
         value.setdefault("collapsed", False)
         if not isinstance(value.get("content"), str):
             raise ValueError("A note requires content")
-    bounds = element_bbox(value)
+    compact = collection == "strokes" and "compactPoints" in value
+    try:
+        bounds = element_bbox(value, strict=compact)
+    except ValueError as exc:
+        raise ValueError(f"Invalid compactPoints stroke: {exc}") from exc
     if not bounds or min(bounds["width"], bounds["height"]) <= 0:
         raise ValueError("Expected valid element geometry")
     if collection == "strokes":
@@ -302,8 +369,12 @@ def commit_mutations(canvas, changes, base):
                 for field in ("width", "height"):
                     if field in patch:
                         patch[field[0]] = patch.pop(field)
-            if change.collection == "strokes" and "points" in patch:
+            if change.collection == "strokes" and ("points" in patch or "compactPoints" in patch):
                 value.pop("bbox", None)
+                if "compactPoints" not in patch:
+                    value.pop("compactPoints", None)
+                if "points" not in patch:
+                    value.pop("points", None)
             value.update(patch)
         if value is not None:
             for field in ("authorUserId", "via", "baseVersion", "batchId"):
@@ -311,7 +382,8 @@ def commit_mutations(canvas, changes, base):
             value.update(id=change.entityId, targetId=canvas.target, updatedAt=stamp)
             value.setdefault("createdAt", stamp)
             value.setdefault("layerId", ai_layer(store))
-            _validate_geometry(canvas, change.collection, value)
+            _validate_geometry(canvas, change.collection, value,
+                               transformed_compact=isinstance(change, Transform) and "compactPoints" in value)
         pending[key] = {**make_operation(canvas.doc_id, *key, stamp, value), "batchId": batch, "baseVersion": base}
     operations = list(pending.values())
     _ensure_ai_layer(canvas, operations)

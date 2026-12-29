@@ -11,6 +11,7 @@ from ..collab_canvas import (
 )
 from ..cloud_storage_db import blob_references
 from ..db import SHARE_ANNOTATIONS, SNAPSHOT_COLLECTION, Database, wire_operation
+from ..stroke_codec import COMPACT_COORDINATE_SCALE
 from ..transcription import normalize_operation_transcription
 from .acl_service import AclService, PermissionDeniedError, UserIdentity
 from .spatial_index import SpatialIndex
@@ -69,9 +70,13 @@ class SyncService(WorkspaceOperations):
         self.share_room_hub = share_room_hub
         self.spatial_index = _SPATIAL_INDEX
 
-    def assert_mcp_session(self, run, actor):
-        if actor.via == "mcp" and not actor.scopes.intersection({"write", "admin", "write_any_layer"}):
+    def assert_mcp_session(self, run, actor, *, layout_operation=False):
+        ordinary_write = actor.scopes.intersection({"write", "admin", "write_any_layer"})
+        layout_write = layout_operation and "layout_human_layers" in actor.scopes
+        if actor.via == "mcp" and not (ordinary_write or layout_write):
             raise PermissionDeniedError("Read-only MCP token")
+        if layout_operation and actor.role in {"viewer", "commenter"}:
+            raise PermissionDeniedError("Layout writes require an editable workspace role")
         if actor.token_hash:
             if actor.delegated_from == "__service__" and actor.token_hash.startswith("service:"):
                 return
@@ -98,9 +103,9 @@ class SyncService(WorkspaceOperations):
         self.acl.assert_can_write(actor, kind, key, run=run)
         return workspace
 
-    def _check_layers(self, run, actor, op, previous, workspace, *, workspace_owner=None):
+    def _check_layers(self, run, actor, op, previous, workspace, *, workspace_owner=None, layout_operation=False):
         ai_layer = f"ai-{actor.user_id}"
-        restricted = "write_any_layer" not in actor.scopes
+        restricted = "write_any_layer" not in actor.scopes and not layout_operation
         value = op.get("value") or {}
         if op["collection"] == "documents" and op["action"] == "put" and restricted:
             before = (previous or {}).get("layers") or []
@@ -173,7 +178,8 @@ class SyncService(WorkspaceOperations):
             raise CanvasRuleError("BLOB_SCOPE_FORBIDDEN", "Attachment is outside the visible workspace")
 
     def apply_batch(self, ops, actor: UserIdentity, *, publish=True, validate=None, share_id=None,
-                    pending_publications=None, _plan=None, room_share=None):
+                    pending_publications=None, _plan=None, room_share=None, layout_operation=False,
+                    layout_revert=False):
         operations = []
         for op in ops:
             raw = op.model_dump(exclude_unset=True) if hasattr(op, "model_dump") else op
@@ -323,7 +329,7 @@ class SyncService(WorkspaceOperations):
 
         def prepare(run, op):
             nonlocal owner
-            self.assert_mcp_session(run, actor)
+            self.assert_mcp_session(run, actor, layout_operation=layout_operation or layout_revert)
             bind_child(run, op)
             workspace, canvas_owner, policy = context(run, op)
             if not room_share:
@@ -359,7 +365,13 @@ class SyncService(WorkspaceOperations):
                 raise ConflictError(op["entityId"], base, cursor, author)
             if actor.via == "mcp":
                 mcp_ws_owner = resolve_workspace_owner(run, workspace, actor.user_id) if workspace else None
-                self._check_layers(run, actor, op, previous, workspace, workspace_owner=mcp_ws_owner)
+                self._check_layers(run, actor, op, previous, workspace, workspace_owner=mcp_ws_owner,
+                                   layout_operation=layout_operation or layout_revert)
+            if layout_operation:
+                if op.get("batchId", "").startswith("b_layout_") is False or op["action"] != "put":
+                    raise PermissionDeniedError("Invalid layout batch operation")
+                if op["collection"] == "strokes":
+                    self._validate_layout_stroke(previous, op.get("value"))
             protect = bool(policy and policy.get("protect_owner_layer"))
             governed = bool(policy and policy.get("link_access") is not None)
             nickname = None
@@ -436,9 +448,10 @@ class SyncService(WorkspaceOperations):
             if annotate:
                 group = op.get("batchId") or (retry and retry["batch_id"]) or batch_id
                 op.update(authorUserId=actor.user_id, via=actor.via, batchId=group)
+            keep_previous = actor.via == "mcp" or bool(op.get("batchId"))
             return (
                 actor.user_id, actor.via, op.get("batchId") or batch_id, base,
-                json.dumps(previous) if previous is not None else None,
+                json.dumps(previous) if previous is not None and keep_previous else None,
                 "shared" if workspace else "personal", workspace or actor.user_id, nickname,
             )
 
@@ -454,6 +467,70 @@ class SyncService(WorkspaceOperations):
             if pending_publications is not None and cursors:
                 pending_publications.append((operations, cursors))
         return [cursor for op, cursor in zip(operations, cursors, strict=True) if op.get("opId") not in inserted_layers]
+
+    @staticmethod
+    def _validate_layout_stroke(previous, value):
+        if not isinstance(previous, dict) or not isinstance(value, dict):
+            raise ValueError("Layout batches can only translate existing strokes")
+        excluded = {"bbox", "shape", "snappedShape", "rulerSnap", "transcription", "points", "compactPoints", "updatedAt"}
+        if any(previous.get(key) != value.get(key) for key in previous.keys() | value.keys() if key not in excluded):
+            raise ValueError("Layout batch changed stroke metadata")
+        if previous.get("compactPoints") is not None:
+            before, after = previous["compactPoints"], value.get("compactPoints")
+            if not isinstance(after, dict):
+                raise ValueError("Layout batch changed compact stroke data")
+            if any(before.get(key) != after.get(key) for key in before.keys() | after.keys() if key not in {"x0", "y0"}):
+                raise ValueError("Layout batch changed compact stroke metadata")
+            dx = (after.get("x0", 0) - before.get("x0", 0)) / COMPACT_COORDINATE_SCALE
+            dy = (after.get("y0", 0) - before.get("y0", 0)) / COMPACT_COORDINATE_SCALE
+        else:
+            before, after = previous.get("points"), value.get("points")
+            if not isinstance(before, list) or not isinstance(after, list) or len(before) != len(after):
+                raise ValueError("Layout batch changed stroke points")
+            if not before:
+                raise ValueError("Layout batch requires stroke geometry")
+            dx, dy = after[0].get("x", 0) - before[0].get("x", 0), after[0].get("y", 0) - before[0].get("y", 0)
+            for old, new in zip(before, after, strict=True):
+                if (new.get("x", 0) - old.get("x", 0), new.get("y", 0) - old.get("y", 0)) != (dx, dy):
+                    raise ValueError("Layout batch must use a rigid translation")
+                if {key: item for key, item in old.items() if key not in {"x", "y"}} != {
+                        key: item for key, item in new.items() if key not in {"x", "y"}}:
+                    raise ValueError("Layout batch changed point metadata")
+
+        def translated(item):
+            if isinstance(item, dict):
+                result = {}
+                for key, child in item.items():
+                    delta = (dx if key in {"x", "x1", "x2", "minX", "maxX"} else
+                             dy if key in {"y", "y1", "y2", "minY", "maxY"} else 0)
+                    result[key] = child + delta if delta and isinstance(child, (int, float)) else translated(child)
+                return result
+            if isinstance(item, list):
+                return [translated(child) for child in item]
+            return item
+
+        for key in ("bbox", "shape", "snappedShape", "rulerSnap", "transcription"):
+            if previous.get(key) != value.get(key) and translated(previous.get(key)) != value.get(key):
+                raise ValueError(f"Layout batch changed stroke {key} geometry")
+
+    def apply_layout_batch(self, ops, actor, *, publish=True, pending_publications=None):
+        if not ops or any(op.get("batchId", "").startswith("b_layout_") is False for op in ops):
+            raise ValueError("Invalid layout batch")
+        if any(op.get("action") != "put" for op in ops):
+            raise ValueError("Layout batches cannot delete entities")
+        if any(op.get("collection") not in {"strokes", "workspaceSnapshots"} for op in ops):
+            raise ValueError("Layout batches can only translate strokes and save a restore point")
+        stroke_batches = {op["batchId"] for op in ops if op["collection"] == "strokes"}
+        snapshots = [op for op in ops if op["collection"] == "workspaceSnapshots"]
+        if len(stroke_batches) != 1 or len(snapshots) != 1 or ops[0] is not snapshots[0]:
+            raise ValueError("A layout batch requires one leading restore snapshot and one stroke batch")
+        layout_batch_id = next(iter(stroke_batches))
+        snapshot = snapshots[0].get("value") or {}
+        if (snapshot.get("label") != layout_batch_id
+                or snapshots[0].get("batchId") != f"b_layout_snapshot_{layout_batch_id.removeprefix('b_layout_')}"):
+            raise ValueError("Layout restore snapshot is not linked to the stroke batch")
+        return self.apply_batch(ops, actor, publish=publish, pending_publications=pending_publications,
+                                layout_operation=True)
 
     def publish(self, ops, cursors, *, owner=None):
         self.spatial_index.invalidate(ops)
@@ -482,9 +559,19 @@ class SyncService(WorkspaceOperations):
 
     def _revert(self, batch_id, actor, skip_modified, **options):
         result = {"batchId": batch_id, "reverted": [], "skipped": []}
+        layout_batch = batch_id.startswith("b_layout_")
 
         def plan(run):
-            self.assert_mcp_session(run, actor)
+            self.assert_mcp_session(run, actor, layout_operation=layout_batch)
+            if layout_batch:
+                snapshot_batch = f"b_layout_snapshot_{batch_id.removeprefix('b_layout_')}"
+                for snapshot_row in self.db.batch_operations(actor.user_id, snapshot_batch, run=run):
+                    candidate = json.loads(snapshot_row["payload"])
+                    value = candidate.get("value") or {}
+                    if (candidate.get("collection") == "workspaceSnapshots" and candidate.get("action") == "put"
+                            and value.get("label") == batch_id):
+                        result["restoreSnapshotId"] = value.get("id")
+                        break
             entities = {}
             for row in self.db.batch_operations(actor.user_id, batch_id, run=run):
                 op = json.loads(row["payload"])
@@ -493,13 +580,18 @@ class SyncService(WorkspaceOperations):
                 first, _ = entities.get(key, (row, None))
                 entities[key] = first, row
             inverse = []
+            conflicts = []
             for first, last in entities.values():
                 op = json.loads(last["payload"])
                 _, _, namespace = resolve_target(self.db, run, op)
                 current = self.db.entity_history(run, actor.user_id, op["collection"], op["entityId"], namespace,
                                                  document_id=op["documentId"])
-                if not current or (skip_modified and current["latest_cursor"] != last["cursor"]):
-                    result["skipped"].append({"entityId": op["entityId"], "reason": "modified_after_batch"})
+                if not current or ((layout_batch or skip_modified) and current["latest_cursor"] != last["cursor"]):
+                    conflict = {"entityId": op["entityId"], "reason": "modified_after_batch"}
+                    if layout_batch:
+                        conflicts.append(conflict)
+                    else:
+                        result["skipped"].append(conflict)
                     continue
                 previous = json.loads(first["previous_value"]) if first["previous_value"] is not None else None
                 timestamp = max(int(time.time() * 1000), json.loads(current["payload"])["timestamp"] + 1)
@@ -510,7 +602,11 @@ class SyncService(WorkspaceOperations):
                     "timestamp": timestamp, "baseVersion": current["latest_cursor"],
                 })
                 result["reverted"].append(op["entityId"])
+            if layout_batch and conflicts:
+                result.update(reverted=[], skipped=conflicts, conflicts=conflicts, conflict=True,
+                              allOrNothingRejected=True)
+                return []
             return inverse
 
-        cursors = self.apply_batch([], actor, _plan=plan, **options)
+        cursors = self.apply_batch([], actor, _plan=plan, layout_revert=layout_batch, **options)
         return cursors, result

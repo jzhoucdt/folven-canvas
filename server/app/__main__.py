@@ -8,8 +8,8 @@ import secrets
 import uvicorn
 
 from .config import (
-    DEFAULT_UVICORN_WORKERS,
     positive_int_env,
+    resolve_uvicorn_workers,
     ws_max_frame_bytes,
     ws_per_message_deflate_enabled,
 )
@@ -22,7 +22,7 @@ def uvicorn_run_kwargs() -> dict:
     return {
         "host": os.getenv("HOST", "127.0.0.1"),
         "port": positive_int_env("PORT", 8000),
-        "workers": positive_int_env("INKOS_UVICORN_WORKERS", DEFAULT_UVICORN_WORKERS),
+        "workers": resolve_uvicorn_workers(),
         "ws": ws_protocol,
         "ws_per_message_deflate": ws_per_message_deflate_enabled(),
         "ws_max_size": ws_max_frame_bytes(),

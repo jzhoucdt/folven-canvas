@@ -1,6 +1,7 @@
 import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure } from '../engine/pressure';
 import type { SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
+import { decimatePointsForZoom } from '../engine/lod';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 
@@ -213,6 +214,7 @@ export function drawStroke(
   dimmed = false,
   opaqueComposite = false,
   previewLegacyWithV2 = false,
+  compactGeometryAfterPathCache = false,
 ): void {
   const { brush, snappedShape, shape } = stroke;
   if (!shape && !stroke.points.length) return;
@@ -235,7 +237,13 @@ export function drawStroke(
   if (!path) {
     path = new Path2D();
     traceStroke(path, stroke, prepared);
-    if (cache) pathCache.set(cacheKey, path);
+    if (cache) {
+      pathCache.set(cacheKey, path);
+      if (compactGeometryAfterPathCache && geometry) {
+        geometry.outlineSubpaths = undefined;
+        geometry.outline = undefined;
+      }
+    }
   }
   if (shape) {
     const paint = shapePaint(shape, layerOpacity, dimmed, isDarkSurface);
@@ -285,4 +293,75 @@ export function drawStroke(
     tracePencilGrain(stroke, prepared?.points ?? stroke.points, (x, y, size) => ctx.fillRect(x, y, size, size));
   }
   ctx.restore();
+}
+
+export interface OverviewStrokeBatch {
+  add(stroke: Stroke, layerOpacity?: number): boolean;
+  flush(): void;
+}
+
+/** Coalesces compatible centerline strokes into a single Canvas stroke at overview zooms. */
+export function createOverviewStrokeBatch(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  zoom: number,
+  darkPaper = false,
+): OverviewStrokeBatch {
+  let key = '';
+  let color = '';
+  let alpha = 1;
+  let width = 1;
+  let hasPath = false;
+  const flush = () => {
+    if (!hasPath) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = width;
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+    hasPath = false;
+    key = '';
+  };
+  return {
+    flush,
+    add(stroke, layerOpacity = 1) {
+      const { brush, points } = stroke;
+      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon') {
+        flush();
+        return false;
+      }
+      const style = strokeStyle(stroke);
+      const nextColor = adaptStrokeColorForSurface(brush.color, darkPaper, brush.kind);
+      const nextAlpha = style.opacity * layerOpacity;
+      const screenWidth = Math.max(.25, Math.round(brush.size * zoom * 4) / 4);
+      const nextWidth = screenWidth / zoom;
+      const nextKey = `${nextColor}|${nextAlpha}|${screenWidth}`;
+      if (hasPath && key !== nextKey) flush();
+      if (!hasPath) {
+        key = nextKey;
+        color = nextColor;
+        alpha = nextAlpha;
+        width = nextWidth;
+        ctx.beginPath();
+        hasPath = true;
+      }
+      const span = Math.hypot(stroke.bbox.maxX - stroke.bbox.minX, stroke.bbox.maxY - stroke.bbox.minY) * zoom;
+      if (span < 2) {
+        ctx.moveTo(points[0].x, points[0].y);
+        const last = points[points.length - 1];
+        if (last !== points[0]) ctx.lineTo(last.x, last.y);
+        else ctx.lineTo(last.x + .001, last.y);
+      } else {
+        const samples = decimatePointsForZoom(points, zoom);
+        const first = samples[0];
+        if (first) {
+          ctx.moveTo(first.x, first.y);
+          for (let index = 1; index < samples.length; index++) ctx.lineTo(samples[index].x, samples[index].y);
+          if (samples.length === 1) ctx.lineTo(first.x + .001, first.y);
+        }
+      }
+      return true;
+    },
+  };
 }

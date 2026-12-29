@@ -11,6 +11,28 @@
 }
 .ink-canvas.ink-pan { cursor: grab; }
 .ink-canvas.ink-pan:active { cursor: grabbing; }
+.ink-stylus-hint {
+  position: absolute;
+  z-index: 8;
+  top: 12px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: max-content;
+  max-width: min(760px, calc(100% - 24px));
+  padding: 9px 12px;
+  color: var(--ink-text-primary);
+  font-size: var(--ink-fs-sm);
+  line-height: 1.45;
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+.ink-stylus-hint > span { flex: 1 1 420px; }
+.ink-stylus-hint > button { flex: none; padding: 4px 8px; border: 0; border-radius: 8px; color: var(--ink-text-secondary); cursor: pointer; }
+.ink-stylus-hint > button:hover { background: var(--lg-well-hover); color: var(--ink-text-primary); }
 .ink-canvas.ink-selection-focus {
   cursor: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M10 2 L10 6 M10 14 L10 18 M2 10 L6 10 M14 10 L18 10" stroke="%2316171A" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M10 2 L10 6 M10 14 L10 18 M2 10 L6 10 M14 10 L18 10" stroke="%23FFF" stroke-width="0.6" fill="none" stroke-linecap="round"/></svg>') 10 10, move;
 }
@@ -60,7 +82,7 @@
 @media (prefers-reduced-motion: reduce) {
   .ink-nib-locate::after { animation-duration: 1ms; }
 }
-.ink-canvas:has(.ink-nib[style*="visibility: visible"]) { cursor: none; }
+.ink-canvas[data-nib-visible="true"] { cursor: none; }
 .ink-canvas .ink-canvas-pill {
   position: absolute;
   transform: translate(-50%, -100%);
@@ -93,6 +115,48 @@
   transition: none;
 }
 .ink-canvas .ink-side-pill { z-index: 4; }
+.ink-canvas .ink-layer-block-notice {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--ink-text-primary, var(--text-primary));
+  pointer-events: auto;
+  white-space: nowrap;
+}
+.ink-canvas .ink-layer-block-notice-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ink-canvas .ink-layer-block-notice-action {
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  background: var(--accent);
+  color: #fff;
+}
+.ink-canvas .ink-layer-block-notice-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-text-secondary, var(--text-secondary));
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+}
 .ink-math-wave-bar {
   position: absolute;
   z-index: 3;

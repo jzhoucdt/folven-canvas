@@ -1,5 +1,5 @@
 import type { BrushPreset, Stroke, StrokePoint } from '../../types/ink';
-import { rulerSmoothingThreshold } from '../pressure';
+import { activeRulerSnap, rulerSmoothingThreshold } from '../pressure';
 import { buildDynamicsProfile, trimStationaryTail } from './dynamicsProfile';
 import { buildEllipticalNibOutline } from './ellipticalNibOutline';
 import { modelStrokeV2, predictStrokeEnd } from './strokeModeler';
@@ -8,12 +8,12 @@ import type { V2BuildOptions, V2OutlineResult } from './types';
 
 export function shouldUseInkEngineV2(
   stroke: Pick<Stroke, 'brush' | 'engineVersion' | 'rulerSnap' | 'snappedShape' | 'shape'>,
-  previewLegacy = false,
+  _previewLegacy = true,
 ): boolean {
-  const { brush, engineVersion, rulerSnap, snappedShape, shape } = stroke;
+  const { brush, engineVersion, snappedShape, shape } = stroke;
   return (brush.kind === 'fountain' || brush.kind === 'gel') &&
-    !rulerSnap && !snappedShape && !shape && brush.smoothing < rulerSmoothingThreshold &&
-    (engineVersion === 2 || (engineVersion === undefined && previewLegacy));
+    !activeRulerSnap(stroke) && !snappedShape && !shape && brush.smoothing < rulerSmoothingThreshold &&
+    engineVersion !== 1;
 }
 
 export function buildStrokeOutlineV2(

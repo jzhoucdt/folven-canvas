@@ -3,7 +3,10 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { Check, Feather, LayoutGrid, PanelBottom, Pencil, Plus, RotateCcw, Trash2, Undo2, Wrench, type LucideIcon } from 'lucide-react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
-import { normalizeUiScale, selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
+import {
+  DEFAULT_HIGHLIGHTER_QUICK_INKS, DEFAULT_WRITING_QUICK_INKS, normalizeUiScale, quickInkGroupForBrush,
+  sanitizeQuickInkSlots, selectCanRedo, selectCanUndo, useInkStore,
+} from '../store/useInkStore';
 import { DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS, defaultBrushes, type WheelSlotInput } from '../store/toolSets';
 import { resolveMathAutoMode } from '../store/libraryState';
 import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, ToolSet, WheelSlotConfig, WheelToolKind, MathAutoMode } from '../types/ink';
@@ -13,17 +16,17 @@ import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
   MONOCHROME_LENS_RAMP, PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, buildInkLensGradient, normalizeHex, prismAngleForColor,
-  prismColorAtAngle, relativeLuminance, resolveQuickInks, rgbToHex, sameHex, visibleInkOnDark,
+  prismColorAtAngle, relativeLuminance, rgbToHex, sameHex, visibleInkOnDark,
 } from './colorWheelPalette';
 import {
   FloatingPanel, SelectionBadge, ShapeGlyph,
   brushLabels, localizeBrushName, penKinds, placeBeside, shapeLabels, useDarkPenSurface, engineeringModes, type PenKind,
 } from './penBoxShared';
 import { progressToValue, valueToProgress } from './penSliderScale';
-import {
-  attributeRange, clampAttribute, formatSize, useOutsideDismiss, usePenBoxController, useRadialWheelInput,
+import { usePenBoxController, useRadialWheelInput, attributeRange, clampAttribute, formatSize, useOutsideDismiss,
   type PenBoxController, type ScrubAttribute, type ShapeColorChannel,
 } from './usePenBoxController';
+import { useRegisterPenBoxVisible } from './penBoxVisibility';
 import {
   ORBITAL_GEOMETRY as orbit, ORBITAL_ORIENTATIONS, PEN_WHEEL_DRAG_THRESHOLD,
   applyViewportGuard, clampOrbCenter, computeOrbitalExtent, computeOrbitalRects, loadStoredWheelAnchor,
@@ -918,16 +921,20 @@ function OrbitalDetailArc({ item, index, orientation, darkSurface, clipAvailable
 function QuickIsland({ controller, orientation, onExpand }: {
   controller: PenBoxController; orientation: OrbitalOrientation; onExpand(): void;
 }) {
-  const recent = useInkStore((state) => state.recentColors);
+  const storedQuickInkSlots = useInkStore((state) => state.quickInkSlots);
   const { display, colorAvailable } = controller;
+  const group = quickInkGroupForBrush(display.kind);
+  const quickInks = storedQuickInkSlots
+    ? sanitizeQuickInkSlots(storedQuickInkSlots)[group]
+    : (group === 'highlighter' ? DEFAULT_HIGHLIGHTER_QUICK_INKS : DEFAULT_WRITING_QUICK_INKS);
   return <div className="orb-island-content">
     <GlassRibbon shape={ribbons.quick} orientation={orientation} />
-    {resolveQuickInks(recent).map((hex, index) => {
+    {quickInks.map((hex, index) => {
       const chosen = !display.mixedColor && sameHex(display.color, hex);
-      return <button key={hex} type="button" className={`orb-at orb-lens orb-quick${chosen ? ' is-chosen' : ''}`}
-        aria-label={hex} title={hex} aria-pressed={chosen} data-orbital-quick-ink={hex} disabled={!colorAvailable}
+      return <button key={index} type="button" className={`orb-at orb-lens orb-quick${chosen ? ' is-chosen' : ''}`}
+        aria-label={hex} title={hex} aria-pressed={chosen} data-orbital-quick-ink={hex} data-orbital-quick-slot={index} disabled={!colorAvailable}
         style={{ ...position(orbit.quick, 14 + index * 16, orientation), ...pigment(hex) }}
-        onClick={() => controller.applyColor(hex)}><i /></button>;
+        onClick={() => controller.selectQuickInkSlot(index, hex)}><i /></button>;
     })}
     <i className="orb-at orb-divider" style={position(orbit.quick, 56, orientation)} />
     <button type="button" className="orb-at orb-thickness" data-orbital-thickness-trigger="true"
@@ -938,6 +945,7 @@ function QuickIsland({ controller, orientation, onExpand }: {
 }
 
 export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clipAvailable = false }: RadialPenWheelProps) {
+  useRegisterPenBoxVisible(true);
   const controller = usePenBoxController();
   const { isWriting, subscribeWriting } = useCanvasInteraction();
   const tool = useInkStore((s) => s.activeTool);
