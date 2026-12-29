@@ -172,3 +172,38 @@ def test_review_pack_exports_framed_clusters_with_filters_and_schedule(board):
         "dateFrom": 0, "dateTo": millis() + 1000,
     }})["structuredContent"]
     assert filtered["totalItems"] == 1
+
+
+def test_author_diagram_spills_overflow_index_without_replaying_db(board, monkeypatch):
+    from mcp.tools import common as common_module
+    from server.app.services import spatial_index as spatial_module
+
+    with session(write=True) as (store, owner):
+        actor = replace(store.actor, via="sync", token_hash=None, scope="read,write,write_any_layer")
+        ops = [
+            make_operation(DOC, "strokes", f"human-extra-{idx}", millis() + idx, {
+                "id": f"human-extra-{idx}", "targetId": board, "layerId": "human",
+                "bbox": as_bbox((idx * 400, 0, idx * 400 + 40, 40)),
+                "points": [{"x": idx * 400, "y": 0}, {"x": idx * 400 + 40, "y": 40}],
+                "brush": {"color": "#111111"},
+            })
+            for idx in (1, 2, 3)
+        ]
+        store.sync_service.apply_batch(ops, actor, publish=False)
+    monkeypatch.setattr(spatial_module, "_LEAF_LIMIT", 1)
+    calls = 0
+    original = common_module.Canvas.operations
+
+    def counted(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(common_module.Canvas, "operations", counted)
+    plan = author_diagram(board, mode="dry_run", kind="callout_arrows", items=[
+        DiagramItem(id="tip-1", bbox=[0, 0, 40, 40], text="One"),
+        DiagramItem(id="tip-2", bbox=[400, 0, 440, 40], text="Two"),
+    ])
+    assert plan["mode"] == "dry_run"
+    assert plan["countsByCollection"] == {"notes": 2, "strokes": 2}
+    assert calls == 1

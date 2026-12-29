@@ -235,4 +235,6 @@ class Canvas:
 
     def index(self):
         key = (self.store.db_identity, self.owner, self.workspace, self.store.actor.user_id)
-        return self.store.sync_service.spatial_index.for_canvas(key, self.target, self.cursor, self.operations)
+        # Pass a lazy one-shot generator so large boards spill compact overflow geometry
+        # to CanvasIndex._spill instead of re-executing SQL inside psycopg streaming cursors.
+        return self.store.sync_service.spatial_index.for_canvas(key, self.target, self.cursor, self.operations())
