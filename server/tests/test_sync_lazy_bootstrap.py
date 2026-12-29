@@ -861,7 +861,7 @@ def test_workspace_cold_open_benchmark(lazy_client, monkeypatch):
     assert snapshot_ttfb < 0.5
 
     _, first_open = capture_stream(client.app, f"{url}/stream?cold=true")
-    assert first_open[1][0] < 3.0
+    assert first_open[1][0] < 1.0
 
     def unexpected_snapshot_read(*args, **kwargs):
         pytest.fail("The second stream should reuse the parsed bundle")
