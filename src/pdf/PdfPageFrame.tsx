@@ -146,7 +146,23 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   });
   const [inkMounted, setInkMounted] = useState(false);
   const showInk = hasContent || inkMounted || hasRemoteInk;
-  const activateInk = useCallback(() => flushSync(() => setInkMounted(true)), []);
+  const inkMountedRef = useRef(false);
+  const pointerInsideRef = useRef(false);
+  const interactingRef = useRef(false);
+  const setInkMountedState = useCallback((mounted: boolean) => {
+    inkMountedRef.current = mounted;
+    setInkMounted(mounted);
+  }, []);
+  const activateInk = useCallback(() => flushSync(() => setInkMountedState(true)), [setInkMountedState]);
+  const inViewport = frame.top < scrollViewport.top + scrollViewport.height && frame.top + frameHeight > scrollViewport.top &&
+    frameLeft < scrollViewport.left + scrollViewport.width && frameLeft + frameWidth > scrollViewport.left;
+  const releaseIdleInk = useCallback(() => {
+    if (hasContent || hasRemoteInk || (pointerInsideRef.current && inViewport) || interactingRef.current || (isActive && inViewport)) return;
+    if (inkMountedRef.current) setInkMountedState(false);
+  }, [hasContent, hasRemoteInk, inViewport, isActive, setInkMountedState]);
+  useEffect(() => {
+    releaseIdleInk();
+  }, [releaseIdleInk]);
   useLayoutEffect(() => showInk ? undefined : registerLazyTarget(targetId, activateInk), [activateInk, registerLazyTarget, showInk, targetId]);
   const reboxing = useInkStore((state) => !readOnly && state.reboxingLink?.targetId === targetId);
   const [loadedPage, setLoadedPage] = useState<{ pdf: PDFDocumentProxy; id: number; page: PDFPageProxy }>();
@@ -682,8 +698,17 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       data-zero-margin={margin === 0 || undefined}
       data-pdf-page-width={page ? frame.contentWidth / zoom : undefined} data-pdf-page-height={page ? frame.contentHeight / zoom : undefined}
       style={{ top: frame.top, width: frameWidth, height: frame.contentHeight }}
+      onPointerEnter={() => { pointerInsideRef.current = true; }}
+      onPointerLeave={(event) => {
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+        pointerInsideRef.current = false;
+        releaseIdleInk();
+      }}
+      onPointerUpCapture={() => { interactingRef.current = false; releaseIdleInk(); }}
+      onPointerCancelCapture={() => { interactingRef.current = false; releaseIdleInk(); }}
       onPointerDownCapture={(event) => {
         if (event.target instanceof HTMLElement && event.target.matches('[data-lazy-ink-placeholder], .pdf-margin-resize-handle')) return;
+        interactingRef.current = true;
         onActivate(pageNumber);
       }}>
       <div className="pdf-page-label">
@@ -732,7 +757,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
         finitePageBounds={finitePageBounds} onFiniteCanvasCountChange={setInkCanvasCount}
         onPan={onPan} onZoomChange={onZoomChange} onClipSource={onClipSource} onCaptureSubstrateRegion={captureSubstrateRegion} readOnly={readOnly} collabPage={pageNumber} />
         : <div className="pdf-ink-lazy-placeholder" data-lazy-ink-placeholder="true"
-          onPointerEnter={() => setInkMounted(true)} onPointerDown={startInk} />}
+          onPointerEnter={() => { pointerInsideRef.current = true; activateInk(); }}
+          onPointerDown={(event) => { interactingRef.current = true; startInk(event); }} />}
       {!readOnly && (isActive || resizingMargin) && <>
         <div ref={rightMarginHandle}
         className={`pdf-margin-resize-handle pdf-margin-resize-handle-right pdf-margin-handle${dialCoupled ? ' is-dial-coupled' : ''}`}
