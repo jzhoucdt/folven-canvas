@@ -2,6 +2,7 @@ import { ArrowRight, BookOpen, ChevronLeft, ChevronRight, Copy, Eye, LoaderCircl
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { runtimeAdapter } from '../runtime/adapter';
 import { buildDesktopDeepLinkUrl } from '../runtime/deepLink';
+import { createCameraMotionController, type CameraMotionController } from '../canvas/cameraMotion';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canvasInteraction';
 import { getAccountGuardState, readPersonalAccountSettings, revokeAccountSession } from '../db/accountSessionGuard';
 import { WorkspaceOcrSubscription } from '../engine/workspaceOcr';
@@ -234,6 +235,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   const activePdfDocId = useInkStore((state) => state.activePdfDocId);
   const handedness = useInkStore((state) => state.workspaceSettings.handedness);
   const documentFit = useRef<(() => void) | null>(null);
+  const workspaceMainRef = useRef<HTMLElement>(null);
   const [canvasZoom, setCanvasZoom] = useState(1);
   const registerFit = useCallback((fit: (() => void) | null) => { documentFit.current = fit; }, []);
   const config = authorizedWorkspaceView(resolveStudyWorkspace(doc, documents), allowedResourceIds);
@@ -246,6 +248,38 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   const pageCount = pdf ? listPdfPages(pdf.pageCount, pdf.virtualPages, pdf.hiddenPages).length : 0;
   const displayedPage = pdf && activePdfDocId === pdf.id ? page : pdf?.readingState.page ?? 1;
   const zoom = isDocument ? resourceDoc?.readingState.zoom ?? 1 : canvasZoom;
+  const docZoomRef = useRef({ docId: resourceDoc?.id, zoom });
+  docZoomRef.current = { docId: resourceDoc?.id, zoom };
+  const docZoomMotionRef = useRef<CameraMotionController | null>(null);
+  if (!docZoomMotionRef.current) {
+    docZoomMotionRef.current = createCameraMotionController({
+      read: () => ({ x: 0, y: 0, zoom: docZoomRef.current.zoom }),
+      apply: (camera) => {
+        const docId = docZoomRef.current.docId;
+        const scale = Math.min(5, Math.max(0.1, camera.zoom));
+        if (docId) updateReadingState(docId, { zoom: scale });
+        return { x: 0, y: 0, zoom: scale };
+      },
+    });
+  }
+  useEffect(() => () => docZoomMotionRef.current?.dispose(), []);
+  useEffect(() => { docZoomMotionRef.current?.cancel(); }, [resourceDoc?.id]);
+  useEffect(() => {
+    const element = workspaceMainRef.current;
+    if (!element) return;
+    const cancelDocZoom = () => docZoomMotionRef.current?.cancel();
+    const passive = { passive: true } as AddEventListenerOptions;
+    element.addEventListener('wheel', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('pointerdown', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('touchstart', cancelDocZoom, { capture: true, passive: true });
+    element.addEventListener('keydown', cancelDocZoom, passive);
+    return () => {
+      element.removeEventListener('wheel', cancelDocZoom, true);
+      element.removeEventListener('pointerdown', cancelDocZoom, true);
+      element.removeEventListener('touchstart', cancelDocZoom, true);
+      element.removeEventListener('keydown', cancelDocZoom);
+    };
+  }, []);
   const readOnly = loading || permission === 'view';
   const notice = operationNotice || status || (cooldown > 0 ? mathNotice?.message : undefined)
     || (loading ? '正在载入共享墨迹…' : connectionStatus !== 'connected' ? '正在连接协作房间…' : undefined);
@@ -265,7 +299,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
     pauseFollow();
     const scale = Math.min(5, Math.max(0.1, next));
     if (isDocument && resourceDoc) {
-      updateReadingState(resourceDoc.id, { zoom: scale });
+      docZoomMotionRef.current?.animateTo({ x: 0, y: 0, zoom: scale });
       return;
     }
     zoomCanvas(activeTarget, scale / zoom);
@@ -293,10 +327,10 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
           <button type="button" aria-label="下一页" disabled={displayedPage >= pageCount} onClick={() => changePage(displayedPage + 1)}><ChevronRight size={15} strokeWidth={1.5} aria-hidden="true" /></button>
         </div>}
         <div className="shared-controls" role="group" aria-label="缩放">
-          <button type="button" aria-label="缩小" onClick={() => setZoom(zoom / 1.2)}><Minus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
+          <button type="button" aria-label="缩小" onClick={() => setZoom((isDocument ? (docZoomMotionRef.current?.getTarget()?.zoom ?? zoom) : zoom) / 1.2)}><Minus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
           <button type="button" aria-label="恢复原始大小" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-          <button type="button" aria-label="放大" onClick={() => setZoom(zoom * 1.2)}><Plus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
-          <button type="button" aria-label="适合窗口" onClick={() => { pauseFollow(); if (isDocument) documentFit.current?.(); else fitCanvas(activeTarget); }}>
+          <button type="button" aria-label="放大" onClick={() => setZoom((isDocument ? (docZoomMotionRef.current?.getTarget()?.zoom ?? zoom) : zoom) * 1.2)}><Plus size={15} strokeWidth={1.5} aria-hidden="true" /></button>
+          <button type="button" aria-label="适合窗口" onClick={() => { pauseFollow(); docZoomMotionRef.current?.cancel(); if (isDocument) documentFit.current?.(); else fitCanvas(activeTarget); }}>
             <Maximize size={14} strokeWidth={1.5} aria-hidden="true" />
           </button>
         </div>
@@ -308,7 +342,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
         </button>}
       </LiquidSurface>}
     </header>
-    <main className="ink-workspace">
+    <main className="ink-workspace" ref={workspaceMainRef}>
       <CollabFollowStatus workspaceId={doc.id} />
       <WorkspaceOcrSubscription targetId={activeTarget} ready={!readOnly && connectionStatus === 'connected'} />
       <StudyWorkspaceView doc={doc} documents={documents} allowedResourceIds={allowedResourceIds}
