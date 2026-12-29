@@ -395,8 +395,17 @@ describe('gesture RAF coalescing and affine selection preview', () => {
       expect(camera().y).toBeCloseTo(y - (y - before.y) * factor);
     };
 
+    const flushZoomMotion = () => {
+      let t = performance.now();
+      for (let i = 0; i < 60 && rafQueue.size > 0; i++) {
+        t += 16;
+        flushRaf(t);
+      }
+    };
+
     act(() => dispatchPointer(canvas, 'pointermove', 310, 220, { buttons: 0 }));
     act(() => zoomCanvas(targetId, 1.2));
+    flushZoomMotion();
     expectAnchored({ x: 0, y: 0, zoom: 1 }, 310, 220, 1.2);
 
     act(() => dispatchPointer(canvas, 'pointermove', 140, 100, { pointerType: 'pen', pointerId: 2, buttons: 0 }));
@@ -414,11 +423,13 @@ describe('gesture RAF coalescing and affine selection preview', () => {
       dispatchPointer(canvas, 'pointerout', 310, 220, { relatedTarget: toolbar, buttons: 0 });
       toolbar.click();
     });
+    flushZoomMotion();
     expectAnchored(beforeClick, 145, 105, 1.2);
 
     const beforeCentered = camera();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3100);
     act(() => toolbar.click());
+    flushZoomMotion();
     expectAnchored(beforeCentered, 400, 300, 1.2);
   });
 
