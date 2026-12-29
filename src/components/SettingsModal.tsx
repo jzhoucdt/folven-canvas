@@ -1,6 +1,6 @@
 import { liveQuery } from 'dexie';
-import { Check, ChevronRight, Cpu, Database, Info, Link2, LogIn, LogOut, Moon, PenLine, RotateCcw, ScanText, Sun, Palette, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { Check, ChevronRight, Link2, LogIn, LogOut, Moon, PenLine, RotateCcw, Sun, X } from 'lucide-react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { allowsSingleKeyShortcuts } from '../canvas/canvasInteraction';
 import { PAPER_TONE_PRESETS, paperColors, paperLineColors, resolvePaperBackground, resolvePaperLineColor, resolvePaperTone } from '../canvas/paperRenderer';
 import { clearTileCaches, getTileCacheStats } from '../canvas/tileCache';
@@ -44,6 +44,7 @@ import { LifeosAccountLink } from './SuiteControls';
 import { McpTokensSection } from './McpTokensSection';
 import { requestAccountLogout } from './LogoutConfirmModals';
 import { requestOfflineDetachWizard } from './OfflineDetachWizardModal';
+import { GROUP_LABEL_KEYS, GROUP_ORDER, getVisibleSettingsSections, resolveInitialSettingsSection, type SettingsInitialTab, type SettingsSectionId } from './settingsSections';
 import './settingsModal.css';
 
 const accents: { color: string; nameKey: MessageKey }[] = [
@@ -704,8 +705,8 @@ function AccountServerSwitchDialog({ target, onClose, onBackupExport, onCloudAut
   </Dialog>;
 }
 
-function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace, onServerSwitch }: Pick<
-  SettingsModalProps, 'onSync' | 'syncStatus' | 'onCloudAuth' | 'externalDriveWorkspace'> & { onServerSwitch(target: ServerSwitch): void }) {
+function SyncSettings({ syncStatus, onCloudAuth, onServerSwitch }: Pick<
+  SettingsModalProps, 'syncStatus' | 'onCloudAuth'> & { onServerSwitch(target: ServerSwitch): void }) {
   const { t } = useI18n();
   const display = useSyncDisplay();
   syncStatus ??= display.status;
@@ -723,7 +724,6 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
   const connection = { serverUrl: serverUrlLocked ? settings.serverUrl : (draft?.serverUrl ?? settings.serverUrl),
     authToken: draft?.authToken ?? settings.authToken };
   const dirty = mode === 'self-hosted' && (connection.serverUrl !== settings.serverUrl || connection.authToken !== settings.authToken);
-  const failed = syncStatus?.startsWith('同步失败') || syncStatus?.startsWith('登录已过期');
   function requestServerSwitch(nextMode: Exclude<SyncMode, 'local'>, nextUrl: string): boolean {
     if (!settings.authToken.trim() || (nextMode === mode && syncEndpoint(nextUrl) === syncEndpoint(serverUrl))) return false;
     onServerSwitch({ session: settings, mode: nextMode, serverUrl: nextUrl });
@@ -755,14 +755,6 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
   const editConnection = (patch: Partial<NonNullable<typeof draft>>) => {
     setDraft({ serverUrl: connection.serverUrl, authToken: connection.authToken, ...patch });
     setConnectionError('');
-  };
-  const persistPreference = (patch: { inkos_default_sync_mode?: 'cloud' | 'local'; inkos_startup_behavior?: 'restore_last' | 'always_bookshelf' }) => {
-    change({ ...(patch.inkos_default_sync_mode && { defaultSyncMode: patch.inkos_default_sync_mode }),
-      ...(patch.inkos_startup_behavior && { startupBehavior: patch.inkos_startup_behavior }) });
-    if (settings.syncEnabled && serverUrl && settings.authToken && navigator.onLine !== false) {
-      void createSyncClient({ serverUrl, authToken: settings.authToken, accountId: settings.accountId })
-        .patchPreferences(patch).catch((reason: unknown) => setConnectionError(formatCanvasError(reason, t('settings.sync.prefSyncUnavailable'))));
-    }
   };
   function chooseMode(next: SyncMode) {
     if (next === 'local' && (settings.syncEnabled || Boolean(settings.authToken))) {
@@ -840,9 +832,28 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
       </div>
       {connectionError && <p className="settings-feedback text-red-600 dark:text-red-400" role="alert">{connectionError}</p>}
     </Section>}
+  </div>;
+}
+
+function StorageBackupsSettings({ onSync, syncStatus }: Pick<SettingsModalProps, 'onSync' | 'syncStatus'>) {
+  const { t } = useI18n();
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const change = useInkStore((state) => state.setWorkspaceSettings);
+  const [preferenceError, setPreferenceError] = useState('');
+  const serverUrl = settings.serverUrl.trim();
+  const persistPreference = (patch: { inkos_default_sync_mode?: 'cloud' | 'local'; inkos_startup_behavior?: 'restore_last' | 'always_bookshelf' }) => {
+    setPreferenceError('');
+    change({ ...(patch.inkos_default_sync_mode && { defaultSyncMode: patch.inkos_default_sync_mode }),
+      ...(patch.inkos_startup_behavior && { startupBehavior: patch.inkos_startup_behavior }) });
+    if (settings.syncEnabled && serverUrl && settings.authToken && navigator.onLine !== false) {
+      void createSyncClient({ serverUrl, authToken: settings.authToken, accountId: settings.accountId })
+        .patchPreferences(patch).catch((reason: unknown) => setPreferenceError(formatCanvasError(reason, t('settings.sync.prefSyncUnavailable'))));
+    }
+  };
+  return <div className="settings-groups">
     <Section title={t('settings.sync.storagePrefs')}>
-      <Row label={t('settings.sync.defaultSyncMode')} desc={mode === 'local' ? t('settings.sync.defaultSyncModeDeferred') : undefined}
-        className={mode === 'local' ? 'settings-row-deferred' : undefined}>
+      <Row label={t('settings.sync.defaultSyncMode')} desc={!settings.syncEnabled ? t('settings.sync.defaultSyncModeDeferred') : undefined}
+        className={!settings.syncEnabled ? 'settings-row-deferred' : undefined}>
         <LiquidSegmented<'cloud' | 'local'> compact className="settings-cloud-choice" ariaLabel={t('settings.sync.defaultSyncMode')} value={settings.defaultSyncMode ?? 'local'}
           onChange={(inkos_default_sync_mode) => persistPreference({ inkos_default_sync_mode })}
           options={[
@@ -858,13 +869,10 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
             { value: 'always_bookshelf', label: t('settings.sync.startupBookshelf') },
           ]} />
       </Row>
+      {preferenceError && <p className="settings-feedback text-red-600 dark:text-red-400" role="alert">{preferenceError}</p>}
     </Section>
     <CloudStorageManager />
-    {mode !== 'local' && settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim()) &&
-      <McpTokensSection serverUrl={settings.serverUrl} authToken={settings.authToken} accountId={settings.accountId} />}
-    <ExternalDriveSettingsSection {...externalDriveWorkspace} />
-    {mode !== 'local' && settings.syncEnabled && <Section title={t('settings.sync.statusSection')} aside={<span className={`flex items-center gap-1.5 text-[11px] ${failed ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--ink-text-muted)]'}`} role="status">
-      <span className={`h-1.5 w-1.5 rounded-full ${failed ? 'bg-amber-500' : syncStatus?.startsWith('上次同步') ? 'bg-emerald-500' : 'bg-[var(--ink-text-muted)]'}`} />{syncStatus || t('suite.notSynced')}</span>}>
+    {settings.syncEnabled && <Section title={t('settings.sync.statusSection')} aside={<span className="apple-row-desc" role="status">{syncStatus || t('suite.notSynced')}</span>}>
       <Slider label={t('settings.sync.snapshotInterval')} min={0} max={120} step={5} value={settings.snapshotInterval}
         formatted={settings.snapshotInterval ? t('settings.sync.minutes', { count: settings.snapshotInterval }) : t('settings.sync.off')} change={(snapshotInterval) => change({ snapshotInterval })} />
       <div className="apple-row settings-actions">
@@ -873,19 +881,30 @@ function SyncSettings({ onSync, syncStatus, onCloudAuth, externalDriveWorkspace,
         <span className="apple-row-desc">{t('settings.sync.autoSyncHint')}</span>
       </div>
     </Section>}
-    <Section title={t('settings.sync.desktopTraySection')}>
-      <Toggle label={<>
-        <span>{t('settings.sync.minimizeToTray')}</span>
-        {runtimeAdapter.platform !== 'tauri' && <span aria-hidden="true"
-          className="ml-1.5 inline-block rounded-[7px] border border-[var(--ink-border)] bg-[var(--ink-subtle)] px-1.5 text-[10px] text-[var(--ink-text-muted)]">{t('settings.sync.desktopOnly')}</span>}
-      </>} desc={t('settings.sync.minimizeToTrayDesc')}
-        checked={settings.minimizeToTray !== false} change={(minimizeToTray) => {
-          change({ minimizeToTray });
-          void runtimeAdapter.setMinimizeToTray(minimizeToTray).catch(() => undefined);
-        }} />
-    </Section>
     {settings.syncEnabled && serverUrl && <SnapshotSettings config={{ serverUrl, authToken: settings.authToken || undefined, accountId: settings.accountId }} />}
   </div>;
+}
+
+function IntegrationsSettings({ externalDriveWorkspace }: Pick<SettingsModalProps, 'externalDriveWorkspace'>) {
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const connected = settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim());
+  return <div className="settings-groups">
+    {connected && <McpTokensSection serverUrl={settings.serverUrl} authToken={settings.authToken} accountId={settings.accountId} />}
+    <ExternalDriveSettingsSection {...externalDriveWorkspace} />
+  </div>;
+}
+
+function DesktopBehaviorSettings() {
+  const { t } = useI18n();
+  const settings = useInkStore((state) => state.workspaceSettings);
+  const change = useInkStore((state) => state.setWorkspaceSettings);
+  return <div className="settings-groups"><Section title={t('settings.sync.desktopTraySection')}>
+    <Toggle label={t('settings.sync.minimizeToTray')} desc={t('settings.sync.minimizeToTrayDesc')}
+      checked={settings.minimizeToTray !== false} change={(minimizeToTray) => {
+        change({ minimizeToTray });
+        void runtimeAdapter.setMinimizeToTray(minimizeToTray).catch(() => undefined);
+      }} />
+  </Section></div>;
 }
 
 function OcrSettings() {
@@ -1036,7 +1055,7 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
 }
 
 interface SettingsModalProps {
-  initialTab?: number | 'appearance' | 'input' | 'performance' | 'cloud' | 'sync' | 'ocr' | 'about';
+  initialTab?: SettingsInitialTab;
   onClose(): void;
   onCloudAuth?(serverUrl?: string): void;
   onBackupExport?(): void;
@@ -1049,15 +1068,6 @@ interface SettingsModalProps {
   externalDriveWorkspace?: ExternalDriveWorkspace;
 }
 
-const tabDefs: { id: string; labelKey: MessageKey; subKey: MessageKey; icon: typeof Palette; color: string }[] = [
-  { id: 'appearance', labelKey: 'settings.tabs.appearance', subKey: 'settings.tabs.appearanceSub', icon: Palette, color: '#0A0A0A' },
-  { id: 'input', labelKey: 'settings.tabs.input', subKey: 'settings.tabs.inputSub', icon: PenLine, color: '#5856D6' },
-  { id: 'performance', labelKey: 'settings.tabs.performance', subKey: 'settings.tabs.performanceSub', icon: Cpu, color: '#34C759' },
-  { id: 'sync', labelKey: 'settings.tabs.sync', subKey: 'settings.tabs.syncSub', icon: Database, color: '#0A0A0A' },
-  { id: 'ocr', labelKey: 'settings.tabs.ocr', subKey: 'settings.tabs.ocrSub', icon: ScanText, color: '#FF9500' },
-  { id: 'about', labelKey: 'settings.tabs.about', subKey: 'settings.tabs.aboutSub', icon: Info, color: '#8E8E93' },
-];
-
 const MOBILE_SETTINGS_QUERY = '(width < 40rem)';
 
 function readIsMobileSettings(): boolean {
@@ -1068,7 +1078,8 @@ function readIsMobileSettings(): boolean {
 export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
   initialTab, externalDriveWorkspace }: SettingsModalProps) {
   const { t } = useI18n();
-  const tabs = tabDefs.map((tab) => ({ ...tab, label: t(tab.labelKey), sub: t(tab.subKey) }));
+  const isDesktop = runtimeAdapter.platform === 'tauri';
+  const visibleSections = useMemo(() => getVisibleSettingsSections({ isDesktop }), [isDesktop]);
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
   useEffect(() => {
@@ -1079,18 +1090,18 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
     mql.addEventListener?.('change', onChange);
     return () => { mql.removeEventListener?.('change', onChange); };
   }, []);
-  const [selected, setSelected] = useState(() => typeof initialTab === 'number' ? Math.max(0, Math.min(tabDefs.length - 1, initialTab))
-    : initialTab ? ({ appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]) : 0);
+  const [selectedId, setSelectedId] = useState<SettingsSectionId>(() => resolveInitialSettingsSection(initialTab, visibleSections));
   useEffect(() => {
     if (initialTab === undefined) return;
-    setSelected(typeof initialTab === 'number' ? Math.max(0, Math.min(tabDefs.length - 1, initialTab))
-      : { appearance: 0, input: 1, performance: 2, cloud: 3, sync: 3, ocr: 4, about: 5 }[initialTab]);
-  }, [initialTab]);
+    setSelectedId(resolveInitialSettingsSection(initialTab, visibleSections));
+  }, [initialTab, visibleSections]);
+  const activeSection = visibleSections.find((section) => section.id === selectedId) ?? visibleSections[0];
+  const activeIndex = visibleSections.findIndex((section) => section.id === activeSection.id);
   const tabId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const nav = useRef<HTMLElement>(null);
   const railLens = useRef<ReturnType<typeof mountSpringLens>>(null);
-  const buttons = useRef<Array<HTMLButtonElement | null>>([]);
+  const buttons = useRef<Record<string, HTMLButtonElement | null>>({});
   useEffect(() => {
     if (!nav.current) return;
     const lens = mountSpringLens(nav.current, {
@@ -1099,9 +1110,9 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       axis: isMobile ? 'x' : 'y',
       trackPointer: !isMobile,
       onDragSelect: (item) => {
-        const index = buttons.current.indexOf(item as HTMLButtonElement);
-        if (index >= 0) {
-          setSelected(index);
+        const nextId = (item as HTMLElement).dataset.sectionId as SettingsSectionId | undefined;
+        if (nextId) {
+          setSelectedId(nextId);
           item.focus();
         }
       },
@@ -1118,16 +1129,23 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
     if (isMobile) {
-      buttons.current[selected]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      buttons.current[activeSection.id]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     }
     railLens.current?.sync(true);
-  }, [selected, isMobile]);
-  const contents = [
-    <AppearanceSettings />, <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />, <PerformanceSettings />,
-    <SyncSettings onSync={onSync} syncStatus={syncStatus} onCloudAuth={onCloudAuth} externalDriveWorkspace={externalDriveWorkspace}
-      onServerSwitch={setServerSwitch} />,
-    <OcrSettings />, <AboutSettings onAbout={onAbout} updater={updater} />,
-  ];
+  }, [activeSection.id, isMobile]);
+  function renderSection(id: SettingsSectionId): ReactNode {
+    switch (id) {
+      case 'sync': return <SyncSettings syncStatus={syncStatus} onCloudAuth={onCloudAuth} onServerSwitch={setServerSwitch} />;
+      case 'storage': return <StorageBackupsSettings onSync={onSync} syncStatus={syncStatus} />;
+      case 'integrations': return <IntegrationsSettings externalDriveWorkspace={externalDriveWorkspace} />;
+      case 'appearance': return <AppearanceSettings />;
+      case 'input': return <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />;
+      case 'ocr': return <OcrSettings />;
+      case 'performance': return <PerformanceSettings />;
+      case 'desktop': return <DesktopBehaviorSettings />;
+      case 'about': return <AboutSettings onAbout={onAbout} updater={updater} />;
+    }
+  }
   return <><Dialog title={t('settings.title')} onClose={onClose} className="ink-settings-dialog" headless twoMaterial>
     <div className="settings-window">
       <aside className="settings-rail">
@@ -1140,24 +1158,35 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
         </div>
         <nav ref={nav} className="settings-rail-nav" role="tablist" aria-label={t('settings.categoriesAria')}
           aria-orientation={isMobile ? 'horizontal' : 'vertical'} onKeyDown={(event) => {
-          const change = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-          if (!change && event.key !== 'Home' && event.key !== 'End') return;
+          const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+          if (!step && event.key !== 'Home' && event.key !== 'End') return;
           event.preventDefault();
-          const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (selected + (change ?? 0) + tabs.length) % tabs.length;
-          setSelected(next);
-          buttons.current[next]?.focus();
+          const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? visibleSections.length - 1
+            : (activeIndex + (step ?? 0) + visibleSections.length) % visibleSections.length;
+          const nextSection = visibleSections[nextIndex];
+          if (!nextSection) return;
+          setSelectedId(nextSection.id);
+          buttons.current[nextSection.id]?.focus();
         }}>
           <span className="lg-sel-lens lg-sel-lens-prominent" aria-hidden="true">
             <span className="lg-refract-backdrop" data-refract-bucket="lens" />
           </span>
-          {tabs.map(({ id, label, icon: Icon, color }, index) => <button key={id} ref={(button) => { buttons.current[index] = button; }}
-            type="button" role="tab" id={`${tabId}-tab-${index}`} aria-controls={`${tabId}-panel`}
-            aria-label={index === 3 ? label : undefined}
-            aria-selected={selected === index} tabIndex={selected === index ? 0 : -1} onClick={() => setSelected(index)}
-            className="settings-tab-btn">
-            <span className="settings-tab-icon" style={{ '--settings-tab-color': color } as CSSProperties} aria-hidden="true"><Icon size={13} strokeWidth={1.8} /></span>
-            <span>{label}</span>
-          </button>)}
+          {GROUP_ORDER.map((group) => {
+            const groupSections = visibleSections.filter((section) => section.group === group);
+            if (!groupSections.length) return null;
+            return <Fragment key={group}>
+              <div className="settings-rail-group-label" role="presentation" data-settings-group={group}>{t(GROUP_LABEL_KEYS[group])}</div>
+              {groupSections.map(({ id, labelKey, icon: Icon, color }) => {
+                const isSelected = activeSection.id === id;
+                return <button key={id} ref={(button) => { buttons.current[id] = button; }} type="button" role="tab"
+                  id={`${tabId}-tab-${id}`} data-section-id={id} aria-controls={`${tabId}-panel`} aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1} onClick={() => setSelectedId(id)} className="settings-tab-btn">
+                  <span className="settings-tab-icon" style={{ '--settings-tab-color': color } as CSSProperties} aria-hidden="true"><Icon size={13} strokeWidth={1.8} /></span>
+                  <span>{t(labelKey)}</span>
+                </button>;
+              })}
+            </Fragment>;
+          })}
         </nav>
         {!isMobile && <footer className="settings-rail-version font-mono-tabular">
           <span className="inline-flex items-center gap-1 whitespace-nowrap">{t('app.shortName')} <BetaBadge /></span> v{APP_VERSION} · AGPL-3.0
@@ -1166,16 +1195,16 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       <div className="settings-content">
         <header className="settings-header">
           <div>
-            <h2>{tabs[selected].label}</h2>
-            <p className="apple-row-desc">{tabs[selected].sub}</p>
+            <h2>{t(activeSection.labelKey)}</h2>
+            <p className="apple-row-desc">{t(activeSection.subKey)}</p>
           </div>
           {!isMobile && <button type="button" onClick={onClose} aria-label={t('app.close')} title={t('app.close')} className="ink-dialog-close-btn">
             <X size={15} strokeWidth={1.75} />
           </button>}
         </header>
         <div className="ink-settings-panel" role="tabpanel" ref={panel} tabIndex={0}
-          id={`${tabId}-panel`} aria-labelledby={`${tabId}-tab-${selected}`}>
-          {contents[selected]}
+          id={`${tabId}-panel`} aria-labelledby={`${tabId}-tab-${activeSection.id}`}>
+          {renderSection(activeSection.id)}
         </div>
       </div>
     </div>

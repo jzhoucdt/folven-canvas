@@ -33,15 +33,34 @@
   letter-spacing: -0.015em;
 }
 
-.settings-rail-nav { display: flex; flex-direction: column; gap: 3px; }
+.settings-rail-nav {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.settings-rail-group-label {
+  padding: 8px 10px 3px;
+  color: var(--ink-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.settings-rail-group-label:first-of-type { padding-top: 2px; }
+
 .settings-tab-btn {
   position: relative;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 38px;
-  padding: 7px 10px;
+  min-height: 33px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 12px;
   color: var(--ink-text-primary);
@@ -335,6 +354,9 @@
     scrollbar-width: none;
   }
   .settings-rail-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .settings-rail-group-label {
     display: none;
   }
   .settings-rail-nav > .lg-sel-lens-prominent {

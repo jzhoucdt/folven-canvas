@@ -130,8 +130,8 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       expect(canvases.length).toBe(staticCount + 3); // paper, static(s), live, active
       for (const canvas of canvases) {
         const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
-        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
-        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
+        expect(canvas.width).toBe(idleOverlay ? 1 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 1 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
 
@@ -150,12 +150,18 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       renderCanvas(false);
       for (const canvas of [...mount.querySelectorAll('canvas')]) {
         const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
-        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
-        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
+        expect(canvas.width).toBe(idleOverlay ? 1 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 1 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
       expect(renderPaperSpy).toHaveBeenCalled();
       expect(drawStrokeSpy.mock.calls.some(([, s]) => s.id === ink.id)).toBe(true);
+      const surface = mount.querySelector<HTMLElement>('.ink-canvas')!;
+      act(() => surface.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, pointerType: 'pen', pointerId: 1, clientX: 40, clientY: 50, pressure: 0.6, buttons: 1,
+      })));
+      expect(mount.querySelector<HTMLCanvasElement>('.ink-live-canvas')?.width).toBe(1200);
+      expect(mount.querySelector<HTMLCanvasElement>('.ink-active-canvas')?.width).toBe(1200);
     } finally {
       act(() => root.unmount());
     }
@@ -199,8 +205,8 @@ describe('InkCanvas offscreen and unmount memory release', () => {
     for (const canvas of allCanvases) {
       expect(canvas).toBeTruthy();
       const idleOverlay = canvas === liveEl || canvas === activeEl;
-      expect(canvas.width).toBe(idleOverlay ? 0 : 1000);
-      expect(canvas.height).toBe(idleOverlay ? 0 : 600);
+      expect(canvas.width).toBe(idleOverlay ? 1 : 1000);
+      expect(canvas.height).toBe(idleOverlay ? 1 : 600);
     }
 
     act(() => root.unmount());
