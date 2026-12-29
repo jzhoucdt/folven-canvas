@@ -1,11 +1,13 @@
-import { ChevronRight, History, X } from 'lucide-react';
+import { Check, ChevronRight, History, Trash2, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { useInkStore } from '../store/useInkStore';
+import { t } from '../i18n';
 import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot, formatSnapshotSummary } from '../store/timeMachine';
 import type { RestoreProgress } from '../store/timeMachine';
 import type { InkDocument, WorkspaceSnapshotEntry } from '../types/ink';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
+import { Dialog } from './Dialog';
 import './timeMachine.css';
 
 interface TimeMachineDrawerProps {
@@ -72,6 +74,9 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
   const [saving, setSaving] = useState(false);
   const [autoExpandedOverride, setAutoExpandedOverride] = useState<boolean>();
   const [error, setError] = useState('');
+  const [confirmAutoDeleteId, setConfirmAutoDeleteId] = useState<string | null>(null);
+  const [pendingManualDelete, setPendingManualDelete] = useState<WorkspaceSnapshotEntry | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const milestoneTitleId = useId();
   const autoListId = useId();
   const autoExpanded = autoExpandedOverride ?? (manualSnapshots.length === 0 || autoSnapshots.length <= 3);
@@ -83,13 +88,25 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || restoring) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || restoring || pendingManualDelete) return;
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, restoring]);
+  }, [onClose, pendingManualDelete, restoring]);
+
+  useEffect(() => {
+    setConfirmAutoDeleteId(null);
+    setPendingManualDelete(null);
+  }, [doc.id]);
+
+  useEffect(() => {
+    if (restoring) {
+      setConfirmAutoDeleteId(null);
+      setPendingManualDelete(null);
+    }
+  }, [restoring]);
 
   async function handleSave() {
     if (saving) return;
@@ -107,6 +124,8 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
   }
 
   async function handleDelete(snapshotId: string) {
+    if (deletingId) return;
+    setDeletingId(snapshotId);
     setError('');
     try {
       await deleteWorkspaceSnapshot(snapshotId);
@@ -116,7 +135,23 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
       await refreshWorkspaceSnapshots(doc.id);
     } catch {
       setError('无法删除快照');
+    } finally {
+      setDeletingId(null);
+      setConfirmAutoDeleteId((current) => current === snapshotId ? null : current);
+      setPendingManualDelete((current) => current?.id === snapshotId ? null : current);
     }
+  }
+
+  function requestDelete(snap: WorkspaceSnapshotEntry) {
+    if (restoring || deletingId) return;
+    setError('');
+    if (snap.kind === 'manual') {
+      setConfirmAutoDeleteId(null);
+      setPendingManualDelete(snap);
+      return;
+    }
+    setPendingManualDelete(null);
+    setConfirmAutoDeleteId(snap.id);
   }
 
   async function handlePreview(snapshot: WorkspaceSnapshotEntry) {
@@ -156,14 +191,32 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
           <LiquidPillButton variant="subtle" size="sm" disabled={restoring} aria-label={`恢复整个工作区到 ${snap.label}`}
             onClick={() => onRestore(snap.id)}>恢复</LiquidPillButton>
         </>}
-        <button type="button" className="tm-snapshot-delete" aria-label={`删除 ${snap.label}`} disabled={restoring} onClick={() => void handleDelete(snap.id)}>
-          <X size={12} strokeWidth={1.5} aria-hidden="true" />
-        </button>
+        {!manual && confirmAutoDeleteId === snap.id ? (
+          <div className="tm-snapshot-confirm" role="group" aria-label={t('timeMachine.confirmDeleteGroup', { label: snap.label })}>
+            <span className="tm-snapshot-confirm-label">{t('timeMachine.confirmDeletePrompt')}</span>
+            <button type="button" className="tm-snapshot-confirm-btn is-danger" aria-label={t('timeMachine.confirmDelete', { label: snap.label })}
+              disabled={restoring || deletingId === snap.id} onClick={() => void handleDelete(snap.id)}>
+              <Check size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+            <button type="button" className="tm-snapshot-confirm-btn" aria-label={t('timeMachine.cancelDelete', { label: snap.label })}
+              disabled={deletingId === snap.id} onClick={() => setConfirmAutoDeleteId(null)}>
+              <X size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <span className={manual ? 'tm-snapshot-delete-slot is-separated' : 'tm-snapshot-delete-slot'}>
+            <button type="button" className="tm-snapshot-delete" aria-label={t('timeMachine.deleteSnapshot', { label: snap.label })}
+              disabled={restoring || deletingId === snap.id} onClick={() => requestDelete(snap)}>
+              <Trash2 size={13} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </span>
+        )}
       </div>
     </li>;
   }
 
   return (
+    <>
     <div className="tm-drawer-overlay" aria-label="版本时光机">
       <aside className="tm-drawer lg-modal" data-dial-zone="time-machine" role="dialog" aria-label="版本时光机">
         <span className="lg-refract-backdrop" data-refract-bucket="sidebar" aria-hidden="true" />
@@ -220,5 +273,18 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
         <footer className="tm-drawer-footer">{`自动快照仅存本机 · 滚动保留最近 ${AUTO_SNAPSHOT_MAX_COUNT} 版`}</footer>
       </aside>
     </div>
+    {pendingManualDelete && <Dialog title={t('timeMachine.deleteMilestoneTitle')} className="ink-compact-dialog"
+      onClose={() => { if (!deletingId) setPendingManualDelete(null); }}>
+      <div className="tm-delete-dialog-body">
+        <p className="tm-delete-dialog-copy">{t('timeMachine.deleteMilestoneBody', { label: pendingManualDelete.label })}</p>
+        <div className="tm-delete-dialog-actions">
+          <LiquidPillButton variant="subtle" size="sm" disabled={Boolean(deletingId)}
+            onClick={() => setPendingManualDelete(null)}>{t('app.cancel')}</LiquidPillButton>
+          <LiquidPillButton variant="danger" size="sm" disabled={Boolean(deletingId)}
+            onClick={() => void handleDelete(pendingManualDelete.id)}>{t('timeMachine.deletePermanently')}</LiquidPillButton>
+        </div>
+      </div>
+    </Dialog>}
+    </>
   );
 }
