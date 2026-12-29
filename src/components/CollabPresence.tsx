@@ -37,6 +37,7 @@ export function CollaboratorAvatar({ participant, size = 28, ring }: {
 export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
   const mode = useCollabStore((state) => state.mode);
   const connectionStatus = useCollabStore((state) => state.connectionStatus);
+  const permission = useCollabStore((state) => state.permission);
   const roomWorkspaceId = useCollabStore((state) => state.workspaceId);
   const roomParticipants = useCollabStore((state) => state.participants);
   const selfClientId = useCollabStore((state) => state.selfClientId);
@@ -67,7 +68,12 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
 
   const visibleCount = participants.length > 4 ? 3 : 4;
   const overflow = participants.slice(visibleCount);
+  const selfParticipant = participants.find((participant) => participant.clientId === selfClientId);
+  const isOwner = mode === 'owner' || selfParticipant?.role === 'owner';
   const isPresenting = Boolean(presentationMode && presenterClientId && presenterClientId === selfClientId);
+  const anotherPresenting = Boolean(presentationMode && presenterClientId && presenterClientId !== selfClientId);
+  const canStartPresentation = (isOwner || permission === 'edit') && (!anotherPresenting || isOwner);
+  const canTogglePresentation = isPresenting || canStartPresentation;
 
   function avatar(participant: CollabParticipant, expanded = false) {
     const { clientId, nickname = '' } = participant;
@@ -91,7 +97,13 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
         onClick={() => setFollowingId(following ? null : clientId)}>{contents}</button>;
   }
 
-  const presentationLabel = isPresenting ? '结束演示模式' : '召唤大家跟我看';
+  const presentationLabel = isPresenting
+    ? '结束演示模式'
+    : !isOwner && permission !== 'edit'
+      ? '只读模式下无法发起演示'
+      : anotherPresenting && !isOwner
+        ? '已有成员正在演示'
+        : '召唤大家跟我看';
   return <div className={workspaceId ? 'collab-presence collab-presence-owner' : 'collab-presence'}>
     <div className="collab-presence-strip" role="group" aria-label="在线协作者">
       {participants.slice(0, visibleCount).map((participant) => avatar(participant))}
@@ -102,8 +114,9 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
       <span className="collab-live-dot collab-presence-live-dot" aria-hidden="true" />
     </div>
     <button type="button" className="collab-spotlight-button" title={presentationLabel} aria-label={presentationLabel}
-      aria-pressed={isPresenting} data-presenting={isPresenting || undefined}
+      aria-pressed={isPresenting} data-presenting={isPresenting || undefined} disabled={!canTogglePresentation}
       data-testid="spotlight-button" onClick={() => {
+        if (!canTogglePresentation) return;
         if (followingId) setFollowingId(null);
         if (isPresenting) stopPresentation();
         else { startPresentation(); captureCurrentViewport(); getCollabRoomClient()?.sendSpotlight(); }

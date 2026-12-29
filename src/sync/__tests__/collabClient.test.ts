@@ -4,7 +4,7 @@ import { bindCollabRoom, getGuestShareAuthHeaders, useCollabStore } from '../../
 import {
   COLLAB_HEARTBEAT_MS, COLLAB_PONG_TIMEOUT_MS,
   CollabHttpError, CollabRoomClient, createWorkspaceShare, fetchShareBootstrap, fetchShareInfo, getWorkspaceShare, MAX_ROOM_BUFFERED_BYTES,
-  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, unlockShare, updateWorkspaceShare, type CollabEvents,
+  revokeWorkspaceShare, rotateWorkspaceShare, SHARE_BOOTSTRAP_TIMEOUT_MS, submitShareOp, fetchShareSkeleton, unlockShare, updateWorkspaceShare, type CollabEvents,
 } from '../collabClient';
 import { createSyncOperation } from '../syncClient';
 import type { StrokePoint } from '../../types/ink';
@@ -99,6 +99,29 @@ describe('share HTTP contract', () => {
     await expect(unlockShare(serverUrl, 'public-token', 'work-room')).rejects.toMatchObject<Partial<CollabHttpError>>({ status: 429, retryAfter: 19 });
   });
 
+  it('attaches bearer auth on guest share routes while keeping credentials omitted and preserves skeleton error codes', async () => {
+    const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>().mockImplementation(async () => Response.json({}));
+    vi.stubGlobal('fetch', fetcher);
+    await fetchShareInfo(serverUrl, 'auth-token', undefined, { prepareBundle: true, authToken: ' guest-bearer ' });
+    await unlockShare(serverUrl, 'auth-token', 'pass', undefined, ' guest-bearer ');
+    await fetchShareBootstrap(serverUrl, 'auth-token', 'session', undefined, ' guest-bearer ');
+    await fetchShareSkeleton(serverUrl, 'auth-token', 'session', undefined, undefined, ' guest-bearer ');
+    expect(fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['info?prepareBundle=true', 'unlock', 'bootstrap', 'skeleton']);
+    for (const [, init] of fetcher.mock.calls) {
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer guest-bearer');
+      expect(init).toMatchObject({ credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' });
+    }
+    fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Authentication required' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json', 'X-InkOS-Error-Code': 'LOGIN_REQUIRED' },
+    }));
+    await expect(fetchShareSkeleton(serverUrl, 'auth-token')).rejects.toMatchObject<Partial<CollabHttpError>>({
+      status: 401,
+      code: 'LOGIN_REQUIRED',
+      detail: 'Authentication required',
+    });
+  });
+
   it('aborts a stalled share request at the deadline', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn((_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
@@ -168,6 +191,16 @@ describe('room socket', () => {
     expect(socket.url.searchParams.get('nickname')).toBe('墨 笔');
     expect(socket.url.searchParams.get('session')).toBe('room session');
     expect(socket.url.searchParams.has('token')).toBe(false);
+
+    const authenticatedGuest = new CollabRoomClient({
+      mode: 'guest', serverUrl, token: 'auth-share', sessionToken: 'room session', authToken: ' guest-ws-token ', nickname: '访客',
+    });
+    authenticatedGuest.connect();
+    const guestSocket = RoomSocket.instances.at(-1)!;
+    expect(guestSocket.url.pathname).toBe('/sync/api/share/auth-share/ws');
+    expect(guestSocket.url.searchParams.get('token')).toBe('guest-ws-token');
+    expect(guestSocket.url.searchParams.get('session')).toBe('room session');
+    authenticatedGuest.disconnect();
     for (const x of [1, 2, 3]) {
       client.sendCursor({ targetId, x, y: 4, tool: 'pen' });
       client.sendViewport({ activeTargetId: targetId, viewport: { x, y: 4, zoom: 2 } });
@@ -195,6 +228,31 @@ describe('room socket', () => {
     ]);
     vi.advanceTimersByTime(33);
     expect(socket.frames).toHaveLength(3);
+  });
+
+  it('includes layerId on start, batched move, end, and cancel stroke-live frames', () => {
+    vi.useFakeTimers();
+    const { client, socket } = joinedRoom();
+    const stroke = {
+      strokeId: 'stroke-layer-1',
+      targetId,
+      layerId: 'layer-public',
+      tool: 'gel',
+      strokeColor: '#191918',
+      size: 2,
+      opacity: 1,
+    } as const;
+    client.sendStrokeLive({ ...stroke, phase: 'start', points: [{ x: 0, y: 0 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 1, y: 2 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'move', points: [{ x: 3, y: 4 }] });
+    client.sendStrokeLive({ ...stroke, phase: 'end', points: [{ x: 5, y: 6 }] });
+    client.sendStrokeLive({ ...stroke, strokeId: 'stroke-layer-2', phase: 'cancel', points: [] });
+    expect(socket.frames.map(({ strokeId, phase, layerId, points }) => ({ strokeId, phase, layerId, points }))).toEqual([
+      { strokeId: 'stroke-layer-1', phase: 'start', layerId: 'layer-public', points: [{ x: 0, y: 0 }] },
+      { strokeId: 'stroke-layer-1', phase: 'move', layerId: 'layer-public', points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] },
+      { strokeId: 'stroke-layer-1', phase: 'end', layerId: 'layer-public', points: [{ x: 5, y: 6 }] },
+      { strokeId: 'stroke-layer-2', phase: 'cancel', layerId: 'layer-public', points: [] },
+    ]);
   });
 
   it('suppresses operation echoes, emits acknowledgements and preserves other clients’ operations', () => {
@@ -424,6 +482,33 @@ describe('room socket', () => {
     const expected = ({ 4402: 'payment-required', 4403: 'forbidden', 4404: 'unavailable', 4410: 'revoked', 4426: 'upgrade-required' } as const)[code as 4402 | 4403 | 4404 | 4410 | 4426];
     expect(status).toHaveBeenCalledWith(expect.objectContaining({ reason: expected }));
   });
+
+  it('tracks and attaches valid cursors for owner sockets across reconnects while omitting unknown initial cursor', () => {
+    vi.useFakeTimers();
+    const owner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token' });
+    cleanup = () => owner.disconnect();
+    owner.connect();
+    expect(RoomSocket.instances[0].url.searchParams.has('cursor')).toBe(false);
+
+    owner.setCursor(0);
+    RoomSocket.instances[0].close(1006);
+    vi.advanceTimersByTime(500);
+    expect(RoomSocket.instances[1].url.searchParams.get('cursor')).toBe('0');
+
+    owner.setCursor(42);
+    owner.setCursor(-1);
+    owner.setCursor(Number.NaN);
+    owner.setCursor(3.5);
+    RoomSocket.instances[1].close(1006);
+    vi.advanceTimersByTime(1000);
+    expect(RoomSocket.instances[2].url.searchParams.get('cursor')).toBe('42');
+
+    owner.disconnect();
+    const seededOwner = new CollabRoomClient({ mode: 'owner', serverUrl, shareId: 'share-1', nickname: '房主', authToken: 'owner-token', cursor: 7 });
+    cleanup = () => seededOwner.disconnect();
+    seededOwner.connect();
+    expect(RoomSocket.instances[3].url.searchParams.get('cursor')).toBe('7');
+  });
 });
 
 describe('room state', () => {
@@ -528,6 +613,30 @@ describe('room state', () => {
     expect(useCollabStore.getState()).toMatchObject({ connectionStatus: 'closed', closedReason: 'rotated', followingClientId: null });
     vi.advanceTimersByTime(30_000);
     expect(RoomSocket.instances).toHaveLength(1);
+  });
+
+  it('emits resync-required events and submits share operations over HTTP', async () => {
+    const { client, socket } = joinedRoom();
+    const resyncs: CollabEvents['resync-required'][] = [];
+    client.on('resync-required', (event) => resyncs.push(event));
+    socket.receive(welcome);
+    expect(client.getClientId()).toBe('self');
+    socket.receive({ type: 'resync-required', cursor: 42, reason: 'frame-too-large' });
+    expect(resyncs).toEqual([{ type: 'resync-required', cursor: 42, reason: 'frame-too-large' }]);
+
+    const op = createSyncOperation('strokes', share.workspaceId, 'big-stroke', { id: 'big-stroke', targetId });
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, opId: op.opId, cursor: 43 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await submitShareOp(serverUrl, 'public-token', op, {
+      sessionToken: 'session', clientId: 'self', nickname: '墨',
+    });
+    expect(result).toEqual({ ok: true, opId: op.opId, cursor: 43 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://ink.example.test/sync/api/share/public-token/ops');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-InkOS-Share-Session')).toBe('session');
+    expect(JSON.parse(String(init.body))).toEqual({ op, clientId: 'self', nickname: '墨' });
   });
 
   it('throttles sendLaser and scales cursor, stroke-live, and laser intervals by participant count', () => {

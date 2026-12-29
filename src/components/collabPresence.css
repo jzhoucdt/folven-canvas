@@ -185,9 +185,14 @@ button.collab-presence-row[aria-pressed='true'] {
   cursor: pointer;
 }
 
-.collab-spotlight-button:is(:hover, :focus-visible) {
+.collab-spotlight-button:not(:disabled):is(:hover, :focus-visible) {
   background: var(--lg-well-hover);
   color: var(--ink-text-primary);
+}
+
+.collab-spotlight-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .collab-spotlight-button[data-presenting='true'] {
