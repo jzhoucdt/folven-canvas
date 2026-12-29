@@ -148,18 +148,22 @@ describe('PDF import choice cards, settings, terminology, and distinct workspace
     ));
 
     const newWorkspaceBtn = mount.querySelector<HTMLButtonElement>('button[aria-label="新建工作区"]')!;
-    const addMaterialBtn = mount.querySelector<HTMLButtonElement>('button[aria-label="添加资料"]')!;
     expect(newWorkspaceBtn).not.toBeNull();
-    expect(addMaterialBtn).not.toBeNull();
 
     // Left: FolderPlus, not bare Plus
     expect(newWorkspaceBtn.querySelector('svg.lucide-folder-plus')).not.toBeNull();
     expect(newWorkspaceBtn.querySelector('svg.lucide-plus')).toBeNull();
 
-    // Right: FilePlus2 + visible 添加资料 pill label
-    expect(addMaterialBtn.querySelector('svg.lucide-file-plus-2, svg.lucide-file-plus2')).not.toBeNull();
-    expect(addMaterialBtn.querySelector('svg.lucide-plus')).toBeNull();
-    expect(addMaterialBtn.textContent).toContain('添加资料');
+    // Right: streamlined capsule has no bare Plus; 添加资料到工作区 lives in 更多操作 with FilePlus2
+    const rightCapsule = mount.querySelector('.ws-capsule-right')!;
+    expect(rightCapsule.querySelector('svg.lucide-plus')).toBeNull();
+    const moreBtn = mount.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!;
+    await act(() => moreBtn.click());
+    const addMaterialMenuItem = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-menu-item]'))
+      .find((btn) => btn.textContent?.includes('添加资料到工作区'));
+    expect(addMaterialMenuItem).toBeTruthy();
+    expect(addMaterialMenuItem!.querySelector('svg.lucide-file-plus-2, svg.lucide-file-plus2')).not.toBeNull();
+    expect(addMaterialMenuItem!.querySelector('svg.lucide-plus')).toBeNull();
 
     // DockGroup: distinct tab-plus icon + visible 打开标签 cue
     const group = doc.workspace?.dockRoot;
