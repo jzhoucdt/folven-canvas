@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../strokeRenderer';
-import { InkRasterCache, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
+import { InkRasterCache, maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
 
-vi.mock('../strokeRenderer', () => ({ drawStroke: vi.fn() }));
+vi.mock('../strokeRenderer', () => ({
+  drawStroke: vi.fn(),
+  createOverviewStrokeBatch: vi.fn(() => ({ add: vi.fn(() => true), flush: vi.fn() })),
+}));
 
 class TestOffscreenCanvas {
-  static readonly context = { setTransform: vi.fn() };
+  static readonly context = { setTransform: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), save: vi.fn(), restore: vi.fn() };
   static readonly bitmap = { close: vi.fn() } as unknown as ImageBitmap;
   static readonly dimensions = vi.fn();
 
@@ -99,8 +102,8 @@ describe('static ink raster worker', () => {
     expect(TestOffscreenCanvas.dimensions).toHaveBeenCalledWith(40, 30);
     expect(TestOffscreenCanvas.context.setTransform).toHaveBeenCalledWith(1.25, 0, 0, 1.25, 10, -5);
     expect(vi.mocked(drawStroke).mock.calls).toEqual([
-      [TestOffscreenCanvas.context, stroke, true, false, geometry, .6],
-      [TestOffscreenCanvas.context, upper, true, false, geometry, 1],
+      [TestOffscreenCanvas.context, stroke, true, false, geometry, .6, false, false, false, false],
+      [TestOffscreenCanvas.context, upper, true, false, geometry, 1, false, false, false, false],
     ]);
   });
 
@@ -124,6 +127,54 @@ describe('static ink raster worker', () => {
     expect(cache.render({ kind: 'render', id: 1, tile, strokeIds: ['ink'], delta }).kind).toBe('bitmap');
     cache.remove(['ink']);
     expect(cache.render({ kind: 'render', id: 2, tile, strokeIds: ['ink'] })).toEqual({ id: 2, kind: 'missing', strokeIds: ['ink'] });
+  });
+
+  it('reuses one V2 geometry object across zooms from .5x through 4x', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const ink = { ...stroke, brush: { ...stroke.brush, kind: 'fountain' as const },
+      points: Array.from({ length: 24 }, (_, index) => ({ x: index * 2, y: Math.sin(index / 3) * 5,
+        pressure: .4 + index / 100, tiltX: 0, tiltY: 0, timestamp: index * 8 })) };
+    const cache = new InkRasterCache();
+    const baseTile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      bounds: { minX: -5, minY: -10, maxX: 50, maxY: 10 } };
+    const geometries: unknown[] = [];
+    for (const zoom of [.5, .75, 1, 2, 4]) {
+      cache.render({ kind: 'render', id: zoom, tile: { ...baseTile, zoom }, strokeIds: [ink.id],
+        delta: zoom === .5 ? packRasterStrokes([ink]) : undefined });
+      geometries.push(vi.mocked(drawStroke).mock.calls.at(-1)?.[4]);
+    }
+    expect(geometries[0]).toBeDefined();
+    expect(geometries.every((geometry) => geometry === geometries[0])).toBe(true);
+  });
+
+  it('bounds retained prepared geometry independently from lightweight worker strokes', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const tile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: 1, bounds: { minX: -10, minY: -10, maxX: 100, maxY: 100 } };
+    const strokes = Array.from({ length: maxCachedRasterGeometry + 12 }, (_, index) => ({
+      ...stroke,
+      id: `geometry-${index}`,
+      points: [{ ...stroke.points[0], x: index }],
+      bbox: { minX: index, minY: 0, maxX: index + 1, maxY: 1 },
+    }));
+    cache.render({ kind: 'render', id: 1, tile, strokeIds: strokes.map(({ id }) => id), delta: packRasterStrokes(strokes) });
+    const cached = cache as unknown as { strokes: Map<string, { geometry?: unknown }> };
+    expect([...cached.strokes.values()].filter((entry) => entry.geometry).length).toBeLessThanOrEqual(maxCachedRasterGeometry);
+    expect(cached.strokes.size).toBe(strokes.length);
+  });
+
+  it('does not prepare or retain geometry for batched overview strokes', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const overviewStroke = { ...stroke, points: [{ ...stroke.points[0], x: 1 }, { ...stroke.points[0], x: 2 }],
+      bbox: { minX: 1, minY: 2, maxX: 2, maxY: 3 } };
+    const tile = { width: 40, height: 30, scale: .1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: .1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+    cache.render({ kind: 'render', id: 1, tile, strokeIds: [overviewStroke.id], delta: packRasterStrokes([overviewStroke]) });
+    expect(vi.mocked(drawStroke)).not.toHaveBeenCalled();
+    const cached = cache as unknown as { strokes: Map<string, { geometry?: unknown }> };
+    expect(cached.strokes.get(overviewStroke.id)?.geometry).toBeUndefined();
   });
 
   it('resends missing strokes from the client without resending unchanged strokes', async () => {

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+from stat import S_ISREG
 import tempfile
 import threading
 import time
@@ -109,7 +110,7 @@ def build_blob_response(
     head_only: bool = False,
     content_type: str = "application/octet-stream",
 ) -> Response:
-    if file_path is not None:
+    if file_path is not None and total_size is None:
         total_size = file_path.stat().st_size
     elif memory_bytes is not None:
         total_size = len(memory_bytes)
@@ -241,6 +242,27 @@ class BlobTransfer:
         else:
             self.local = LocalDiskStorage(blob_dir)
 
+    def _local_file(self, key, digest):
+        path = self.local.path_for(key)
+        legacy = self.blob_dir / digest
+        candidates = (path,) if path == legacy else (path, legacy)
+        for candidate in candidates:
+            try:
+                info = candidate.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if S_ISREG(info.st_mode):
+                return candidate, info.st_size
+        return None, None
+
+    def existing_blobs(self, owner, hashes):
+        return {
+            digest for digest, row in self.db.owned_blobs(owner, hashes).items()
+            if (row["storage_backend"] or "local") != "local"
+            or row["content_size"] is not None
+            or self._local_file(row["storage_key"] or blob_key(digest), digest)[0] is not None
+        }
+
     def _location(self, owner, digest):
         row = self.db.owned_blob(owner, digest)
         if row is None:
@@ -250,16 +272,20 @@ class BlobTransfer:
         if store.backend != backend:
             raise HTTPException(503, "Blob storage unavailable")
         key = row["storage_key"] or blob_key(digest)
+        if backend == "local":
+            path, size = self._local_file(key, digest)
+            if path is None:
+                size = row["content_size"]
+            if size is None:
+                raise HTTPException(404, "Blob not found")
+            return store, key, size, path
         size = row["size"]
         if size is None:
-            if backend == "local" and store.path_for(key).is_file():
-                size = store.path_for(key).stat().st_size
-            else:
-                meta = store.verify_object(key)
-                if meta is None:
-                    raise HTTPException(404, "Blob not found")
-                size = meta.size
-        return store, key, size
+            meta = store.verify_object(key)
+            if meta is None:
+                raise HTTPException(404, "Blob not found")
+            size = meta.size
+        return store, key, size, None
 
     def cleanup_expired(self, *, now=None):
         # Allow in-flight object verification to finish after the URL expires.
@@ -301,13 +327,12 @@ class BlobTransfer:
         (self.blob_dir / sha256).unlink(missing_ok=True)
 
     def response(self, digest, request, owner, *, head_only=False):
-        store, key, size = self._location(owner, digest)
+        store, key, size, path = self._location(owner, digest)
         if head_only:
             return build_blob_response(request, digest, total_size=size, head_only=True)
         if store.backend == "local":
-            path = store.path_for(key)
-            if path.is_file():
-                return build_blob_response(request, digest, file_path=path)
+            if path is not None:
+                return build_blob_response(request, digest, file_path=path, total_size=size)
             data = self.db.get_blob(owner, digest)
         elif request.headers.getlist("range") and hasattr(store, "get_range"):
             return build_blob_response(
@@ -320,7 +345,9 @@ class BlobTransfer:
         return build_blob_response(request, digest, memory_bytes=data)
 
     def download(self, owner, digest, ttl, purpose):
-        store, key, size = self._location(owner, digest)
+        store, key, size, _ = self._location(owner, digest)
+        if store.backend == "local":
+            key = blob_key(digest)
         signed = store.presign_download(key, ttl=ttl, supports_range=True)
         return {**asdict(signed), "size": size, "storage_backend": store.backend, "purpose": purpose}
 
@@ -343,7 +370,7 @@ class BlobTransfer:
         return self.db.put_blob_owner(owner, digest, size=size, backend=self.primary.backend, key=key)
 
     def presign(self, owner, digest, body):
-        if self.db.existing_blobs(owner, [digest]):
+        if self.existing_blobs(owner, (digest,)):
             return {"already_exists": True}
         multipart = body.size > body.multipart_threshold
         if (
@@ -396,7 +423,7 @@ class BlobTransfer:
             pending = self.db.pending_blob_upload(owner, digest, body.session_id, backend=self.primary.backend)
             if pending is None:
                 # Idempotent retries can only verify an object already bound to this owner.
-                store, key, _ = self._location(owner, digest)
+                store, key, _, _ = self._location(owner, digest)
                 self._verified(store, key, body.size, digest)
                 return {"status": "ok", "sha256": digest, "stored": False}
             stored = self._commit_upload(owner, digest, body, pending)
@@ -470,9 +497,6 @@ class ChunkedUploadStore:
         self._completion_events: dict[str, threading.Event] = {}
         self._completed: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
 
-    def _blob_path(self, sha256: str) -> Path:
-        return self.upload_root.parent / sha256
-
     def _cleanup_completed(self, now: float) -> None:
         while self._completed:
             upload_id, (completed_at, _, _) = next(iter(self._completed.items()))
@@ -498,12 +522,17 @@ class ChunkedUploadStore:
             "alreadyExists": True,
         }
 
-    def _lookup_completed(self, account: str, upload_id: str) -> dict[str, Any] | None:
+    def _lookup_completed(
+        self, account: str, upload_id: str, blob_exists: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any] | None:
         now = time.time()
         self._cleanup_completed(now)
         entry = self._completed.get(upload_id)
         if entry is not None and entry[1] == account:
             result = entry[2]
+            if blob_exists is not None and not blob_exists(result["sha256"]):
+                self._completed.pop(upload_id)
+                raise HTTPException(404, "Upload session not found")
             return {**result, "stored": False, "exists": True, "alreadyExists": True}
         return None
 
@@ -660,15 +689,15 @@ class ChunkedUploadStore:
         return min(chunk_size, total_size - start)
 
     def _begin_chunk(
-        self, account: str, upload_id: str, index: int, blob_owned: Callable[[str], bool],
+        self, account: str, upload_id: str, index: int, blob_exists: Callable[[str], bool],
     ) -> tuple[Path, dict[str, Any], int] | dict[str, Any]:
         with self._lock:
-            completed = self._lookup_completed(account, upload_id)
+            completed = self._lookup_completed(account, upload_id, blob_exists)
             if completed is not None:
                 return {**completed, "index": index, "uploadedChunks": [], "size": 0}
             session_dir, meta = self._get_session(account, upload_id)
             expected_size = self.expected_chunk_size(meta["totalSize"], meta["chunkSize"], index)
-            if self._blob_path(meta["sha256"]).is_file() and blob_owned(meta["sha256"]):
+            if blob_exists(meta["sha256"]):
                 return {
                     **self._completed_result(upload_id, meta["sha256"], size=meta["totalSize"]),
                     "index": index, "uploadedChunks": [],
@@ -699,14 +728,14 @@ class ChunkedUploadStore:
 
     async def put_chunk(
         self, account: str, upload_id: str, index: int, chunk_iter: AsyncIterable[bytes],
-        *, blob_owned: Callable[[str], bool] = lambda _sha: False,
+        *, blob_exists: Callable[[str], bool],
     ) -> dict:
         with CancelScope(shield=True):
-            begun = await run_in_threadpool(self._begin_chunk, account, upload_id, index, blob_owned)
+            begun = await run_in_threadpool(self._begin_chunk, account, upload_id, index, blob_exists)
         if isinstance(begun, threading.Event):
             if not await run_in_threadpool(begun.wait, 30):
                 raise HTTPException(409, "Upload completion is still in progress")
-            return await self.put_chunk(account, upload_id, index, chunk_iter, blob_owned=blob_owned)
+            return await self.put_chunk(account, upload_id, index, chunk_iter, blob_exists=blob_exists)
         if isinstance(begun, dict):
             begun["alreadyExists"] = True
             return begun
@@ -725,17 +754,16 @@ class ChunkedUploadStore:
 
     def complete_upload(
         self, account: str, upload_id: str, *, target_dir: Path, on_complete: Callable[[Path, int], bool],
-        blob_owned: Callable[[str], bool] = lambda _sha: False,
+        blob_exists: Callable[[str], bool],
     ) -> dict:
         wait_event = None
         with self._lock:
-            completed = self._lookup_completed(account, upload_id)
+            completed = self._lookup_completed(account, upload_id, blob_exists)
             if completed is not None:
                 return completed
             session_dir, meta = self._get_session(account, upload_id)
-            path = self._blob_path(meta["sha256"])
-            if path.is_file() and blob_owned(meta["sha256"]):
-                result = self._completed_result(upload_id, meta["sha256"], size=path.stat().st_size)
+            if blob_exists(meta["sha256"]):
+                result = self._completed_result(upload_id, meta["sha256"], size=meta["totalSize"])
                 if upload_id not in self._active_writes and upload_id not in self._completing:
                     self._remember_completed(upload_id, account, result)
                     shutil.rmtree(session_dir, ignore_errors=True)
@@ -756,7 +784,7 @@ class ChunkedUploadStore:
         if wait_event is not None:
             wait_event.wait(timeout=30)
             with self._lock:
-                completed = self._lookup_completed(account, upload_id)
+                completed = self._lookup_completed(account, upload_id, blob_exists)
                 if completed is not None:
                     completed["alreadyExists"] = True
                     return completed
@@ -802,11 +830,12 @@ class ChunkedUploadStore:
 class GuardedUploads:
     """Share upload accounting and publication between core and edge routes."""
 
-    def __init__(self, db, access_guard, upload_store, blob_dir):
+    def __init__(self, db, access_guard, upload_store, blob_dir, existing_blobs):
         self.db = db
         self.access_guard = access_guard
         self.upload_store = upload_store
         self.blob_dir = blob_dir
+        self.existing_blobs = existing_blobs
 
     async def receive(self, request, account, sha256, *, max_blob_bytes, store_file):
         access = await self.access_guard.require(account)
@@ -845,7 +874,7 @@ class GuardedUploads:
         self.access_guard.check_upload(account, body.sha256, body.totalSize, access, max_blob_bytes=max_blob_bytes)
         result = self.upload_store.init_upload(
             account, body.sha256, body.totalSize, body.chunkSize, body.contentType,
-            blob_exists=bool(self.db.existing_blobs(account, [body.sha256])),
+            blob_exists=bool(self.existing_blobs(account, (body.sha256,))),
             max_blob_bytes=self.access_guard.max_file_bytes(access, max_blob_bytes),
         )
         upload_id = result.get("uploadId")
@@ -866,7 +895,7 @@ class GuardedUploads:
     async def put_chunk(self, account, upload_id, index, stream):
         result = await self.upload_store.put_chunk(
             account, upload_id, index, stream,
-            blob_owned=lambda digest: bool(self.db.existing_blobs(account, [digest])),
+            blob_exists=lambda digest: bool(self.existing_blobs(account, (digest,))),
         )
         if not result.get("alreadyExists"):
             await run_in_threadpool(self.db.refresh_blob_upload, account, upload_id, self._chunk_expiry())
@@ -881,7 +910,7 @@ class GuardedUploads:
                 account, sha256, source, actual_size, access, max_blob_bytes=max_blob_bytes,
                 store_file=store_file, upload_id=upload_id,
             ),
-            blob_owned=lambda digest: bool(self.db.existing_blobs(account, [digest])),
+            blob_exists=lambda digest: bool(self.existing_blobs(account, (digest,))),
         )
         self.db.finish_blob_upload(account, upload_id)
         return result

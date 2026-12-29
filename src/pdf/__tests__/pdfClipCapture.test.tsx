@@ -5,11 +5,14 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
+import * as clipboard from '../../canvas/clipboard';
+import * as nativeDrag from '../../canvas/selectionNativeDrag';
 import { inkDb } from '../../db/inkDb';
 import { clipLinkId, createClipSpatialLink } from '../../store/spatialLinks';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasTargetId, PdfClipCard, Stroke } from '../../types/ink';
 import { computeClipCaptureScale } from '../pdfClipCapture';
+import * as clipCapture from '../pdfClipCapture';
 import { loadPdf } from '../pdfLoader';
 import { PdfPageFrame } from '../PdfPageFrame';
 import { MAX_PDF_POOL_PIXELS, MAX_PDF_RASTER_IN_FLIGHT, MAX_PDF_RASTER_PIXELS, pdfRasterPool, PdfRasterPriority } from '../pdfRasterPool';
@@ -98,7 +101,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="late-page" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 640, contentHeight: 320, width: 640, height: 320 }} zoom={1} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640, contentHeight: 320, width: 640, height: 320 }} zoom={1} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
           onClip={noop} onClipSource={noop} />
       </CanvasInteractionProvider>));
@@ -129,7 +132,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="clip-test" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
           onClip={onClip} onClipSource={noop} />
       </CanvasInteractionProvider>));
@@ -155,6 +158,45 @@ describe('PDF page clip capture', () => {
     }
   });
 
+  it('keeps a PDF clip drag in clip mode after holding at point B for 600ms', async () => {
+    useInkStore.setState({ clipMode: true });
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('devicePixelRatio', 2);
+    vi.useFakeTimers();
+    const mount = document.createElement('div');
+    const root = createRoot(mount);
+    const { pdf } = createPdf(1);
+    vi.spyOn(clipCapture, 'capturePdfRegionToDataUrl').mockResolvedValue(imageDataUrl);
+    const dragSpy = vi.spyOn(nativeDrag, 'startSelectionNativeDrag');
+    const onClip = vi.fn();
+    try {
+      await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+        <PdfPageFrame pdf={pdf} docId="clip-lift" pageNumber={1} isActive orderedPage={{ id: 1 }}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 640.4, contentHeight: 320.2, width: 640.4, height: 320.2 }} zoom={1.25} marginPx={0}
+          pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop} onZoomChange={noop}
+          onReadingStateChange={noop} onClip={onClip} onClipSource={noop} />
+      </CanvasInteractionProvider>));
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      const overlay = mount.querySelector<HTMLDivElement>('.pdf-clip-overlay')!;
+      Object.assign(overlay, { setPointerCapture: noop, releasePointerCapture: noop,
+        getBoundingClientRect: () => new DOMRect(0, 0, 640.4, 320.2) });
+      const pointer = (type: string, x: number, y: number) => overlay.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+        pointerType: 'mouse', pointerId: 7, clientX: x, clientY: y,
+      }));
+      act(() => { pointer('pointerdown', 20, 30); pointer('pointermove', 50, 60); });
+      await act(async () => { vi.advanceTimersByTime(650); await Promise.resolve(); });
+      expect(dragSpy).not.toHaveBeenCalled();
+      await act(async () => { pointer('pointerup', 50, 60); await Promise.resolve(); await Promise.resolve(); });
+      expect(onClip).toHaveBeenCalledExactlyOnceWith(1, { minX: 25, minY: 37.5, maxX: 62.5, maxY: 75 }, imageDataUrl);
+      expect(dragSpy).not.toHaveBeenCalled();
+      expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
+    } finally {
+      await act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the displayed raster and its clip scale through consecutive zoom renders', async () => {
     useInkStore.setState({ clipMode: true });
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -168,7 +210,7 @@ describe('PDF page clip capture', () => {
     const onClip = vi.fn();
     const show = (zoom: number) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame pdf={pdf} docId="zoom-pool" pageNumber={1} isActive orderedPage={{ id: 1 }}
-        frame={{ top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom }}
+        scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom }}
         zoom={zoom} marginPx={0} pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={noop} onPan={noop}
         onZoomChange={noop} onReadingStateChange={noop} onClip={onClip} onClipSource={noop} />
     </CanvasInteractionProvider>);
@@ -229,6 +271,7 @@ describe('PDF page clip capture', () => {
     const zoom = 4;
     const frame = { top: 0, contentWidth: 800.5 * zoom, contentHeight: 400.25 * zoom, width: 800.5 * zoom, height: 400.25 * zoom };
     const pageProps = { pdf, frame, zoom, marginPx: 0, isActive: false, pulse: null, onPulseEnd: noop,
+      scrollViewport: { top: 0, left: 0, width: 1200, height: 900 }, layoutWidth: 1200,
       onMeasure: noop, onActivate: noop, onPan: noop, onZoomChange: noop, onReadingStateChange: noop, onClip: noop, onClipSource: noop };
     const show = (visiblePaper: number) => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
       <PdfPageFrame {...pageProps} docId="visible-pdf" pageNumber={1} orderedPage={{ id: 1 }} rasterPriority={PdfRasterPriority.FocusedPage} />
@@ -281,7 +324,7 @@ describe('PDF page clip capture', () => {
     try {
       await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
         <PdfPageFrame pdf={pdf} docId="lazy-test" pageNumber={1} isActive orderedPage={{ id: 1 }}
-          frame={{ top: 0, contentWidth: 800.5, contentHeight: 400.25, width: 800.5, height: 400.25 }} zoom={1} marginPx={0} onReadingStateChange={noop}
+          scrollViewport={{ top: 0, left: 0, width: 1200, height: 900 }} layoutWidth={1200} frame={{ top: 0, contentWidth: 800.5, contentHeight: 400.25, width: 800.5, height: 400.25 }} zoom={1} marginPx={0} onReadingStateChange={noop}
           pulse={null} onPulseEnd={noop} onMeasure={noop} onActivate={onActivate} onPan={noop} onZoomChange={noop} onClip={noop} onClipSource={noop} />
       </CanvasInteractionProvider>));
       const placeholder = mount.querySelector<HTMLDivElement>('[data-lazy-ink-placeholder="true"]')!;

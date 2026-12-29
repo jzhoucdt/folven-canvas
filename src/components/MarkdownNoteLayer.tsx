@@ -564,7 +564,7 @@ function ImageLoadSurface({ kind, status, retry }: {
   </div>;
 }
 
-export function MarkdownNoteLayer({ objects, interactive, notesInteractive = interactive, locked = false, readOnly = false, opacity = 1, selectedIds, zoom = 1, paper, onNoteUpdate,
+export const MarkdownNoteLayer = memo(function MarkdownNoteLayer({ objects, interactive, notesInteractive = interactive, locked = false, readOnly = false, opacity = 1, selectedIds, zoom = 1, paper, onNoteUpdate,
   onNoteDelete, onClipUpdate, onImageUpdate, onClipSource, onDocRefUpdate, onDocRefOpen, editNoteId, onEditNote, onFinishNote }: Props) {
   const editable = !readOnly && !locked;
   const paperTone = paper ? (isDarkPaper(paper) ? 'dark' : 'light') : undefined;
@@ -581,4 +581,4 @@ export function MarkdownNoteLayer({ objects, interactive, notesInteractive = int
       selected={selectedIds?.has(note.id)} opacity={opacity}
       onUpdate={onNoteUpdate} onDelete={onNoteDelete} onEdit={onEditNote} onFinish={onFinishNote} />)}
   </div>;
-}
+});

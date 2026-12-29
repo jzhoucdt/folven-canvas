@@ -3,7 +3,7 @@ import type { Stroke } from '../types/ink';
 import { prepareStrokeGeometry } from './inkGeometry';
 import type { GeometryRequest, GeometryResponse, PreparedStrokeGeometry, PrepareStrokeOptions } from './inkGeometry';
 
-export { prepareStrokeGeometry } from './inkGeometry';
+export { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket } from './inkGeometry';
 export type { PreparedStrokeGeometry } from './inkGeometry';
 
 type ResolveRequest = (response?: GeometryResponse) => void;
@@ -63,7 +63,9 @@ export async function prepareStrokeGeometryBatch(strokes: readonly Stroke[], zoo
 
 export async function assignDirtyClustersInWorker(strokes: readonly Stroke[], proximityThreshold?: number): Promise<Stroke[]> {
   if (!strokes.length) return [];
-  const geometry = strokes.map(({ bbox, targetId, cluster_id }) => ({ bbox, targetId, cluster_id }));
+  const geometry = strokes.map(({ bbox, targetId, cluster_id, brush, points, createdAt }) => ({
+    bbox, targetId, cluster_id, brush: { color: brush?.color }, points, createdAt,
+  }));
   const response = await postRequest({ kind: 'cluster', strokes: geometry, proximityThreshold });
   if (response?.kind !== 'cluster') return assignDirtyClusters(strokes, proximityThreshold);
   return strokes.map((stroke, index) => {

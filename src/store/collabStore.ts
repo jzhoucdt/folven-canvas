@@ -112,6 +112,8 @@ type RoomIdentity = { mode: 'owner'; share: ShareSummary } | {
   mode: 'guest'; share: ShareBootstrap['share']; token: string; sessionToken?: string; participants: CollabParticipant[];
 };
 
+export type StrokeIdLookup = Pick<ReadonlySet<string>, 'has'>;
+
 interface RoomState {
   mode: 'idle' | 'owner' | 'guest';
   serverUrl: string;
@@ -132,7 +134,7 @@ interface RoomState {
   lastBlobSource: BlobSource | null;
   remoteCursorsByTarget: TargetSnapshots<RemoteCursorState>;
   remoteLiveStrokesByTarget: TargetSnapshots<RemoteLiveStroke>;
-  committedStrokeIdsByTarget: Record<string, ReadonlySet<string>>;
+  committedStrokeIdsByTarget: Record<string, StrokeIdLookup>;
   targetDocumentIds: Record<string, string>;
   remoteLasersByTarget: TargetSnapshots<RemoteLaserTrail>;
   followingClientId: string | null;
@@ -158,7 +160,7 @@ interface CollabStore extends RoomState {
   pauseFollow(): void;
   resumeFollow(): void;
   setLastBlobSource(source: Omit<BlobSource, 'updatedAt'> | null): void;
-  setCommittedStrokes(targetId: string, documentId: string, strokeIds: ReadonlySet<string>): void;
+  setCommittedStrokes(targetId: string, documentId: string, strokeIds: StrokeIdLookup): void;
   clearCommittedStrokes(targetId: string): void;
   setHydration(progress: RoomState['hydration']): void;
   setHydrationPriorityTarget(targetId: string | null): void;

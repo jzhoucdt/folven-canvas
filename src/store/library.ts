@@ -12,6 +12,7 @@ import { createSyncOperation, documentIdForTarget } from '../sync/syncClient';
 import { allDocumentBlobHashes, documentBlobHashes, hasLocalCoverSources, type BlobUploadOwner } from '../sync/workspaceBlobReferences';
 import { cancelBlobUploadsForDocuments } from '../sync/smartBlobUpload';
 import { AUTO_CLOUD_MEDIA_MAX_BYTES, MAX_CLOUD_BLOB_BYTES } from '../sync/transferConstants';
+import { isVirtualDriveVideo, isWithinExternalDirectory, normalizeExternalRemotePath, resourceMatchesExternalItem } from '../sync/virtualDriveFiles';
 import { compactPendingSyncOps, MAX_PENDING_SYNC_OPS, putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { clampMarginPx } from '../pdf/margin';
 import { listPdfPages } from '../pdf/pdfPageOrder';
@@ -20,6 +21,7 @@ import { encodeCoverThumbnail } from '../services/coverThumbnailSync';
 import { scheduleSessionStatePush } from '../sync/sessionHandoff';
 import { hashImportContent, sha256Bytes } from '../utils/folderDropImport';
 import { randomUuid } from '../utils/randomUuid';
+import { evictNativeWebPane } from '../web/nativePane';
 import type { CanvasTargetId, ExternalFileOrigin, ExternalFolderMount, Folder, InkDocument, InkSelection, PaperConfig,
   ReadingState, RemoteSessionState, StudyWorkspaceConfig, WorkspaceDockSession, WorkspaceResource,
   WorkspaceResourceGroup } from '../types/ink';
@@ -27,9 +29,10 @@ import { defaultReadingState, type WorkspaceSession } from './libraryState';
 import { readCanvasCamera, saveCanvasCamera } from './canvasCameraStore';
 import {
   activateTab, applyLayoutPreset, closeTab as closeDockTreeTab, findGroup, findTabLocation, listAllGroups, openTabInGroup,
-  reorderTabInGroup, resizeSplit, sameDockTab, splitGroupDirection, splitGroupWithTab, updateTabInGroup,
+  reorderTabInGroup, replaceActiveVideoTab, resizeSplit, sameDockTab, splitGroupDirection, splitGroupWithTab, updateTabInGroup,
   type DockLayoutPreset, type DockSplitNode, type DockTab,
 } from './dockLayout';
+import type { VirtualVideoTarget, WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
 import { canEditWorkspaceContent, useCollabStore } from './collabStore';
 import { getGuestDockOverride, guestDockStorageKey, setGuestDockOverride } from './guestDockLayout';
 import { docRefLinkId, resourceForDocumentReference } from './spatialLinks';
@@ -40,7 +43,7 @@ import { addResourceToConfig, addWorkspaceGroupToConfig, collectWorkspaceDocIds,
   deleteWorkspaceGroupFromConfig, dockTabForResource, extractShortLabel, getDockResources, isTopLevelWorkspace, legacyCanvasContentCandidates,
   moveWorkspaceGroupInConfig, moveWorkspaceResourceInConfig,
   removeResourceFromConfig, renameResourceInConfig, renameWorkspaceGroupInConfig, reorderResourcesInConfig,
-  promoteLegacyDocumentScratchpads, resolveCanvasTargetId, resolveStudyWorkspace, resourceForDockTab, retainMissingWorkspaceGroups,
+  promoteLegacyDocumentScratchpads, resolveCanvasTargetId, resolveDefaultWorkspaceCanvas, resolveStudyWorkspace, resourceForDockTab, retainMissingWorkspaceGroups,
   isDocumentResource, promoteQuickPdf, quickPdfWorkspace, toggleWorkspaceGroupInConfig, withDockLayout, workspaceTargetFilter,
   type ResolvedStudyWorkspaceConfig, type WorkspaceDropZone } from './workspaceModel';
 
@@ -663,12 +666,33 @@ export function promoteDocumentPaper(id: string, target: PaperTarget): Promise<v
   return updateDocumentPaper(id, target);
 }
 
-export async function createStudyWorkspace(title = '未命名工作区', folderId: string | null = null): Promise<InkDocument> {
-  const root = { ...newDocument('board', title.trim() || '未命名工作区'), folderId, pageCount: 0 };
-  const doc = { ...root, workspace: resolveStudyWorkspace(root, []), toolWheel: newWorkspaceWheel(root) };
+export interface CreateStudyWorkspaceOptions {
+  description?: string;
+  paperOverride?: PaperConfig;
+  open?: boolean;
+}
+
+export async function createStudyWorkspace(
+  title = '未命名工作区',
+  folderId: string | null = null,
+  options?: CreateStudyWorkspaceOptions,
+): Promise<InkDocument> {
+  const description = options?.description?.trim();
+  const paperOverride = options?.paperOverride;
+  const root = {
+    ...newDocument('board', title.trim() || '未命名工作区'), folderId, pageCount: 0,
+    ...(description && { description }),
+    ...(paperOverride && { paperOverride }),
+  };
+  const workspace = resolveStudyWorkspace(root, []);
+  if (paperOverride) {
+    const primary = resolveDefaultWorkspaceCanvas(workspace.resources, root.id);
+    workspace.resources = workspace.resources.map((resource) => resource === primary ? { ...resource, paperOverride } : resource);
+  }
+  const doc = { ...root, workspace, toolWheel: newWorkspaceWheel(root) };
   await enqueue(() => putDocument(doc));
   store.setState(({ documents }) => ({ documents: [...documents, doc] }));
-  openTab(doc.id);
+  if (options?.open !== false) openTab(doc.id);
   return doc;
 }
 
@@ -787,7 +811,9 @@ function saveDockLayout(workspaceId: string,
     const ownerConfig = resolveStudyWorkspace(workspace, documents);
     const key = guestDockStorageKey(workspaceId, room.shareToken);
     const override = getGuestDockOverride(key);
-    const current = override ? { ...ownerConfig, ...override } : ownerConfig;
+    const current = override
+      ? withDockLayout(ownerConfig, override.dockRoot, override.activeGroupId, override.dockPreset)
+      : ownerConfig;
     const next = update(current);
     if (next !== current) {
       setGuestDockOverride(key, {
@@ -905,6 +931,50 @@ export function focusOrOpenDockResource(workspaceId: string, resourceId: string)
     const tab = tabForWorkspaceResource(config, resourceId);
     return tab && !focusPoppedOutTab?.(workspaceId, tab) ? openDockResourceConfig(config, config.activeGroupId, resourceId, true) : config;
   });
+}
+
+function materializeVirtualVideo(config: ResolvedStudyWorkspaceConfig, target: VirtualVideoTarget) {
+  const mount = config.groups?.find(({ id }) => id === target.groupId)?.externalMount;
+  const { item } = target;
+  if (!mount || mount.provider !== target.mount.provider || (mount.connectionId ?? '') !== (target.mount.connectionId ?? '')
+    || !isWithinExternalDirectory(item.path, mount.remotePath) || !isVirtualDriveVideo(item)) return;
+  const existing = config.resources.find((resource) => resource.kind === 'video' && resourceMatchesExternalItem(resource, mount, item));
+  if (existing) return existing;
+  if (useCollabStore.getState().mode === 'guest' || !canEditWorkspaceContent()) return;
+  const remote = { path: normalizeExternalRemotePath(item.path), size: item.size, label: mount.label };
+  const externalSource = mount.provider === 'baidu' ? { provider: 'baidu' as const, fsId: item.id, ...remote }
+    : { provider: 'webdav' as const, connectionId: mount.connectionId, ...remote };
+  return { id: randomUuid(), kind: 'video' as const, label: item.name, createdAt: Date.now(), groupId: target.groupId, externalSource };
+}
+
+export function openVirtualDriveVideo(workspaceId: string, target: VirtualVideoTarget): Promise<void> {
+  return saveDockLayout(workspaceId, (current) => {
+    const resource = materializeVirtualVideo(current, target);
+    if (!resource) return current;
+    const workspace = promoteQuickPdf(current, workspaceId);
+    const config = { ...workspace, resources: addResourceToConfig(workspace, resource).resources };
+    const tab = dockTabForResource(resource, config);
+    return focusPoppedOutTab?.(workspaceId, tab) ? current : openDockResourceConfig(config, config.activeGroupId, resource.id, true);
+  });
+}
+
+export function switchWorkspaceVideo(workspaceId: string, groupId: string, source: Pick<DockTab, 'id' | 'resourceId'>,
+  target: WorkspaceVideoEntry, onSwitch: (tab: DockTab) => void,
+): Promise<void> {
+  let destination: DockTab | undefined;
+  const saved = saveDockLayout(workspaceId, (current) => {
+    const resource = 'resource' in target ? current.resources.find(({ id, kind }) => id === target.resource.id && kind === 'video')
+      : materializeVirtualVideo(current, target.virtual);
+    if (!resource) return current;
+    const root = replaceActiveVideoTab(current.dockRoot, groupId, source, dockTabForResource(resource, current));
+    if (root === current.dockRoot) return current;
+    const group = findGroup(root, groupId);
+    destination = group?.tabs.find(({ id }) => id === group.activeTabId);
+    const config = addResourceToConfig(current, resource);
+    return withDockLayout(config, root, current.activeGroupId, current.dockPreset);
+  });
+  if (destination) onSwitch(destination);
+  return saved;
 }
 
 function dropIntoDock(config: ResolvedStudyWorkspaceConfig, groupId: string, zone: WorkspaceDropZone,
@@ -1401,6 +1471,7 @@ export async function removeWorkspaceResource(workspaceId: string, resourceId: s
   const saved = applyWorkspaceStructureSnapshot(workspaceId, after, childTrash && { docId: childTrash.docId, trashedAt: childTrash.after });
   store.getState().recordWorkspaceStructureEdit(workspaceId, before, after, childTrash);
   await saved;
+  if (resource?.kind === 'web') await evictNativeWebPane(resourceId).catch(() => undefined);
 }
 
 export async function hashSource(bytes: ArrayBuffer): Promise<string> {

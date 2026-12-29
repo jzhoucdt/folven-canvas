@@ -43,12 +43,23 @@ def _write(store, owner, collection, key, value, timestamp):
 
 def _folder(store, folder_id, workspace_id):
     service = store.sync_service
-    if not workspace_id and not service.db.get_acl_node("folder", folder_id, run=store.execute):
-        # Personal folders from clients predating ACL nodes are private to the token owner.
+    if not service.db.get_acl_node("folder", folder_id, run=store.execute):
+        # Personal folders from clients predating ACL nodes are private to the
+        # token owner. A workspace-scoped owner token may still access these
+        # folders when its workspace root is also an unregistered personal root.
         row = store.execute("SELECT payload FROM metadata WHERE owner = ? AND kind = 'folders' AND id = ?",
                             (store.actor.user_id, folder_id)).fetchone()
         value = json.loads(row["payload"]) if row else None
-        return value if value and not value.get("deleted") else None
+        if value and not value.get("deleted"):
+            if not workspace_id:
+                return value
+            root = store.execute("SELECT payload FROM metadata WHERE owner = ? AND kind = 'documents' AND id = ?",
+                                 (store.actor.user_id, workspace_id)).fetchone()
+            if root:
+                root_value = json.loads(root["payload"])
+                if not root_value.get("deleted") and root_value.get("trashedAt") is None:
+                    return value
+        return None
     _, _, workspace = service.resource_access(store.execute, store.actor, "folder", folder_id, workspace_id)
     row = service.db.entity_history(store.execute, store.actor.user_id, "folders", folder_id,
                                     workspace, document_id=folder_id)
@@ -68,10 +79,15 @@ def manage_folder(
             folders = []
             if workspace:
                 nodes = service.db.acl_descendants(workspace, run=store.execute)
-                keys = [node["res_id"] for node in nodes if node["res_kind"] == "folder"]
+                keys = {node["res_id"] for node in nodes if node["res_kind"] == "folder"}
+                # Include legacy personal folders for an unregistered
+                # workspace owned by this actor. _folder applies the same
+                # workspace-root check before returning each candidate.
+                keys.update(row["id"] for row in store.execute(
+                    "SELECT id FROM metadata WHERE owner = ? AND kind = 'folders'", (actor.user_id,)))
             else:
-                keys = [row["id"] for row in store.execute(
-                    "SELECT id FROM metadata WHERE owner = ? AND kind = 'folders'", (owner,))]
+                keys = {row["id"] for row in store.execute(
+                    "SELECT id FROM metadata WHERE owner = ? AND kind = 'folders'", (owner,))}
             for folder_id in keys:
                 try:
                     folder = _folder(store, folder_id, workspace)
