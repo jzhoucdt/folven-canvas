@@ -16,8 +16,13 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
 
   useEffect(() => {
     const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
+    if (!element) return;
+    if (typeof element.showModal === 'function' && typeof element.close === 'function') {
+      element.showModal();
+      return () => element.close();
+    }
+    element.setAttribute('open', '');
+    return () => element.removeAttribute('open');
   }, []);
 
   return (

@@ -1678,11 +1678,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       setMeasuredSize((before) => before.width === width && before.height === height ? before : { width, height });
       updateDpr();
     };
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(resize);
+    observer?.observe(element);
     window.addEventListener('resize', resize);
     resize();
-    return () => { observer.disconnect(); window.removeEventListener('resize', resize); };
+    return () => { observer?.disconnect(); window.removeEventListener('resize', resize); };
   }, [measureViewport]);
 
   useLayoutEffect(() => {
@@ -1695,14 +1695,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const element = root.current;
     if (!element) return;
     const updateRect = () => { rootRect.current = element.getBoundingClientRect(); };
-    const observer = new ResizeObserver(updateRect);
-    observer.observe(element);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(updateRect);
+    observer?.observe(element);
     window.addEventListener('resize', updateRect);
     window.addEventListener('scroll', updateRect, true);
     element.addEventListener('pointerenter', updateRect);
     updateRect();
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       window.removeEventListener('resize', updateRect);
       window.removeEventListener('scroll', updateRect, true);
       element.removeEventListener('pointerenter', updateRect);
