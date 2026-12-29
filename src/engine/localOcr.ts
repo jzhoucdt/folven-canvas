@@ -2,25 +2,37 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl, isTauriLocalOrigin } from '../config/tauriOrigin';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
-import type { ShareAuthHeaders } from '../sync/syncClient';
+import { getGuestSyncAccount, isSameTrustedOrigin, type ShareAuthHeaders } from '../sync/syncClient';
 import type { BBox, Stroke, WorkspaceSettings } from '../types/ink';
 import { guestMathServiceNotice } from './mathNotes';
 import { strokePaths } from './spatialIndex';
 
-export type OcrEngine = 'rapidocr' | 'pix2text';
+export type OcrEngine = 'rapidocr' | 'pix2text' | 'rapid-latex-ocr' | 'auto';
 export type OcrMode = 'auto' | 'formula' | 'text';
 export type MathEvalStatus = 'ok' | 'unsolvable' | 'timeout' | 'syntax_error' | 'uncomputable' | 'parse_error' | 'exact' | 'numeric' | 'symbolic';
+
+export interface MathEvalResult {
+  exact?: string | null;
+  numeric?: string | null;
+  latex?: string | null;
+  approximate?: boolean;
+  evalStatus?: MathEvalStatus;
+  evalError?: string | null;
+}
 
 export interface OcrCluster {
   clusterId: string;
   strokes: readonly Stroke[];
 }
 
-interface OcrPayload {
+export interface OcrPayload {
   clusterId: string;
+  engine?: OcrEngine;
   text: string;
-  latex?: string;
-  evaluated?: Record<string, unknown> | null;
+  latex?: string | null;
+  available?: boolean;
+  detail?: string | null;
+  evaluated?: MathEvalResult | Record<string, unknown> | null;
   evalStatus?: MathEvalStatus;
   evalError?: string | null;
 }
@@ -39,11 +51,12 @@ interface LocalOcrOptions {
   /** Optional self-hosted server base URL or OCR endpoint. */
   backendUrl?: string;
   authToken?: string;
+  trustedServerUrl?: string;
   shareHeaders?: ShareAuthHeaders;
   evaluate?: boolean;
 }
 
-interface OcrRequest {
+export interface OcrRequest {
   clusterId: string;
   engine: OcrEngine;
   imageBase64: string;
@@ -182,7 +195,7 @@ function heuristic({ clusterId, strokes }: OcrCluster): OcrTranscription {
   return { clusterId, provider: 'heuristic', text };
 }
 
-function parsePayload(value: unknown, clusterId: string): OcrPayload {
+export function parseOcrPayload(value: unknown, clusterId: string): OcrPayload {
   if (!value || typeof value !== 'object' || !('clusterId' in value) || value.clusterId !== clusterId ||
       !('text' in value) || typeof value.text !== 'string' ||
       ('latex' in value && value.latex != null && typeof value.latex !== 'string')) {
@@ -191,19 +204,22 @@ function parsePayload(value: unknown, clusterId: string): OcrPayload {
   const fields = value as Record<string, unknown>;
   return {
     clusterId,
+    engine: 'engine' in fields && typeof fields.engine === 'string'
+      ? fields.engine as OcrEngine
+      : undefined,
     text: (fields.text as string).trim(),
-    latex: 'latex' in fields && typeof fields.latex === 'string' ? fields.latex.trim() : undefined,
-    evaluated: 'evaluated' in fields ? (fields.evaluated as Record<string, unknown> | null) : undefined,
-    evalStatus: ('evalStatus' in fields && typeof fields.evalStatus === 'string'
-      ? fields.evalStatus
-      : 'eval_status' in fields && typeof fields.eval_status === 'string'
-        ? fields.eval_status
-        : undefined) as MathEvalStatus | undefined,
-    evalError: ('evalError' in fields
-      ? (fields.evalError as string | null)
-      : 'eval_error' in fields
-        ? (fields.eval_error as string | null)
-        : undefined),
+    latex: 'latex' in fields
+      ? typeof fields.latex === 'string' ? fields.latex.trim() : fields.latex === null ? null : undefined
+      : undefined,
+    available: 'available' in fields && typeof fields.available === 'boolean' ? fields.available : undefined,
+    detail: 'detail' in fields && (typeof fields.detail === 'string' || fields.detail === null)
+      ? fields.detail as string | null
+      : undefined,
+    evaluated: 'evaluated' in fields ? (fields.evaluated as MathEvalResult | Record<string, unknown> | null) : undefined,
+    evalStatus: 'evalStatus' in fields && typeof fields.evalStatus === 'string'
+      ? (fields.evalStatus as MathEvalStatus)
+      : undefined,
+    evalError: 'evalError' in fields ? (fields.evalError as string | null) : undefined,
   };
 }
 
@@ -280,18 +296,36 @@ export function reportGuestMathServiceResponse(response: Response, shareHeaders:
   if (notice) useCollabStore.setState({ mathServiceNotice: notice });
 }
 
-function guestMathEndpoint(path: string) {
+function resolveGuestMathAuth(endpoint: URL, settings?: WorkspaceOcrSettings): { authToken?: string; trustedServerUrl?: string } {
+  const candidates: Array<{ serverUrl?: string; authToken?: string } | undefined> = [settings, getGuestSyncAccount()];
+  for (const candidate of candidates) {
+    const token = candidate?.authToken?.trim();
+    if (!token) continue;
+    const trustedServerUrl = candidate?.serverUrl?.trim() || (typeof window !== 'undefined' ? window.location.origin : undefined);
+    if (trustedServerUrl && isSameTrustedOrigin(endpoint.href, trustedServerUrl)) {
+      return { authToken: token, trustedServerUrl };
+    }
+  }
+  return {};
+}
+
+function guestMathEndpoint(
+  path: string,
+  settings?: WorkspaceOcrSettings,
+): Pick<LocalOcrOptions, 'backendUrl' | 'authToken' | 'trustedServerUrl' | 'shareHeaders'> {
   const { serverUrl } = useCollabStore.getState();
   if (!isGuestMathAvailable()) return {};
   const endpoint = serviceEndpoint(serverUrl, path);
   const shareHeaders = getGuestShareAuthHeaders();
-  return endpoint && shareHeaders ? { backendUrl: endpoint.href, shareHeaders } : {};
+  if (!endpoint || !shareHeaders) return {};
+  const auth = resolveGuestMathAuth(endpoint, settings);
+  return { backendUrl: endpoint.href, shareHeaders, ...auth };
 }
 
 export function getWorkspaceOcrBackend(
   settings: WorkspaceOcrSettings,
-): Pick<LocalOcrOptions, 'backendUrl' | 'authToken' | 'shareHeaders'> {
-  if (useCollabStore.getState().mode === 'guest') return guestMathEndpoint(ocrPath);
+): Pick<LocalOcrOptions, 'backendUrl' | 'authToken' | 'trustedServerUrl' | 'shareHeaders'> {
+  if (useCollabStore.getState().mode === 'guest') return guestMathEndpoint(ocrPath, settings);
   const serverUrl = healTauriServerUrl(settings.serverUrl, suiteConfig.cloud?.defaultServerUrl);
   const endpoint = serviceEndpoint(configuredOcrUrl(settings.ocrBackendUrl), ocrPath) ?? serviceEndpoint(serverUrl, ocrPath);
   if (!endpoint) return localWebBackend() ? { backendUrl: ocrPath } : {};
@@ -299,11 +333,11 @@ export function getWorkspaceOcrBackend(
 }
 
 export function getWorkspaceMathEvalEndpoints(settings: WorkspaceOcrSettings): {
-  endpoints: string[]; authToken?: string; shareHeaders?: ShareAuthHeaders;
+  endpoints: string[]; authToken?: string; trustedServerUrl?: string; shareHeaders?: ShareAuthHeaders;
 } {
   if (useCollabStore.getState().mode === 'guest') {
-    const { backendUrl, shareHeaders } = guestMathEndpoint(mathEvalPath);
-    return backendUrl ? { endpoints: [backendUrl], shareHeaders } : { endpoints: [] };
+    const { backendUrl, shareHeaders, authToken, trustedServerUrl } = guestMathEndpoint(mathEvalPath, settings);
+    return backendUrl ? { endpoints: [backendUrl], shareHeaders, ...(authToken ? { authToken, trustedServerUrl } : {}) } : { endpoints: [] };
   }
   const noBrowser = typeof window === 'undefined';
   const serverUrl = healTauriServerUrl(settings.serverUrl, suiteConfig.cloud?.defaultServerUrl);
@@ -322,7 +356,7 @@ export function getWorkspaceMathEvalEndpoints(settings: WorkspaceOcrSettings): {
 
 function availablePayload(result: unknown, clusterId: string): OcrPayload | undefined {
   if (result && typeof result === 'object' && 'available' in result && result.available === false) return;
-  const payload = parsePayload(result, clusterId);
+  const payload = parseOcrPayload(result, clusterId);
   if (payload.text.trim() || payload.latex?.trim()) return payload;
 }
 
@@ -346,7 +380,7 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
         };
         if (native && (!endpoint || Date.now() >= (sidecarRetryAt.get(options.engine) ?? 0))) {
           try {
-            const result = await invoke('run_local_ocr_cluster', { request });
+            const result = await invoke<OcrPayload>('run_local_ocr_cluster', { request });
             signal?.throwIfAborted();
             const payload = availablePayload(result, cluster.clusterId);
             if (payload) {
@@ -361,7 +395,10 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
         if (endpoint) {
           const headers = new Headers({ ...shareHeaders });
           headers.set('Content-Type', 'application/json');
-          if (!shareHeaders && options.authToken) headers.set('Authorization', `Bearer ${options.authToken}`);
+          const authToken = options.authToken?.trim();
+          if (authToken && (!shareHeaders || (options.trustedServerUrl && isSameTrustedOrigin(endpoint.href, options.trustedServerUrl)))) {
+            headers.set('Authorization', `Bearer ${authToken}`);
+          }
           const timeout = AbortSignal.timeout(30_000);
           const response = await fetch(endpoint, {
             method: 'POST', body: JSON.stringify(request), headers, credentials: 'omit', redirect: 'error',

@@ -97,4 +97,18 @@ describe('StrokeGeometryCache', () => {
     tileCache.clear();
     expect(strokeGeometryCache.getGeometry(s1, 1)).toBeUndefined();
   });
+
+  it('retains geometry and paths across OCR metadata updates and rejects a visual change', () => {
+    const cache = new StrokeGeometryCache();
+    const stroke = makeStroke('ocr-metadata', 0);
+    const geometry = cache.setGeometry(stroke, 1, prepareStrokeGeometry(stroke, 1));
+    const path = {} as Path2D;
+    cache.setPath(stroke, path);
+    const annotated = { ...stroke, cluster_id: 'ocr:cluster', updatedAt: stroke.updatedAt + 1 };
+
+    expect(cache.getGeometry(annotated, 1)).toBe(geometry);
+    expect(cache.getPath(annotated)).toBe(path);
+    expect(cache.getPath({ ...annotated, brush: { ...annotated.brush, size: 8 } })).toBeUndefined();
+    expect(cache.size).toBe(0);
+  });
 });

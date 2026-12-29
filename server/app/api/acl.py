@@ -212,12 +212,19 @@ def register_acl_routes(app, db, acl, owner):
                 raise HTTPException(403, "Cannot remove your own ownership")
 
     @router.post(path + "/entries")
-    def grant(res_kind: Resource, res_id: str, body: Grant, user: str = Depends(owner)):
-        with edit(res_kind, res_id, user) as (run, node):
-            check_owner_grant(run, node, user, body.principalId, body.role)
-            db.upsert_acl_entry(node["id"], body.principalId, body.principalKind, body.role, user,
-                                body.expiresAt, run=run)
-            return describe(run, node, user)
+    async def grant(res_kind: Resource, res_id: str, body: Grant, user: str = Depends(owner)):
+        def save():
+            with edit(res_kind, res_id, user) as (run, node):
+                check_owner_grant(run, node, user, body.principalId, body.role)
+                db.upsert_acl_entry(node["id"], body.principalId, body.principalKind, body.role, user,
+                                    body.expiresAt, run=run)
+                return describe(run, node, user)
+
+        result = await run_in_threadpool(save)
+        share_service = getattr(app.state, "share_service", None)
+        if res_kind == "workspace" and body.principalKind == "user" and share_service:
+            await share_service.refresh_member_role(res_id, body.principalId)
+        return result
 
     @router.delete(path + "/entries/{principal_id}")
     async def revoke(res_kind: Resource, res_id: str, principal_id: str, user: str = Depends(owner)):

@@ -71,6 +71,7 @@ class PreviewBuckets<T extends { targetId: CanvasTargetId }> {
 
 const STROKE_BLOCK_POINTS = 128;
 const PENDING_COMMIT_TIMEOUT_MS = 5000;
+export const READ_ONLY_DOWNGRADE_NOTICE = '房主已将您的权限更改为仅查看，当前为只读模式。';
 interface StrokeDraft {
   targetId: CanvasTargetId;
   details: Omit<RemoteLiveStroke, 'blocks' | 'tail'>;
@@ -123,6 +124,8 @@ interface RoomState {
   workspaceId: string | null;
   permission: SharePermission;
   allowMathOcr: boolean;
+  allowForkExport: boolean;
+  protectOwnerLayer: boolean;
   expiresAt: number | null;
   hasPassword: boolean;
   connectionStatus: CollabConnectionStatus;
@@ -173,7 +176,7 @@ interface CollabStore extends RoomState {
 function emptyRoom(): RoomState {
   return {
     mode: 'idle', serverUrl: '', shareId: null, shareToken: null, shareSessionToken: null, workspaceId: null,
-    permission: 'view', allowMathOcr: false, expiresAt: null, hasPassword: false,
+    permission: 'view', allowMathOcr: false, allowForkExport: false, protectOwnerLayer: false, expiresAt: null, hasPassword: false,
     connectionStatus: 'disconnected', closedReason: null, selfClientId: null, selfNickname: '', selfColor: '', participants: [],
     remoteCursorsByTarget: {}, remoteLiveStrokesByTarget: {}, remoteLasersByTarget: {},
     committedStrokeIdsByTarget: {}, targetDocumentIds: {}, followingClientId: null, followedViewport: null,
@@ -191,6 +194,8 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     activeShareByWorkspace: { ...state.activeShareByWorkspace, [workspaceId]: share },
     ...(share && state.mode === 'owner' && state.shareId === share.id ? {
       hasPassword: share.hasPassword, permission: share.permission, allowMathOcr: share.allowMathOcr, expiresAt: share.expiresAt,
+      ...(share.allow_fork_export !== undefined ? { allowForkExport: share.allow_fork_export } : {}),
+      ...(share.protect_owner_layer !== undefined ? { protectOwnerLayer: share.protect_owner_layer } : {}),
     } : {}),
   })),
   setFollowingClientId: (clientId) => {
@@ -218,10 +223,13 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     if (followingClientId) setFollowingClientId(followingClientId);
   },
   startPresentation: () => {
+    const { mode, permission, presentationMode, presenterClientId, selfClientId, participants } = get();
+    const isOwner = mode === 'owner' || participants.some((peer) => peer.clientId === selfClientId && peer.role === 'owner');
+    if (!isOwner && permission !== 'edit') return;
+    if (presentationMode && presenterClientId && presenterClientId !== selfClientId && !isOwner) return;
     captureLiveViewport();
     currentClient?.sendPresentationState(true);
-    const self = get().selfClientId;
-    set({ presentationMode: true, presenterClientId: self, presentationDetached: false });
+    set({ presentationMode: true, presenterClientId: selfClientId, presentationDetached: false });
   },
   stopPresentation: () => {
     currentClient?.sendPresentationState(false);
@@ -301,7 +309,10 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
   const { share } = room;
   const state = useCollabStore;
   state.setState({ ...emptyRoom(), mode: room.mode, serverUrl, shareId: share.id, workspaceId: share.workspaceId,
-    permission: share.permission, allowMathOcr: share.allowMathOcr, expiresAt: share.expiresAt, hasPassword: share.hasPassword,
+    permission: share.permission, allowMathOcr: share.allowMathOcr,
+    allowForkExport: share.allow_fork_export ?? false,
+    protectOwnerLayer: share.protect_owner_layer ?? false,
+    expiresAt: share.expiresAt, hasPassword: share.hasPassword,
     participants: room.mode === 'owner' ? room.share.participants : room.participants,
     ...(room.mode === 'guest' ? { shareToken: room.token, shareSessionToken: room.sessionToken ?? null } : {}),
   });
@@ -401,7 +412,10 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
         followers: Object.keys(followStatesByClient).filter((id) => followStatesByClient[id] === event.clientId),
         followStatesByClient,
         presentationMode: Boolean(event.presentationMode), presenterClientId: event.presenterClientId ?? null,
-        permission: event.permission, allowMathOcr: event.allowMathOcr, expiresAt: event.expiresAt });
+        permission: event.permission, allowMathOcr: event.allowMathOcr, expiresAt: event.expiresAt,
+        ...(event.allow_fork_export !== undefined ? { allowForkExport: event.allow_fork_export } : {}),
+        ...(event.protect_owner_layer !== undefined ? { protectOwnerLayer: event.protect_owner_layer } : {}),
+      });
       for (const viewport of Object.values(event.viewports ?? {})) receiveViewport(viewport);
       setRoomPresence(event.participants);
       const current = state.getState();
@@ -425,12 +439,33 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
         state.setState({ participants: [], followers: [], spotlight: null });
       }
     }),
-    client.on('room-config', ({ permission, allowMathOcr, expiresAt }) => {
+    client.on('room-config', ({ permission, allowMathOcr, expiresAt, allow_fork_export, protect_owner_layer }) => {
       const current = state.getState();
-      state.setState({ permission, allowMathOcr, expiresAt, mathServiceNotice: null });
+      const downgraded = room.mode === 'guest' && current.permission === 'edit' && permission === 'view';
+      const operationNotice = downgraded
+        ? READ_ONLY_DOWNGRADE_NOTICE
+        : permission === 'edit' && current.operationNotice === READ_ONLY_DOWNGRADE_NOTICE
+          ? null
+          : current.operationNotice;
+      state.setState({
+        permission,
+        allowMathOcr,
+        expiresAt,
+        mathServiceNotice: null,
+        operationNotice,
+        ...(allow_fork_export !== undefined ? { allowForkExport: allow_fork_export } : {}),
+        ...(protect_owner_layer !== undefined ? { protectOwnerLayer: protect_owner_layer } : {}),
+      });
       const active = current.activeShareByWorkspace[share.workspaceId];
       if (room.mode === 'owner' && active?.id === share.id) {
-        current.setActiveShare(share.workspaceId, { ...active, permission, allowMathOcr, expiresAt });
+        current.setActiveShare(share.workspaceId, {
+          ...active,
+          permission,
+          allowMathOcr,
+          expiresAt,
+          ...(allow_fork_export !== undefined ? { allow_fork_export } : {}),
+          ...(protect_owner_layer !== undefined ? { protect_owner_layer } : {}),
+        });
       }
     }),
     client.on('cursor', (event) => {

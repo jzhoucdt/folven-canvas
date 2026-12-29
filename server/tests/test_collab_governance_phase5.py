@@ -334,6 +334,57 @@ def test_private_layers_only_reach_their_author_across_reads_and_rooms(env):
     assert private.status_code == 403 and private.json()["code"] == "PRIVATE_LAYER_FORBIDDEN"
 
 
+def test_private_layer_author_broadcasts_public_live_strokes_but_restricts_private_ones(env):
+    share = policy(env)
+    invite(env)
+    invite(env, CAROL_PHONE)
+    add_private_layer(env)
+
+    def live_frame(stroke_id, layer_id=None):
+        frame = {
+            "type": "stroke-live",
+            "strokeId": stroke_id,
+            "targetId": f"board:{WS}",
+            "phase": "start",
+            "tool": "gel",
+            "strokeColor": "#111111",
+            "size": 2,
+            "opacity": 1,
+            "points": [{"x": 1, "y": 2}],
+            "ts": 100,
+        }
+        if layer_id is not None:
+            frame["layerId"] = layer_id
+        return frame
+
+    with ExitStack() as stack:
+        host = room(env, share, stack, "host", OWNER)
+        other = room(env, share, stack, "observer", CAROL)
+        bob = room(env, share, stack, "author", BOB)
+        bob_device = room(env, share, stack, "other-device", BOB)
+        for socket in (host, other, bob, bob_device):
+            initial(socket)
+
+        bob.send_json(live_frame("public-live-1", layer_id="original"))
+        for socket in (host, other, bob_device):
+            received = events(socket, "stroke-live")
+            assert received["strokeId"] == "public-live-1"
+            assert received["layerId"] == "original"
+
+        bob.send_json(live_frame("private-live-1", layer_id="bob-draft"))
+        received_private = events(bob_device, "stroke-live")
+        assert received_private["strokeId"] == "private-live-1"
+        assert received_private["layerId"] == "bob-draft"
+        ping(host)
+        ping(other)
+
+        bob.send_json(live_frame("legacy-layerless-1"))
+        received_legacy = events(bob_device, "stroke-live")
+        assert received_legacy["strokeId"] == "legacy-layerless-1"
+        ping(host)
+        ping(other)
+
+
 def test_embedded_private_checkpoint_never_passes_through_raw_gzip(env):
     client = env.client
     share = policy(env)
@@ -519,3 +570,64 @@ def test_account_purge_repairs_shared_head_for_surviving_collaborators(env):
         head = env.db.entity_history(run, OWNER_ID, "strokes", "shared-ink", WS, document_id=WS)
     assert (head["cursor"], head["winner_author"]) == (winner, OWNER_ID)
     assert (head["latest_cursor"], head["latest_author"]) == (latest, CAROL_ID)
+
+
+def test_shared_child_document_snapshots_enforce_document_acl_and_private_filter(env):
+    client = env.client
+    policy(env)
+    invite(env, BOB_EMAIL)
+
+    child_id = "child-doc-snapshots"
+    push(env, operation("documents", child_id, timestamp=10, value={
+        "kind": "board",
+        "title": "Shared Child",
+        "parentWorkspaceId": WS,
+        "layers": [layer("shared-layer", OWNER_ID), layer("owner-private", OWNER_ID, private=True)],
+    }))
+
+    snapshot_body = {
+        "id": "child-snap-1",
+        "createdAt": 1_700_000_000_001,
+        "state": {
+            "document": {
+                "id": child_id,
+                "parentWorkspaceId": WS,
+                "title": "Shared Child",
+                "layers": [layer("shared-layer", OWNER_ID), layer("owner-private", OWNER_ID, private=True)],
+            },
+            "strokes": [
+                {"id": "public-stroke", "layerId": "shared-layer", "text": "visible"},
+                {"id": "secret-stroke", "layerId": "owner-private", "text": "owner-only"},
+            ],
+        },
+    }
+    saved = client.post(f"/api/documents/{child_id}/snapshots", headers=OWNER, json=snapshot_body)
+    assert saved.status_code == 201, saved.text
+
+    for headers in (OWNER, BOB):
+        listed = client.get("/api/snapshots", params={"docId": child_id, "includePayload": "false"}, headers=headers)
+        assert listed.status_code == 200, listed.text
+        snapshots = listed.json()["snapshots"]
+        assert len(snapshots) == 1
+        assert snapshots[0]["id"] == "child-snap-1"
+        assert snapshots[0]["workspaceId"] == child_id
+        assert "payload" not in snapshots[0]
+        assert "state" not in snapshots[0]
+
+    denied_list = client.get("/api/snapshots", params={"docId": child_id, "includePayload": "false"}, headers=CAROL)
+    assert denied_list.status_code == 403
+    denied_get = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=CAROL)
+    assert denied_get.status_code == 403
+
+    owner_snap = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=OWNER)
+    assert owner_snap.status_code == 200
+    assert "owner-only" in owner_snap.text
+    assert "visible" in owner_snap.text
+
+    bob_snap = client.get("/api/snapshots/child-snap-1", params={"docId": child_id}, headers=BOB)
+    assert bob_snap.status_code == 200
+    assert "visible" in bob_snap.text
+    assert "owner-only" not in bob_snap.text
+
+    missing = client.get("/api/snapshots/does-not-exist", params={"docId": child_id}, headers=BOB)
+    assert missing.status_code == 404

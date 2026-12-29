@@ -2,6 +2,7 @@ import RBush from 'rbush';
 import { maximumStrokeRadius } from '../engine/pressure';
 import type { StrokeSpatialIndex } from '../engine/spatialIndex';
 import { getIncrementalStrokeChanges } from '../store/useInkStore';
+import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { BBox, LayerId, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, prepareStrokeGeometryBatch, strokeGeometryZoomBucket } from '../workers/inkGeometryClient';
 import type { PreparedStrokeGeometry } from '../workers/inkGeometryClient';
@@ -13,6 +14,7 @@ import { StrokeSegmentCache } from './strokeSegmentCache';
 import { createOverviewStrokeBatch, drawStroke, getCachedStrokeGeometry, setCachedStrokeGeometry } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
 import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { isWritingFrozen } from '../runtime/writingFreeze';
 import { strokeGeometryCache } from './strokeGeometryCache';
 
 const baseTileSize = 512;
@@ -223,6 +225,10 @@ export function setTileCacheVisibility(cache: InkTileCache, offscreen: boolean):
 }
 
 export function enforceGlobalPixelBudget(): void {
+  if (isWritingFrozen()) {
+    canvasMemoryGovernor.enforceBudget();
+    return;
+  }
   let total = 0;
   for (const cache of mountedCaches.keys()) total += cache.stats().bytes / 4;
   if (total <= globalPixelBudget) {
@@ -234,11 +240,11 @@ export function enforceGlobalPixelBudget(): void {
     a.lastUsedAt - b.lastUsedAt ||
     a.lastUsedSeq - b.lastUsedSeq
   );
-  for (const [cache] of ordered) {
+  for (const [cache, entry] of ordered) {
     if (total <= globalPixelBudget) break;
     const before = cache.stats().bytes / 4;
     if (before <= 0) continue;
-    cache.evictToPixelBudget(Math.max(0, Math.floor(before - (total - globalPixelBudget))));
+    cache.evictToPixelBudget(Math.max(0, Math.floor(before - (total - globalPixelBudget))), !entry.offscreen);
     total -= before - cache.stats().bytes / 4;
   }
   canvasMemoryGovernor.enforceBudget();
@@ -300,13 +306,19 @@ canvasMemoryGovernor.register({
 });
 
 export function registerTileCache(cache: InkTileCache, invalidate: () => void, offscreen = false): () => void {
-  mountedCaches.set(cache, {
+  const entry: MountedCacheEntry = {
     invalidate,
     offscreen,
     lastUsedAt: performance.now(),
     lastUsedSeq: ++cacheAccessSeq,
-  });
-  return () => { mountedCaches.delete(cache); cache.clear(); };
+  };
+  mountedCaches.set(cache, entry);
+  const unregisterViewport = strokeGeometryCache.registerViewport((id) => !entry.offscreen && cache.isStrokeInViewport(id));
+  return () => {
+    unregisterViewport();
+    mountedCaches.delete(cache);
+    cache.clear();
+  };
 }
 
 export function getTileCacheStats(): { entries: number; bytes: number } {
@@ -443,12 +455,6 @@ function intersect(a: BBox, b: BBox): BBox | undefined {
   const minX = Math.max(a.minX, b.minX), maxX = Math.min(a.maxX, b.maxX);
   const minY = Math.max(a.minY, b.minY), maxY = Math.min(a.maxY, b.maxY);
   return maxX > minX && maxY > minY ? { minX, maxX, minY, maxY } : undefined;
-}
-
-function sameVisualStroke(before: Stroke, after: Stroke): boolean {
-  return before.id === after.id && before.layerId === after.layerId && before.points === after.points &&
-    before.brush === after.brush && before.bbox === after.bbox && before.snappedShape === after.snappedShape &&
-    before.rulerSnap === after.rulerSnap && before.shape === after.shape && before.engineVersion === after.engineVersion;
 }
 
 function reorderedStrokes(previous: readonly Stroke[], current: readonly Stroke[]): Stroke[] {
@@ -769,6 +775,15 @@ export class InkTileCache {
     this.frameStats = emptyFrameStats();
   }
 
+  isStrokeInViewport(id: string): boolean {
+    const { content, frame } = this;
+    if (!content || !frame) return false;
+    const stroke = content.index.get(id);
+    if (!stroke || !contentShown(content, stroke)) return false;
+    const bounds = content.index.getBounds(id);
+    return bounds !== undefined && boundsTouch(bounds, frame.bounds);
+  }
+
   stats(): { entries: number; bytes: number } {
     let bytes = 0;
     for (const tile of this.tiles.values()) bytes += 4 * tilePixelCount(tile);
@@ -776,8 +791,9 @@ export class InkTileCache {
   }
 
   clear(): void {
+    this.invalidateSurface();
     if (this.hasWorkerStrokes) {
-      releaseRasterStrokes(this.orderedStrokes);
+      releaseRasterStrokes(this.orderedStrokes, true);
       this.hasWorkerStrokes = false;
     }
     for (const tile of this.tiles.values()) releaseTile(tile);
@@ -787,11 +803,10 @@ export class InkTileCache {
     }
     const otherActive = [...mountedCaches.keys()].some((cache) => cache !== this && cache.stats().entries > 0);
     if (!otherActive) {
-      strokeGeometryCache.clear();
+      strokeGeometryCache.evictToBytes(0);
     }
     this.queryPadding = 0;
     this.segments.clear();
-    this.invalidateSurface();
   }
 
   setContent(content: Content, strokeChanges?: { removed: readonly Stroke[]; inserted: readonly Stroke[] }): BBox[] {
@@ -799,12 +814,12 @@ export class InkTileCache {
     const previousRevision = this.contentRevision;
     this.content = content;
     const changes = strokeChanges ?? (before && getIncrementalStrokeChanges(before.strokes, content.strokes));
-    if (changes?.removed.length) releaseRasterStrokes(changes.removed);
     if (!before || before.darkPaper !== content.darkPaper || before.previewLegacyWithV2 !== content.previewLegacyWithV2 ||
       before.layerOrder !== content.layerOrder ||
       !sameLayerSet(before.layers, content.layers) ||
       !sameBandLayerOpacity(before.layerOpacity, content.layerOpacity, content.layers) ||
       before.strokeOpacity !== content.strokeOpacity || before.resolveLayer !== content.resolveLayer) {
+      if (changes?.removed.length) releaseRasterStrokes(changes.removed);
       for (const tile of this.tiles.values()) releaseTile(tile);
       this.tiles.clear();
       if (before && before.previewLegacyWithV2 !== content.previewLegacyWithV2) {
@@ -815,6 +830,20 @@ export class InkTileCache {
       this.orderedStrokes = content.strokes;
       return [];
     }
+    if (changes?.removed.length && changes.removed.length === changes.inserted.length &&
+      before.hidden === content.hidden && before.fade === content.fade && before.strokes.length === content.strokes.length &&
+      changes.removed.every((previous, i) => {
+        const next = changes.inserted[i];
+        const position = content.order.get(next.id);
+        return position !== undefined && before.strokes[position] === previous && content.strokes[position] === next &&
+          isStrokeMetadataOnlyUpdate(previous, next) && layerId(before, previous) === layerId(content, next) &&
+          before.strokeOpacity?.(previous) === content.strokeOpacity?.(next);
+      }) && (('recorded' in changes && changes.recorded) || before.strokes.every((stroke, i) => stroke.id === content.strokes[i].id))) {
+      // The tile entries are visual snapshots, so their bitmaps and pending raster work can be reused.
+      this.orderedStrokes = content.strokes;
+      return [];
+    }
+    if (changes?.removed.length) releaseRasterStrokes(changes.removed);
     const changed: BBox[] = [];
     if (before.fade && before.fade !== content.fade) changed.push(...before.fade.bounds);
     if (before.hidden === content.hidden) {
@@ -833,7 +862,7 @@ export class InkTileCache {
         const next = afterById.get(previous.id);
         const wasShown = contentShown(before, previous);
         const isShown = next !== undefined && contentShown(content, next);
-        const visualChanged = next !== undefined && !sameVisualStroke(previous, next);
+        const visualChanged = next !== undefined && !isStrokeMetadataOnlyUpdate(previous, next);
         if (wasShown && (!isShown || visualChanged)) changed.push(previous.bbox);
         if (next && isShown && (!wasShown || visualChanged)) changed.push(next.bbox);
         afterById.delete(previous.id);
@@ -955,7 +984,7 @@ export class InkTileCache {
             };
           } else {
             const strokesChanged = strokes.length !== tile.strokes.length ||
-              strokes.some((stroke, index) => stroke !== tile!.strokes[index]);
+              strokes.some((stroke, index) => !isStrokeMetadataOnlyUpdate(tile!.strokes[index], stroke));
             tile.bounds = tileBounds;
             tile.padding = padding;
             tile.scanned = scanned;

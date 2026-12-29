@@ -5,6 +5,7 @@ import { getAbortReason } from './requestTimeout';
 import { createSyncClient, isCloudQuotaError, isMissingSyncEndpoint, resolveFreshSyncConfig, SyncHttpError, type BlobUploadSession, type SyncConfig } from './syncClient';
 import { isBlobUploadBlocked, type BlobUploadOwner } from './workspaceBlobReferences';
 import { CHUNKED_UPLOAD_THRESHOLD, MAX_CLOUD_BLOB_BYTES, UPLOAD_CHUNK_SIZE } from './transferConstants';
+import { runWorkerPool } from './uploadPool';
 
 export interface SmartUploadOptions extends BlobUploadOwner {
   sha256: string;
@@ -77,6 +78,44 @@ function scheduleUpload(config: SyncConfig, owner: UploadMetadata, load: () => B
 }
 
 const MULTIPART_THRESHOLD = 16 * 1024 * 1024;
+const PART_UPLOAD_CONCURRENCY = 4;
+const MISSING_ETAG = Symbol('missing-etag');
+
+function createMonotonicProgressTracker(
+  totalBytes: number,
+  initialCompleted: number,
+  report: (loaded: number) => void,
+) {
+  let completedBytes = Math.min(totalBytes, Math.max(0, initialCompleted));
+  let highWaterMark = completedBytes;
+  const inFlightBytes = new Map<number, number>();
+
+  const emit = () => {
+    let inFlight = 0;
+    for (const bytes of inFlightBytes.values()) inFlight += bytes;
+    const aggregate = Math.min(totalBytes, completedBytes + inFlight);
+    if (aggregate > highWaterMark) {
+      highWaterMark = aggregate;
+      report(aggregate);
+    }
+  };
+
+  return {
+    updateItem(index: number, loaded: number, itemSize: number) {
+      const clamped = Math.min(itemSize, Math.max(0, loaded));
+      const prev = inFlightBytes.get(index) ?? 0;
+      if (clamped > prev) {
+        inFlightBytes.set(index, clamped);
+        emit();
+      }
+    },
+    completeItem(index: number, itemSize: number) {
+      inFlightBytes.delete(index);
+      completedBytes = Math.min(totalBytes, completedBytes + itemSize);
+      emit();
+    },
+  };
+}
 
 async function contentMd5(blob: Blob) {
   const digest = md5(new Uint8Array(await blob.arrayBuffer()));
@@ -110,18 +149,30 @@ async function uploadDirect(client: ReturnType<typeof createSyncClient>, { sha25
 
   if (plan.mode !== 'multipart' || !plan.upload_id || !(plan.part_size > 0) ||
       plan.parts.length !== Math.ceil(blob.size / plan.part_size)) return null;
-  const parts = [];
-  for (const part of plan.parts) {
-    signal?.throwIfAborted();
-    if (part.part_number !== parts.length + 1) return null;
-    const offset = parts.length * plan.part_size;
-    const bytes = blob.slice(offset, offset + plan.part_size);
-    const partMd5 = requiresSignedContentMd5(part.required_headers) ? await contentMd5(bytes) : undefined;
-    const response = await client.putSignedBlob(part, bytes, partMd5, signal);
-    const etag = response.headers.get('ETag');
-    if (!etag) return null;
-    parts.push({ part_number: part.part_number, etag });
-    report(offset + bytes.size);
+  for (let index = 0; index < plan.parts.length; index++) {
+    if (plan.parts[index].part_number !== index + 1) return null;
+  }
+  const parts = new Array<{ part_number: number; etag: string }>(plan.parts.length);
+  const progress = createMonotonicProgressTracker(blob.size, 0, report);
+  try {
+    await runWorkerPool(plan.parts, PART_UPLOAD_CONCURRENCY, signal, async (part, index, workerSignal) => {
+      workerSignal.throwIfAborted();
+      const offset = index * plan.part_size;
+      const bytes = blob.slice(offset, offset + plan.part_size);
+      const partMd5 = requiresSignedContentMd5(part.required_headers) ? await contentMd5(bytes) : undefined;
+      workerSignal.throwIfAborted();
+      const response = await client.putSignedBlob(part, bytes, partMd5, workerSignal);
+      const etag = response.headers.get('ETag');
+      if (!etag) throw MISSING_ETAG;
+      parts[index] = { part_number: part.part_number, etag };
+      progress.completeItem(index, bytes.size);
+    });
+  } catch (error) {
+    if (error === MISSING_ETAG) {
+      signal?.throwIfAborted();
+      return null;
+    }
+    throw error;
   }
   await client.commitBlob(sha256, { ...commit, upload_id: plan.upload_id, parts }, signal);
   return { deduplicated: false, chunked: true };
@@ -244,13 +295,24 @@ async function upload(config: SyncConfig, options: SmartUploadOptions, requested
         }
       }
       if (completed) report(completed);
+      const missingChunks: number[] = [];
+      for (let index = 0; index < totalChunks; index++) {
+        if (!present.has(index)) missingChunks.push(index);
+      }
+      const progress = createMonotonicProgressTracker(blob.size, completed, report);
       try {
-        for (let index = 0; index < totalChunks; index++) {
-          if (present.has(index)) continue;
+        await runWorkerPool(missingChunks, PART_UPLOAD_CONCURRENCY, signal, async (index, _position, workerSignal) => {
+          workerSignal.throwIfAborted();
           const chunk = blob.slice(index * chunkSize, (index + 1) * chunkSize);
-          await client.putBlobChunk(uploadId, index, chunk, (loaded) => report(completed + loaded), signal);
-          completed += chunk.size;
-        }
+          await client.putBlobChunk(
+            uploadId,
+            index,
+            chunk,
+            (loaded) => progress.updateItem(index, loaded, chunk.size),
+            workerSignal,
+          );
+          progress.completeItem(index, chunk.size);
+        });
         await client.completeBlobUpload(uploadId, signal);
       } catch (error) {
         if (error instanceof SyncHttpError && (error.status === 409 || error.status === 404) &&

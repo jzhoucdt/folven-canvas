@@ -112,6 +112,7 @@ export async function openPopoutWindow(params: PopoutParams, title: string): Pro
   }
   const popout = new WebviewWindow(winId, {
     url: `index.html${url}`, title, width: 1160, height: 820, minWidth: 640, minHeight: 480, resizable: true, focus: true,
+    dragDropEnabled: false,
   });
   return new Promise<boolean>((resolve, reject) => {
     void popout.once('tauri://created', () => resolve(true)).catch(reject);

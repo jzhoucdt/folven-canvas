@@ -323,6 +323,36 @@ export async function resolveEntityImageUrl(entity: ImageEntity): Promise<{ url:
   }
 }
 
+/**
+ * Resolves the underlying Blob for a dehydrated entity image (by SHA-256 hash) or inline data/blob URL.
+ */
+export async function resolveEntityImageBlob(entity: ImageEntity): Promise<Blob | null> {
+  const imageDataUrl = typeof entity.imageDataUrl === 'string' ? entity.imageDataUrl : '';
+  if (imageDataUrl.startsWith('data:image/')) {
+    const match = inlineImagePattern.exec(imageDataUrl);
+    if (!match) return null;
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return new Blob([bytes], { type: match[1].toLowerCase() });
+  }
+  if (/^blob:/i.test(imageDataUrl)) {
+    try {
+      const response = await fetch(imageDataUrl);
+      if (response.ok) return await response.blob();
+    } catch {
+      return null;
+    }
+  }
+  const hash = getEntityImageSha256(entity);
+  if (!hash || !sha256Pattern.test(hash)) return null;
+  try {
+    return await queueImageBlobLoad(hash, entity);
+  } catch {
+    return null;
+  }
+}
+
 export function clearEntityImageUrlCache(): void {
   for (const entry of objectUrls.values()) URL.revokeObjectURL(entry.url);
   objectUrls.clear();

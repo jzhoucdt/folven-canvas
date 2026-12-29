@@ -64,7 +64,7 @@ import { multiWindowSync } from './sync/multiWindowSync';
 import { oidcCallbackPath } from './auth/oidcClient';
 import { applyVerifiedAccount, useSuiteProfile } from './sync/ssoClient';
 import { getWorkspaceShare } from './sync/collabClient';
-import { createSyncClient, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
+import { createSyncClient, createSyncOperation, documentIdForTarget, subscribeAuthenticatedSyncError, SyncHttpError, type SyncConfig, type SyncProgress } from './sync/syncClient';
 import { formatCanvasError } from './sync/formatCanvasError';
 import { formatSyncStage, syncStageLabels } from './sync/syncProgress';
 import { installAutoSync } from './sync/autoSync';
@@ -319,7 +319,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     if (useInkStore.getState().activeTabId !== message.workspaceId) openTab(message.workspaceId);
     setIncomingNavigation({ workspaceId: message.workspaceId, target: message.target });
   }), []);
-  const syncRequest = useRef<{ serverUrl: string; authToken: string; promise: Promise<string | undefined>; controller: AbortController; startedAt: number } | null>(null);
+  const syncRequest = useRef<{ serverUrl: string; authToken: string; promise: Promise<string | undefined>;
+    controller: AbortController; startedAt: number; forceBlobReconcile: boolean } | null>(null);
   const syncAttempts = useRef(0);
   const syncHalted = useRef(false);
   const autoScheduler = useRef<ReturnType<typeof installAutoSync> | null>(null);
@@ -493,7 +494,9 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     return () => window.removeEventListener('keydown', keydown);
   }, [exportRequest, waitingForContent, mobileReader]);
 
-  const runSync = useCallback((manual = true): Promise<string | undefined> => {
+  const runSync = useCallback((trigger: 'manual' | 'automatic' | 'lifecycle' = 'manual'): Promise<string | undefined> => {
+    const forceBlobReconcile = trigger === 'manual';
+    const manual = trigger !== 'automatic';
     if (!mounted.current) return Promise.resolve(syncUnavailableMessage());
     if (!manual && syncAttempts.current >= 8) return Promise.resolve(undefined);
     const config = useInkStore.getState().workspaceSettings;
@@ -510,11 +513,12 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     };
     const inFlight = syncRequest.current;
     if (inFlight) {
-      if (inFlight.serverUrl === config.serverUrl && inFlight.authToken === config.authToken) {
+      if (inFlight.serverUrl === config.serverUrl && inFlight.authToken === config.authToken &&
+        (!forceBlobReconcile || inFlight.forceBlobReconcile)) {
         syncDisplay.setSyncStatus(`正在同步 · 复用中 · 已耗时 ${Math.floor((Date.now() - inFlight.startedAt) / 1000)} 秒`);
         return inFlight.promise;
       }
-      return inFlight.promise.then(() => isCurrent() ? runSync(manual) : syncUnavailableMessage());
+      return inFlight.promise.then(() => isCurrent() ? runSync(trigger) : syncUnavailableMessage());
     }
     if (manual) { syncAttempts.current = 0; syncHalted.current = false; autoScheduler.current?.resetHalt(); }
     syncChanged.current = false;
@@ -560,14 +564,25 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           : await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).toArray();
         if (!isCurrent()) return syncUnavailableMessage();
         conflictBlocked = conflictOps.length > 0;
-        if (!manual && conflictBlocked) throw new Error(`有 ${conflictOps.length} 项更改与云端版本冲突，已暂停上传`);
         // 手动重试沿用 v0.2.3 语义：用户主动触发时清除冲突标记后重推；自动退避路径保持阻断。
         if (manual && conflictBlocked) {
           await inkDb.transaction('rw', inkDb.syncOps, async () => {
             for (const operation of conflictOps) {
               if (!isCurrent()) return;
-              delete operation.lastConflict;
-              await inkDb.syncOps.put(operation);
+              const { lastConflict, ...rest } = operation;
+              if (lastConflict?.code === 'opid_payload_mismatch') {
+                const replacement = createSyncOperation(
+                  operation.collection,
+                  operation.documentId,
+                  operation.entityId,
+                  operation.value,
+                  Date.now(),
+                );
+                await inkDb.syncOps.delete(operation.opId);
+                await inkDb.syncOps.put({ ...rest, opId: replacement.opId, timestamp: replacement.timestamp });
+              } else {
+                await inkDb.syncOps.put(rest);
+              }
             }
           });
           if (!isCurrent()) return syncUnavailableMessage();
@@ -620,7 +635,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           await refreshLibrary();
           if (!isCurrent()) return;
           await state.refreshContent();
-        }, { signal: controller.signal, finishOpenWorkspace: async () => {
+        }, { signal: controller.signal, forceBlobReconcile, finishOpenWorkspace: async () => {
           while (isCurrent()) {
             const activeId = useInkStore.getState().activeTabId;
             const generation = openGeneration.current;
@@ -699,6 +714,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         if (!isCurrent()) return reason ?? syncUnavailableMessage();
         await Promise.all([...syncing].filter((id) => {
           const current = useInkStore.getState().documents.find((document) => document.id === id);
+          // The sync pass has already checked whether persisted errors can be cleared.
+          if (!reason && current?.syncState === 'error') return false;
           return !current || !['local-only', 'cloud-only', 'pinned-offline'].includes(current.syncState);
         }).map((id) => updateDocument(id, {
           syncState: reason ? 'error' : pending.has(id) ? 'unsynced' : 'synced',
@@ -752,7 +769,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       const current = syncDisplay.store.getState().progress;
       if (!isCurrent() && current?.stage !== 'failed' && current?.stage !== 'aborted') syncDisplay.setSyncProgress();
     });
-    syncRequest.current = { serverUrl: config.serverUrl, authToken: config.authToken, promise: work, controller, startedAt };
+    syncRequest.current = { serverUrl: config.serverUrl, authToken: config.authToken, promise: work, controller, startedAt, forceBlobReconcile };
     return work;
   }, [pullOpenWorkspace]);
 
@@ -785,7 +802,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     try {
       await useInkStore.getState().flushPersistence();
       signal.throwIfAborted();
-      const reason = await runSync();
+      const reason = await runSync('lifecycle');
       signal.throwIfAborted();
       if (reason) throw new Error(reason);
       if (hasActiveUploads(useTransferStore.getState().items)) await new Promise<void>((resolve, reject) => {
@@ -808,7 +825,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     }
   }, [cancelSync, countPendingLogout, runSync]);
   const pushOnExit = useCallback(async () => {
-    const reason = await runSync();
+    const reason = await runSync('lifecycle');
     if (reason) throw new Error(reason);
   }, [runSync]);
 
@@ -822,7 +839,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       if (current.authToken && (checked?.serverUrl !== current.serverUrl || checked.authToken !== current.authToken ||
           checked.accountId !== current.accountId)) return;
       return current;
-    }, () => runSync(false));
+    }, () => runSync('automatic'));
   }, [runSync, settings.serverUrl, settings.authToken, settings.accountId, settings.syncEnabled]);
 
   const syncForShare = useCallback(async (workspaceId: string) => {
@@ -876,13 +893,22 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       return readAccountSyncOperations(settings);
     };
     const scheduler = installAutoSync({
-      run: () => runSync(false),
+      run: () => runSync('automatic'),
       attempts: () => syncAttempts.current,
       changed: () => syncChanged.current,
       inFlight: () => syncRequest.current !== null,
       shouldRetry: () => !syncHalted.current,
-      hasConflicts: async () => hasForeignAccountCache() ? (await readAccountQueue()).some(({ lastConflict }) => lastConflict)
-        : (await inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count()) > 0,
+      hasConflicts: async () => {
+        if (hasForeignAccountCache()) {
+          const queued = await readAccountQueue();
+          return queued.length > 0 && queued.every(({ lastConflict }) => Boolean(lastConflict));
+        }
+        const [total, conflicted] = await Promise.all([
+          inkDb.syncOps.count(),
+          inkDb.syncOps.filter((operation) => Boolean(operation.lastConflict)).count(),
+        ]);
+        return total > 0 && conflicted === total;
+      },
     });
     autoScheduler.current = scheduler;
     void inkDb.kv.get(pendingExitKey).then((marker) => {
@@ -1209,7 +1235,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
               await initializeLibrary();
             }
           }
-          await runSync();
+          await runSync('lifecycle');
         })().catch(() => {
           if (mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings)) {
             setInitialSyncAttempt({ serverUrl, authToken });
@@ -1368,7 +1394,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         onExportPages={exportPages} onCanvasZoom={setCanvasZoom}
         pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
       {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
-      {stylusHudOpen && <StylusHud />}
+      <StylusHud open={stylusHudOpen} />
       {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
         {status || `无法保存工作区 · ${error}`}
       </LiquidSurface>}
