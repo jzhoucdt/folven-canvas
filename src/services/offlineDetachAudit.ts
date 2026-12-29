@@ -201,8 +201,8 @@ export async function hydrateAllWorkspacesForOffline(config: SyncConfig, audit: 
     return verified;
   } catch (error) {
     if (options.signal?.aborted || error instanceof DOMException && error.name === 'AbortError') throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`下载未完成，请检查网络后重试。${message}`, { cause: error });
+    // Assign the cause explicitly for browsers without support for ErrorOptions.
+    throw Object.assign(new Error('下载未完成，请检查网络后重试。'), { cause: error });
   }
 }
 

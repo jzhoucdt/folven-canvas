@@ -109,7 +109,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { id: 'duplicate', action: '复制选区', keys: ['Ctrl', 'D'] },
       { id: 'delete', action: '删除选中内容', keys: ['Delete'] },
       { id: 'markdown', action: '添加 Markdown 笔记', keys: ['T'] },
-      { id: 'math-notes', action: 'Math Notes 求值', keys: ['='] },
+      { id: 'math-notes', action: '手写公式求值', keys: ['='] },
     ],
   },
 ];
