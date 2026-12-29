@@ -21,7 +21,11 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
   const finishClose = useCallback(() => {
     if (closedRef.current) return;
     closedRef.current = true;
-    dialog.current?.close();
+    const element = dialog.current;
+    if (element) {
+      if (typeof element.close === 'function') element.close();
+      else element.removeAttribute('open');
+    }
     onCloseRef.current();
   }, []);
 
@@ -40,11 +44,21 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
 
   useEffect(() => {
     const element = dialog.current;
-    element?.showModal();
+    if (!element) return;
+    if (typeof element.showModal === 'function' && typeof element.close === 'function') {
+      element.showModal();
+      return () => {
+        if (!closedRef.current) {
+          closedRef.current = true;
+          element.close();
+        }
+      };
+    }
+    element.setAttribute('open', '');
     return () => {
       if (!closedRef.current) {
         closedRef.current = true;
-        element?.close();
+        element.removeAttribute('open');
       }
     };
   }, []);

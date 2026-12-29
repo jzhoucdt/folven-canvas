@@ -215,6 +215,10 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
   useLayoutEffect(() => {
     const element = scroll.current;
     if (!element) return;
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', readViewport);
+      return () => window.removeEventListener('resize', readViewport);
+    }
     const observer = new ResizeObserver(readViewport);
     observer.observe(element);
     return () => observer.disconnect();
