@@ -500,7 +500,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [sendCursorLeave]);
   const sendLiveInk = useCallback((stroke: Stroke, phase: 'start' | 'move' | 'end' | 'cancel', points: readonly StrokePoint[] = []) => {
     const { kind, color, size, opacity } = stroke.brush;
-    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
+    liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, layerId: stroke.layerId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
       points: points.map(({ x, y, pressure, timestamp }) => ({ x, y, p: pressure, t: timestamp })) });
   }, [liveRoom, targetId]);
   const linkingDraft = useInkStore((s) => !finite && s.linkingDraft?.workspaceId === workspaceId ? s.linkingDraft : null);
@@ -4217,7 +4217,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest}
           worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget || !worldOverscanBounds} pinnedBounds={focus?.bbox} />
       </div>}
-    {roomConnected && <CollabOverlay targetId={targetId} camera={objectCamera} cameraRef={liveCamera} viewport={viewport} />}
+    {roomConnected && <CollabOverlay targetId={targetId} camera={objectCamera} cameraRef={liveCamera} viewport={viewport} darkPaper={darkPaper} />}
     {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
       className="ink-palm-rejection-hint" role="status" data-palm-rejection-hint="true"
       onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>

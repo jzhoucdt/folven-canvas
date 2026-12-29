@@ -601,6 +601,78 @@ describe('multiplayer overlays', () => {
     expect(useCollabStore.getState().remoteLiveStrokesByTarget[targetId]).toBeUndefined();
   });
 
+  it('adapts dark-neutral live strokes on dark paper and applies highlighter blend modes', () => {
+    const darkInk = '#111111';
+    const highlightColor = '#facc15';
+    const neonColor = '#111111';
+    receive(
+      { ...stroke, strokeId: 'dot-gel', tool: 'gel', strokeColor: darkInk, phase: 'start', points: [{ x: 1, y: 2, p: 0.5 }] },
+      { ...stroke, strokeId: 'line-shape', tool: 'shape', strokeColor: darkInk, phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, strokeId: 'line-shape', tool: 'shape', strokeColor: darkInk, phase: 'move', points: [{ x: 5, y: 6 }] },
+      { ...stroke, strokeId: 'hl-1', tool: 'highlighter', strokeColor: highlightColor, phase: 'start', points: [{ x: 2, y: 3 }] },
+      { ...stroke, strokeId: 'hl-1', tool: 'highlighter', strokeColor: highlightColor, phase: 'move', points: [{ x: 8, y: 9 }] },
+      { ...stroke, strokeId: 'neon-1', tool: 'neon', strokeColor: neonColor, phase: 'start', points: [{ x: 3, y: 4 }] },
+      { ...stroke, strokeId: 'neon-1', tool: 'neon', strokeColor: neonColor, phase: 'move', points: [{ x: 9, y: 10 }] },
+    );
+
+    const gelCircle = () => mount.querySelector('[data-live-stroke="dot-gel"] circle')!;
+    const shapeGroup = () => mount.querySelector('[data-live-stroke="line-shape"] g[stroke]')!;
+    const hlNode = () => mount.querySelector<SVGGElement>('[data-live-stroke="hl-1"]')!;
+    const hlGroup = () => mount.querySelector('[data-live-stroke="hl-1"] g[stroke]')!;
+    const neonGroup = () => mount.querySelector('[data-live-stroke="neon-1"] g[stroke]')!;
+
+    // Light paper (default darkPaper=false)
+    expect(gelCircle().getAttribute('fill')).toBe(darkInk);
+    expect(shapeGroup().getAttribute('stroke')).toBe(darkInk);
+    expect(hlNode().style.mixBlendMode).toBe('multiply');
+    expect(hlGroup().getAttribute('stroke')).toBe(highlightColor);
+    expect(neonGroup().getAttribute('stroke')).toBe(neonColor);
+    expect(mount.querySelector<SVGGElement>('[data-live-stroke="dot-gel"]')!.style.mixBlendMode).toBe('');
+
+    // Dark paper (darkPaper=true)
+    act(() => root.render(<CollabOverlay targetId={targetId} camera={{ x: 40, y: -6, zoom: 2 }} darkPaper />));
+    expect(gelCircle().getAttribute('fill')).not.toBe(darkInk);
+    expect(shapeGroup().getAttribute('stroke')).toBe(gelCircle().getAttribute('fill'));
+    expect(hlNode().style.mixBlendMode).toBe('screen');
+    expect(hlGroup().getAttribute('stroke')).toBe(highlightColor);
+    expect(neonGroup().getAttribute('stroke')).toBe(neonColor);
+    expect(styles).not.toMatch(/isolation:\s*isolate/);
+  });
+
+  it('sends stroke.layerId in stroke-live frames and forwards darkPaper from InkCanvas to CollabOverlay', () => {
+    const doc = newDocument('board', 'Shared board', workspaceId);
+    const board = `board:${workspaceId}` as const;
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id, activeTool: 'gel' });
+    act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}>
+      <SpatialLinkContext value={{ workspaceId, resources: [], allDocs: [doc], jumpToLink: vi.fn(), linkRegion: vi.fn() }}>
+        <InkCanvas targetId={board} zoom={1} darkPaper collabFocused paneId="left" />
+      </SpatialLinkContext>
+    </CanvasInteractionProvider>));
+
+    receive(
+      { ...stroke, targetId: board, strokeId: 'remote-hl', tool: 'highlighter', strokeColor: '#facc15', phase: 'start', points: [{ x: 1, y: 2 }] },
+      { ...stroke, targetId: board, strokeId: 'remote-hl', tool: 'highlighter', strokeColor: '#facc15', phase: 'move', points: [{ x: 4, y: 5 }] },
+    );
+    expect(mount.querySelector<SVGGElement>('[data-live-stroke="remote-hl"]')?.style.mixBlendMode).toBe('screen');
+
+    room.messages = [];
+    const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    const pointer = { bubbles: true, cancelable: true, pointerType: 'pen', pointerId: 1,
+      button: 0, clientX: 20, clientY: 30, isPrimary: true };
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1, pressure: .5 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { ...pointer, buttons: 0, pressure: 0 }));
+    });
+    const liveMessages = room.messages.filter((msg) => msg.type === 'stroke-live') as Array<{ type: string; layerId?: string }>;
+    expect(liveMessages.length).toBeGreaterThanOrEqual(2);
+    for (const msg of liveMessages) {
+      expect(typeof msg.layerId).toBe('string');
+      expect(msg.layerId!.length).toBeGreaterThan(0);
+    }
+  });
+
   it('derives remote cursor position from stroke-live and laser points while staying compatible with explicit cursors', () => {
     receive({ ...stroke, ts: 100, phase: 'start', points: [{ x: 10, y: 20 }] });
     let nib = mount.querySelector<HTMLElement>('.collab-cursor')!;

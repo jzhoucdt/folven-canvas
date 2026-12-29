@@ -2,9 +2,10 @@ import { memo, useEffect, useMemo, type CSSProperties, type RefObject } from 're
 import { useCollabStore, type RemoteLiveStroke, type StrokeIdLookup } from '../store/collabStore';
 import { hasStrokeId, useInkStore } from '../store/useInkStore';
 import { documentIdForTarget } from '../sync/syncClient';
-import type { CanvasTargetId } from '../types/ink';
+import type { BrushKind, CanvasTargetId } from '../types/ink';
 import { CollaboratorAvatar } from '../components/CollabPresence';
 import { screen, type Camera, type Point } from './geometry';
+import { adaptStrokeColorForSurface } from './strokeRenderer';
 import './collabOverlay.css';
 
 const EMPTY_STROKES: never[] = [];
@@ -16,12 +17,21 @@ export interface OverlayViewport {
   height: number;
 }
 
+const BRUSH_KINDS: ReadonlySet<string> = new Set<BrushKind>([
+  'gel', 'fountain', 'ballpoint', 'pencil', 'highlighter', 'engineering', 'neon', 'eraser',
+]);
+
 type LayerProps = {
   targetId: CanvasTargetId;
   camera: Camera;
   cameraRef?: RefObject<Camera>;
   viewport?: OverlayViewport;
 };
+type OverlayProps = LayerProps & { darkPaper?: boolean };
+
+function toBrushKind(tool: string): BrushKind {
+  return BRUSH_KINDS.has(tool) ? (tool as BrushKind) : 'gel';
+}
 
 export function getCursorEdgeFlip(x: number, y: number, viewport?: OverlayViewport): { flipX: boolean; flipY: boolean } {
   if (!viewport || viewport.width <= 0 || viewport.height <= 0) return { flipX: false, flipY: false };
@@ -51,14 +61,19 @@ const CompletedBlocks = memo(function CompletedBlocks({ blocks }: { blocks: Remo
   return blocks.map((block, index) => <StrokeBlock key={index} points={block} />);
 });
 
-const LiveStroke = memo(function LiveStroke({ stroke }: { stroke: RemoteLiveStroke }) {
-  const { strokeId, blocks, tail, strokeColor, size, opacity, phase } = stroke;
+const LiveStroke = memo(function LiveStroke({ stroke, darkPaper = false }: { stroke: RemoteLiveStroke; darkPaper?: boolean }) {
+  const { strokeId, blocks, tail, tool, strokeColor, size, opacity, phase } = stroke;
+  const brushKind = toBrushKind(tool);
+  const displayColor = adaptStrokeColorForSurface(strokeColor, darkPaper, brushKind);
+  const blendStyle = brushKind === 'highlighter'
+    ? { mixBlendMode: (darkPaper ? 'screen' : 'multiply') as CSSProperties['mixBlendMode'] }
+    : undefined;
   const [first] = tail;
-  return <g data-live-stroke={strokeId} opacity={opacity}>
+  return <g data-live-stroke={strokeId} opacity={opacity} style={blendStyle}>
     <g className="collab-stroke" data-cancelled={phase === 'cancel' || undefined}>
       {!blocks.length && tail.length === 1
-        ? <circle cx={first.x} cy={first.y} r={size * (first.p ?? 0.5) / 2} fill={strokeColor} />
-        : <g stroke={strokeColor} strokeWidth={size}>
+        ? <circle cx={first.x} cy={first.y} r={size * (first.p ?? 0.5) / 2} fill={displayColor} />
+        : <g stroke={displayColor} strokeWidth={size}>
           <CompletedBlocks blocks={blocks} />
           <StrokeBlock points={tail} />
         </g>}
@@ -66,12 +81,12 @@ const LiveStroke = memo(function LiveStroke({ stroke }: { stroke: RemoteLiveStro
   </g>;
 });
 
-const StrokeLayer = memo(function StrokeLayer({ targetId, committedStrokeIds }: {
-  targetId: CanvasTargetId; committedStrokeIds: StrokeIdLookup;
+const StrokeLayer = memo(function StrokeLayer({ targetId, committedStrokeIds, darkPaper = false }: {
+  targetId: CanvasTargetId; committedStrokeIds: StrokeIdLookup; darkPaper?: boolean;
 }) {
   const visibleStrokes = useCollabStore((state) => state.remoteLiveStrokesByTarget[targetId]);
   return visibleStrokes && Object.entries(visibleStrokes).map(([key, stroke]) => (
-    committedStrokeIds.has(stroke.strokeId) ? null : <LiveStroke key={key} stroke={stroke} />
+    committedStrokeIds.has(stroke.strokeId) ? null : <LiveStroke key={key} stroke={stroke} darkPaper={darkPaper} />
   ));
 });
 
@@ -113,7 +128,7 @@ const CursorLayer = memo(function CursorLayer({ targetId, camera, cameraRef, vie
   });
 });
 
-export const CollabOverlay = memo(function CollabOverlay({ targetId, camera, cameraRef, viewport }: LayerProps) {
+export const CollabOverlay = memo(function CollabOverlay({ targetId, camera, cameraRef, viewport, darkPaper = false }: OverlayProps) {
   const visible = useCollabStore((state) => Boolean(state.remoteCursorsByTarget[targetId] ||
     state.remoteLiveStrokesByTarget[targetId] || state.remoteLasersByTarget[targetId]));
   const strokes = useInkStore((state) => state.strokesByTarget[targetId] ?? EMPTY_STROKES);
@@ -129,7 +144,7 @@ export const CollabOverlay = memo(function CollabOverlay({ targetId, camera, cam
   return <div className="collab-overlay" aria-hidden="true">
     <svg className="collab-ink" width="100%" height="100%">
       <g transform={`translate(${activeCamera.x} ${activeCamera.y}) scale(${activeCamera.zoom})`}>
-        <StrokeLayer targetId={targetId} committedStrokeIds={committedStrokeIds} />
+        <StrokeLayer targetId={targetId} committedStrokeIds={committedStrokeIds} darkPaper={darkPaper} />
         <LaserLayer targetId={targetId} />
       </g>
     </svg>
