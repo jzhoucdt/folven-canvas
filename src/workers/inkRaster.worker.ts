@@ -12,6 +12,10 @@ scope.onmessage = ({ data }: MessageEvent<InkRasterMessage>) => {
     cache.remove(data.strokeIds);
     return;
   }
+  if ('kind' in data && data.kind === 'trim') {
+    cache.trim(data.maxEntries, data.maxGeometry);
+    return;
+  }
   const id = data.id;
   let bitmap: ImageBitmap | undefined;
   try {

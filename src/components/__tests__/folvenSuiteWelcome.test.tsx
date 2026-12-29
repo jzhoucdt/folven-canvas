@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { suiteConfig } from '../../config/suiteConfig';
+import { useI18nStore } from '../../i18n';
 import { useInkStore } from '../../store/useInkStore';
 import { LibraryView } from '../LibraryView';
 import { AppSwitcher } from '../SuiteControls';
@@ -77,15 +78,19 @@ describe('Folven standalone shell', () => {
 
   it('uses the configured Day link and scales additional apps into two columns', async () => {
     suiteConfig.apps = [
-      { id: 'day', label: '行板', url: 'https://day.example.test' },
+      { id: 'day', label: '行板', url: 'https://day.example.test/?source=canvas&locale=en-US#today' },
       { id: 'one', label: 'One', url: 'https://one.example.test' },
       { id: 'two', label: 'Two', url: 'https://two.example.test' },
       { id: 'three', label: 'Three', url: 'https://three.example.test' },
     ];
     const menu = await openSwitcher();
     expect(menu.querySelector('.fv-suite-apps.is-grid')).toBeTruthy();
-    expect(dayItem(menu).getAttribute('href')).toBe('https://day.example.test');
+    expect(dayItem(menu).getAttribute('href')).toBe('https://day.example.test/?source=canvas&lang=system#today');
     expect(dayItem(menu).textContent).toContain('打开 ↗');
+    await act(() => useI18nStore.getState().setLanguage('en-US'));
+    expect(dayItem(menu).getAttribute('href')).toBe('https://day.example.test/?source=canvas&lang=en-US#today');
+    expect(dayItem(menu).textContent).toContain('Open ↗');
+    expect(menu.querySelector('[href="https://one.example.test"]')).toBeTruthy();
     await act(() => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })));
     expect(document.querySelector('.fv-suite-menu')).toBeNull();
   });
@@ -107,7 +112,7 @@ describe('Folven standalone shell', () => {
     expect(day.textContent).toContain('打开桌面端 ↗');
     expect(invoke).not.toHaveBeenCalled();
     await act(() => day.click());
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_suite_desktop_url', { url: desktopProtocol });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_suite_desktop_url', { url: `${desktopProtocol}?lang=system` });
     expect(document.querySelector('.fv-suite-menu')).toBeNull();
   });
 
@@ -115,7 +120,7 @@ describe('Folven standalone shell', () => {
     vi.stubGlobal('isTauri', true);
     suiteConfig.apps = [{ id: 'day', label: '行板', url: 'https://day.example.test', desktopProtocol: 'folven-day://open' }];
     const day = dayItem(await openSwitcher());
-    expect(day.getAttribute('href')).toBe('https://day.example.test');
+    expect(day.getAttribute('href')).toBe('https://day.example.test/?lang=system');
     expect(invoke).not.toHaveBeenCalled();
   });
 
