@@ -13,12 +13,30 @@ let sourceId = 0;
 let idle: ReturnType<typeof setTimeout> | undefined;
 let queue = Promise.resolve();
 
+function terminateWorker(target: Worker) {
+  target.terminate();
+  if (worker === target) {
+    clearTimeout(idle);
+    idle = undefined;
+    worker = undefined;
+    loaded = undefined;
+    loadedBytes = 0;
+  }
+}
+
+function scheduleIdleClose(target: Worker, blob: Blob) {
+  if (worker !== target || loaded !== blob) return;
+  clearTimeout(idle);
+  idle = setTimeout(() => closePdfium(blob), 30_000);
+}
+
 export function closePdfium(blob: Blob) {
   if (loaded !== blob) return;
   clearTimeout(idle);
   idle = undefined;
   worker?.postMessage({ close: true });
-  worker = loaded = undefined;
+  worker = undefined;
+  loaded = undefined;
   loadedBytes = 0;
 }
 
@@ -28,7 +46,8 @@ function closeIdlePdfium(): number {
   clearTimeout(idle);
   idle = undefined;
   worker.postMessage({ close: true });
-  worker = loaded = undefined;
+  worker = undefined;
+  loaded = undefined;
   loadedBytes = 0;
   return freed;
 }
@@ -55,48 +74,89 @@ async function draw(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: 
   const context = canvas?.getContext('2d');
   if (!canvas || !context) throw new Error('Missing raster canvas');
   clearTimeout(idle);
-  const target = worker ??= new Worker(new URL('./pdfium.worker.ts', import.meta.url), { type: 'module' });
+  idle = undefined;
+  const target = worker ?? new Worker(new URL('./pdfium.worker.ts', import.meta.url), { type: 'module' });
+  worker = target;
+  const alreadyLoaded = loaded === blob;
+  const requestSourceId = alreadyLoaded ? sourceId : ++sourceId;
   const request: PdfiumRequest = {
     id: ++sequence, pageIndex: page.pageNumber - 1, view: page.view, rotation: page.rotate,
     width: canvas.width, height: canvas.height, matrix: deviceMatrix(params),
-    sourceId: loaded === blob ? sourceId : ++sourceId, blob: loaded === blob ? undefined : blob,
+    sourceId: requestSourceId, blob: alreadyLoaded ? undefined : blob,
   };
-  loaded = blob;
-  loadedBytes = blob.size;
-  inFlight++;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  let cancel: () => void;
+  let cancel: (() => void) | undefined;
+  let settled = false;
+  let aborted = false;
+  inFlight++;
+  const cleanup = () => {
+    settled = true;
+    clearTimeout(timeout);
+    timeout = undefined;
+    if (cancel) signal.removeEventListener('abort', cancel);
+    target.onmessage = null;
+    target.onerror = null;
+    target.onmessageerror = null;
+  };
   try {
     const pixels = await new Promise<ArrayBuffer>((resolve, reject) => {
-      cancel = () => reject(signal.reason);
+      cancel = () => {
+        if (settled) return;
+        aborted = true;
+        cleanup();
+        if (worker === target) target.postMessage({ cancel: request.id });
+        reject(signal.reason);
+      };
+      const failWorker = (message: string) => {
+        if (settled) return;
+        cleanup();
+        reject(new Error(message));
+      };
       signal.addEventListener('abort', cancel, { once: true });
-      timeout = setTimeout(() => reject(new Error('PDFium timeout')), 10_000);
-      target.onerror = target.onmessageerror = () => reject(new Error('PDFium worker failed'));
+      timeout = setTimeout(() => failWorker('PDFium timeout'), 10_000);
+      target.onerror = () => failWorker('PDFium worker failed');
+      target.onmessageerror = () => failWorker('PDFium worker failed');
       target.onmessage = ({ data }) => {
-        if (data.id !== request.id) return;
+        if (settled || data?.id !== request.id) return;
         if (data.error || data.pixels?.byteLength !== request.width * request.height * 4) {
-          reject(new Error(data.error || 'Invalid PDFium raster'));
-        } else resolve(data.pixels);
+          failWorker(data.error || 'Invalid PDFium raster');
+        } else {
+          cleanup();
+          resolve(data.pixels);
+        }
       };
       target.postMessage(request);
+      loaded = blob;
+      loadedBytes = blob.size;
     });
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      aborted = true;
+      signal.throwIfAborted();
+    }
     context.putImageData(new ImageData(new Uint8ClampedArray(pixels), request.width, request.height), 0, 0);
-    idle = setTimeout(() => closePdfium(blob), 30_000);
   } catch (error) {
-    target.terminate();
-    worker = loaded = undefined;
+    if (!aborted) {
+      terminateWorker(target);
+    }
     throw error;
   } finally {
     inFlight--;
-    clearTimeout(timeout);
-    signal.removeEventListener('abort', cancel!);
-    target.onmessage = target.onerror = target.onmessageerror = null;
+    cleanup();
+    scheduleIdleClose(target, blob);
   }
 }
 
 export function renderPdfium(blob: Blob, page: PDFPageProxy, params: DrawParams, signal: AbortSignal) {
-  const task = queue.then(() => draw(blob, page, params, signal));
-  queue = task.catch(() => undefined);
-  return task;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    const run = queue.then(() => {
+      signal.removeEventListener('abort', onAbort);
+      if (signal.aborted) return;
+      return draw(blob, page, params, signal);
+    });
+    queue = run.catch(() => undefined);
+    run.then(resolve, reject);
+  });
 }
