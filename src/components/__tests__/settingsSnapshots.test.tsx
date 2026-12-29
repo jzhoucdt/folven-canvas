@@ -146,7 +146,7 @@ it('loads metadata-only snapshots, saves without full reload, and fetches only t
   });
   vi.stubGlobal('fetch', fetchMock);
 
-  render(<SettingsModal initialTab="sync" onClose={vi.fn()} />);
+  render(<SettingsModal initialTab="storage" onClose={vi.fn()} />);
 
   fireEvent.click(screen.getByRole('button', { name: '加载版本历史' }));
   await waitFor(() => {
@@ -215,7 +215,7 @@ it('shows a clear error message when the selected snapshot returns 404 during re
   });
   vi.stubGlobal('fetch', fetchMock);
 
-  render(<SettingsModal initialTab="sync" onClose={vi.fn()} />);
+  render(<SettingsModal initialTab="storage" onClose={vi.fn()} />);
   fireEvent.click(screen.getByRole('button', { name: '加载版本历史' }));
   await waitFor(() => {
     expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy();
