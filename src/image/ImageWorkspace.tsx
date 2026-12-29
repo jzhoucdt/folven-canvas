@@ -156,6 +156,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     setPulse(box);
     if (size && viewport.width && viewport.height && currentRef.current) {
       const target = fit(viewport, size, box);
+      setView(currentRef.current);
       motionRef.current?.animateTo({ x: target.x, y: target.y, zoom: target.scale });
     } else {
       motionRef.current?.cancel();
@@ -324,6 +325,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
         setRegion(fullImage);
         if (size && viewport.width && viewport.height && current) {
           const target = fit(viewport, size, fullImage);
+          setView(current);
           motionRef.current?.animateTo({ x: target.x, y: target.y, zoom: target.scale });
         } else {
           motionRef.current?.cancel();
