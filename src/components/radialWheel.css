@@ -50,7 +50,7 @@
   --orb-origin: 48px calc(100% - 48px);
 }
 .rpw-stage, .orb-plane { position: absolute; pointer-events: none; }
-.rpw-root[data-position-transition-ready="true"] .rpw-stage[data-positioned="true"] { transition: left 240ms var(--orb-spring), top 240ms var(--orb-spring); }
+.rpw-root[data-position-transition-ready="true"] .rpw-stage[data-positioned="true"] { transition: transform 240ms var(--orb-spring); }
 .rpw-root[data-dragging="true"] .rpw-stage { transition: none; }
 .orb-plane { right: 0; bottom: 0; transform-origin: bottom right; }
 .rpw-root[data-mirrored="true"] .orb-plane { right: auto; left: 0; transform-origin: bottom left; }
@@ -231,8 +231,13 @@
   inset: 0;
   pointer-events: none;
   transform-origin: var(--orb-origin);
-  animation: orb-subarc-reveal 220ms var(--orb-spring);
+  animation: none;
 }
+.orb-subarc[data-presence="entering"] { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.96); }
+.orb-subarc[data-presence="entered"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+.orb-subarc[data-presence="exiting"] { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); pointer-events: none; transition-duration: var(--dur-fast); transition-timing-function: var(--ease-out); }
+.orb-subarc { transition: opacity var(--dur-med) var(--ease-out), transform var(--dur-med) var(--ease-snappy); }
+.orb-subarc[data-presence="exiting"] * { pointer-events: none; }
 @keyframes orb-subarc-reveal {
   from { opacity: 0; transform: scale(.94); }
   to { opacity: 1; transform: scale(1); }
