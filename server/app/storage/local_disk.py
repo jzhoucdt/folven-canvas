@@ -8,7 +8,7 @@ import time
 
 from .base import (
     DEFAULT_PART_SIZE, SHA256, ObjectMeta, PresignedDownload, PresignedMultipartUpload,
-    PresignedUpload, validate_content_md5, validate_key,
+    PresignedUpload, storage_prefix, validate_content_md5, validate_key,
 )
 
 
@@ -29,6 +29,14 @@ class LocalDiskStorage:
         if (len(parts) >= 3 and parts[-3] == "blobs" and SHA256.fullmatch(parts[-1])
                 and parts[-2] == parts[-1][:2]):
             parts = parts[-1:]
+        elif (len(parts) >= 4 and parts[-3] == "backups" and parts[-1].endswith(".inkos")
+                and "/".join(parts[:-3]) == storage_prefix()):
+            # Keep case-sensitive owner IDs and backup names distinct on local volumes.
+            parts = parts[:-2] + [hashlib.sha256(key.encode()).hexdigest() + ".inkos"]
+        elif (len(parts) >= 5 and parts[-4] == "thumbnails" and SHA256.fullmatch(parts[-2])
+              and "/".join(parts[:-4]) == storage_prefix()):
+            # Keep the new scoped paths short enough for local Windows volumes.
+            parts = parts[:-3] + [hashlib.sha256(key.encode()).hexdigest() + Path(parts[-1]).suffix]
         elif len(parts) >= 4 and parts[-4] == "snapshots":
             root, parts = self.snapshot_dir, parts[-3:]
         target = root.joinpath(*parts)

@@ -424,6 +424,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       ? createExternalVideoRangeSource({ provider, fsId, path: path ?? '', connectionId }, offerSource, onError, poolKey)
       : createVideoRangeSource(resource.blobId ?? '', playbackConfig(), offerSource, resource.mimeType, workspaceId);
     stream.current = source;
+    source.setPaused?.(true);
     void source.ready.catch(onError);
     return () => {
       disposed = true;
@@ -452,6 +453,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
   const play = useCallback(async (video: HTMLVideoElement) => {
     cancelCountdown();
     autoplayPending.current = false;
+    stream.current?.setPaused?.(false);
     const streamHandle = stream.current;
     const now = Date.now();
     const pausedLongEnough = pausedAtRef.current !== null && now - pausedAtRef.current >= 60_000;
@@ -476,6 +478,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
     enforcePreferredRate(video);
     void video.play().then(() => { pausedAtRef.current = null; }).catch(() => {
       if (video === player.current) {
+        if (video.paused) stream.current?.setPaused?.(true);
         if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) clearLoading();
         setFeedback('请点击播放继续');
       }
@@ -633,7 +636,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
       entry.src = url;
       showLoading('buffering');
       enforcePreferredRate(entry.video);
-      entry.video.preload = 'auto';
+      entry.video.preload = autoplayPending.current ? 'auto' : 'metadata';
       entry.video.src = url;
       setHasSource(true);
       return;
@@ -791,10 +794,12 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         tryAutoplay(target);
         break;
       case 'loadeddata':
+        if (target.paused && !autoplayPending.current) target.preload = 'metadata';
         if (target.paused && !target.seeking && target.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) clearLoading();
         break;
       case 'canplay':
       case 'canplaythrough':
+        if (target.paused && !autoplayPending.current) target.preload = 'metadata';
         if (!jump(target)) applySavedResume(target);
         updateBuffered(target);
         if (!target.seeking && target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
@@ -815,13 +820,17 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         updateTime(target, true);
         updateBuffered(target);
         if (target.readyState >= (target.paused ? HTMLMediaElement.HAVE_CURRENT_DATA : HTMLMediaElement.HAVE_FUTURE_DATA)) clearLoading();
+        if (target.paused && !autoplayPending.current) target.preload = 'metadata';
         break;
       case 'play':
         target.preload = 'auto';
+        stream.current?.setPaused?.(false);
         if (standby.current) standby.current.preload = 'auto';
         enforcePreferredRate(target);
         cancelCountdown(); playbackIntended.current = true; setPlaying(true); break;
       case 'playing':
+        target.preload = 'auto';
+        stream.current?.setPaused?.(false);
         enforcePreferredRate(target);
         pausedAtRef.current = null;
         playbackIntended.current = true;
@@ -833,6 +842,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         break;
       case 'pause':
         target.preload = 'metadata';
+        stream.current?.setPaused?.(true);
         pausedAtRef.current = Date.now();
         playbackIntended.current = false;
         window.clearTimeout(stallTimer.current);
@@ -854,6 +864,7 @@ function VideoPlayer({ workspaceId, paneId, resource, readOnly, getCanvasCenter,
         break;
       case 'ended':
         playbackIntended.current = false;
+        stream.current?.setPaused?.(true);
         window.clearTimeout(stallTimer.current);
         setPlaying(false);
         clearLoading();
