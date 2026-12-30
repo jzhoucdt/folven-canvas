@@ -3,8 +3,9 @@ import { decimatePointsForZoom } from '../engine/lod';
 import { appendSmoothedPoints, applyPressureCurve, buildStrokeOutline, isWritingBrush, rulerSmoothingThreshold, smoothPoints } from '../engine/pressure';
 import { buildStrokeOutlineV2, shouldUseInkEngineV2, V2_BRUSH_PROFILES } from '../engine/v2';
 import type { V2BuildOptions } from '../engine/v2/types';
-import type { Stroke, StrokePoint } from '../types/ink';
+import type { CanvasTargetId, Stroke, StrokePoint } from '../types/ink';
 import type { ClusterStroke } from '../engine/cluster';
+import { isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 
 export interface PreparedCenterlinePart {
   points: StrokePoint[];
@@ -145,7 +146,8 @@ function prepareLowZoomV2Ribbon(stroke: Stroke, zoom: number): PreparedStrokeGeo
 
 export function prepareStrokeGeometry(stroke: Stroke, zoom: number, options?: PrepareStrokeOptions,
   previous?: PreparedStrokeGeometry): PreparedStrokeGeometry {
-  const { points, brush, snappedShape, shape } = stroke;
+  const { brush, snappedShape, shape } = stroke;
+  const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
   if (shape || snappedShape || !points.length) return {};
   if (shouldUseInkEngineV2(stroke, options?.previewLegacyWithV2)) {
     if (zoom < .5) return prepareLowZoomV2Ribbon(stroke, zoom);
@@ -174,9 +176,18 @@ export function prepareStrokeGeometry(stroke: Stroke, zoom: number, options?: Pr
   return geometry;
 }
 
+export const OCR_CLUSTER_METRICS_PER_STROKE = 6;
+
+export interface OcrClusterGeometry {
+  targetId: CanvasTargetId;
+  metrics: Float64Array<ArrayBuffer>;
+  colorIndexes: Uint32Array<ArrayBuffer>;
+  palette: string[];
+}
+
 export type GeometryRequest =
   | { kind: 'prepare'; strokes: readonly Stroke[]; zoom: number; options?: PrepareStrokeOptions }
-  | { kind: 'cluster'; strokes: readonly ClusterStroke[]; proximityThreshold?: number };
+  | { kind: 'cluster'; geometry: OcrClusterGeometry };
 
 export type GeometryResponse =
   | { kind: 'prepare'; geometry: PreparedStrokeGeometry[] }
@@ -187,6 +198,14 @@ export function performGeometryRequest(request: GeometryRequest): GeometryRespon
   if (request.kind === 'prepare') {
     return { kind: 'prepare', geometry: request.strokes.map((stroke) => prepareStrokeGeometry(stroke, request.zoom, request.options)) };
   }
-  const clusterIds = assignDirtyClusters(request.strokes, request.proximityThreshold).map((stroke) => stroke.cluster_id);
+  const { targetId, metrics, colorIndexes, palette } = request.geometry;
+  const strokes = Array.from({ length: colorIndexes.length }, (_, index): ClusterStroke => {
+    const offset = index * OCR_CLUSTER_METRICS_PER_STROKE;
+    const opening = metrics[offset + 5];
+    return { targetId, cluster_id: null, brush: { color: palette[colorIndexes[index]] }, createdAt: metrics[offset + 4],
+      bbox: { minX: metrics[offset], minY: metrics[offset + 1], maxX: metrics[offset + 2], maxY: metrics[offset + 3] },
+      boundaryOpening: Number.isNaN(opening) ? null : opening };
+  });
+  const clusterIds = assignDirtyClusters(strokes).map((stroke) => stroke.cluster_id);
   return { kind: 'cluster', clusterIds };
 }

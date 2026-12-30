@@ -4,13 +4,14 @@ import type {
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
 } from '../types/ink';
 import { randomUuid } from '../utils/randomUuid';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
 import { decodeStrokeFromWire, encodeStrokeForWire } from './strokeCompactCodec';
 import { getAbortReason, REQUEST_TIMEOUT_MS, UPLOAD_TIMEOUT_MESSAGE, withRequestTimeout } from './requestTimeout';
 import { emitCloudQuotaNotice, type CloudQuotaDetails } from './cloudQuotaNotice';
 import { normalizeSyncUrl } from './syncConfig';
-import { assertApiResponseOrigin, isHtmlPayload, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { assertApiResponseOrigin, isHtmlPayload, isNetworkResilienceError, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
 import { SyncAbortError, SyncHttpError, SyncStallError } from './syncErrors';
 export { normalizeSyncUrl } from './syncConfig';
 export { SyncAbortError, SyncHttpError, SyncStallError };
@@ -24,6 +25,12 @@ export const SNAPSHOT_GZIP_MIN_BYTES = 64 * 1024;
 export const SYNC_OPS_GZIP_MIN_BYTES = 4 * 1024;
 /** 会话状态只是小字段，但也不能被 15s 默认超时卡住整次同步。 */
 export const SESSION_STATE_TIMEOUT_MS = 30_000;
+
+const syncOpsGzipUnsupported = new Set<string>();
+
+export function resetSyncOpsGzipSupportForTest(): void {
+  syncOpsGzipUnsupported.clear();
+}
 
 export interface ShareAuthHeaders {
   'X-InkOS-Share-Token': string;
@@ -195,7 +202,7 @@ export interface BlobUploadRequest {
   contentType?: string;
 }
 
-export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail';
+export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail' | 'view';
 
 interface BlobDownloadUrl {
   direct: boolean;
@@ -505,7 +512,7 @@ export function createSyncOperation(
   lastOperationOrder = Math.max(lastOperationOrder + 1, Date.now());
   const opId = `${String(lastOperationOrder).padStart(16, '0')}-${randomUuid()}`;
   const wireValue = collection === 'strokes' && value && typeof value === 'object' && 'points' in value
-    ? encodeStrokeForWire(value as Stroke)
+    ? encodeStrokeForWire(toPlainStroke(value as Stroke))
     : value;
   return value === undefined
     ? { opId, documentId, collection, entityId, timestamp, action: 'delete' }
@@ -574,11 +581,10 @@ function phoneAuthPath(basePath: string, suffix: string): string {
  * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
  */
 async function encodeJsonBody(
-  value: unknown,
+  text: string,
   minBytes: number,
   strictGreater = false,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  const text = JSON.stringify(value);
   const headers = new Headers({ 'Content-Type': 'application/json' });
   const rawBytes = strictGreater ? new TextEncoder().encode(text).byteLength : text.length;
   const shouldCompress = strictGreater ? rawBytes > minBytes : rawBytes >= minBytes;
@@ -598,16 +604,16 @@ async function encodeJsonBody(
   return { body: text, headers, compressed: false, bytes: rawBytes };
 }
 
-export function encodeSnapshotBody(
+export async function encodeSnapshotBody(
   value: unknown,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  return encodeJsonBody(value, SNAPSHOT_GZIP_MIN_BYTES);
+  return encodeJsonBody(JSON.stringify(value), SNAPSHOT_GZIP_MIN_BYTES);
 }
 
-export function encodeSyncOpsBody(
+export async function encodeSyncOpsBody(
   value: unknown,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  return encodeJsonBody(value, SYNC_OPS_GZIP_MIN_BYTES, true);
+  return encodeJsonBody(JSON.stringify(value), SYNC_OPS_GZIP_MIN_BYTES, true);
 }
 
 let authenticatedRequests = new AbortController();
@@ -626,10 +632,20 @@ export function isObservedSyncRequest(headers?: HeadersInit): boolean {
   return headers instanceof Headers && syncRequestHeaders.has(headers);
 }
 let activeSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string }) | undefined;
+let guestSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string } | undefined) | undefined;
 
 export function setActiveSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string }): () => void {
   activeSyncAccount = resolve;
   return () => { if (activeSyncAccount === resolve) activeSyncAccount = undefined; };
+}
+
+export function setGuestSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string } | undefined): () => void {
+  guestSyncAccount = resolve;
+  return () => { if (guestSyncAccount === resolve) guestSyncAccount = undefined; };
+}
+
+export function getGuestSyncAccount(): { serverUrl: string; authToken: string; accountId?: string } | undefined {
+  return guestSyncAccount?.();
 }
 
 export function abortAuthenticatedSyncRequests(): void {
@@ -685,7 +701,20 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     return token;
   }
 
-  async function request(path: string, init?: RequestInit, sharedBlob = false): Promise<Response> {
+  function sharedRequestToken() {
+    if (!trusted || !shareHeaders) return undefined;
+    if (config.authToken?.trim() && config.trustedServerUrl && isSameTrustedOrigin(base, config.trustedServerUrl)) {
+      return config.authToken.trim();
+    }
+    const current = guestSyncAccount?.() ?? activeSyncAccount?.();
+    const currentToken = current?.authToken?.trim();
+    if (currentToken && isSameTrustedOrigin(base, current?.serverUrl.trim() || globalThis.location?.origin || 'http://localhost')) {
+      return currentToken;
+    }
+    return undefined;
+  }
+
+  async function request(path: string, init?: RequestInit, sharedBlob = false, plainSyncOpsBody?: string): Promise<Response> {
     const signal = sessionSignal(init?.signal);
     signal?.throwIfAborted();
     const headers = new Headers(init?.headers);
@@ -699,6 +728,8 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       headers.set('X-InkOS-Share-Token', shareHeaders['X-InkOS-Share-Token']);
       const session = shareHeaders['X-InkOS-Share-Session'];
       if (session) headers.set('X-InkOS-Share-Session', session);
+      sentToken = sharedRequestToken();
+      if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
     } else {
       sentToken = requestToken();
       if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
@@ -710,6 +741,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       ...(sharedBlob ? { referrerPolicy: 'no-referrer' } : {}),
     });
     signal?.throwIfAborted();
+    if (plainSyncOpsBody !== undefined && (response.status === 400 || response.status === 415) &&
+        !response.redirected && isSameTrustedOrigin(response.url || base, base)) {
+      syncOpsGzipUnsupported.add(base);
+      void response.body?.cancel().catch(() => undefined);
+      const retryHeaders = new Headers(headers);
+      retryHeaders.delete('Content-Encoding');
+      return request(path, { ...init, headers: retryHeaders, body: plainSyncOpsBody }, sharedBlob);
+    }
     if (!response.ok) {
       const errorText = await response.clone().text().catch(() => '');
       if ([407, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(response.status) || isHtmlPayload(errorText, response.headers.get('content-type'))) {
@@ -718,7 +757,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       const body: unknown = await response.clone().json().catch(() => undefined);
       const error = responseError(response.status, body, headers.get('X-Client-Request-Id') ?? undefined, notifyQuota,
         response.headers.get('X-InkOS-Error-Code') ?? undefined, response.headers.get('Retry-After'));
-      if (headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
+      if (!shareHeaders && headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
         reportAuthenticatedError(error, sentToken);
       }
       throw error;
@@ -728,8 +767,9 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function requestBlob(sha256: string, init?: RequestInit): Promise<Response> {
     const hash = encodeURIComponent(sha256);
-    const edgePath = `/api/blobs/${hash}`;
     const method = (init?.method ?? 'GET').toUpperCase();
+    const query = method === 'GET' ? '?redirect=false' : '';
+    const edgePath = `/api/blobs/${hash}${query}`;
     const blobInit: RequestInit | undefined = method === 'GET'
       ? { ...init, cache: init?.cache ?? 'default' }
       : init;
@@ -754,7 +794,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       }
     }
     try {
-      const response = await request(`${sharePath}/${hash}`, blobInit, true);
+      const response = await request(`${sharePath}/${hash}${query}`, blobInit, true);
       void edgeResponse?.body?.cancel().catch(() => undefined);
       fallbackBlobs.add(sha256);
       return response;
@@ -767,16 +807,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function json<Result>(
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
-    stage: SyncStage = 'pull', compressMinBytes?: number,
+    stage: SyncStage = 'pull', gzipSyncOps = false,
   ): Promise<Result> {
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
-      const encoded = body !== undefined && compressMinBytes !== undefined
-        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
-      const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
-      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
+      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', randomUuid());
       const response = await request(path, { method, signal: requestSignal, headers,
-        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       return parseApiJsonResponse<Result>(response, `${base}${path}`);
     }, timeoutMs);
     const requestId = randomUuid();
@@ -801,13 +838,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const encoded = body !== undefined && compressMinBytes !== undefined
-        ? await encodeJsonBody(body, compressMinBytes, true) : undefined;
+      const plainBody = body === undefined ? undefined : JSON.stringify(body);
+      const encoded = plainBody !== undefined && gzipSyncOps && !syncOpsGzipUnsupported.has(base)
+        ? await encodeJsonBody(plainBody, SYNC_OPS_GZIP_MIN_BYTES, true) : undefined;
       const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
-      const encodedBody = encoded?.body ?? (body === undefined ? undefined : JSON.stringify(body));
+      const encodedBody = encoded?.body ?? plainBody;
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
-        ...(encodedBody === undefined ? {} : { body: encodedBody }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) }, false, encoded?.compressed ? plainBody : undefined);
       reset();
       assertApiResponseOrigin(response, `${base}${path}`);
       const reader = response.body?.getReader();
@@ -862,19 +900,28 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     }
   }
 
-  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+  async function requestBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
     const path = `/api/blobs/${encodeURIComponent(sha256)}/url?ttl=1800&purpose=${purpose}`;
     try {
       return await withRequestTimeout(signal, async (requestSignal) => {
         const response = await request(path, { method: 'GET', signal: requestSignal }, true);
-        const plan: BlobDownloadUrl = await parseApiJsonResponse<BlobDownloadUrl>(response, `${base}${path}`);
-        return plan.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : null;
+        return (await parseApiJsonResponse<BlobDownloadUrl | null>(response, `${base}${path}`)) ?? undefined;
       });
     } catch (error) {
       signal?.throwIfAborted();
-      if (!shareHeaders && error instanceof SyncHttpError && [401, 403].includes(error.status)) throw error;
-      return null;
+      if (error instanceof SyncHttpError && ((purpose === 'export' && error.code === 'FORK_EXPORT_DISABLED')
+        || (!shareHeaders && [401, 403].includes(error.status)))) throw error;
+      const status = error instanceof SyncHttpError || isNetworkResilienceError(error) ? error.status : undefined;
+      return status === 404 || status === 405 || status === 501 ? null : undefined;
     }
+  }
+
+  function usableBlobUrl(plan: BlobDownloadUrl | null | undefined) {
+    return plan?.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : undefined;
+  }
+
+  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+    return usableBlobUrl(await requestBlobUrl(sha256, purpose, signal)) ?? null;
   }
 
   async function fetchSigned(url: string, init: RequestInit): Promise<Response> {
@@ -920,13 +967,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function createBlobRangeReader(sha256: string, purpose: BlobDownloadPurpose = 'pdf_range', expectedLength?: number) {
     let current: BlobDownloadUrl | null | undefined;
-    let renewing: Promise<BlobDownloadUrl | null> | undefined;
+    let renewing: Promise<typeof current> | undefined;
 
     function resolveUrl() {
       if (current === null || (current && Date.now() < current.expires_at * 1000 - 300_000)) return current;
       // A page change can abort one reader while another is waiting for the same renewal.
-      renewing ??= getBlobUrl(sha256, purpose).then((plan) => {
-        current = plan?.supports_range ? plan : null;
+      renewing ??= requestBlobUrl(sha256, purpose).then((plan) => {
+        current = plan === null || (plan && (plan.direct === false || !plan.supports_range)) ? null : usableBlobUrl(plan);
         return current;
       }).finally(() => { renewing = undefined; });
       return renewing;
@@ -946,20 +993,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       signal?.throwIfAborted();
       if (signed && (expectedLength === undefined || signed.size === expectedLength)) {
         try {
-          const response = await fetchSigned(signed.url, {
-            headers: { Range: `bytes=${begin}-${end - 1}` }, signal, priority,
-          });
-          if (response.status !== 206) {
-            void response.body?.cancel().catch(() => undefined);
-            throw new Error('文件下载失败');
-          }
-          return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          return await withRequestTimeout(signal, async (requestSignal) => {
+            const response = await fetchSigned(signed.url, {
+              headers: { Range: `bytes=${begin}-${end - 1}` }, signal: requestSignal, priority,
+            });
+            if (response.status !== 206) {
+              void response.body?.cancel().catch(() => undefined);
+              throw new Error('文件下载失败');
+            }
+            return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          }, 20_000);
         } catch {
           signal?.throwIfAborted();
           if (current === signed) current = undefined;
         }
       }
-      return checkedBytes(await getBlobRange(sha256, begin, end - 1, signal, priority), end - begin);
+      const result = await withRequestTimeout(signal, (requestSignal) =>
+        getBlobRange(sha256, begin, end - 1, requestSignal, priority), 20_000);
+      return checkedBytes(result, end - begin);
     };
   }
 
@@ -1049,7 +1100,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function downloadBlob(
     sha256: string, onProgress?: (progress: BlobDownloadProgress) => void,
-    { purpose = 'export', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
+    { purpose = 'view', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
   ): Promise<Blob> {
     const signed = await getBlobUrl(sha256, purpose, options.signal);
     if (signed) {
@@ -1209,7 +1260,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
     }),
     pushOperations: (operations: SyncOperation[], sessionState?: RemoteSessionState, signal?: AbortSignal) =>
-      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', SYNC_OPS_GZIP_MIN_BYTES).then((value) =>
+      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', true).then((value) =>
         validateSyncOpsPushResponse<{ cursors: number[]; sessionState?: RemoteSessionState }>(value)),
     pullOperations: (since: number, signal?: AbortSignal, until?: number, workspaceId?: string) => {
       const params = new URLSearchParams({ since: String(since), limit: '1000' });

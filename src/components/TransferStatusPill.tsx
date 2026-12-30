@@ -5,7 +5,7 @@ import { formatTransferBytes, formatTransferSpeed, transferDisplayName, useTrans
 import { useInkStore } from '../store/useInkStore';
 import { formatCanvasError } from '../sync/formatCanvasError';
 import { formatSyncStage, type SyncProgressState } from '../sync/syncProgress';
-import { useSyncDisplay } from '../sync/syncDisplay';
+import { useSyncDisplay, type ManualSyncResult } from '../sync/syncDisplay';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { SyncPanel } from './SyncPanel';
@@ -18,7 +18,7 @@ interface TransferStatusPillProps {
   syncStatus?: string;
   syncDiagnostic?: string[];
   syncProgress?: SyncProgressState;
-  onSync?(): void;
+  onSync?(): void | string | ManualSyncResult | Promise<void | string | ManualSyncResult>;
   onCancelSync?(): void;
 }
 
@@ -103,10 +103,10 @@ function progressText(item: TransferItem, percent: number) {
   return item.totalBytes > 0 ? `${percent}% · ${bytes}` : bytes;
 }
 
-function SyncButton({ onSync }: { onSync?: () => void }) {
+function SyncButton({ onSync, busy, onClick }: { onSync?: TransferStatusPillProps['onSync']; busy?: boolean; onClick(): void }) {
   return <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
-    disabled={!onSync} onClick={onSync}>
-    <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />立即同步
+    disabled={!onSync} onClick={onClick}>
+    <RefreshCw className={busy ? 'transfer-sync-spin' : undefined} size={12} strokeWidth={1.5} aria-hidden="true" />立即同步
   </LiquidPillButton>;
 }
 
@@ -190,6 +190,12 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
   const clearJustSynced = useTransferStore((state) => state.clearJustSynced);
   const [open, setOpen] = useState(false);
   const [diagnosticOpen, setDiagnosticOpen] = useState(false);
+  const [manualFeedback, setManualFeedback] = useState<{ kind: 'checking' | 'queued' | 'success' | 'error'; text: string }>();
+  const feedbackTimer = useRef<number | undefined>(undefined);
+  const wasSyncing = useRef(false);
+  const manualSyncToken = useRef(0);
+  const awaitingManualPromise = useRef(false);
+  const mounted = useRef(true);
   useNativeWebPaneOverlayFreeze(open);
   const anchor = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -244,12 +250,81 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     };
   }, [open, visible]);
 
-  if (!visible) return null;
-
   const failed = syncProgress?.stage === 'failed' || syncProgress?.aborted
     || syncErrorPrefixes.some((prefix) => syncStatus?.startsWith(prefix));
   const syncing = syncingDocument || syncStatus?.startsWith('正在同步')
     || Boolean(syncProgress && !['idle', 'done', 'pending'].includes(syncProgress.stage) && !failed);
+
+  function clearFeedbackTimer() {
+    if (feedbackTimer.current !== undefined) window.clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = undefined;
+  }
+
+  function finishManualFeedback(result?: void | string | ManualSyncResult, stateFailed = false) {
+    clearFeedbackTimer();
+    const message = typeof result === 'string' ? result : undefined;
+    const resultObject = typeof result === 'object' && result !== null ? result : undefined;
+    if (message || stateFailed) {
+      setManualFeedback({ kind: 'error', text: message || syncStatus || '同步失败，请稍后重试' });
+    } else if (resultObject?.pendingChanges) {
+      setManualFeedback({ kind: 'error', text: `${resultObject.pendingChanges} 条更改待上传` });
+    } else if (resultObject?.repairedBlobs) {
+      setManualFeedback({ kind: 'success', text: `已同步 · 补传 ${resultObject.repairedBlobs} 个文件` });
+    } else {
+      setManualFeedback({ kind: 'success', text: '已同步 · 云端已是最新' });
+    }
+    feedbackTimer.current = window.setTimeout(() => setManualFeedback(undefined), 4000);
+  }
+
+  function requestManualSync() {
+    clearFeedbackTimer();
+    const token = ++manualSyncToken.current;
+    awaitingManualPromise.current = false;
+    wasSyncing.current = syncing;
+    setManualFeedback({ kind: syncing ? 'queued' : 'checking', text: syncing ? '已排队，当前完成后立即同步' : '正在检查云端同步…' });
+    try {
+      const result = onSync?.();
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        awaitingManualPromise.current = true;
+        void Promise.resolve(result as Promise<void | string | ManualSyncResult>).then((value) => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          awaitingManualPromise.current = false;
+          finishManualFeedback(value);
+        }).catch((error: unknown) => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          awaitingManualPromise.current = false;
+          finishManualFeedback(error instanceof Error ? error.message : String(error));
+        });
+      } else if (result !== undefined) finishManualFeedback(result as string | ManualSyncResult);
+      else if (!syncing) {
+        feedbackTimer.current = window.setTimeout(() => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          finishManualFeedback(undefined, failed);
+        }, 0);
+      }
+    } catch (error) {
+      awaitingManualPromise.current = false;
+      finishManualFeedback(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  useEffect(() => {
+    if (!awaitingManualPromise.current && wasSyncing.current && !syncing &&
+      (manualFeedback?.kind === 'queued' || manualFeedback?.kind === 'checking')) {
+      finishManualFeedback(undefined, failed);
+    }
+    wasSyncing.current = syncing;
+  }, [syncing, failed]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearFeedbackTimer();
+    };
+  }, []);
+
+  if (!visible) return null;
   const conflictBlocked = syncProgress?.conflictBlocked;
   const settled = failed || syncProgress?.stage === 'done';
   const showBatch = settled || syncProgress?.stage === 'push';
@@ -373,10 +448,15 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
               if (currentItems[item.id]?.status === 'done') removeTransfer(item.id);
             }
           }}>清除已完成</LiquidPillButton>}
-          <SyncButton onSync={onSync} />
+          <SyncButton onSync={onSync} busy={manualFeedback?.kind === 'checking' || manualFeedback?.kind === 'queued'} onClick={requestManualSync} />
           {cancel}
           {syncIssueActions}
         </div>
+        {manualFeedback && <div className={`transfer-manual-feedback transfer-manual-feedback-${manualFeedback.kind}`} role={manualFeedback.kind === 'error' ? 'alert' : 'status'}>
+          {(manualFeedback.kind === 'checking' || manualFeedback.kind === 'queued') &&
+            <RefreshCw className="transfer-sync-spin" size={12} strokeWidth={1.5} aria-hidden="true" />}
+          <span>{manualFeedback.text}</span>
+        </div>}
         {syncFeedback}
         {diagnostic}
         <div className="transfer-queue-details">{!syncProgress && (!pdfOpenError || failed || syncing) && syncStatus && syncStatus !== lastSyncText && !(lastSyncedAt !== null && syncStatus === '尚未同步') && <span>{syncStatus}</span>}{syncDetails}</div>
@@ -391,10 +471,15 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
         <div className="transfer-queue-actions">
           {syncIssueActions}
           {cancel}
-          <SyncButton onSync={onSync} />
+          <SyncButton onSync={onSync} busy={manualFeedback?.kind === 'checking' || manualFeedback?.kind === 'queued'} onClick={requestManualSync} />
         </div>
+        {manualFeedback && <div className={`transfer-manual-feedback transfer-manual-feedback-${manualFeedback.kind}`} role={manualFeedback.kind === 'error' ? 'alert' : 'status'}>
+          {(manualFeedback.kind === 'checking' || manualFeedback.kind === 'queued') &&
+            <RefreshCw className="transfer-sync-spin" size={12} strokeWidth={1.5} aria-hidden="true" />}
+          <span>{manualFeedback.text}</span>
+        </div>}
       </div>}
-      <SyncPanel onResync={onSync} />
+      <SyncPanel onResync={() => { requestManualSync(); }} />
     </LiquidSurface>}
   </div>;
 }

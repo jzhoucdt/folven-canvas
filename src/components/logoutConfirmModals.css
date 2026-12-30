@@ -143,3 +143,22 @@
 }
 
 .ink-session-revoked-card .lg-pill-button { margin-top: 0; }
+
+.ink-session-login-spinner {
+  animation: ink-session-login-spin 900ms linear infinite;
+}
+
+.ink-auth-loading-overlay {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ink-text-primary);
+  background: light-dark(rgb(237 240 245 / 88%), rgb(16 17 22 / 88%));
+  backdrop-filter: blur(12px);
+}
+
+@keyframes ink-session-login-spin {
+  to { transform: rotate(360deg); }
+}

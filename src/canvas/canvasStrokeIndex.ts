@@ -1,6 +1,7 @@
 import { handwrittenStrokeBounds, isHandwritten, isHandwrittenStrokeInBounds } from '../engine/handwrittenMath';
 import { StrokeSpatialIndex } from '../engine/spatialIndex';
 import { getIncrementalStrokeChanges, type ErasePreviewChange } from '../store/useInkStore';
+import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { BBox, CanvasTargetId, LayerId, Stroke } from '../types/ink';
 import { strokeDisplayBounds } from './geometry';
 
@@ -126,6 +127,25 @@ export class CanvasStrokeIndex {
     if (previous === strokes && !previewChanged) return;
     this.previewLegacyWithV2 = previewLegacyWithV2;
 
+    const change = previous && !previewChanged ? getIncrementalStrokeChanges(previous, strokes) : undefined;
+    if (previous && !previewChanged && !this.replacements.size && !preview?.size && change?.removed.length &&
+      change.removed.length === change.inserted.length && previous.length === strokes.length &&
+      change.removed.every((before, i) => {
+        const position = this.order.get(before.id);
+        const after = change.inserted[i];
+        return position !== undefined && previous[position] === before && strokes[position] === after &&
+          isStrokeMetadataOnlyUpdate(before, after);
+      }) && (change.recorded || previous.every((stroke, i) => stroke.id === strokes[i].id))) {
+      change.removed.forEach((before, i) => {
+        const after = change.inserted[i];
+        this.index.replaceStrokeReference(before, after);
+        this.handwrittenBoundsOverrides.replaceStrokeReference(before, after);
+        if (this.tallestHandwrittenStroke === before) this.tallestHandwrittenStroke = after;
+      });
+      this.source = strokes;
+      return;
+    }
+
     for (const [original, fragments] of this.replacements) {
       for (const fragment of fragments) {
         this.index.remove(fragment.id);
@@ -135,7 +155,6 @@ export class CanvasStrokeIndex {
     }
     this.replacements.clear();
 
-    const change = previous && getIncrementalStrokeChanges(previous, strokes);
     if (previewChanged || !change || !change.changed) {
       this.index.load(strokes);
       this.handwrittenBoundsOverrides.clear();
