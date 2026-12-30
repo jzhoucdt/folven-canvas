@@ -90,14 +90,20 @@ describe('performance and stroke re-editing', () => {
 
     store.updateSelectedStrokesBrush(targetId, [stroke.id], patch);
     store.undo(targetId);
-    expect(readStrokes()[0]).toBe(stroke);
+    const [restored] = readStrokes();
+    expect(restored).toEqual({ ...stroke, updatedAt: expect.any(Number) });
+    expect(restored.updatedAt).toBeGreaterThan(edited.updatedAt);
+    expect(restored.points).toBe(stroke.points);
     store.redo(targetId);
-    expect(readStrokes()[0]).toBe(edited);
+    const [replayed] = readStrokes();
+    expect(replayed).toEqual({ ...edited, updatedAt: expect.any(Number) });
+    expect(replayed.updatedAt).toBeGreaterThan(restored.updatedAt);
+    expect(replayed.points).toBe(stroke.points);
 
     await store.flushPersistence();
     useInkStore.setState(useInkStore.getInitialState(), true);
     await store.hydrateWorkspace('performance');
-    expect(readStrokes()).toEqual([edited, other]);
+    expect(readStrokes()).toEqual([replayed, other]);
     expect(JSON.stringify(readStrokes()[0].points)).toBe(original);
     await inkDb.delete();
   });

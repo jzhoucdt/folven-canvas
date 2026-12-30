@@ -18,6 +18,7 @@ import {
   type SnapshotMetadataRow,
 } from './snapshotMedia';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
+import { readEntitySyncTimestamps } from '../sync/entitySyncTimestamps';
 import { cloudDocumentSources, isLocalOnlyDocument, isTrashedDocument } from '../sync/workspaceBlobReferences';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
@@ -29,7 +30,8 @@ export const AUTO_SNAPSHOT_MIN_EDITS = 12;
 export const AUTO_SNAPSHOT_MIN_INTERVAL_MS = 180_000;
 export const DISK_SNAPSHOT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
-type TargetEntity = { id: string; targetId: CanvasTargetId };
+type TimestampedEntity = { id: string; createdAt?: number; updatedAt?: number };
+type TargetEntity = TimestampedEntity & { targetId: CanvasTargetId };
 const historyTables = (db: InkOSDB = inkDb) => [db.workspaceSnapshots, db.kv];
 const snapshotTables = (db: InkOSDB = inkDb) => [db.documents, db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames,
   db.spatialLinks, ...historyTables(db)];
@@ -646,13 +648,16 @@ type RestoreChange<T extends Entity> = { id: string } & (
 
 function planCollectionRestore<T extends Entity>(
   collection: RestoreCollection, table: Table<T, string>, live: readonly T[], saved: readonly T[],
-  operation: (row: T, deleted?: boolean) => SyncOperation, preparePut: (row: T) => T = (row) => row,
+  operation: (row: T, deleted?: boolean) => SyncOperation, preparePut: (row: T, before?: T) => T = (row) => row,
+  { puts, deletes } = planEntityRestore(live, saved),
 ) {
-  const { puts, deletes } = planEntityRestore(live, saved);
   const originals = new Map(live.map((row) => [row.id, row]));
   const changes: RestoreChange<T>[] = [
     ...deletes.map((row) => ({ id: row.id, kind: 'delete' as const, before: row })),
-    ...puts.map((row) => ({ id: row.id, kind: 'put' as const, before: originals.get(row.id), after: preparePut(row) })),
+    ...puts.map((row) => {
+      const before = originals.get(row.id);
+      return { id: row.id, kind: 'put' as const, before, after: preparePut(row, before) };
+    }),
   ];
   const batches: RestoreBatch[] = [];
   for (let offset = 0; offset < changes.length; offset += RESTORE_BATCH_SIZE) {
@@ -691,6 +696,23 @@ function planCollectionRestore<T extends Entity>(
   return { collection, table, total: changes.length, batches };
 }
 
+async function planAnnotationRestore<T extends TimestampedEntity>(
+  db: InkOSDB, collection: Exclude<RestoreCollection, 'documents'>, table: Table<T, string>,
+  live: readonly T[], saved: readonly T[], now: number, documentId: (row: T) => string,
+  prepare: (row: T) => T = (row) => row,
+) {
+  const changes = planEntityRestore(live, saved);
+  const versions = await readEntitySyncTimestamps(db, [...changes.puts, ...changes.deletes]
+    .map(({ id }) => ({ collection, entityId: id })));
+  const stamp = (row: T, before?: T) => Math.max(now,
+    (row.updatedAt ?? row.createdAt ?? 0) + 1, (before?.updatedAt ?? before?.createdAt ?? 0) + 1,
+    (versions.get(`${collection}:${row.id}`) ?? 0) + 1);
+  return planCollectionRestore(collection, table, live, saved,
+    (row, deleted) => createSyncOperation(collection, documentId(row), row.id, deleted ? undefined : row,
+      deleted ? stamp(row) : row.updatedAt),
+    (row, before) => ({ ...prepare(row), updatedAt: stamp(row, before) }), changes);
+}
+
 async function refreshRestoredWorkspace(workspaceId: string, restoreToolWheel: boolean): Promise<void> {
   await Promise.all([refreshLibrary(), useInkStore.getState().refreshContent()]);
   const state = useInkStore.getState();
@@ -719,7 +741,7 @@ async function restoreSnapshotInBatches(
   checkRestoreActive();
   if (requested.cloudOnly) await loadWorkspaceSnapshot(requested);
   checkRestoreActive();
-  const { safetySnapshot, plans } = await db.transaction('rw', snapshotTables(), async () => {
+  const { safetySnapshot, plans } = await db.transaction('rw', [...snapshotTables(db), db.syncOps, db.syncVersions], async () => {
     checkRestoreActive();
     const [stored, root] = await Promise.all([db.workspaceSnapshots.get(snapshotId), getRoot(workspaceId)]);
     const snapshot = stored && !stored.cloudOnly ? await decodeStoredWorkspaceSnapshot(stored) : stored;
@@ -752,26 +774,28 @@ async function restoreSnapshotInBatches(
     const scopedLinks = (links: readonly SpatialLink[]) => [...new Map(links.map((row) => [row.id, row])).values()]
       .filter((link) => link.workspaceId === workspaceId
         && (scope === 'workspace' || link.from.targetId === pageTargetId || link.to.targetId === pageTargetId));
-    const contentOp = (collection: Exclude<RestoreCollection, 'documents' | 'spatialLinks'>) => (row: TargetEntity, deleted?: boolean) =>
-      createSyncOperation(collection, documentIdForTarget(row.targetId), row.id, deleted ? undefined : row, timestamp);
+    const contentDocument = (row: TargetEntity) => documentIdForTarget(row.targetId);
+    const annotations = await Promise.all([
+      planAnnotationRestore(db, 'strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument, toPlainStroke),
+      planAnnotationRestore(db, 'notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.clipsByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'images', db.images, scopedRows(live.imagesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.imagesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'docRefs', db.docRefs, scopedRows(live.docRefsByTarget ?? {}, liveIds, liveCanvasTargets),
+        scopedRows(saved.docRefsByTarget ?? {}, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'pageFrames', db.pageFrames, scopedRows(live.pageFramesByTarget ?? {}, liveIds, liveCanvasTargets),
+        scopedRows(saved.pageFramesByTarget ?? {}, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'spatialLinks', db.spatialLinks, scopedLinks(live.spatialLinks), scopedLinks(saved.spatialLinks),
+        timestamp, (row) => row.workspaceId),
+    ]);
     const plans = [
       ...(scope === 'workspace' ? [planCollectionRestore('documents', db.documents, [root, ...live.childDocs], [restoredRoot, ...restoredChildren],
         (row, deleted) => createSyncOperation('documents', row.id, row.id, deleted ? undefined : row, timestamp),
         (row) => ({ ...row, updatedAt: timestamp, syncState: root.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const, syncError: undefined }))] : []),
-      planCollectionRestore('strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), contentOp('strokes'), (row) => toPlainStroke(row as Stroke) as unknown as typeof row),
-      planCollectionRestore('notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), contentOp('notes')),
-      planCollectionRestore('clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.clipsByTarget, savedIds, savedCanvasTargets), contentOp('clips')),
-      planCollectionRestore('images', db.images, scopedRows(live.imagesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.imagesByTarget, savedIds, savedCanvasTargets), contentOp('images')),
-      planCollectionRestore('docRefs', inkDb.docRefs, scopedRows(live.docRefsByTarget ?? {}, liveIds, liveCanvasTargets),
-        scopedRows(saved.docRefsByTarget ?? {}, savedIds, savedCanvasTargets), contentOp('docRefs')),
-      planCollectionRestore('pageFrames', db.pageFrames, scopedRows(live.pageFramesByTarget ?? {}, liveIds, liveCanvasTargets),
-        scopedRows(saved.pageFramesByTarget ?? {}, savedIds, savedCanvasTargets), contentOp('pageFrames')),
-      planCollectionRestore('spatialLinks', db.spatialLinks, scopedLinks(live.spatialLinks), scopedLinks(saved.spatialLinks),
-        (row, deleted) => createSyncOperation('spatialLinks', workspaceId, row.id, deleted ? undefined : row, timestamp)),
+      ...annotations,
     ];
     return { safetySnapshot: safety, plans };
   });
