@@ -53,7 +53,8 @@ import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
-import { createCanvasImage, copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng } from './clipboard';
+import { createCanvasImage, copySelection, getSelectionRenderBounds, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, SELECTION_COPY_PADDING,
+  type SelectionSubstrate } from './clipboard';
 import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
@@ -166,7 +167,7 @@ interface Props {
   onClipSource?: (docId: string, page: number) => void;
   onPaperSettings?: () => void;
   onSpatialAnchorPreview?: (transforms?: readonly SpatialAnchorTransform[]) => void;
-  onCaptureSubstrateRegion?: (region: BBox, signal: AbortSignal) => Promise<{ imageDataUrl: string; bounds: BBox; opacity?: number } | null>;
+  onCaptureSubstrateRegion?: (region: BBox, signal: AbortSignal) => Promise<SelectionSubstrate | null>;
 }
 
 type Gesture =
@@ -598,6 +599,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     writingLock.exitWritingLock();
   }, [writingLock]);
   const gesture = useRef<Gesture | null>(null);
+  const copyAbortRef = useRef<AbortController | null>(null);
   const liftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const liftStageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const liftAbort = useRef<AbortController | null>(null);
@@ -652,6 +654,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     captureTarget: Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
     source: 'transform' | 'select' } | null>(null);
   useEffect(() => () => {
+    copyAbortRef.current?.abort();
     if (liftTimer.current) clearTimeout(liftTimer.current);
     if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
     if (liftGhostExitTimer.current) clearTimeout(liftGhostExitTimer.current);
@@ -1056,7 +1059,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return {
       strokes: selectedStrokes,
       notes: editableObjects.notes.filter((e) => selectedIds.has(e.id)),
-      clips: editableObjects.clips.filter((e) => selectedIds.has(e.id)), images: editableObjects.images.filter((e) => selectedIds.has(e.id)),
+      images: editableObjects.images.filter((e) => selectedIds.has(e.id)),
+      clips: editableObjects.clips.filter((e) => selectedIds.has(e.id)),
       pageFrames: editableObjects.pageFrames.filter((frame) => selectedIds.has(frame.id)),
       ...(docRefs.length ? { docRefs } : {}),
     };
@@ -2307,7 +2311,23 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function writeSelection(requireSystem: boolean) {
-    return copySelection(selection, selectionCopyOptions(), requireSystem);
+    copyAbortRef.current?.abort();
+    const options = selectionCopyOptions();
+    if (!onCaptureSubstrateRegion) return copySelection(selection, options, requireSystem);
+    const controller = new AbortController();
+    copyAbortRef.current = controller;
+    return copySelection(selection, { ...options, captureSubstrate: onCaptureSubstrateRegion, signal: controller.signal }, requireSystem)
+      .finally(() => { if (copyAbortRef.current === controller) copyAbortRef.current = null; });
+  }
+
+  async function captureDragSubstrate(region: BBox, signal: AbortSignal): Promise<SelectionSubstrate | null> {
+    signal.throwIfAborted();
+    try {
+      return await onCaptureSubstrateRegion?.(region, signal) ?? null;
+    } catch {
+      signal.throwIfAborted();
+      return null;
+    }
   }
 
   function copy(): boolean {
@@ -3206,9 +3226,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
           isRect: true,
         });
         const content = readSelection(targetId, ids);
-        const substrate = await onCaptureSubstrateRegion?.(region, controller.signal);
+        const substrate = await captureDragSubstrate(region, controller.signal);
         if (controller.signal.aborted || sequence !== selectionHoldSequence.current) throw new Error('aborted');
-        return renderRegionCopyPng(region, content, { ...selectionCopyOptions(), ...(substrate ? { substrate } : {}) });
+        return renderRegionCopyPng(region, content, { ...selectionCopyOptions(), signal: controller.signal, substrate: substrate ?? undefined });
       })();
       void pngPromise.catch(() => undefined);
       selectionHoldPng.current = pngPromise;
@@ -3667,10 +3687,16 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const startPrepare = () => {
         if (liftPng.current) return liftPng.current;
         const pngPromise = (async () => {
-          const substrate = await onCaptureSubstrateRegion?.(currentBox, controller.signal);
+          const options = selectionCopyOptions();
+          const bounds = getSelectionRenderBounds(selection, options.layers) ?? currentBox;
+          const padding = SELECTION_COPY_PADDING;
+          const paddedBox = {
+            minX: bounds.minX - padding, minY: bounds.minY - padding,
+            maxX: bounds.maxX + padding, maxY: bounds.maxY + padding,
+          };
+          const substrate = await captureDragSubstrate(paddedBox, controller.signal);
           if (controller.signal.aborted || sequence !== liftSequence.current) throw new Error('aborted');
-          const options = { ...selectionCopyOptions(), ...(substrate ? { substrate } : {}) };
-          return renderSelectionCopyPng(selection, options);
+          return renderSelectionCopyPng(selection, { ...options, signal: controller.signal, substrate: substrate ?? undefined });
         })();
         void pngPromise.catch(() => undefined);
         liftPng.current = pngPromise;
