@@ -28,7 +28,7 @@ import {
   isRemoteSessionState, isSessionStateOperation, persistRemoteSessionState, processRemoteSessionHandoff, REMOTE_SESSION_KV_KEY,
 } from './sessionHandoff';
 import {
-  createSyncClient, createSyncOperation, documentIdForTarget, isCursorGapError, isMissingSyncEndpoint,
+  createSyncClient, createSyncOperation, documentIdForTarget, foldSyncOperation, isCursorGapError, isMissingSyncEndpoint,
   normalizeSyncUrl, resolveFreshSyncConfig, SyncHttpError,
   type BlobDownloadProgress, type BlobDownloadPurpose, type DiskSnapshotMetadata, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
   type SyncEntityVersionMeta, type SyncOperation, type SyncSnapshot, type SyncVersion,
@@ -336,7 +336,17 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
       if (collection === 'workspaceSnapshots') return;
       const operation = { collection, entityId, documentId, action, timestamp, opId };
       const key = entityKey(operation);
-      if (isNewer(operation, pendingVersions.get(key))) pendingVersions.set(key, operation);
+      const existing = pendingVersions.get(key);
+      if (!existing) {
+        pendingVersions.set(key, operation);
+      } else if (isNewer(operation, existing)) {
+        pendingVersions.set(key,
+          existing.action === 'delete' && operation.action === 'patch' ? existing
+            : existing.action === 'put' && operation.action === 'patch' ? { ...operation, action: 'put' }
+              : operation);
+      } else if (operation.action === 'put' && existing.action === 'patch') {
+        pendingVersions.set(key, { ...existing, action: 'put' });
+      }
       if (isStarterDocumentPut(operation)) starterPutIds.push(opId);
     }),
   ]);
@@ -381,7 +391,8 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
         }
         if (acknowledged?.deleted) timestamp = Math.max(Date.now(), timestamp, acknowledged.timestamp + 1);
         const pending = pendingVersions.get(key);
-        if ((!acknowledged || timestamp > acknowledged.timestamp) && (!pending || timestamp > pending.timestamp)) {
+        if ((!acknowledged || timestamp > acknowledged.timestamp) &&
+            (!pending || pending.action === 'patch' || timestamp > pending.timestamp)) {
           const value = collection === 'strokes' ? stripLegacyTranscriptionStrokeIds(row as unknown as Stroke) : row;
           operations.push(createSyncOperation(collection, docId, row.id, value, timestamp));
         }
@@ -960,7 +971,7 @@ function groupOperations(operations: SyncOperation[]) {
     if (!group) groups.set(key, { newest: operation, ids: [operation.opId] });
     else {
       group.ids.push(operation.opId);
-      if (isNewer(operation, group.newest)) group.newest = operation;
+      group.newest = foldSyncOperation(group.newest, operation);
     }
   }
   return groups;
@@ -1423,7 +1434,22 @@ export async function applyRoomOperation<T>(db: InkOSDB, operation: SyncOperatio
     if (pending.some((local) => !isNewer(operation, local))) return false;
     await applyOperation(operation, db, true, accountId);
     await db.syncVersions.put(version);
-    if (pending.length) await db.syncOps.bulkDelete(pending.map(({ opId }) => opId));
+    if (pending.length) {
+      let localMerged: SyncOperation | undefined;
+      for (const local of pending) localMerged = foldSyncOperation(localMerged, local);
+      if (operation.action === 'patch' && localMerged?.action === 'put' && isRecord(localMerged.value)) {
+        const preserved: SyncOperation = {
+          ...localMerged,
+          timestamp: Math.max(localMerged.timestamp, operation.timestamp + 1),
+          value: isRecord(operation.value) ? { ...localMerged.value, ...operation.value } : { ...localMerged.value },
+        };
+        const staleIds = pending.map(({ opId }) => opId).filter((opId) => opId !== preserved.opId);
+        if (staleIds.length) await db.syncOps.bulkDelete(staleIds);
+        await db.syncOps.put(preserved);
+      } else {
+        await db.syncOps.bulkDelete(pending.map(({ opId }) => opId));
+      }
+    }
     return change;
   });
 }
@@ -1517,6 +1543,7 @@ export async function applyRemoteOperations(
   let selectionColors: string[] | undefined;
   const versionsToPut: SyncVersion[] = [];
   const clearedPendingIds = new Set<string>();
+  const preservedPendingPuts: SyncOperation[] = [];
   function collect(operation: SyncOperation, track: boolean) {
     const { collection } = operation;
     if (collection === 'workspaces' || collection === 'sessionState') sessions.push(operation);
@@ -1556,7 +1583,19 @@ export async function applyRemoteOperations(
     } else collect(operation, true);
     appliedAny = true;
     if (newer) versionsToPut.push(versions[index]);
-    for (const id of local?.ids ?? []) clearedPendingIds.add(id);
+    if (operation.action === 'patch' && local?.newest.action === 'put' && isRecord(local.newest.value)) {
+      const preserved: SyncOperation = {
+        ...local.newest,
+        timestamp: Math.max(local.newest.timestamp, operation.timestamp + 1),
+        value: isRecord(operation.value) ? { ...local.newest.value, ...operation.value } : { ...local.newest.value },
+      };
+      preservedPendingPuts.push(preserved);
+      for (const id of local.ids) {
+        if (id !== preserved.opId) clearedPendingIds.add(id);
+      }
+    } else {
+      for (const id of local?.ids ?? []) clearedPendingIds.add(id);
+    }
   }
   if (!appliedAny) return false;
 
@@ -1640,6 +1679,7 @@ export async function applyRemoteOperations(
   await Promise.all([
     versionsToPut.length ? inkDb.syncVersions.bulkPut(versionsToPut) : undefined,
     clearedPendingIds.size ? inkDb.syncOps.bulkDelete([...clearedPendingIds]) : undefined,
+    preservedPendingPuts.length ? inkDb.syncOps.bulkPut(preservedPendingPuts) : undefined,
   ]);
   return true;
 }
