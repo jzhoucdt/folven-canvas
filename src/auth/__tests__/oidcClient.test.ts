@@ -13,6 +13,10 @@ vi.mock('../../store/useInkStore', () => ({
 }));
 vi.mock('../../sync/workspaceSync', () => ({ assertWorkspaceSyncAccount: assertAccount }));
 vi.mock('../../sync/localSafetySnapshot', () => ({ ensurePreCloudMergeSafetySnapshot: vi.fn(async () => undefined) }));
+vi.mock('../../db/accountSessionGuard', () => ({
+  notifyAccountSessionTokensUpdated: vi.fn(async () => undefined),
+  restoreAccountSessionGuard: vi.fn(async () => undefined),
+}));
 vi.mock('../../sync/ssoClient', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../sync/ssoClient')>(),
   applyVerifiedAccount: vi.fn(), refreshActiveSuiteProfile: vi.fn(),

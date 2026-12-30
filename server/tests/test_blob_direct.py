@@ -105,6 +105,58 @@ def test_direct_upload_never_grants_ownership_for_another_users_object(direct):
     assert client.get(URL + "?redirect=false", headers=ALICE).content == DATA
 
 
+def test_guest_share_blob_view_and_cors_streaming(direct, monkeypatch):
+    monkeypatch.setenv("ALLOW_PUBLIC_ANON_SHARE", "true")
+    client, _, _ = direct
+    assert client.put(URL, headers=ALICE, content=DATA).status_code == 200
+    workspace_id = "guest-blob-workspace"
+    operations = [
+        {
+            "opId": "workspace", "documentId": workspace_id, "collection": "documents", "entityId": workspace_id,
+            "action": "put", "timestamp": 1, "value": {"id": workspace_id, "kind": "workspace", "title": "Share"},
+        },
+        {
+            "opId": "image", "documentId": workspace_id, "collection": "images", "entityId": "image",
+            "action": "put", "timestamp": 2, "value": {"id": "image", "imageSha256": DIGEST},
+        },
+    ]
+    assert client.post("/api/sync/ops", headers=ALICE, json={"operations": operations}).status_code == 200
+    share = client.put(f"/api/workspaces/{workspace_id}/share-policy", headers=ALICE,
+                       json={"link_access": "public_view", "allow_fork_export": False})
+    assert share.status_code == 200, share.text
+    token = share.json()["share_token"]
+    token_headers = {"X-InkOS-Share-Token": token}
+    cors_headers = {**token_headers, "Sec-Fetch-Mode": "cors"}
+
+    view = client.get(URL + "/url?purpose=view", headers=cors_headers)
+    assert view.status_code == 200, view.text
+    assert view.json()["purpose"] == "view" and view.json()["direct"]
+    assert view.json()["url"].startswith("https://storage.example/")
+    export = client.get(URL + "/url?purpose=export", headers=cors_headers)
+    assert export.status_code == 403 and export.json()["code"] == "FORK_EXPORT_DISABLED"
+
+    share_url = f"/api/share/{token}/blobs/{DIGEST}"
+    for url in (URL, share_url):
+        streamed = client.get(url, headers=cors_headers, follow_redirects=False)
+        assert streamed.status_code == 200 and streamed.content == DATA
+        ranged = client.get(url, headers={**cors_headers, "Range": "bytes=1-3"}, follow_redirects=False)
+        assert ranged.status_code == 206 and ranged.content == DATA[1:4]
+        cached = client.get(url, headers={**cors_headers, "If-None-Match": streamed.headers["etag"]},
+                            follow_redirects=False)
+        assert cached.status_code == 304
+        for suffix, headers in (("", token_headers), ("?redirect=true", cors_headers)):
+            redirected = client.get(url + suffix, headers=headers, follow_redirects=False)
+            assert redirected.status_code == 302
+            assert redirected.headers["location"].startswith("https://storage.example/")
+        explicit_stream = client.get(url + "?redirect=false", headers=token_headers, follow_redirects=False)
+        assert explicit_stream.status_code == 200 and explicit_stream.content == DATA
+
+    auth_cors = {**ALICE, "Sec-Fetch-Mode": "CORS"}
+    assert client.get(URL, headers=auth_cors, follow_redirects=False).status_code == 200
+    assert client.get(share_url, headers=auth_cors, follow_redirects=False).status_code == 200
+    assert client.get(share_url, headers={"Sec-Fetch-Mode": "cors"}, follow_redirects=False).status_code == 302
+
+
 @pytest.mark.parametrize("backend", ["local", ""])
 def test_missing_local_blob_is_not_readable_or_present(direct, monkeypatch, backend):
     client, db, remote = direct

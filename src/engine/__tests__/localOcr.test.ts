@@ -151,6 +151,29 @@ describe('shared-room formula services', () => {
     expect(useCollabStore.getState().mathServiceNotice?.message).toContain('每分钟 20 次上限');
   });
 
+  it('includes bearer auth alongside guest share headers only when the room matches the trusted account origin', async () => {
+    enterRoom();
+    stubOcrCanvas();
+    const fetchOcr = vi.fn<typeof fetch>(async () => Response.json({ clusterId: 'formula', text: 'x^2', latex: 'x^2' }));
+    vi.stubGlobal('fetch', fetchOcr);
+    const sameOriginBackend = getWorkspaceOcrBackend({ serverUrl: endpoint, authToken: 'same-origin-auth' });
+    const sameOriginProvider = createLocalOcrProvider({ ...sameOriginBackend, engine: 'pix2text', mode: 'formula' });
+    await sameOriginProvider.recognize({ clusterId: 'formula', strokes: [stroke] });
+    const sentHeaders = new Headers(fetchOcr.mock.calls[0][1]?.headers);
+    expect(sentHeaders.get('Authorization')).toBe('Bearer same-origin-auth');
+    expect(sentHeaders.get('X-InkOS-Share-Token')).toBe('share-token');
+    expect(fetchOcr.mock.calls[0][1]?.credentials).toBe('omit');
+
+    fetchOcr.mockClear();
+    const crossOriginProvider = createLocalOcrProvider({
+      engine: 'pix2text', mode: 'formula', backendUrl: `${endpoint}/api/ocr`,
+      authToken: 'foreign-auth', trustedServerUrl: 'https://personal.example.test',
+      shareHeaders: { 'X-InkOS-Share-Token': 'share-token', 'X-InkOS-Share-Session': 'share-session' },
+    });
+    await crossOriginProvider.recognize({ clusterId: 'formula', strokes: [stroke] });
+    expect(new Headers(fetchOcr.mock.calls[0][1]?.headers).has('Authorization')).toBe(false);
+  });
+
   it('uses the share server for math evaluation and reports a disabled room', async () => {
     enterRoom();
     const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 403 }));

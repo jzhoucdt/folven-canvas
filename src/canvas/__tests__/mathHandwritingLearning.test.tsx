@@ -67,7 +67,8 @@ describe('learning from a mounted Math Notes answer', () => {
   });
 
   it.each([
-    ['confirm', true, true], ['tap away', true, false], ['confirm', false, false],
+    ['confirm', true, true], ['Tab', true, true], ['Enter', true, true],
+    ['draw outside', true, false], ['confirm', false, false],
   ] as const)('handles %s with automatic learning %s', async (action, enabled, learns) => {
     const { workspaceSettings } = useInkStore.getState();
     useInkStore.setState({ workspaceSettings: { ...workspaceSettings, autoLearnHandwriting: enabled } });
@@ -96,17 +97,28 @@ describe('learning from a mounted Math Notes answer', () => {
     const accept = mount.querySelector<HTMLButtonElement>('.ink-math-accept');
     expect(accept).toBeTruthy();
     expect(getCachedPersonalGlyphBank()).toEqual({});
+    const strokesBefore = useInkStore.getState().strokesByTarget[targetId];
     await act(() => {
       if (action === 'confirm') accept!.click();
-      else {
+      else if (action === 'draw outside') {
         pointer('pointerdown', 150, 38);
-        pointer('pointerup', 150, 38);
+        pointer('pointermove', 170, 52);
+        pointer('pointerup', 170, 52);
+      } else {
+        canvas.dispatchEvent(new KeyboardEvent('keydown', { key: action, bubbles: true, cancelable: true }));
       }
     });
     await act(() => vi.advanceTimersByTimeAsync(1));
     const bank = await loadPersonalGlyphBank();
     expect(mount.querySelector('.ink-math-accept')).toBeNull();
-    expect(useInkStore.getState().strokesByTarget[targetId][6].brush.size).toBe(1.4);
+    const added = useInkStore.getState().strokesByTarget[targetId].slice(strokesBefore.length);
+    if (action === 'draw outside') {
+      expect(added).toHaveLength(1);
+      expect(added[0].points[0].x).toBe(150);
+    } else {
+      expect(added.length).toBeGreaterThan(0);
+      expect(added.every(({ brush }) => brush.size === 1.4)).toBe(true);
+    }
     expect(bank['1']?.length ?? 0).toBe(learns ? 2 : 0);
     expect(bank['+']?.length ?? 0).toBe(learns ? 1 : 0);
     expect(bank['2']).toBeUndefined();

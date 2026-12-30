@@ -59,6 +59,17 @@ function expectPreview(answer: ResolvedMathAnswer, result: string) {
 }
 
 describe('math answer confirmation', () => {
+  it('shows a handwritten integral answer and all three confirmation actions', () => {
+    const answer = answerFor('∫₀⁶ x² dx =', 'exact');
+    expectPreview(answer, '72');
+    expect(answer.strokes.length).toBeGreaterThan(0);
+    const bubble = renderConfirmation(answer);
+    expect(bubble.querySelector('.ink-math-result')?.getAttribute('data-value')).toBe('72');
+    expect(bubble.querySelector('.ink-math-accept')).not.toBeNull();
+    expect(bubble.querySelector('.ink-math-edit')?.textContent).toBe('编辑');
+    expect(bubble.querySelector('.ink-math-dismiss')?.textContent).toBe('×');
+  });
+
   it.each([
     ['1/2 + 1/3 =', 'exact', 'exact', '5/6'],
     ['1/2 + 1/3 =', 'decimal', 'decimal', '0.833333'],

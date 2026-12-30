@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createSyncClient,
   encodeSyncOpsBody,
+  resetSyncOpsGzipSupportForTest,
   SYNC_OPS_GZIP_MIN_BYTES,
   type SyncOperation,
 } from '../syncClient';
@@ -26,6 +27,7 @@ function makeStrokeOps(count: number): SyncOperation[] {
 
 describe('POST /api/sync/ops gzip compression', () => {
   afterEach(() => {
+    resetSyncOpsGzipSupportForTest();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -106,5 +108,48 @@ describe('POST /api/sync/ops gzip compression', () => {
       new Blob([compressedBuf]).stream().pipeThrough(new DecompressionStream('gzip')),
     ).text();
     expect(JSON.parse(decompressed)).toEqual({ operations: largeOps });
+  });
+
+  it.each([400, 415])('retries HTTP %s as identical JSON and remembers the normalized server', async (status) => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response('Unsupported request body', { status }))
+      .mockImplementation(async () => Response.json({ cursors: [1] }));
+    vi.stubGlobal('fetch', fetch);
+    const operations = makeStrokeOps(25);
+
+    await expect(createSyncClient(config).pushOperations(operations)).resolves.toEqual({ cursors: [1] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [compressed, retry] = fetch.mock.calls.map(([, init]) => init!);
+    const compressedHeaders = new Headers(compressed.headers);
+    const retryHeaders = new Headers(retry.headers);
+    expect(compressedHeaders.get('Content-Encoding')).toBe('gzip');
+    expect(retryHeaders.get('Content-Encoding')).toBeNull();
+    expect(retryHeaders.get('Content-Type')).toBe('application/json');
+    expect(retryHeaders.get('X-Client-Request-Id')).toBe(compressedHeaders.get('X-Client-Request-Id'));
+    const gzip = new Blob([await new Response(compressed.body).arrayBuffer()]);
+    expect(retry.body).toBe(await new Response(gzip.stream().pipeThrough(new DecompressionStream('gzip'))).text());
+
+    await createSyncClient({ ...config, serverUrl: 'https://SYNC.example.test:443/' }).pushOperations(operations);
+    await createSyncClient({ ...config, serverUrl: 'https://other.example.test' }).pushOperations(operations);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get('Content-Encoding')])).toEqual([
+      [`${config.serverUrl}/api/sync/ops`, 'gzip'],
+      [`${config.serverUrl}/api/sync/ops`, null],
+      [`${config.serverUrl}/api/sync/ops`, null],
+      ['https://other.example.test/api/sync/ops', 'gzip'],
+    ]);
+  });
+
+  it('keeps gzip enabled when an uncompressed push receives HTTP 400', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ cursors: [1] }));
+    vi.stubGlobal('fetch', fetch);
+    const client = createSyncClient(config);
+
+    await expect(client.pushOperations(makeStrokeOps(1))).rejects.toMatchObject({ status: 400 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await client.pushOperations(makeStrokeOps(25));
+    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('Content-Encoding')).toBe('gzip');
   });
 });
