@@ -10,7 +10,7 @@ import { getIncrementalStrokeChanges, useInkStore } from '../../store/useInkStor
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { CanvasPageFrame, MarkdownNote, SpatialLink, Stroke } from '../../types/ink';
 import { leaveActiveGuestRoom, mountGuestCollabRoom, mountOwnerCollabRoom, prepareGuestCollabRoom } from '../collabBridge';
-import { MAX_ROOM_BUFFERED_BYTES, MAX_ROOM_PENDING_ACKS, type CollabEvents, type ShareBootstrap, type ShareSummary } from '../collabClient';
+import { CollabRoomClient, MAX_ROOM_BUFFERED_BYTES, MAX_ROOM_PENDING_ACKS, type CollabEvents, type ShareBootstrap, type ShareSummary } from '../collabClient';
 import { cacheShareToken, readShareToken } from '../collabShareLink';
 import * as workspaceSync from '../workspaceSync';
 import { useCloudAccessNotice } from '../cloudAccessNotice';
@@ -1010,8 +1010,9 @@ it('seeds owner cursor from welcome, advances on live ops and op-ack, and replay
   await personalDb.notes.put(ownerNote);
   await personalDb.syncOps.put(ownerOp);
   await vi.waitFor(() => expect(firstSocket.sent.some(({ op }) => op?.opId === ownerOp.opId)).toBe(true));
+  const setCursor = vi.spyOn(CollabRoomClient.prototype, 'setCursor');
   firstSocket.receive({ type: 'op-ack', opId: ownerOp.opId, cursor: 12 });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await vi.waitFor(() => expect(setCursor).toHaveBeenCalledWith(12));
 
   firstSocket.close(1006);
   await vi.waitFor(() => expect(RoomSocket.socket).not.toBe(firstSocket), { timeout: 2000 });

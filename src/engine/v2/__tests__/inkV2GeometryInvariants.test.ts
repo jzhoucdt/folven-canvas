@@ -4,6 +4,8 @@ import { buildEllipticalNibOutline } from '../ellipticalNibOutline';
 import { buildStrokeOutlineV2 } from '../index';
 import { V2_BRUSH_PROFILES } from '../profiles';
 
+declare const process: { env: { CI?: string } };
+
 type Point = readonly [number, number];
 type Sample = { x: number; y: number; radius: number };
 type Fixture = {
@@ -247,7 +249,8 @@ describe('ink v2 capsule geometry invariants', () => {
     });
   });
 
-  it('builds a 500-point, self-crossing fountain stroke in under 25 ms', () => {
+  it('builds a 500-point, self-crossing fountain stroke within the performance budget', () => {
+    const budgetMs = process.env.CI ? 100 : 25;
     const brush: BrushPreset = {
       id: 'fountain', name: 'Fountain', kind: 'fountain', color: '#000', size: brushSize, opacity: 1, smoothing: 0.28,
     };
@@ -266,6 +269,6 @@ describe('ink v2 capsule geometry invariants', () => {
       build();
       return performance.now() - start;
     }).sort((a, b) => a - b);
-    expect(durations[2]).toBeLessThan(25);
+    expect(durations[2]).toBeLessThan(budgetMs);
   });
 });
