@@ -848,7 +848,19 @@ export function mountOwnerCollabRoom(config: SyncConfig, initialShare: ShareSumm
     const detach = bindCollabRoom(client, config.serverUrl, { mode: 'owner', share });
     useInkStore.getState().setCollaborationPolicy({ isSharedWorkspace: true,
       protectOwnerLayer: share.protect_owner_layer ?? false,
-      allowForkExport: share.allow_fork_export ?? true });
+      allowForkExport: true });
+    const unsubscribePolicy = [
+      client.on('welcome', (event) => {
+        const current = useInkStore.getState();
+        current.setCollaborationPolicy({ isSharedWorkspace: true,
+          protectOwnerLayer: event.protect_owner_layer ?? current.protectOwnerLayer, allowForkExport: true });
+      }),
+      client.on('room-config', ({ protect_owner_layer }) => {
+        const current = useInkStore.getState();
+        current.setCollaborationPolicy({ isSharedWorkspace: true,
+          protectOwnerLayer: protect_owner_layer ?? current.protectOwnerLayer, allowForkExport: true });
+      }),
+    ];
     const stopCache = bindRoomBlobCache(client, { db, workspaceId, listAllowedBlobHashes: () => workspaceBlobHashes(db, workspaceId) });
     const versionScope = ownerRoomVersionScope(config);
     // A close can invalidate the session before the room starts consuming messages.
@@ -882,7 +894,7 @@ export function mountOwnerCollabRoom(config: SyncConfig, initialShare: ShareSumm
         }
       }).catch((error: unknown) => { if (!lifetime.signal.aborted) revokeAccountSession(error, config); });
     });
-    unmount = () => { unsubscribe(); stopCache(); detach(); return bridge.stop(); };
+    unmount = () => { unsubscribe(); unsubscribePolicy.forEach((off) => off()); stopCache(); detach(); return bridge.stop(); };
     client.connect();
   }
   connect(initialShare);
@@ -955,6 +967,7 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
     const client = new CollabRoomClient({ mode: 'guest', serverUrl, token, sessionToken, authToken, nickname, cursor: bootstrap.cursor, avatarUrl });
     let unpin: (() => void) | undefined;
     let detach: (() => void) | undefined;
+    let unsubscribePolicy: (() => void)[] = [];
     let stopCache: (() => void) | undefined;
     let bridge: ReturnType<typeof bindOperationBridge> | undefined;
     let disposal: Promise<void> | undefined;
@@ -967,6 +980,7 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
       signal?.removeEventListener('abort', release);
       window.removeEventListener('pagehide', pageHidden);
       stopCache?.();
+      unsubscribePolicy.forEach((off) => off());
       await bridge?.stop();
       if (detach) {
         await store.getState().flushPersistence().catch(() => undefined);
@@ -1010,6 +1024,20 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
       store.getState().setCollaborationPolicy({ isSharedWorkspace: true,
         protectOwnerLayer: bootstrap.share.protect_owner_layer ?? false,
         allowForkExport: bootstrap.share.allow_fork_export ?? true });
+      unsubscribePolicy = [
+        client.on('welcome', (event) => {
+          const current = store.getState();
+          current.setCollaborationPolicy({ isSharedWorkspace: true,
+            protectOwnerLayer: event.protect_owner_layer ?? current.protectOwnerLayer,
+            allowForkExport: event.allow_fork_export ?? current.allowForkExport });
+        }),
+        client.on('room-config', ({ allow_fork_export, protect_owner_layer }) => {
+          const current = store.getState();
+          current.setCollaborationPolicy({ isSharedWorkspace: true,
+            protectOwnerLayer: protect_owner_layer ?? current.protectOwnerLayer,
+            allowForkExport: allow_fork_export ?? current.allowForkExport });
+        }),
+      ];
       stopCache = bindRoomBlobCache(client, { db, workspaceId: workspace.id,
         listAllowedBlobHashes: () => workspaceBlobHashes(db, workspace.id) });
       confirmRoomBlobHashes(workspace.id, bootstrap.blobHashes);
