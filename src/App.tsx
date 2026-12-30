@@ -54,6 +54,7 @@ import { findGroup, listAllGroups } from './store/dockLayout';
 import { addBoard, addSource, addResourceToWorkspace, closeDockTab, restoreWorkspacePackage, createStudyWorkspace, flushLibrary, focusOrOpenDockResource, initializeLibrary, openDockTarget, openTab,
   addNamedCanvasToWorkspace, convertQuickPdf, openWorkspaceResourceInNextPane, refreshLibrary, removeWorkspaceResource, showLibrary,
   updateDocument, updateReadingState, type BackupSyncIntent } from './store/library';
+import { stopThumbnailPackBackfill } from './store/thumbnailPackBackfill';
 import { hasActiveUploads, useTransferStore } from './store/transferStore';
 import { resolveBoardPaper, resolveScratchpadPaper, selectActiveLayers, subscribeMultiWindowPersistence, useInkStore } from './store/useInkStore';
 import { collectWorkspaceDocIds, dockTabForResource, getDockResources, isTopLevelWorkspace, resolveBoardCanvasTarget, resolveDockTabTargetId,
@@ -93,7 +94,8 @@ import './components/collaborationTabs.css';
 
 const ExportModal = lazy(() => import('./components/ExportModal').then(({ ExportModal }) => ({ default: ExportModal })));
 const SettingsModal = lazy(() => import('./components/SettingsModal').then(({ SettingsModal }) => ({ default: SettingsModal })));
-const CloudAuthModal = lazy(() => import('./components/CloudAuthModal').then(({ CloudAuthModal }) => ({ default: CloudAuthModal })));
+const loadCloudAuthModal = () => import('./components/CloudAuthModal').then(({ CloudAuthModal }) => ({ default: CloudAuthModal }));
+const CloudAuthModal = lazy(loadCloudAuthModal);
 const SharedWorkspaceView = lazy(() => import('./components/SharedWorkspaceView').then(({ SharedWorkspaceView }) => ({ default: SharedWorkspaceView })));
 const cloud = suiteConfig.cloud?.enabled ? suiteConfig.cloud : undefined;
 const syncUnavailableMessage = () => translate('app.connectSyncFirst');
@@ -1543,12 +1545,14 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
   const guard = useSyncExternalStore(subscribeAccountGuard, getAccountGuardState, getAccountGuardState);
   const [started, setStarted] = useState(() => !accountSessionGuardNeedsRestore());
   const [login, setLogin] = useState(() => globalThis.location?.pathname === oidcCallbackPath);
+  const [loginPending, setLoginPending] = useState(false);
   const [problem, setProblem] = useState('');
   useLayoutEffect(() => {
     let active = true;
     const unsubscribe = installAccountSessionGuard();
     const stopErrors = subscribeAuthenticatedSyncError((error, config) => { revokeAccountSession(error, config); });
     const unregisterSync = registerAccountDisconnector(async () => {
+      stopThumbnailPackBackfill();
       const { abortAccountWorkspaceSync } = await import('./sync/workspaceSync');
       await abortAccountWorkspaceSync();
     });
@@ -1559,6 +1563,9 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
   }, []);
 
   const gateActive = guard === 'revoked' || Boolean(problem) || !started || guard === 'signing-out';
+  useEffect(() => {
+    if (guard === 'revoked') void loadCloudAuthModal().catch(() => undefined);
+  }, [guard]);
   useEffect(() => {
     if (!gateActive || runtimeAdapter.platform !== 'tauri') return;
     let active = true;
@@ -1575,9 +1582,11 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
     };
   }, [gateActive]);
 
+  const handleLoginReady = useCallback(() => setLoginPending(false), []);
   const showLogin = () => {
-    void restoreAccountSessionGuard().then(() => { setProblem(''); setLogin(true); })
-      .catch(() => setProblem(translate('app.clearCacheError')));
+    setProblem('');
+    setLoginPending(true);
+    setLogin(true);
   };
   const [revokedServerUrl, setRevokedServerUrl] = useState<string>('');
   useEffect(() => {
@@ -1594,6 +1603,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [guard]);
   const useLocalMode = () => {
+    setLoginPending(false);
     setLogin(false);
     setProblem('');
     void exitRevokedGateToLocal().catch(() => setProblem(translate('app.localModeError')));
@@ -1602,11 +1612,17 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
     ? () => { void desktopExit.exit().catch(() => undefined); }
     : undefined;
   if (guard === 'revoked' || problem) return <>
-    <SessionRevokedGate onLogin={showLogin} onUseLocal={useLocalMode} onQuit={quitApp} />
+    <SessionRevokedGate onLogin={showLogin} onUseLocal={useLocalMode} onQuit={quitApp} loginPending={loginPending} />
     {problem && <p className="ink-workspace-status" role="alert">{problem}</p>}
-    {started && login && !problem && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={() => setLogin(false)}>
-      <Suspense fallback={null}>
-        <CloudAuthModal serverUrl={revokedServerUrl || undefined} onClose={() => setLogin(false)} onSuccess={() => { setLogin(false); finishAccountLogin(); }} />
+    {login && !problem && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={() => { setLoginPending(false); setLogin(false); }}>
+      <Suspense fallback={<div className="ink-auth-loading-overlay" role="status">正在准备登录…</div>}>
+        <CloudAuthModal serverUrl={revokedServerUrl || undefined} onReady={handleLoginReady} onClose={() => { setLoginPending(false); setLogin(false); }} onSuccess={() => {
+          void restoreAccountSessionGuard().then(() => {
+            finishAccountLogin();
+            setLoginPending(false);
+            setLogin(false);
+          }).catch(() => setProblem(translate('app.clearCacheError')));
+        }} />
       </Suspense>
     </ModalErrorBoundary>}
   </>;

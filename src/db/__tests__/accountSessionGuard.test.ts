@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../inkDb';
 import { accountOwnerScope } from '../../sync/accountOwnerScope';
-import { classifyAuthRevocation, filterAccountDocuments, filterAccountFolders, finishAccountLogin, getAccountGuardState,
+import { classifyAuthRevocation, classifyRevocationDisposition, filterAccountDocuments, filterAccountFolders, finishAccountLogin, getAccountGuardState,
   installAccountSessionGuard, isAccountRecordVisible, prepareAccountCache, restoreAccountSessionGuard, revokeAccountSession, signOutAccount } from '../accountSessionGuard';
 import { initializeLibrary, newDocument, openTab, refreshLibrary } from '../../store/library';
 import { defaultWorkspaceSettings } from '../../store/libraryState';
@@ -122,6 +122,7 @@ describe('account session guard', () => {
     expect(cacheDelete).toHaveBeenCalledWith('inkos-private-cache');
     expect(useInkStore.getState().documents).toEqual([]);
     expect(useInkStore.getState().workspaceSettings.authToken).toBe('');
+    expect(local.get('inkos:session-guard:token-refresh')).toBeUndefined();
   });
 
   it('keeps editing on a transient error and immediately locks on an authenticated 401', async () => {
@@ -141,8 +142,16 @@ describe('account session guard', () => {
       expect(getAccountGuardState()).toBe('revoked');
       expect(useInkStore.getState()).toMatchObject({ documents: [], activeTabId: null, notesByTarget: {} });
       await restoreAccountSessionGuard();
-      expect(await inkDb.blobs.count()).toBe(0);
-      expect(await inkDb.notes.count()).toBe(0);
+      expect(useInkStore.getState().workspaceSettings).toMatchObject({ authToken: '', accountId: undefined });
+      expect((await inkDb.kv.get('settings'))?.value).toMatchObject({ workspaceSettings: { authToken: '', accountId: undefined } });
+      expect(await inkDb.documents.get('private')).toMatchObject({ ownerAccountId: accountOwnerScope(sessionA.serverUrl, sessionA.accountId) });
+      expect((await inkDb.kv.get('account-session:locked-accounts'))?.value).toMatchObject({
+        [accountOwnerScope(sessionA.serverUrl, sessionA.accountId)!]: true,
+      });
+      expect(await inkDb.blobs.count()).toBe(1);
+      expect(await inkDb.notes.count()).toBe(1);
+      await initializeLibrary();
+      expect(useInkStore.getState().documents.map(({ id }) => id)).toEqual(['device']);
     } finally { unsubscribe(); }
   });
 
@@ -195,6 +204,53 @@ describe('account session guard', () => {
         accountId: session.accountId, authToken: 'rotated-a', refreshToken: 'rotated-refresh-a', accountProfile,
       });
       expect(getAccountGuardState()).toBe('ready');
+      expect((await inkDb.kv.get('settings'))?.value).toMatchObject({ workspaceSettings: {
+        authToken: 'rotated-a', refreshToken: 'rotated-refresh-a', accountId: session.accountId,
+      } });
+      expect(local.get('inkos:session-guard:token-refresh')).toContain('rotated-a');
+    });
+
+    it('re-reads IndexedDB tokens under the cross-window lock before refreshing a stale request', async () => {
+      const requestedLocks: string[] = [];
+      vi.stubGlobal('navigator', { onLine: true, locks: { request: vi.fn(async (name: string, callback: () => Promise<unknown>) => {
+        requestedLocks.push(name);
+        return callback();
+      }) } });
+      await inkDb.kv.put({ key: 'settings', value: { workspaceSettings: {
+        ...session, authToken: 'rotated-from-db', refreshToken: 'fresh-refresh',
+      } } });
+      rawFetch.mockImplementation(async (input, init) => {
+        if (String(input) === refreshUrl) return refresh();
+        if (new Headers(init?.headers).get('Authorization') === 'Bearer rotated-from-db') return Response.json(cursor);
+        return Response.json({}, { status: 401 });
+      });
+      await expect(createSyncClient(session).cursorWindow()).resolves.toEqual(cursor);
+      expect(requestedLocks).toContain('inkos:id-refresh');
+      expect(refresh).not.toHaveBeenCalled();
+      expect(requests()).toEqual([initialGet, ['GET', cursorUrl, 'Bearer rotated-from-db']]);
+      expect(useInkStore.getState().workspaceSettings).toMatchObject({ authToken: 'rotated-from-db', refreshToken: 'fresh-refresh' });
+    });
+
+    it('uses a newer localStorage token snapshot and does not post the stale refresh token', async () => {
+      const requestedLocks: string[] = [];
+      vi.stubGlobal('navigator', { onLine: true, locks: { request: vi.fn(async (name: string, callback: () => Promise<unknown>) => {
+        requestedLocks.push(name);
+        return callback();
+      }) } });
+      local.set('inkos:session-guard:token-refresh', JSON.stringify({
+        type: 'token-refreshed', accountId: session.accountId, serverUrl, authToken: 'rotated-from-snapshot',
+        refreshToken: 'fresh-refresh', rotatedAt: Date.now(),
+      }));
+      rawFetch.mockImplementation(async (input, init) => {
+        if (String(input) === refreshUrl) return refresh();
+        if (new Headers(init?.headers).get('Authorization') === 'Bearer rotated-from-snapshot') return Response.json(cursor);
+        return Response.json({}, { status: 401 });
+      });
+      await expect(createSyncClient(session).cursorWindow()).resolves.toEqual(cursor);
+      expect(requestedLocks).toContain('inkos:id-refresh');
+      expect(refresh).not.toHaveBeenCalled();
+      expect(requests()).toEqual([initialGet, ['GET', cursorUrl, 'Bearer rotated-from-snapshot']]);
+      expect(useInkStore.getState().workspaceSettings.authToken).toBe('rotated-from-snapshot');
     });
 
     it('shares one refresh across blob HEAD, URL and presign requests', async () => {
@@ -310,6 +366,118 @@ describe('account session guard', () => {
       expect(classifyAuthRevocation(problem)).toBe(false);
     }
     expect(revokeAccountSession(401, {})).toBe(false);
+  });
+
+  it('keeps routine auth expiry locked and reserves cache wiping for explicit account revocation', () => {
+    for (const expiry of [401, 4401, { status: 401, code: 'SESSION_EXPIRED' }]) {
+      expect(classifyAuthRevocation(expiry)).toBe(true);
+      expect(classifyRevocationDisposition(expiry)).toBe('keep-locked');
+    }
+    for (const banned of [
+      { status: 403, code: 'ACCOUNT_BANNED' }, { status: 403, message: 'ACCOUNT_SUSPENDED' },
+      { status: 403, detail: { code: 'USER_BANNED' } }, { status: 403, detail: { detail: 'SESSION_REVOKED' } },
+    ]) {
+      expect(classifyAuthRevocation(banned)).toBe(true);
+      expect(classifyRevocationDisposition(banned)).toBe('wipe');
+    }
+    expect(classifyRevocationDisposition({ status: 403, code: 'SESSION_REVOKED' })).toBe('wipe');
+  });
+
+  it.each([
+    { status: 403, code: 'SESSION_REVOKED' }, { status: 403, code: 'ACCOUNT_BANNED' },
+    { status: 403, code: 'ACCOUNT_SUSPENDED' }, { status: 403, code: 'USER_BANNED' },
+  ])('wipes account cache for explicit revocation $code', async (problem) => {
+    useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
+    const document = await seed(sessionA.accountId);
+    expect(revokeAccountSession(problem, sessionA)).toBe(true);
+    await restoreAccountSessionGuard();
+    expect(await inkDb.documents.get(document.id)).toBeUndefined();
+    expect(await inkDb.blobs.count()).toBe(0);
+    expect(getAccountGuardState()).toBe('revoked');
+  });
+
+  it('deduplicates concurrent sign-out IndexedDB mutations under the session-guard lock', async () => {
+    const document = await seed(sessionA.accountId);
+    useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
+    let enterLock!: () => void;
+    let releaseLock!: () => void;
+    const entered = new Promise<void>((resolve) => { enterLock = resolve; });
+    const held = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const lockNames: string[] = [];
+    vi.stubGlobal('navigator', { onLine: true, locks: { request: vi.fn(async (name: string, callback: () => Promise<void>) => {
+      lockNames.push(name);
+      if (lockNames.length === 1) {
+        enterLock();
+        await held;
+      }
+      return callback();
+    }) } });
+    const first = signOutAccount('wipe', true);
+    await entered;
+    const eventText = local.get('inkos:session-guard:event');
+    expect(eventText).toBeDefined();
+    const event = JSON.parse(eventText!);
+    // Model another window finishing the same event while this window waits for the lock.
+    await inkDb.kv.put({ key: 'account-session:applied-event', value: event.id });
+    releaseLock();
+    await first;
+    expect(lockNames).toContain('inkos:session-guard-apply');
+    expect(await inkDb.documents.get(document.id)).toBeDefined();
+    expect(getAccountGuardState()).toBe('revoked');
+  });
+
+  it('adopts valid TokenRefreshed messages from BroadcastChannel and storage events', async () => {
+    vi.stubGlobal('window', new EventTarget());
+    let connection: { onmessage: ((event: MessageEvent) => void) | null; close: () => void } | undefined;
+    class TestBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      close = vi.fn();
+      constructor(_name: string) { connection = this; }
+      postMessage = vi.fn();
+    }
+    Object.assign(window, { BroadcastChannel: TestBroadcastChannel });
+    useInkStore.setState({ workspaceSettings: { ...sessionA, authToken: 'old-token', refreshToken: 'old-refresh' } });
+    const uninstall = installAccountSessionGuard();
+    const message = { type: 'token-refreshed', accountId: sessionA.accountId, serverUrl,
+      authToken: 'new-token', refreshToken: 'new-refresh', rotatedAt: 100 };
+    connection?.onmessage?.({ data: message } as MessageEvent);
+    await vi.waitFor(() => expect(useInkStore.getState().workspaceSettings).toMatchObject({
+      authToken: 'new-token', refreshToken: 'new-refresh',
+    }));
+    expect(await inkDb.kv.get('settings')).toBeUndefined();
+
+    const event = new Event('storage') as StorageEvent;
+    Object.defineProperties(event, { key: { value: 'inkos:session-guard:token-refresh' }, newValue: { value: JSON.stringify({
+      ...message, authToken: 'storage-token', refreshToken: 'storage-refresh', rotatedAt: 101,
+    }) } });
+    window.dispatchEvent(event);
+    await vi.waitFor(() => expect(useInkStore.getState().workspaceSettings.authToken).toBe('storage-token'));
+    connection?.onmessage?.({ data: { ...message, authToken: 'out-of-order', rotatedAt: 100 } } as MessageEvent);
+    connection?.onmessage?.({ data: { ...message, authToken: 'storage-token', refreshToken: 'storage-refresh', rotatedAt: 102 } } as MessageEvent);
+    await Promise.resolve();
+    expect(useInkStore.getState().workspaceSettings).toMatchObject({ authToken: 'storage-token', refreshToken: 'storage-refresh' });
+    uninstall();
+  });
+
+  it('ignores token refresh messages for another account or server origin', async () => {
+    vi.stubGlobal('window', new EventTarget());
+    let connection: { onmessage: ((event: MessageEvent) => void) | null } | undefined;
+    class TestBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      close = vi.fn();
+      constructor(_name: string) { connection = this; }
+      postMessage = vi.fn();
+    }
+    Object.assign(window, { BroadcastChannel: TestBroadcastChannel });
+    useInkStore.setState({ workspaceSettings: { ...sessionA, authToken: 'old-token', refreshToken: 'old-refresh' } });
+    const uninstall = installAccountSessionGuard();
+    for (const payload of [
+      { type: 'token-refreshed', accountId: 'account-b', serverUrl, authToken: 'foreign-account', rotatedAt: 100 },
+      { type: 'token-refreshed', accountId: sessionA.accountId, serverUrl: 'https://other.example.test', authToken: 'foreign-server', rotatedAt: 101 },
+    ]) connection?.onmessage?.({ data: payload } as MessageEvent);
+    await Promise.resolve();
+    expect(useInkStore.getState().workspaceSettings.authToken).toBe('old-token');
+    uninstall();
   });
 
   it('never wipes IndexedDB for entitlement, payment, forbidden, or upgrade restrictions', async () => {

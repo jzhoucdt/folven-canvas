@@ -4,13 +4,14 @@ import type {
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
 } from '../types/ink';
 import { randomUuid } from '../utils/randomUuid';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
 import { decodeStrokeFromWire, encodeStrokeForWire } from './strokeCompactCodec';
 import { getAbortReason, REQUEST_TIMEOUT_MS, UPLOAD_TIMEOUT_MESSAGE, withRequestTimeout } from './requestTimeout';
 import { emitCloudQuotaNotice, type CloudQuotaDetails } from './cloudQuotaNotice';
 import { normalizeSyncUrl } from './syncConfig';
-import { assertApiResponseOrigin, isHtmlPayload, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { assertApiResponseOrigin, isHtmlPayload, isNetworkResilienceError, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
 import { SyncAbortError, SyncHttpError, SyncStallError } from './syncErrors';
 export { normalizeSyncUrl } from './syncConfig';
 export { SyncAbortError, SyncHttpError, SyncStallError };
@@ -511,7 +512,7 @@ export function createSyncOperation(
   lastOperationOrder = Math.max(lastOperationOrder + 1, Date.now());
   const opId = `${String(lastOperationOrder).padStart(16, '0')}-${randomUuid()}`;
   const wireValue = collection === 'strokes' && value && typeof value === 'object' && 'points' in value
-    ? encodeStrokeForWire(value as Stroke)
+    ? encodeStrokeForWire(toPlainStroke(value as Stroke))
     : value;
   return value === undefined
     ? { opId, documentId, collection, entityId, timestamp, action: 'delete' }
@@ -899,20 +900,28 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     }
   }
 
-  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+  async function requestBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
     const path = `/api/blobs/${encodeURIComponent(sha256)}/url?ttl=1800&purpose=${purpose}`;
     try {
       return await withRequestTimeout(signal, async (requestSignal) => {
         const response = await request(path, { method: 'GET', signal: requestSignal }, true);
-        const plan: BlobDownloadUrl = await parseApiJsonResponse<BlobDownloadUrl>(response, `${base}${path}`);
-        return plan.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : null;
+        return (await parseApiJsonResponse<BlobDownloadUrl | null>(response, `${base}${path}`)) ?? undefined;
       });
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof SyncHttpError && ((purpose === 'export' && error.code === 'FORK_EXPORT_DISABLED')
         || (!shareHeaders && [401, 403].includes(error.status)))) throw error;
-      return null;
+      const status = error instanceof SyncHttpError || isNetworkResilienceError(error) ? error.status : undefined;
+      return status === 404 || status === 405 || status === 501 ? null : undefined;
     }
+  }
+
+  function usableBlobUrl(plan: BlobDownloadUrl | null | undefined) {
+    return plan?.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : undefined;
+  }
+
+  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+    return usableBlobUrl(await requestBlobUrl(sha256, purpose, signal)) ?? null;
   }
 
   async function fetchSigned(url: string, init: RequestInit): Promise<Response> {
@@ -958,13 +967,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function createBlobRangeReader(sha256: string, purpose: BlobDownloadPurpose = 'pdf_range', expectedLength?: number) {
     let current: BlobDownloadUrl | null | undefined;
-    let renewing: Promise<BlobDownloadUrl | null> | undefined;
+    let renewing: Promise<typeof current> | undefined;
 
     function resolveUrl() {
       if (current === null || (current && Date.now() < current.expires_at * 1000 - 300_000)) return current;
       // A page change can abort one reader while another is waiting for the same renewal.
-      renewing ??= getBlobUrl(sha256, purpose).then((plan) => {
-        current = plan?.supports_range ? plan : null;
+      renewing ??= requestBlobUrl(sha256, purpose).then((plan) => {
+        current = plan === null || (plan && (plan.direct === false || !plan.supports_range)) ? null : usableBlobUrl(plan);
         return current;
       }).finally(() => { renewing = undefined; });
       return renewing;
@@ -984,20 +993,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       signal?.throwIfAborted();
       if (signed && (expectedLength === undefined || signed.size === expectedLength)) {
         try {
-          const response = await fetchSigned(signed.url, {
-            headers: { Range: `bytes=${begin}-${end - 1}` }, signal, priority,
-          });
-          if (response.status !== 206) {
-            void response.body?.cancel().catch(() => undefined);
-            throw new Error('文件下载失败');
-          }
-          return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          return await withRequestTimeout(signal, async (requestSignal) => {
+            const response = await fetchSigned(signed.url, {
+              headers: { Range: `bytes=${begin}-${end - 1}` }, signal: requestSignal, priority,
+            });
+            if (response.status !== 206) {
+              void response.body?.cancel().catch(() => undefined);
+              throw new Error('文件下载失败');
+            }
+            return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          }, 20_000);
         } catch {
           signal?.throwIfAborted();
           if (current === signed) current = undefined;
         }
       }
-      return checkedBytes(await getBlobRange(sha256, begin, end - 1, signal, priority), end - begin);
+      const result = await withRequestTimeout(signal, (requestSignal) =>
+        getBlobRange(sha256, begin, end - 1, requestSignal, priority), 20_000);
+      return checkedBytes(result, end - begin);
     };
   }
 

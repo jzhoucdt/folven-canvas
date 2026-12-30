@@ -11,12 +11,14 @@ import { defaultReadingState } from '../store/libraryState';
 import { normalizePageFrame } from '../store/pageFrames';
 import { dehydrateSnapshotMedia, rehydrateSnapshotMedia } from '../store/snapshotMedia';
 import { createDocRefSpatialLink, docRefLinkId } from '../store/spatialLinks';
+import { notifyPdfBlobCached } from '../store/thumbnailPackBackfill';
 import { useTransferStore } from '../store/transferStore';
 import { emitWorkspaceDiagnostic, workspaceDiagnosticsEnabled } from './workspaceDiagnostic';
 import { parseSelectionColors, useInkStore } from '../store/useInkStore';
 import { retainMissingWorkspaceGroups } from '../store/workspaceModel';
 import type { CanvasTargetId, Folder, InkDocument, InkSelection, SpatialLink, Stroke, ToolSet } from '../types/ink';
 import { stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { multiWindowSync } from './multiWindowSync';
 import { assemblePdf, cachedPdfLength } from './pdfChunkCache';
 import { cancelBlobUploadsForDocuments, uploadBlobSmart } from './smartBlobUpload';
@@ -805,6 +807,7 @@ interface BlobDownloadOptions {
 
 export async function downloadDocumentBlob(config: SyncConfig, hash: string, onProgress?: ProgressListener,
   options: BlobDownloadOptions = {}): Promise<Blob> {
+  const generation = accountSessionGeneration();
   const { signal, backgroundCache, documentId, name, purpose = 'view' } = options;
   const document = documentId ? await inkDb.documents.get(documentId) : undefined;
   const rootId = document?.parentWorkspaceId ?? document?.id;
@@ -865,6 +868,10 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
           controller.signal.throwIfAborted();
           return db.blobs.put({ sha256: hash, blob });
         });
+        if ((options.pdf || document?.kind === 'pdf') && !controller.signal.aborted &&
+          db === inkDb && generation === accountSessionGeneration()) {
+          notifyPdfBlobCached(hash, document?.id ?? documentId);
+        }
         if (rootId && root?.syncState === 'cloud-only') {
           await recordOnDemandCacheAccess(rootId, hash, blob.size,
             document?.kind === 'pdf' ? 'pdf' : blob.type.startsWith('video/') ? 'video' : 'blob');
@@ -1348,7 +1355,7 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
     if (collection !== 'strokes' || !isRecord(value)) return;
     const current = await db.strokes.get(entityId);
     if (!current || current.targetId !== value.targetId || documentIdForTarget(current.targetId) !== operation.documentId) return;
-    await db.strokes.put(mergeStrokeMetadata(current, value));
+    await db.strokes.put(toPlainStroke(mergeStrokeMetadata(current, value)));
     return;
   }
   if (collection === 'spatialLinks' || collection === 'toolPresets') {
@@ -1624,7 +1631,8 @@ export async function applyRemoteOperations(
       deletes.delete(row.id);
       staged.set(row.id, row);
     }
-    if (puts.size) await table.bulkPut([...puts.values()]);
+    if (puts.size) await table.bulkPut(collection === 'strokes'
+      ? [...puts.values()].map((row) => toPlainStroke(row as Stroke)) as RemoteRow[] : [...puts.values()]);
     if (deletes.size) await table.bulkDelete([...deletes]);
   }));
   for (const operation of sessions) await applyOperation(operation);

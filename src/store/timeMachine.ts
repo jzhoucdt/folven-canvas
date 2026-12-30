@@ -21,6 +21,7 @@ import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { cloudDocumentSources, isLocalOnlyDocument, isTrashedDocument } from '../sync/workspaceBlobReferences';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 
 export const AUTO_SNAPSHOT_MAX_COUNT = 40;
 export const MAX_AUTO_SNAPSHOTS = AUTO_SNAPSHOT_MAX_COUNT;
@@ -758,7 +759,7 @@ async function restoreSnapshotInBatches(
         (row, deleted) => createSyncOperation('documents', row.id, row.id, deleted ? undefined : row, timestamp),
         (row) => ({ ...row, updatedAt: timestamp, syncState: root.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const, syncError: undefined }))] : []),
       planCollectionRestore('strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), contentOp('strokes')),
+        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), contentOp('strokes'), (row) => toPlainStroke(row as Stroke) as unknown as typeof row),
       planCollectionRestore('notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
         scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), contentOp('notes')),
       planCollectionRestore('clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),

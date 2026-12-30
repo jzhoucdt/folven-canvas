@@ -1,3 +1,7 @@
+#[cfg(windows)]
+use crate::web_pane::{
+    begin_web_pane_drag_hover, clear_web_pane_drag_hover, update_web_pane_drag_hover,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -45,7 +49,9 @@ static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(windows)]
 struct PointerPreviewSession {
     _preview: PreviewWindowGuard,
-    _window: tauri::Window,
+    window: tauri::Window,
+    hover_generation: u64,
+    hover_filename: String,
 }
 
 struct StagedFile {
@@ -388,7 +394,7 @@ pub fn begin_pointer_drag_preview(
     }
     #[cfg(windows)]
     {
-        end_pointer_drag_preview_internal();
+        end_pointer_drag_preview_internal(None);
         let (path, png_bytes) = if let Some(staged_id) = request.staged_id.as_deref() {
             get_staged_file(staged_id).ok_or_else(|| "Staged drag PNG was not found".to_owned())?
         } else if let Some(png_base64) = request.png_base64.as_deref() {
@@ -447,14 +453,39 @@ pub fn begin_pointer_drag_preview(
                 POINTER_TARGET_Y.load(Ordering::Acquire),
             ))
         });
-        let preview = create_preview_window_with_cursor(&png_bytes, &preview_request, provider)?;
-        let mut session = pointer_preview()
-            .lock()
-            .map_err(|_| "Pointer preview state is unavailable".to_owned())?;
+        let app = window.app_handle();
+        let hover_generation = begin_web_pane_drag_hover(app);
+        let hover_filename = drag_filename_from_path(&path);
+        let preview = create_preview_window_with_cursor(
+            &png_bytes,
+            &preview_request,
+            provider,
+            Some(PreviewHoverHook {
+                app: app.clone(),
+                generation: hover_generation,
+                filename: hover_filename.clone(),
+                last_poll: None,
+            }),
+        )
+        .inspect_err(|_| clear_web_pane_drag_hover(app))?;
+        let Ok(mut session) = pointer_preview().lock() else {
+            clear_web_pane_drag_hover(app);
+            return Err("Pointer preview state is unavailable".to_owned());
+        };
         *session = Some(PointerPreviewSession {
             _preview: preview,
-            _window: window.clone(),
+            window: window.clone(),
+            hover_generation,
+            hover_filename: hover_filename.clone(),
         });
+        drop(session);
+        update_web_pane_drag_hover(
+            app,
+            Some(hover_generation),
+            screen_point.0,
+            screen_point.1,
+            &hover_filename,
+        );
         let _ = window.emit("inkos://native-selection-drag-state", true);
         Ok(())
     }
@@ -496,13 +527,14 @@ pub fn move_pointer_drag_preview(
     }
     #[cfg(windows)]
     {
-        if pointer_preview()
+        let session = pointer_preview()
             .lock()
-            .map_err(|_| "Pointer preview state is unavailable".to_owned())?
-            .is_none()
-        {
+            .map_err(|_| "Pointer preview state is unavailable".to_owned())?;
+        let Some(active) = session.as_ref() else {
             return Ok(());
-        }
+        };
+        let (generation, filename) = (active.hover_generation, active.hover_filename.clone());
+        drop(session);
         let _dpi = DpiAwarenessGuard::per_monitor_v2();
         let hwnd = window
             .hwnd()
@@ -516,6 +548,13 @@ pub fn move_pointer_drag_preview(
         )?;
         POINTER_TARGET_X.store(point.0, Ordering::Release);
         POINTER_TARGET_Y.store(point.1, Ordering::Release);
+        update_web_pane_drag_hover(
+            window.app_handle(),
+            Some(generation),
+            point.0,
+            point.1,
+            &filename,
+        );
     }
     #[cfg(not(windows))]
     let _ = (window, viewport_width, viewport_height, dpr);
@@ -546,7 +585,7 @@ pub fn end_pointer_drag_preview(
             .ok()?;
             Some(DropScreenPoint { screen_x, screen_y })
         });
-        end_pointer_drag_preview_internal();
+        end_pointer_drag_preview_internal(Some(&window));
         let _ = window.emit("inkos://native-selection-drag-state", false);
         point
     }
@@ -570,14 +609,18 @@ fn pointer_preview() -> &'static Mutex<Option<PointerPreviewSession>> {
 }
 
 #[cfg(windows)]
-fn end_pointer_drag_preview_internal() {
-    if let Ok(mut session) = pointer_preview().lock() {
-        let old = session.take();
-        let window = old.as_ref().map(|active| active._window.clone());
-        drop(old);
-        if let Some(window) = window {
-            let _ = window.emit("inkos://native-selection-drag-state", false);
-        }
+fn end_pointer_drag_preview_internal(window: Option<&tauri::Window>) {
+    let old = pointer_preview()
+        .lock()
+        .ok()
+        .and_then(|mut session| session.take());
+    let owner = old.as_ref().map(|active| active.window.clone());
+    if let Some(window) = owner.as_ref().or(window) {
+        clear_web_pane_drag_hover(window.app_handle());
+    }
+    drop(old);
+    if let Some(window) = owner {
+        let _ = window.emit("inkos://native-selection-drag-state", false);
     }
 }
 
@@ -1076,10 +1119,15 @@ pub fn render_preview_frame_bgra(
 }
 
 #[cfg(windows)]
+pub(crate) fn active_preview_hwnd() -> usize {
+    ACTIVE_PREVIEW_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
 pub fn cancel_active_drag() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     FORCE_CANCEL.store(true, Ordering::Release);
-    let hwnd_value = ACTIVE_PREVIEW_HWND.load(Ordering::Acquire);
+    let hwnd_value = active_preview_hwnd();
     if hwnd_value != 0 {
         let state = windows::Win32::Foundation::HWND(hwnd_value as *mut std::ffi::c_void);
         unsafe {
@@ -1090,7 +1138,7 @@ pub fn cancel_active_drag() {
     if tid != 0 {
         wake_drag_thread(tid, true);
     }
-    end_pointer_drag_preview_internal();
+    end_pointer_drag_preview_internal(None);
 }
 
 #[cfg(windows)]
@@ -1126,6 +1174,21 @@ fn wake_drag_thread(drag_tid: u32, cancel: bool) {
 type PreviewCursor = std::sync::Arc<dyn Fn() -> Option<(i32, i32)> + Send + Sync>;
 
 #[cfg(windows)]
+struct PreviewHoverHook {
+    app: tauri::AppHandle,
+    generation: u64,
+    filename: String,
+    last_poll: Option<Instant>,
+}
+
+#[cfg(windows)]
+fn drag_filename_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folven-selection.png".to_owned())
+}
+
+#[cfg(windows)]
 struct PreviewState {
     hwnd: windows::Win32::Foundation::HWND,
     frame: Vec<u8>,
@@ -1146,6 +1209,7 @@ struct PreviewState {
     stop_flag: std::sync::Arc<AtomicBool>,
     saw_pressed: bool,
     geometry_lut: Vec<PreviewPixelGeometry>,
+    hover: Option<PreviewHoverHook>,
 }
 #[cfg(windows)]
 unsafe impl Send for PreviewState {}
@@ -1369,6 +1433,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
 fn create_preview_window(
     png: &[u8],
     request: &StartNativeDragRequest,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<PreviewWindowGuard, String> {
     let last_cursor = Mutex::new(None);
     let cursor_provider = std::sync::Arc::new(move || {
@@ -1379,7 +1444,7 @@ fn create_preview_window(
         }
         *last_cursor
     });
-    create_preview_window_with_cursor(png, request, cursor_provider)
+    create_preview_window_with_cursor(png, request, cursor_provider, hover)
 }
 
 #[cfg(windows)]
@@ -1387,6 +1452,7 @@ fn create_preview_window_with_cursor(
     png: &[u8],
     request: &StartNativeDragRequest,
     cursor_provider: PreviewCursor,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<PreviewWindowGuard, String> {
     use std::sync::mpsc;
     let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -1403,6 +1469,7 @@ fn create_preview_window_with_cursor(
                 &request,
                 cursor_provider,
                 thread_stop.clone(),
+                hover,
             ) {
                 Ok(hwnd) => hwnd,
                 Err(error) => {
@@ -1455,6 +1522,7 @@ fn initialize_preview_window(
     request: &StartNativeDragRequest,
     cursor_provider: PreviewCursor,
     stop_flag: std::sync::Arc<AtomicBool>,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<windows::Win32::Foundation::HWND, String> {
     use windows::{
         core::w,
@@ -1564,6 +1632,7 @@ fn initialize_preview_window(
                 stop_flag,
                 saw_pressed: false,
                 geometry_lut,
+                hover,
             });
             Ok(())
         });
@@ -1782,7 +1851,19 @@ fn tick_preview() -> Result<(), String> {
         x: x - state.width / 2,
         y: y - state.height / 2,
     };
-    update_layered_surface(state.hwnd, &state.surface, &state.frame, point, size)
+    update_layered_surface(state.hwnd, &state.surface, &state.frame, point, size)?;
+    let hover = state.hover.as_mut().filter(|hook| {
+        hook.last_poll
+            .is_none_or(|time| time.elapsed() >= Duration::from_millis(50))
+    });
+    if let Some(hook) = hover {
+        hook.last_poll = Some(Instant::now());
+        let (app, generation, filename) =
+            (hook.app.clone(), hook.generation, hook.filename.clone());
+        drop(state_guard);
+        update_web_pane_drag_hover(&app, Some(generation), cursor.0, cursor.1, &filename);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1809,6 +1890,18 @@ impl Drop for PreviewWindowGuard {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+#[cfg(windows)]
+struct DragHoverGuard {
+    app: tauri::AppHandle,
+}
+
+#[cfg(windows)]
+impl Drop for DragHoverGuard {
+    fn drop(&mut self) {
+        clear_web_pane_drag_hover(&self.app);
     }
 }
 
@@ -1856,6 +1949,8 @@ fn run_windows_drag(
     }
 
     let _ = (request.preview_width, request.preview_height);
+    let hover_generation = begin_web_pane_drag_hover(&app);
+    let _hover = DragHoverGuard { app: app.clone() };
     unsafe {
         let init = OleInitialize(None);
         if init.is_err() {
@@ -1959,6 +2054,7 @@ fn run_windows_drag(
                     || escape.as_bool()
                     || unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
                 {
+                    clear_web_pane_drag_hover(&self.app);
                     if let Ok(mut end) = self.end.lock() {
                         end.explicit_cancel = true;
                     }
@@ -1966,6 +2062,7 @@ fn run_windows_drag(
                 }
                 let down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
                 let Ok(mut tracker) = self.tracker.lock() else {
+                    clear_web_pane_drag_hover(&self.app);
                     return DRAGDROP_S_CANCEL;
                 };
                 let decision = tracker.update(
@@ -1978,6 +2075,7 @@ fn run_windows_drag(
                 match decision {
                     DragDecision::Continue => S_OK,
                     DragDecision::Drop => {
+                        clear_web_pane_drag_hover(&self.app);
                         let Ok(mut end) = self.end.lock() else {
                             return DRAGDROP_S_CANCEL;
                         };
@@ -1998,7 +2096,10 @@ fn run_windows_drag(
                             DRAGDROP_S_DROP
                         }
                     }
-                    DragDecision::Cancel => DRAGDROP_S_CANCEL,
+                    DragDecision::Cancel => {
+                        clear_web_pane_drag_hover(&self.app);
+                        DRAGDROP_S_CANCEL
+                    }
                 }
             }
             fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
@@ -2007,7 +2108,16 @@ fn run_windows_drag(
         }
         let data = create_file_drop_data_object(&path.to_string_lossy())?;
         let end = std::sync::Arc::new(Mutex::new(DragEnd {
-            preview: Some(create_preview_window(png, &request)?),
+            preview: Some(create_preview_window(
+                png,
+                &request,
+                Some(PreviewHoverHook {
+                    app: app.clone(),
+                    generation: hover_generation,
+                    filename: drag_filename_from_path(path),
+                    last_poll: None,
+                }),
+            )?),
             point: None,
             over_web_pane: false,
             explicit_cancel: false,
@@ -2658,7 +2768,7 @@ mod tests {
             preview_height: None,
             dpr: Some(1.0),
         };
-        let _warmup = create_preview_window(&png, &request).unwrap();
+        let _warmup = create_preview_window(&png, &request, None).unwrap();
         drop(_warmup);
         let baseline = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
 
@@ -2674,7 +2784,8 @@ mod tests {
                     y_provider.load(Ordering::Acquire),
                 ))
             });
-            let preview = create_preview_window_with_cursor(&png, &request, provider).unwrap();
+            let preview =
+                create_preview_window_with_cursor(&png, &request, provider, None).unwrap();
             let hwnd = preview.hwnd;
             assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
             let assert_center = |target: (i32, i32)| {
