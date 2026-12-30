@@ -138,4 +138,12 @@ describe('session revoked gate', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新登录' }));
     expect(onLogin).toHaveBeenCalledOnce();
   });
+
+  it('disables reauthentication and shows immediate loading feedback while login prepares', () => {
+    render(<SessionRevokedGate onLogin={vi.fn()} loginPending />);
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: '正在准备登录…' });
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(button.querySelector('svg')).toBeTruthy();
+  });
 });

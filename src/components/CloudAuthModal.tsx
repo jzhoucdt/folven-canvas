@@ -15,6 +15,7 @@ import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, SyncHttpError, type AuthSession, type PhoneAuthConfig, type StandaloneAuthConfig } from '../sync/syncClient';
 import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import { ensurePreCloudMergeSafetySnapshot } from '../sync/localSafetySnapshot';
+import { notifyAccountSessionTokensUpdated, restoreAccountSessionGuard } from '../db/accountSessionGuard';
 import { applyCanonicalOriginMigration, isHostedCloudMode } from '../sync/canonicalOrigin';
 import { classifyNetworkError, formatNetworkError, parseApiJsonResponse, validateIdConfigResponse } from '../sync/networkGuard';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -82,7 +83,7 @@ function inviteApplyUrl(value: unknown, serverUrl: string, officialServerUrl?: s
   } catch { return undefined; }
 }
 
-export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUrl }: { onClose(): void; onSuccess(): void; serverUrl?: string }) {
+export function CloudAuthModal({ onClose, onSuccess, onReady, serverUrl: suppliedServerUrl }: { onClose(): void; onSuccess(): void; onReady?: () => void; serverUrl?: string }) {
   const cloud = suiteConfig.cloud?.enabled ? suiteConfig.cloud : undefined;
   const configuredMode = cloud?.authMode ?? 'password';
   const phonePath = cloud?.phoneAuthBasePath?.trim();
@@ -139,6 +140,7 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
   const inviteApplicationUrl = inviteApplyUrl(lifeosConfig.apply_url, url, defaultServerUrl);
   const registrationEnabled = standaloneMode ? standaloneRegistrationEnabled : !['disabled', 'closed', 'off', 'none'].includes(signupMode);
 
+  useEffect(() => { onReady?.(); }, [onReady]);
   useEffect(() => () => active.current?.abort(), []);
   const loadLifeosConfig = useCallback((refresh = false) => {
     if (!url.trim()) return Promise.reject(new Error('请先在设置中配置同步服务器地址'));
@@ -435,6 +437,8 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
     if (signal.aborted) return;
     await ensurePreCloudMergeSafetySnapshot({ serverUrl, authToken: token, accountId });
     if (signal.aborted) return;
+    await restoreAccountSessionGuard();
+    if (signal.aborted) return;
     const refreshToken = (
       (result as { refresh_token?: string; refreshToken?: string }).refresh_token
       ?? (result as { refreshToken?: string }).refreshToken
@@ -444,6 +448,8 @@ export function CloudAuthModal({ onClose, onSuccess, serverUrl: suppliedServerUr
       ...(refreshToken ? { refreshToken } : { refreshToken: undefined }),
       syncMode: sessionMode ?? (settings.syncMode === 'self-hosted' ? 'self-hosted' : 'cloud'),
     });
+    await notifyAccountSessionTokensUpdated();
+    if (signal.aborted) return;
     try { window.localStorage.setItem('inkos-last-server-url', serverUrl); } catch { /* Optional cache */ }
     applyVerifiedAccount({ ...account, accountId }, token, result);
     void refreshActiveSuiteProfile(suiteConfig, token);

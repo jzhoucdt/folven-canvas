@@ -96,8 +96,10 @@ describe('account startup and revocation boundary', () => {
     expect(screen.queryByTestId('private-canvas')).toBeNull();
     expect(screen.getByRole('button', { name: /重新登录/ })).toBeTruthy();
     await act(async () => { await restoreAccountSessionGuard(); });
-    expect(await inkDb.documents.count()).toBe(0);
-    expect(await inkDb.blobs.count()).toBe(0);
+    expect(await inkDb.documents.count()).toBe(1);
+    expect(await inkDb.blobs.count()).toBe(1);
+    expect(useInkStore.getState().workspaceSettings).toMatchObject({ authToken: '', accountId: undefined });
+    expect((await inkDb.kv.get('account-session:locked-accounts'))?.value).toMatchObject({ [ownerScope!]: true });
   });
 
   it('locks from a cross-tab storage event without prompting', async () => {
