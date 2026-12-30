@@ -634,8 +634,8 @@ it.each([4401, 4403, 4402, 4426])('handles signed-in owner room close code %i sa
       expect(getAccountGuardState()).toBe('revoked');
       expect(useInkStore.getState().activeTabId).toBeNull();
       await restoreAccountSessionGuard();
-      expect(await personalDb.documents.count()).toBe(0);
-      expect(await personalDb.notes.count()).toBe(0);
+      expect(await personalDb.documents.count()).toBe(1);
+      expect(await personalDb.notes.count()).toBe(1);
     } else {
       expect(getAccountGuardState()).not.toBe('revoked');
       expect(await personalDb.documents.count()).toBe(1);

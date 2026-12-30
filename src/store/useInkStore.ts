@@ -468,13 +468,14 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setActivePressureGamma(pressureGamma: number): void;
   setShapeConfig(patch: Partial<ShapeToolConfig>): void;
   setLaserConfig(patch: Partial<LaserToolConfig>): void;
-  setWorkspaceSettings(patch: Partial<WorkspaceSettings>): void;
+  setWorkspaceSettings(patch: Partial<WorkspaceSettings>, options?: { persist?: boolean }): void;
   replaceRefreshedTokens(tokens: {
     authToken: string;
     refreshToken?: string;
     expectedAuthToken?: string;
     expectedAccountId?: string;
     expectedServerUrl?: string;
+    persist?: boolean;
   }): boolean;
 
   addStroke(stroke: Stroke, explicitLayerId?: LayerId): boolean;
@@ -1676,6 +1677,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   let pendingLinkWorkspaces = new Set<string>();
   let pendingOps = new Map<string, SyncOperation>();
   let pendingPreferences: Partial<InkPreferences> = {};
+  let pendingWorkspaceSettingsPatch: Partial<WorkspaceSettings> | undefined;
+  let pendingWorkspaceSettingsAuthWrite = false;
+  let workspaceSettingsAuthRevision = 0;
   let pendingSettingsMigration = false;
   let pendingToolWheel: WorkspaceToolWheel | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1917,24 +1921,50 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }).catch(() => undefined);
   }
 
-  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>): void {
+  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>, workspaceSettingsAuthWrite?: boolean): void {
     const previous = staged ? { ...get(), ...staged } : get();
+    const { workspaceSettings: workspaceSettingsPatch, ...otherPreferences } = patch;
+    const writesAuthTokens = workspaceSettingsAuthWrite ?? (workspaceSettingsPatch !== undefined &&
+      ('authToken' in workspaceSettingsPatch || 'refreshToken' in workspaceSettingsPatch));
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    const normalizedPatch: Partial<InkPreferences> = workspaceSettingsPatch
+      ? { ...otherPreferences, workspaceSettings: { ...previous.workspaceSettings, ...workspaceSettingsPatch } as WorkspaceSettings }
+      : otherPreferences;
     const wheelChanged = 'wheelSlots' in patch || 'brushSlots' in patch || 'activeTool' in patch ||
       'activeBrushPreset' in patch || 'activeWheelSlotIndex' in patch;
-    pendingPreferences = { ...pendingPreferences, ...patch };
+    if (Object.keys(otherPreferences).length) pendingPreferences = { ...pendingPreferences, ...otherPreferences };
+    if (workspaceSettingsPatch) {
+      pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...workspaceSettingsPatch };
+      pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    }
     if (wheelChanged) {
-      const wheel = buildToolWheelFromStore({ ...previous, ...patch });
+      const wheel = buildToolWheelFromStore({ ...previous, ...normalizedPatch });
       if (wheel.activeTool === 'clip' && previous.activeTool !== 'clip') {
         const { activeTool, activeWheelSlotIndex, activeBrushPreset, wheelSlots } = previous;
         toolBeforeClip = { activeTool, activeBrushPreset, slotId: wheelSlots[activeWheelSlotIndex]?.slotId };
       } else if (wheel.activeTool !== 'clip') toolBeforeClip = undefined;
-      const fields = { ...patch, ...wheelStateFields(wheel) };
+      const fields = { ...normalizedPatch, ...wheelStateFields(wheel) };
       if (staged) Object.assign(staged, fields);
       else set(fields);
       persistToolWheel(wheel, staged);
-    } else if (staged) Object.assign(staged, patch);
-    else set(patch);
+    } else if (staged) Object.assign(staged, normalizedPatch);
+    else set(normalizedPatch);
     schedulePersistence();
+  }
+
+  function queueWorkspaceSettingsPatch(patch: Partial<WorkspaceSettings>, writesAuthTokens: boolean): void {
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...patch };
+    pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    schedulePersistence();
+  }
+
+  function clearPendingWorkspaceTokenWrite(): void {
+    workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsAuthWrite = false;
+    if (!pendingWorkspaceSettingsPatch) return;
+    const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = pendingWorkspaceSettingsPatch;
+    pendingWorkspaceSettingsPatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
   }
 
   function persistToolWheel(wheel = buildToolWheelFromStore(get()), staged?: Partial<InkStore>): void {
@@ -2703,16 +2733,26 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           workspaceSettings: {
             ...defaultWorkspaceSettings,
             ...stored?.workspaceSettings,
-            ...pendingPreferences.workspaceSettings,
-            singleKeyShortcutsEnabled: pendingPreferences.workspaceSettings?.singleKeyShortcutsEnabled
+            ...(pendingWorkspaceSettingsAuthWrite
+              ? pendingWorkspaceSettingsPatch
+              : (() => {
+                const { authToken: _authToken, refreshToken: _refreshToken, ...workspaceSettings } =
+                  pendingWorkspaceSettingsPatch ?? {};
+                return workspaceSettings;
+              })()),
+            singleKeyShortcutsEnabled: pendingWorkspaceSettingsPatch?.singleKeyShortcutsEnabled
               ?? stored?.workspaceSettings?.singleKeyShortcutsEnabled
               ?? defaultWorkspaceSettings.singleKeyShortcutsEnabled,
           },
         };
+        if (pendingWorkspaceSettingsPatch && 'accountProfile' in pendingWorkspaceSettingsPatch &&
+            pendingWorkspaceSettingsPatch.accountProfile === undefined) {
+          delete preferences.workspaceSettings.accountProfile;
+        }
         const healedServerUrl = healTauriServerUrl(preferences.workspaceSettings.serverUrl, suiteConfig.cloud?.defaultServerUrl);
         if (healedServerUrl !== preferences.workspaceSettings.serverUrl) {
           preferences.workspaceSettings.serverUrl = healedServerUrl;
-          pendingPreferences = { ...pendingPreferences, workspaceSettings: preferences.workspaceSettings };
+          pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), serverUrl: healedServerUrl };
           schedulePersistence();
         }
         if (preferences.penBoxStyle !== 'wheel' && preferences.penBoxStyle !== 'capsule') preferences.penBoxStyle = defaultPreferences.penBoxStyle;
@@ -3220,7 +3260,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   async function writeBatch(entities: PendingEntities, preferences: Partial<InkPreferences>, ops: Map<string, SyncOperation>,
-    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint): Promise<void> {
+    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint,
+    workspaceSettingsPatch?: Partial<WorkspaceSettings>, writeWorkspaceSettingsAuth = false,
+    authRevision = workspaceSettingsAuthRevision): Promise<void> {
     const db = inkDb;
     const imageMetadata = new Map<string, ReturnType<typeof extractInlineImageToBlob>>();
     async function storedImage<T extends { imageDataUrl: string }>(entity: T): Promise<T> {
@@ -3269,10 +3311,27 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       writeEntities(db.spatialLinks, entities.spatialLinks);
       writeEntities(db.toolSets, entities.toolSets);
       if (toolWheel) writes.push(db.kv.put({ key: LAST_ACTIVE_TOOL_WHEEL_KEY, value: toolWheel }));
-      if (migrateSettings || Object.keys(preferences).length > 0) {
+      if (migrateSettings || Object.keys(preferences).length > 0 || workspaceSettingsPatch) {
         const stored = await db.kv.get(settingsKey);
         const existing = migrateStoredPreferences(stored?.value as Partial<InkPreferences> | undefined);
-        const value = { settingsVersion: CURRENT_SETTINGS_VERSION, ...existing, ...preferences };
+        const existingWorkspaceSettings = existing?.workspaceSettings ?? defaultWorkspaceSettings;
+        const nextWorkspaceSettings = workspaceSettingsPatch
+          ? { ...existingWorkspaceSettings, ...workspaceSettingsPatch }
+          : existingWorkspaceSettings;
+        const canWriteAuthTokens = writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
+        if (workspaceSettingsPatch && !canWriteAuthTokens) {
+          nextWorkspaceSettings.authToken = existingWorkspaceSettings.authToken;
+          nextWorkspaceSettings.refreshToken = existingWorkspaceSettings.refreshToken;
+        }
+        if (workspaceSettingsPatch && 'accountProfile' in workspaceSettingsPatch && workspaceSettingsPatch.accountProfile === undefined) {
+          delete nextWorkspaceSettings.accountProfile;
+        }
+        const value = {
+          settingsVersion: CURRENT_SETTINGS_VERSION,
+          ...existing,
+          ...preferences,
+          ...(workspaceSettingsPatch && { workspaceSettings: nextWorkspaceSettings }),
+        };
         writes.push(db.kv.put({ key: settingsKey, value }));
       }
       if (checkpoint) writes.push(markPopoutBatchCommitted(checkpoint));
@@ -3293,6 +3352,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       pendingEntities.toolSets.size > 0 ||
       Boolean(pendingToolWheel) ||
       Object.keys(pendingPreferences).length > 0 ||
+      Boolean(pendingWorkspaceSettingsPatch) ||
       pendingSettingsMigration;
   }
 
@@ -3307,6 +3367,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const clips = pendingClipCreations;
         const linkWorkspaces = pendingLinkWorkspaces;
         const preferences = pendingPreferences;
+        const workspaceSettingsPatch = pendingWorkspaceSettingsPatch;
+        const writeWorkspaceSettingsAuth = pendingWorkspaceSettingsAuthWrite;
+        const authRevision = workspaceSettingsAuthRevision;
         const ops = pendingOps;
         const migrateSettings = pendingSettingsMigration;
         const toolWheel = pendingToolWheel;
@@ -3320,10 +3383,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         pendingClipCreations = new Map();
         pendingLinkWorkspaces = new Set();
         pendingPreferences = {};
+        pendingWorkspaceSettingsPatch = undefined;
+        pendingWorkspaceSettingsAuthWrite = false;
         pendingOps = new Map();
         pendingSettingsMigration = false;
         try {
-          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint));
+          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint,
+            workspaceSettingsPatch, writeWorkspaceSettingsAuth, authRevision));
           contentRevision++;
         } catch (error) {
           pendingEntities = {
@@ -3344,7 +3410,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
             if (clip) pendingClipCreations.set(id, clip);
             else pendingClipCreations.delete(id);
           }
+          let retryWorkspacePatch = workspaceSettingsPatch;
+          if (authRevision !== workspaceSettingsAuthRevision && retryWorkspacePatch) {
+            const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = retryWorkspacePatch;
+            retryWorkspacePatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
+          }
+          if (retryWorkspacePatch) {
+            pendingWorkspaceSettingsPatch = { ...retryWorkspacePatch, ...(pendingWorkspaceSettingsPatch ?? {}) };
+          }
           pendingPreferences = { ...preferences, ...pendingPreferences };
+          pendingWorkspaceSettingsAuthWrite ||= writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
           pendingOps = new Map([...ops, ...pendingOps]);
           pendingSettingsMigration ||= migrateSettings;
           pendingToolWheel ??= toolWheel;
@@ -3827,21 +3902,35 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setWorkspaceMode: (workspaceMode) => savePreferences({ workspaceMode }),
     toggleWorkspaceSidebar: () => savePreferences({ workspaceSidebarOpen: !get().workspaceSidebarOpen }),
     setWorkspaceSidebarWidth: (width) => savePreferences({ workspaceSidebarWidth: clampWorkspaceSidebarWidth(width) }),
-    setWorkspaceSettings: (patch) => {
+    setWorkspaceSettings: (patch, options) => {
       const { workspaceSettings: previous, recentAiBatch } = get();
       const workspaceSettings = { ...previous, ...patch };
+      const identityChanged = workspaceSettings.serverUrl !== previous.serverUrl ||
+        workspaceSettings.authToken !== previous.authToken ||
+        workspaceSettings.accountId !== previous.accountId;
       if (inkDb === personalInkDb && !accountCacheBlocked() && previous.authToken &&
           (previous.authToken !== workspaceSettings.authToken || previous.serverUrl !== workspaceSettings.serverUrl)) invalidateAccountWork();
       if (inkDb === personalInkDb && previous.authToken && previous.accountId &&
           (!workspaceSettings.authToken || workspaceSettings.accountId !== previous.accountId)) clearAccountWorkspaceMemory();
-      if (workspaceSettings.serverUrl !== previous.serverUrl || workspaceSettings.authToken !== previous.authToken ||
-          workspaceSettings.accountId !== previous.accountId) {
+      if (identityChanged) {
         delete workspaceSettings.accountProfile;
         if (recentAiBatch) set({ recentAiBatch: null });
       }
-      savePreferences({ workspaceSettings });
+      const persistPatch: Partial<WorkspaceSettings> = identityChanged
+        ? { ...patch, accountProfile: undefined }
+        : { ...patch };
+      set({ workspaceSettings });
+      if (options?.persist === false) {
+        clearPendingWorkspaceTokenWrite();
+        const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = persistPatch;
+        if (Object.keys(nonTokenPatch).length) queueWorkspaceSettingsPatch(nonTokenPatch, false);
+        else if (hasPendingInkWork()) schedulePersistence();
+      } else {
+        queueWorkspaceSettingsPatch(persistPatch, 'authToken' in patch || 'refreshToken' in patch);
+      }
     },
-    replaceRefreshedTokens: ({ authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl }) => {
+    replaceRefreshedTokens: (tokens) => {
+      const { authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl, persist = true } = tokens;
       const nextAccess = authToken.trim();
       if (!nextAccess) return false;
       const previous = get().workspaceSettings;
@@ -3849,9 +3938,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (expectedAuthToken !== undefined && previous.authToken.trim() !== expectedAuthToken.trim()) return false;
       if (expectedAccountId !== undefined && previous.accountId !== expectedAccountId) return false;
       if (expectedServerUrl !== undefined && previous.serverUrl !== expectedServerUrl) return false;
-      const nextRefresh = refreshToken?.trim();
-      const workspaceSettings = { ...previous, authToken: nextAccess, ...(nextRefresh ? { refreshToken: nextRefresh } : {}) };
-      savePreferences({ workspaceSettings });
+      const tokenPatch: Partial<WorkspaceSettings> = {
+        authToken: nextAccess,
+        ...('refreshToken' in tokens ? { refreshToken: refreshToken?.trim() || undefined } : {}),
+      };
+      const workspaceSettings = { ...previous, ...tokenPatch };
+      set({ workspaceSettings });
+      if (persist) queueWorkspaceSettingsPatch(tokenPatch, true);
+      else clearPendingWorkspaceTokenWrite();
       return true;
     },
     setZenMode: (zenMode) => savePreferences({ zenMode }),
