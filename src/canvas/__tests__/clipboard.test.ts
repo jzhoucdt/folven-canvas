@@ -3,7 +3,7 @@ import { createCanvas, Image, loadImage, Path2D, type Canvas } from '@napi-rs/ca
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultLayers } from '../../store/layers';
 import type { InkSelection, PaperConfig } from '../../types/ink';
-import { copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, selectionPng, validateSelection } from '../clipboard';
+import { copySelection, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, SELECTION_COPY_PADDING, selectionPng, validateSelection } from '../clipboard';
 import { emptySelection } from '../geometry';
 
 const selection: InkSelection = {
@@ -18,6 +18,8 @@ const selection: InkSelection = {
 const kokuyo: PaperConfig = { pattern: 'dot-ruled', tone: 'kokuyo', spacing: 24, opacity: 1 };
 const kokuyoPixel = [248, 247, 240, 255];
 const whitePixel = [255, 255, 255, 255];
+const blackPixel = [0, 0, 0, 255];
+const greenPixel = [32, 160, 96, 255];
 
 class TestClipboardItem {
   constructor(readonly formats: Record<string, Blob | Promise<Blob>>) {}
@@ -55,12 +57,15 @@ describe('PNG and native clipboard selection', () => {
     const source = createCanvas(20, 20);
     source.getContext('2d').fillStyle = '#20a060';
     source.getContext('2d').fillRect(0, 0, 20, 20);
+    const captureSubstrate = vi.fn(async () => null);
     const png = await renderRegionCopyPng({ minX: 5, minY: 7, maxX: 15, maxY: 17 }, emptySelection, {
+      captureSubstrate,
       substrate: { imageDataUrl: source.toDataURL('image/png'), bounds: { minX: 5, minY: 7, maxX: 15, maxY: 17 }, opacity: 0.5 },
     });
     const { width, height, pixel } = await rasterize(png);
     expect([width, height]).toEqual([20, 20]);
     expect(pixel(10, 10)).toEqual([142, 207, 174, 255]);
+    expect(captureSubstrate).not.toHaveBeenCalled();
   });
 
   let write: ReturnType<typeof vi.fn<(items: TestClipboardItem[]) => Promise<void>>>;
@@ -70,8 +75,16 @@ describe('PNG and native clipboard selection', () => {
     vi.stubGlobal('ClipboardItem', TestClipboardItem);
     write = vi.fn(async (items: TestClipboardItem[]) => { await items[0].formats['image/png']; });
     vi.stubGlobal('navigator', { clipboard: { write } });
-    // Use PDF.js's canvas backend to check actual RGBA values and PNG dimensions in jsdom.
+    // Keep the native raster in sync when the tiled renderer resizes its canvas.
     const rasters = new WeakMap<HTMLCanvasElement, Canvas>();
+    for (const dimension of ['width', 'height'] as const) {
+      const setDimension = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, dimension)!.set!;
+      vi.spyOn(HTMLCanvasElement.prototype, dimension, 'set').mockImplementation(function (this: HTMLCanvasElement, value: number) {
+        setDimension.call(this, value);
+        const raster = rasters.get(this);
+        if (raster) raster[dimension] = this[dimension];
+      });
+    }
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
       const raster = createCanvas(this.width, this.height);
       rasters.set(this, raster);
@@ -125,8 +138,17 @@ describe('PNG and native clipboard selection', () => {
     expect(raster.pixel(10, 15)).toEqual([0, 0, 0, 255]);
   });
 
-  it('prefers the intact editable selection on paste when an opaque PNG is also available', async () => {
-    const { formats, png, raster } = await copy({ paper: kokuyo });
+  it('composites the PDF through the selection padding and preserves exact vectors in HTML and image-only paste', async () => {
+    vi.stubGlobal('Image', Image);
+    const page = createCanvas(112, 42);
+    const context = page.getContext('2d');
+    context.fillStyle = '#20a060';
+    context.fillRect(0, 0, page.width, page.height);
+    const captureSubstrate = vi.fn(async () => ({
+      imageDataUrl: page.toDataURL('image/png'), bounds: { minX: 13, minY: 0, maxX: 69, maxY: 21 },
+    }));
+    const { formats, png, raster } = await copy({ paper: kokuyo, captureSubstrate });
+    expect(captureSubstrate).toHaveBeenCalledExactlyOnceWith({ minX: 13, minY: -25, maxX: 69, maxY: 21 }, expect.any(AbortSignal));
     const html = new TextDecoder().decode(await readBlob(await formats['text/html']));
     const file = new File([png], 'selection.png', { type: png.type });
     const data = {
@@ -135,12 +157,119 @@ describe('PNG and native clipboard selection', () => {
     } as unknown as DataTransfer;
 
     expect(raster.pixel(0, 0)).toEqual(kokuyoPixel);
+    expect(raster.pixel(0, 49)).toEqual(kokuyoPixel);
+    expect(raster.pixel(0, 50)).toEqual(greenPixel); // World (13, 0), in the left padding.
+    expect(raster.pixel(111, 91)).toEqual(greenPixel); // Last pixel of the right and bottom padding.
+    expect(raster.pixel(36, 50)).toEqual(blackPixel); // World (31, 0), where the ink covers the PDF.
+    const document = new DOMParser().parseFromString(html, 'text/html');
+    expect(JSON.parse(document.querySelector('div')!.getAttribute('data-inkos-clipboard')!)).toEqual({ version: 1, selection });
     const pasted = await readClipboard(data);
     expect(pasted).toEqual({ kind: 'inkos', selection });
+    const imageOnly = { types: ['image/png'], getData: () => '', items: [], files: [file] } as unknown as DataTransfer;
+    expect(await readClipboard(imageOnly)).toEqual(pasted);
     if (pasted?.kind !== 'inkos') throw new Error('Expected an editable InkOS selection');
-    const internal = await rasterize(await selectionPng(pasted.selection, { padding: 18 }));
+    const internal = await rasterize(await selectionPng(pasted.selection, { padding: SELECTION_COPY_PADDING }));
     expect(internal.pixel(0, 0)).toEqual([0, 0, 0, 0]);
-    expect(internal.pixel(36, 40)).toEqual([0, 0, 0, 255]);
+    expect(internal.pixel(36, 40)).toEqual(blackPixel);
+  });
+
+  it('aligns the PDF pixels and ink when the selection extends beyond all four page edges', async () => {
+    vi.stubGlobal('Image', Image);
+    const page = createCanvas(180, 128);
+    const context = page.getContext('2d');
+    context.fillStyle = '#20a060';
+    context.fillRect(0, 0, page.width, page.height);
+    context.fillStyle = '#ff0000';
+    context.fillRect(178, 126, 2, 2);
+    const stroke = selection.strokes[0];
+    const expanded: InkSelection = { ...selection, strokes: [stroke,
+      { ...stroke, id: 'left', bbox: { minX: -6, minY: 20, maxX: -3, maxY: 24 },
+        shape: { ...stroke.shape!, x1: -6, y1: 20, x2: -3, y2: 24 } },
+      { ...stroke, id: 'right', bbox: { minX: 94, minY: 67, maxX: 100, maxY: 73 },
+        shape: { ...stroke.shape!, x1: 94, y1: 67, x2: 100, y2: 73 } },
+    ] };
+    const captureSubstrate = vi.fn(async () => ({
+      imageDataUrl: page.toDataURL('image/png'), bounds: { minX: 0, minY: 0, maxX: 90, maxY: 64 },
+    }));
+    const png = await renderSelectionCopyPng(expanded, { captureSubstrate });
+    expect(captureSubstrate).toHaveBeenCalledExactlyOnceWith({ minX: -24, minY: -25, maxX: 118, maxY: 91 }, expect.any(AbortSignal));
+    const { width, height, pixel } = await rasterize(png);
+    expect([width, height]).toEqual([284, 232]);
+    expect(pixel(47, 50)).toEqual(whitePixel); // Left of the page.
+    expect(pixel(48, 49)).toEqual(whitePixel); // Above the page.
+    expect(pixel(48, 50)).toEqual(greenPixel); // First PDF pixel.
+    expect(pixel(109, 50)).toEqual(greenPixel); // Last PDF pixel before the stroke.
+    expect(pixel(110, 50)).toEqual(blackPixel); // First stroke pixel on the PDF.
+    expect(pixel(227, 177)).toEqual([255, 0, 0, 255]); // Last PDF pixel.
+    expect(pixel(228, 177)).toEqual(whitePixel); // Right of the page.
+    expect(pixel(227, 178)).toEqual(whitePixel); // Below the page.
+    expect(pixel(36, 90)).toEqual(blackPixel); // Ink in the left margin.
+    expect(pixel(236, 184)).toEqual(blackPixel); // Ink in the right/bottom margin.
+  });
+
+  it.each([false, true])('fills only the transparent PDF bounds when paper background is disabled (tiled: %s)', async (tiled) => {
+    vi.stubGlobal('Image', Image);
+    const page = createCanvas(60, 32);
+    const context = page.getContext('2d');
+    context.fillStyle = '#20a060';
+    context.fillRect(0, 0, 4, 4);
+    const bounds = { minX: 25, minY: 0, maxX: 55, maxY: 16 };
+    const captureSubstrate = vi.fn(async () => ({ imageDataUrl: page.toDataURL('image/png'), bounds }));
+    const png = await selectionPng(selection, {
+      padding: SELECTION_COPY_PADDING, includePaperBackground: false, captureSubstrate,
+      ...(tiled ? { maxSingleCanvasDim: 64, maxTileWidth: 40, maxStripHeight: 40 } : {}),
+    });
+    const { pixel } = await rasterize(png);
+    expect(pixel(23, 50)).toEqual([0, 0, 0, 0]);
+    expect(pixel(24, 50)).toEqual(greenPixel);
+    expect(pixel(28, 50)).toEqual(whitePixel);
+    expect(pixel(36, 50)).toEqual(blackPixel);
+    expect(pixel(83, 81)).toEqual(whitePixel);
+    expect(pixel(84, 81)).toEqual([0, 0, 0, 0]);
+    expect(pixel(83, 82)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('still writes the ink PNG when backdrop capture fails', async () => {
+    const captureSubstrate = vi.fn(async () => { throw new Error('Capture failed'); });
+    const { raster } = await copy({ captureSubstrate });
+    expect(captureSubstrate).toHaveBeenCalledOnce();
+    expect(raster.pixel(0, 50)).toEqual(whitePixel);
+    expect(raster.pixel(36, 50)).toEqual(blackPixel);
+  });
+
+  it('mirrors the vectors immediately and cancels superseded capture even when copying the same selection', async () => {
+    const captureSubstrate = vi.fn((_region, signal: AbortSignal) => new Promise<null>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const stale = copySelection(selection, { captureSubstrate });
+    expect(JSON.parse(localStorage.getItem('inkos-clipboard-v1')!)).toEqual({ version: 1, selection });
+    expect(await readClipboard(null)).toEqual({ kind: 'inkos', selection });
+    expect(write).not.toHaveBeenCalled();
+    const newest = copySelection(selection, { captureSubstrate: async () => null });
+    expect(captureSubstrate.mock.calls[0][1].aborted).toBe(true);
+    expect(await stale).toBe(false);
+    expect(await newest).toBe(true);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it('propagates a cancelled region capture and honours cancellation of a clipboard capture', async () => {
+    const region = { minX: -5, minY: 7, maxX: 10, maxY: 17 };
+    const controller = new AbortController();
+    const captureSubstrate = vi.fn(async (_bounds, signal: AbortSignal) => {
+      controller.abort();
+      signal.throwIfAborted();
+      return null;
+    });
+    await expect(renderRegionCopyPng(region, emptySelection, { captureSubstrate, signal: controller.signal }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(captureSubstrate).toHaveBeenCalledExactlyOnceWith(region, controller.signal);
+
+    const copyController = new AbortController();
+    expect(await copySelection(selection, { signal: copyController.signal, captureSubstrate: async () => {
+      copyController.abort();
+      return null;
+    } })).toBe(false);
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('paints a covered mask over the PDF clip in the clipboard PNG and keeps both editable', async () => {

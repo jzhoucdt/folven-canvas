@@ -152,9 +152,42 @@ describe('PDF page clip capture', () => {
         expect(render).toHaveBeenCalledTimes(2);
         expect(getViewport).toHaveBeenLastCalledWith({ scale, offsetX: -40 * scale, offsetY: -50 * scale });
         expect(render.mock.calls[1][0].canvas).toBe(output);
+        expect(render.mock.calls[1][0]).not.toHaveProperty('transform');
       }
     } finally {
       await act(() => root.unmount());
+    }
+  });
+
+  it.each([false, true])('fills and aligns the entire fractional PDF capture (cached raster=%s)', async (cached) => {
+    const { pdf, getViewport, render } = createPdf(1);
+    const page = await pdf.getPage(1);
+    const raster = document.createElement('canvas');
+    raster.width = 3202;
+    raster.height = 1601;
+    const context = { fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    const toDataURL = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockImplementation(function (this: HTMLCanvasElement) {
+      expect([this.width, this.height]).toEqual([110, 37]);
+      return imageDataUrl;
+    });
+    const bounds = { minX: 2.5, minY: 3.25, maxX: 33.75, maxY: 13.75 };
+
+    await expect(clipCapture.capturePdfRegionToDataUrl(pdf, page, bounds, 1, new AbortController().signal,
+      cached ? () => raster : undefined)).resolves.toBe(imageDataUrl);
+
+    expect(context.fillStyle).toBe('#ffffff');
+    expect(context.fillRect).toHaveBeenCalledExactlyOnceWith(0, 0, 110, 37);
+    expect(toDataURL).toHaveBeenCalledOnce();
+    if (cached) {
+      expect(context.fillRect).toHaveBeenCalledBefore(context.drawImage);
+      expect(context.drawImage).toHaveBeenCalledExactlyOnceWith(raster, 10, 13, 125, 42, 0, 0, 110, 37);
+      expect(render).not.toHaveBeenCalled();
+    } else {
+      expect(context.fillRect).toHaveBeenCalledBefore(render);
+      expect(context.drawImage).not.toHaveBeenCalled();
+      expect(getViewport).toHaveBeenCalledExactlyOnceWith({ scale: 3.5, offsetX: -8.75, offsetY: -11.375 });
+      expect(render).toHaveBeenCalledWith(expect.objectContaining({ transform: [110 / 109.375, 0, 0, 37 / 36.75, 0, 0] }));
     }
   });
 

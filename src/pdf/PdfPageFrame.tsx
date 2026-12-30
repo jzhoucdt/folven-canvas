@@ -3,7 +3,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { InkCanvas } from '../canvas/InkCanvas';
-import { renderRegionCopyPng } from '../canvas/clipboard';
+import type { SelectionSubstrate } from '../canvas/clipboard';
 import { isDarkPaper, renderPaper, resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmRejection';
@@ -88,7 +88,6 @@ interface PdfPageFrameProps {
 const LINK_CLICK_SIZE = { width: 140, height: 60 };
 
 type Point = { x: number; y: number };
-type SubstrateRegion = { imageDataUrl: string; bounds: BBox; opacity?: number };
 interface ClipDrag {
   start: Point;
   lastLocal: Point;
@@ -228,7 +227,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   const linkContext = useSpatialLinkContext();
   const picking = !readOnly && (reboxing || (linkMode && Boolean(onLinkRegion)));
 
-  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SubstrateRegion | null> => {
+  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SelectionSubstrate | null> => {
     if (paper || !page || !baseVisible) return null;
     const viewport = page.getViewport({ scale: 1 });
     const clampedRect = {
