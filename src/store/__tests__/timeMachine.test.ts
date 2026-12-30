@@ -168,6 +168,15 @@ describe('workspace Time Machine', () => {
     await inkDb.pageFrames.delete(pageFrame.id);
     await inkDb.pageFrames.update(otherFrame.id, { x: 200 });
     await inkDb.spatialLinks.bulkPut([link('one-link', root.id, target, canvas, 'after'), link('two-link', root.id, secondPage, canvas, 'after')]);
+    const restoredEntities = [
+      ['strokes', 'one'], ['notes', 'one-note'], ['clips', 'one-clip'], ['images', 'one-image'],
+      ['docRefs', docRef.id], ['pageFrames', pageFrame.id], ['spatialLinks', 'one-link'],
+    ] as const;
+    const acknowledged = Date.now() + 100_000;
+    await inkDb.kv.put({ key: 'workspace-sync:restore-test', value: { seeded: true } });
+    await inkDb.syncVersions.bulkPut(restoredEntities.map(([collection, id]) => ({
+      key: `restore-test:${collection}:${id}`, opId: 'latest-ack', timestamp: acknowledged,
+    })));
     await state().hydrateWorkspace(root.id);
     await expect(restoreWorkspaceSnapshot(root.id, before.id, 'page', foreignTarget)).rejects.toThrow();
     expect(await inkDb.workspaceSnapshots.count()).toBe(1);
@@ -179,10 +188,17 @@ describe('workspace Time Machine', () => {
     expect(state().notesByTarget[target]?.[0].content).toBe('before');
     expect(state().clipsByTarget[target]?.[0].id).toBe('one-clip');
     expect(state().imagesByTarget[target]?.[0].id).toBe('one-image');
-    expect(state().docRefsByTarget[target]?.[0]).toEqual(docRef);
-    expect(state().pageFramesByTarget[target]).toEqual([pageFrame]);
+    expect(state().docRefsByTarget[target]?.[0]).toEqual({ ...docRef, updatedAt: acknowledged + 1 });
+    expect(state().pageFramesByTarget[target]).toEqual([{ ...pageFrame, updatedAt: acknowledged + 1 }]);
     expect(state().pageFramesByTarget[secondPage]).toEqual([{ ...otherFrame, x: 200 }]);
     expect(state().spatialLinks.map(({ id, label }) => [id, label])).toEqual([['one-link', 'before'], ['two-link', 'after']]);
+    const pending = await inkDb.syncOps.toArray();
+    for (const [collection, id] of restoredEntities) {
+      expect(await inkDb[collection].get(id)).toMatchObject({ updatedAt: acknowledged + 1 });
+      expect(pending.find((op) => op.collection === collection && op.entityId === id)).toMatchObject({
+        action: 'put', timestamp: acknowledged + 1, value: { updatedAt: acknowledged + 1 },
+      });
+    }
   });
 
   it('plans one change per entity ID using the final row from each collection', () => {
@@ -251,7 +267,7 @@ describe('workspace Time Machine', () => {
       { collection: 'notes', processed: 1, total: 1 },
     ]);
     expect(await inkDb.strokes.count()).toBe(savedRows.length + 1);
-    expect(await inkDb.notes.get(savedNote.id)).toEqual(savedNote);
+    expect(await inkDb.notes.get(savedNote.id)).toEqual({ ...savedNote, updatedAt: expect.any(Number) });
     const pending = await inkDb.syncOps.toArray();
     expect(pending).toHaveLength(204);
     expect(pending).not.toContainEqual(expect.objectContaining({ entityId: common.id }));
@@ -292,9 +308,9 @@ describe('workspace Time Machine', () => {
     await inkDb.strokes.put(original);
     await restoreWorkspaceSnapshot(root.id, snapshot.id, 'workspace');
 
-    expect(await inkDb.strokes.toArray()).toEqual([final]);
+    expect(await inkDb.strokes.toArray()).toEqual([{ ...final, updatedAt: expect.any(Number) }]);
     expect(await inkDb.syncOps.filter(({ collection, entityId }) => collection === 'strokes' && entityId === final.id).toArray())
-      .toEqual([expect.objectContaining({ action: 'put', value: final })]);
+      .toEqual([expect.objectContaining({ action: 'put', value: { ...final, updatedAt: expect.any(Number) } })]);
   });
 
   it('keeps manual milestones and caps the combined auto and safety history by count', async () => {
@@ -451,8 +467,8 @@ describe('workspace Time Machine', () => {
     expect(state().timeMachinePreview?.snapshot.payload.clipsByTarget[target][0].imageDataUrl).toBe(pixels);
     expect(state().timeMachinePreview?.snapshot.payload.imagesByTarget[canvas][0].imageDataUrl).toBe(pixels);
     await restoreWorkspaceSnapshot(root.id, auto.id, 'workspace');
-    expect(await inkDb.clips.get(liveClip.id)).toEqual({ ...liveClip, imageBlobHash: hashValue });
-    expect(await inkDb.images.get(liveImage.id)).toEqual({ ...liveImage, imageBlobHash: hashValue });
+    expect(await inkDb.clips.get(liveClip.id)).toEqual({ ...liveClip, imageBlobHash: hashValue, updatedAt: expect.any(Number) });
+    expect(await inkDb.images.get(liveImage.id)).toEqual({ ...liveImage, imageBlobHash: hashValue, updatedAt: expect.any(Number) });
     expect(await inkDb.syncOps.filter(({ collection }) => collection === 'workspaceSnapshots').count()).toBe(0);
 
     await deleteWorkspaceSnapshot(manual.id);

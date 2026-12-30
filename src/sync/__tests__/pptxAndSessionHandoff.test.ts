@@ -320,11 +320,12 @@ describe('Wave 3B sync integration', () => {
       const since = Number(request.searchParams.get('since'));
       return Response.json({ operations: entries.filter(({ cursor }) => cursor > since), cursor: entries.length, hasMore: false });
     }));
-    append(createSyncOperation('spatialLinks', 'study', link.id, link), createSyncOperation('toolPresets', preset.id, preset.id, preset),
+    const linkOp = createSyncOperation('spatialLinks', 'study', link.id, link, 20);
+    append(linkOp, createSyncOperation('toolPresets', preset.id, preset.id, preset),
       createSyncOperation('workspaceSnapshots', 'study', snapshot.id, snapshot),
       createSyncOperation('workspaces', session.id, session.id, session, session.updatedAt));
     await syncWorkspace({ serverUrl });
-    expect(await inkDb.spatialLinks.get(link.id)).toEqual(link);
+    expect(await inkDb.spatialLinks.get(link.id)).toEqual({ ...link, updatedAt: linkOp.timestamp });
     expect(await inkDb.toolSets.get(preset.id)).toEqual(preset);
     expect(await inkDb.workspaceSnapshots.get(snapshot.id)).toBeUndefined();
     expect((await inkDb.kv.get(REMOTE_SESSION_KV_KEY))?.value).toEqual(session);
