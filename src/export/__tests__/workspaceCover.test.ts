@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
 import type { InkDocument } from '../../types/ink';
+import { useInkStore } from '../../store/useInkStore';
 import { defaultReadingState } from '../../store/libraryState';
 import { resourceForDockTab, resolveStudyWorkspace } from '../../store/workspaceModel';
 import { activateTab, listAllGroups } from '../../store/dockLayout';
@@ -55,6 +56,7 @@ describe('workspace cover pane images', () => {
   const thumbnail = { sha256: 'pdf-hash', page: 3, key: 'pdf-hash:3', dataUrl: 'data:image/webp;base64,AA==' };
 
   afterEach(() => {
+    resetWritingFreezeForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -168,6 +170,29 @@ describe('workspace cover pane images', () => {
     expect(decode).toHaveBeenCalledWith('blob:selection');
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:selection');
     expect(draw).not.toHaveBeenCalled();
+  });
+
+  it('returns null immediately while writing is frozen', async () => {
+    mockCanvas();
+    enterWritingFreeze();
+    await expect(composeWorkspaceCover(laidOutDocument())).resolves.toBeNull();
+  });
+
+  it('samples a 5000 stroke board before starting cover rendering', async () => {
+    mockCanvas();
+    const strokes = Array.from({ length: 5000 }, (_, index) => ({
+      id: `stroke-${index}`, targetId: 'board:laid-out', layerId: 'main',
+      brush: { id: 'fountain', name: 'Fountain', kind: 'fountain', color: '#222', size: 4, opacity: 1, smoothing: 0 },
+      points: [], bbox: { minX: index, minY: index, maxX: index + 1, maxY: index + 1 },
+    }));
+    useInkStore.setState({ strokesByTarget: { 'board:laid-out': strokes as never } });
+    vi.spyOn(vectorExport, 'computeContentBounds').mockReturnValue({ minX: 0, minY: 0, maxX: 1000, maxY: 1000 });
+    const preview = document.createElement('canvas');
+    const render = vi.spyOn(clipboard, 'renderWorkspaceCoverPreview').mockResolvedValue(preview);
+
+    await expect(composeWorkspaceCover(laidOutDocument())).resolves.toBe('data:image/webp;base64,AA==');
+    expect(render).toHaveBeenCalledOnce();
+    expect(render.mock.calls[0][0].strokes).toHaveLength(300);
   });
 });
 

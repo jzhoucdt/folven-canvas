@@ -2,6 +2,13 @@ import { createContext, useContext } from 'react';
 import { createStore, useStore } from 'zustand';
 import type { SyncProgressState } from './syncProgress';
 
+export interface ManualSyncResult {
+  repairedBlobs?: number;
+  pendingChanges?: number;
+}
+
+export type ManualSyncHandler = () => void | string | ManualSyncResult | Promise<void | string | ManualSyncResult>;
+
 interface SyncDisplay {
   status?: string;
   progress?: SyncProgressState;
@@ -34,6 +41,6 @@ export function createSyncDisplay() {
 
 export function useSyncDisplay() {
   const { status, progress, diagnostic, pending } = useStore(useContext(SyncDisplayContext));
-  const waiting = pending > 0 && (!progress || ['done', 'pending', 'idle'].includes(progress.stage));
+  const waiting = pending > 0 && !progress?.conflictBlocked && (!progress || ['done', 'pending', 'idle'].includes(progress.stage));
   return { status: waiting ? `${pending} 条更改待上传` : status, progress: waiting ? undefined : progress, diagnostic };
 }

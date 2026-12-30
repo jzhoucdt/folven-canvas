@@ -5,6 +5,7 @@ import { inkDb, type InkOSDB } from './inkDb';
 import { enqueueLegacyStrokeIdsForCleanup } from './legacyStrokeCleanup';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { normalizePageFrame } from '../store/pageFrames';
+import { compactStroke, createStrokeInterner } from '../engine/compactStrokeStore';
 
 /** Read the root, indexed children, and documents explicitly referenced by the root. */
 export async function readWorkspaceDocuments(workspaceId: string, db: InkOSDB): Promise<InkDocument[]> {
@@ -100,10 +101,11 @@ export async function readTargetRows<T extends { id: string; targetId: CanvasTar
 
 export async function readTargetStrokes(db: InkOSDB, scope: WorkspaceContentScope): Promise<Stroke[]> {
   const rows = new Map<string, Stroke>();
+  const interner = createStrokeInterner();
   const legacyIds: string[] = [];
   await forEachTargetRow(db.strokes, scope, (stroke) => {
     if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
-    rows.set(stroke.id, stripLegacyTranscriptionStrokeIds(stroke));
+    rows.set(stroke.id, compactStroke(stripLegacyTranscriptionStrokeIds(stroke), interner));
   });
   if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(db, legacyIds);
   return [...rows.values()];

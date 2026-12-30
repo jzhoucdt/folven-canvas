@@ -3,25 +3,55 @@ import { releaseCanvas } from '../pdf/pdfClipCapture';
 import { renderPdfPage, retainPdfPage } from '../pdf/pdfPageLifetime';
 import { pdfRasterPool, PdfRasterPriority } from '../pdf/pdfRasterPool';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 import { resolveStudyWorkspace, resourceForDockTab } from '../store/workspaceModel';
 import { resolveBoardPaper, useInkStore } from '../store/useInkStore';
 import type { InkDocument } from '../types/ink';
 import { decodeCoverBitmap } from '../utils/coverBitmap';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { area, computeContentBounds } from './vectorExport';
-import { dataUrl, decodeImage, selectionPng } from '../canvas/clipboard';
+import { dataUrl, decodeImage, renderWorkspaceCoverPreview, selectionPng } from '../canvas/clipboard';
 import { DOCX_CONTENT_STYLES, DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH } from '../engine/docxLayout';
 import { workspaceCoverDimensions, type WorkspaceCoverOptions } from './workspaceCover';
 
-async function canvasDataUrl(canvas: HTMLCanvasElement, type: string, quality: number): Promise<string | null> {
+const LARGE_BOARD_STROKES = 300;
+
+async function canvasDataUrl(encode: (type: string, quality: number) => Promise<Blob | null>,
+  signal: AbortSignal): Promise<string | null> {
+  for (const type of ['image/webp', 'image/jpeg']) {
+    signal.throwIfAborted();
+    const blob = await encode(type, 0.82);
+    signal.throwIfAborted();
+    if (blob?.type === type || (type === 'image/jpeg' && blob?.type === 'image/png')) return await dataUrl(blob);
+  }
+  return null;
+}
+
+async function encodeCover(canvas: HTMLCanvasElement, signal: AbortSignal): Promise<string | null> {
+  if (typeof OffscreenCanvas === 'function') {
+    let offscreen: OffscreenCanvas | undefined;
+    try {
+      offscreen = new OffscreenCanvas(canvas.width, canvas.height);
+      const context = offscreen.getContext('2d');
+      if (context && typeof offscreen.convertToBlob === 'function') {
+        context.drawImage(canvas, 0, 0);
+        const encode = offscreen.convertToBlob.bind(offscreen);
+        const cover = await canvasDataUrl((type, quality) => encode({ type, quality }), signal);
+        if (cover) return cover;
+      }
+    } catch {
+      signal.throwIfAborted();
+    } finally {
+      if (offscreen) offscreen.width = offscreen.height = 0;
+    }
+  }
   if (typeof canvas.toBlob !== 'function') return null;
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality));
-  return blob ? dataUrl(blob) : null;
+  return await canvasDataUrl((type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality)), signal);
 }
 
 type Rect = { x: number; y: number; width: number; height: number };
 
-function drawTree(ctx: CanvasRenderingContext2D, node: ReturnType<typeof resolveStudyWorkspace>['dockRoot'], rect: Rect,
+function drawTree(node: ReturnType<typeof resolveStudyWorkspace>['dockRoot'], rect: Rect,
   visit: (tabId: string | null, rect: Rect) => Promise<void>): Promise<void>[] {
   if (node.type === 'group') return [visit(node.activeTabId, rect)];
   const total = node.sizes.reduce((sum, size) => sum + size, 0) || node.children.length;
@@ -32,7 +62,7 @@ function drawTree(ctx: CanvasRenderingContext2D, node: ReturnType<typeof resolve
       ? { x: cursor, y: rect.y, width: rect.width * fraction, height: rect.height }
       : { x: rect.x, y: cursor, width: rect.width, height: rect.height * fraction };
     cursor += (node.direction === 'horizontal' ? part.width : part.height);
-    return Promise.all(drawTree(ctx, child, part, visit)).then(() => undefined);
+    return Promise.all(drawTree(child, part, visit)).then(() => undefined);
   });
 }
 
@@ -56,7 +86,8 @@ function releaseCoverImage(image: CoverImage | null) {
   else if (image && 'close' in image) image.close();
 }
 
-async function pdfPageImage(document: InkDocument, pageNumber: number, width: number, height: number): Promise<CoverImage | null> {
+async function pdfPageImage(document: InkDocument, pageNumber: number, width: number, height: number,
+  signal: AbortSignal): Promise<CoverImage | null> {
   const hash = document.sourceSha256;
   if (!hash) return null;
   const pageId = listPdfPages(document.pageCount, document.virtualPages, document.hiddenPages)[pageNumber - 1]?.id;
@@ -65,33 +96,37 @@ async function pdfPageImage(document: InkDocument, pageNumber: number, width: nu
   for (const candidate of [`${key}:hi`, key]) {
     try {
       const cached = await inkDb.thumbnails.get(candidate);
+      signal.throwIfAborted();
       if (cached?.dataUrl) return await decodeCoverImage(cached.dataUrl);
     } catch {
-      continue;
+      signal.throwIfAborted();
     }
   }
   const stored = await inkDb.blobs.get(hash);
+  signal.throwIfAborted();
   if (!stored?.blob) return null;
   const bytes = new Uint8Array(await stored.blob.arrayBuffer());
+  signal.throwIfAborted();
   const { loadPdf } = await import('../pdf/pdfLoader');
+  signal.throwIfAborted();
   const task = loadPdf(bytes);
   try {
     const pdf = await task.promise;
+    signal.throwIfAborted();
     if (pageId > pdf.numPages) return null;
     const page = await pdf.getPage(pageId);
     const release = retainPdfPage(page);
     try {
+      signal.throwIfAborted();
       const base = page.getViewport({ scale: 1 });
       const scale = Math.min(width / base.width, height / base.height);
       const viewport = page.getViewport({ scale });
       const canvas = window.document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width));
       canvas.height = Math.max(1, Math.ceil(viewport.height));
-      const controller = new AbortController();
       try {
         await pdfRasterPool.schedule({ pixels: canvas.width * canvas.height, priority: PdfRasterPriority.Thumbnail,
-          signal: controller.signal,
-          run: (signal) => renderPdfPage(page, { canvas, viewport }, signal) }).promise;
+          signal, run: (renderSignal) => renderPdfPage(page, { canvas, viewport }, renderSignal) }).promise;
         return canvas;
       } catch (error) {
         releaseCanvas(canvas);
@@ -116,12 +151,19 @@ function serializeHtml(node: Node): string {
   return `<${tag}${attributes}>${[...element.childNodes].map(serializeHtml).join('')}</${tag}>`;
 }
 
-async function docxPageImage(document: InkDocument, pageNumber: number, width: number, height: number): Promise<HTMLCanvasElement | null> {
+async function docxPageImage(document: InkDocument, pageNumber: number, width: number, height: number,
+  signal: AbortSignal): Promise<HTMLCanvasElement | null> {
   const hash = document.sourceSha256;
   if (!hash) return null;
   const stored = await inkDb.blobs.get(hash);
+  signal.throwIfAborted();
   if (!stored?.blob) return null;
-  const converted = await (await import('../engine/docxConverter')).convertDocx(new Uint8Array(await stored.blob.arrayBuffer()));
+  const { convertDocx } = await import('../engine/docxConverter');
+  signal.throwIfAborted();
+  const bytes = new Uint8Array(await stored.blob.arrayBuffer());
+  signal.throwIfAborted();
+  const converted = await convertDocx(bytes);
+  signal.throwIfAborted();
   const html = converted.pages[pageNumber - 1];
   if (!html) return null;
 
@@ -137,9 +179,9 @@ async function docxPageImage(document: InkDocument, pageNumber: number, width: n
     const image = new Image();
     image.src = objectUrl;
     await image.decode();
-    const controller = new AbortController();
+    signal.throwIfAborted();
     await pdfRasterPool.schedule({ pixels: canvas.width * canvas.height, priority: PdfRasterPriority.Thumbnail,
-      signal: controller.signal, run: () => {
+      signal, run: () => {
         const context = canvas.getContext('2d');
         if (!context) throw new Error('DOCX cover canvas unavailable');
         context.drawImage(image, 0, 0, canvas.width, canvas.height);
@@ -155,6 +197,12 @@ async function docxPageImage(document: InkDocument, pageNumber: number, width: n
 
 /** Compose the resolved dock tree into a 16:9 home-card cover. Errors are intentionally swallowed. */
 export async function composeWorkspaceCoverImpl(doc: InkDocument, options: WorkspaceCoverOptions = {}): Promise<string | null> {
+  if (isWritingFrozen()) return null;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const unsubscribe = subscribeWritingFreeze((frozen) => {
+    if (frozen) controller.abort();
+  });
   let canvas: HTMLCanvasElement | undefined;
   try {
     const docs = [doc, ...useInkStore.getState().documents.filter(({ id }) => id !== doc.id)];
@@ -169,11 +217,13 @@ export async function composeWorkspaceCoverImpl(doc: InkDocument, options: Works
     ctx.fillStyle = '#f3f0e8';
     ctx.fillRect(0, 0, size.width, size.height);
     const tabs = new Map<string, ReturnType<typeof resourceForDockTab>>();
-    for (const group of (await import('../store/dockLayout')).listAllGroups(config.dockRoot)) {
+    const { listAllGroups } = await import('../store/dockLayout');
+    signal.throwIfAborted();
+    for (const group of listAllGroups(config.dockRoot)) {
       for (const tab of group.tabs) tabs.set(tab.id, resourceForDockTab(tab, config));
     }
     const paint = async (tabId: string | null, rect: Rect) => {
-      if (!tabId) return;
+      if (!tabId || signal.aborted) return;
       const resource = tabs.get(tabId);
       if (!resource || resource.kind === 'companion') return;
       const x = Math.round(rect.x); const y = Math.round(rect.y);
@@ -184,42 +234,56 @@ export async function composeWorkspaceCoverImpl(doc: InkDocument, options: Works
           const target = docs.find((item) => item.id === (resource.docId ?? resource.id));
           if (target?.kind === 'pdf') {
             const page = target.readingState?.page ?? 1;
-            image = await pdfPageImage(target, page, width, height);
+            image = await pdfPageImage(target, page, width, height, signal);
           } else if (target?.kind === 'docx') {
-            image = await docxPageImage(target, target.readingState?.page ?? 1, width, height);
+            image = await docxPageImage(target, target.readingState?.page ?? 1, width, height, signal);
           }
         } else if (resource.kind === 'canvas') {
           const targetId = resource.legacyTargetId ?? resource.targetId;
           if (targetId) {
             const { captureBoardCover, getTargetContent } = await import('./exportEngine');
+            signal.throwIfAborted();
             const selection = getTargetContent(targetId);
             const bounds = computeContentBounds(selection, 24);
             if (bounds) {
-              const scale = Math.min(width / area(bounds).width, height / area(bounds).height);
-              const pageFramePreview = await loadPageFramePreviews(selection.pageFrames, scale);
-              const png = await selectionPng(selection, { bounds, padding: 0, scale, pageFramePreview,
-                paper: resolveBoardPaper(useInkStore.getState(), doc), layers: doc.layers });
-              image = await decodeCoverImage(png);
+              const board = area(bounds);
+              const scale = Math.min(width / board.width, height / board.height);
+              const pageFramePreview = await loadPageFramePreviews(selection.pageFrames, scale, signal);
+              signal.throwIfAborted();
+              const renderOptions = { bounds, padding: 0, scale, pageFramePreview, signal,
+                paper: resolveBoardPaper(useInkStore.getState(), doc), layers: doc.layers };
+              if (selection.strokes.length > LARGE_BOARD_STROKES) {
+                const last = selection.strokes.length - 1;
+                const strokes = Array.from({ length: LARGE_BOARD_STROKES }, (_, index) =>
+                  selection.strokes[Math.round(index * last / (LARGE_BOARD_STROKES - 1))]);
+                image = await renderWorkspaceCoverPreview({ ...selection, strokes }, renderOptions);
+              } else {
+                const png = await selectionPng(selection, renderOptions);
+                signal.throwIfAborted();
+                image = await decodeCoverImage(png);
+              }
             } else if (targetId === `board:${doc.id}`) {
-              const cover = await captureBoardCover(doc);
+              const cover = await captureBoardCover(doc, signal);
+              signal.throwIfAborted();
               if (cover) image = await decodeCoverImage(cover);
             }
           }
         }
-        if (image) ctx.drawImage(image, x, y, width, height);
+        if (image && !signal.aborted) ctx.drawImage(image, x, y, width, height);
       } catch {
         // Keep the pane's neutral paper background when page rasterization fails.
       } finally {
         releaseCoverImage(image);
       }
     };
-    await Promise.all(drawTree(ctx, config.dockRoot, { x: 0, y: 0, width: size.width, height: size.height }, paint));
-    const webp = await canvasDataUrl(canvas, 'image/webp', 0.82);
-    if (webp?.startsWith('data:image/webp')) return webp;
-    return await canvasDataUrl(canvas, 'image/jpeg', 0.82);
+    await Promise.all(drawTree(config.dockRoot, { x: 0, y: 0, width: size.width, height: size.height }, paint));
+    signal.throwIfAborted();
+    const cover = await encodeCover(canvas, signal);
+    return signal.aborted ? null : cover;
   } catch {
     return null;
   } finally {
+    unsubscribe();
     if (canvas) releaseCanvas(canvas);
   }
 }

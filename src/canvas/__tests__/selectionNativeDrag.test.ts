@@ -86,6 +86,24 @@ describe('selection native drag payload', () => {
     expect(invoke).toHaveBeenCalledWith('end_pointer_drag_preview');
   });
 
+  it('waits for an in-flight pen preview to begin before ending it and returning the physical release point', async () => {
+    let finishStart!: () => void;
+    const point = { screenX: -640, screenY: 192 };
+    invoke.mockImplementation((command: string) => command === 'begin_pointer_drag_preview'
+      ? new Promise<void>((resolve) => { finishStart = resolve; }) : Promise.resolve(point));
+    const start = beginPointerDragPreview({ stagedId: 'staged-1', clientX: 12, clientY: 14 });
+    const release = { clientX: -320, clientY: 96, viewportWidth: 960, viewportHeight: 540, dpr: 2 };
+    const end = endPointerDragPreview(release);
+
+    await Promise.resolve();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    finishStart();
+
+    await expect(start).resolves.toBe(true);
+    await expect(end).resolves.toEqual(point);
+    expect(invoke).toHaveBeenLastCalledWith('end_pointer_drag_preview', release);
+  });
+
   it('invokes pane drop and clipboard copy commands with their staged payloads', async () => {
     await dropPngIntoWebPane({ label: 'pane-1', stagedId: 'staged-1', localX: 6, localY: 9 });
     await copyDragPngToClipboard('staged-1');
@@ -104,6 +122,44 @@ describe('selection native drag payload', () => {
     isTauri.mockReturnValue(false);
     await expect(dropPngIntoAnyWebPaneAtCursor({ stagedId: 'staged-1' })).resolves.toBe(false);
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 'cancelled', overWebPane: true, dropEffect: 0, handled: true, expected: 'dropped-webpane' },
+    { status: 'cancelled', overWebPane: false, dropEffect: 0, handled: true, expected: 'dropped-webpane' },
+    { status: 'dropped', overWebPane: false, dropEffect: 0, handled: true, expected: 'dropped-webpane' },
+    { status: 'cancelled', overWebPane: false, dropEffect: 0, handled: false, expected: 'cancelled' },
+  ] as const)('routes $status with effect $dropEffect to the recorded pane point and returns $expected', async ({ handled, expected, ...result }) => {
+    const point = { screenX: -480, screenY: 144 };
+    const blob = new Blob(['png'], { type: 'image/png' });
+    invoke.mockResolvedValueOnce({ ...result, ...point, stagedId: 'from-native' }).mockResolvedValueOnce(handled);
+
+    await expect(startSelectionNativeDrag({ blob, pointerType: 'mouse' })).resolves.toBe(expected);
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenNthCalledWith(2, 'drop_png_into_any_web_pane_at_cursor', { stagedId: 'from-native', ...point });
+  });
+
+  it.each([
+    { status: 'dropped', dropEffect: 1, screenX: 80, screenY: 120 },
+    { status: 'cancelled', dropEffect: 0 },
+  ] as const)('sends no synthetic drop after a native success or explicit cancellation ($status)', async (result) => {
+    invoke.mockResolvedValue(result);
+    const blob = new Blob(['png'], { type: 'image/png' });
+
+    await expect(startSelectionNativeDrag({ blob, stagedId: 'staged-1' })).resolves.toBe(result.status);
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the pre-staged ID for an internal mouse drop', async () => {
+    const point = { screenX: 80, screenY: 120 };
+    invoke.mockResolvedValueOnce({ status: 'cancelled', dropEffect: 0, overWebPane: true, ...point }).mockResolvedValueOnce(true);
+    const blob = new Blob(['png'], { type: 'image/png' });
+
+    await expect(startSelectionNativeDrag({ blob, stagedId: 'staged-1' })).resolves.toBe('dropped-webpane');
+
+    expect(invoke).toHaveBeenNthCalledWith(2, 'drop_png_into_any_web_pane_at_cursor', { stagedId: 'staged-1', ...point });
   });
 
   it('passes physical screen origin and staged metadata without copying after native release', async () => {

@@ -60,25 +60,25 @@ it('preserves a document reference on a workspace canvas through backup and SVG 
   expect(content.docRefs).toEqual([card]);
   const bounds = computeContentBounds(content);
   expect(bounds).not.toBeNull();
-  const svg = generateSvg(content, bounds!, undefined, 1, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
+  const svg = await generateSvg(content, bounds!, undefined, 1, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
   expect(svg).toContain('Research &amp; Notes');
   expect(svg).toContain('rotate(45)');
   expect(svg).toContain('height="80" preserveAspectRatio="xMidYMid meet"');
 });
 
-it('reserves three digits for exported clip badges and expands for longer page numbers', () => {
-  function badgeWidth(page: number) {
+it('reserves three digits for exported clip badges and expands for longer page numbers', async () => {
+  async function badgeWidth(page: number) {
     const content: InkSelection = { ...emptySelection, clips: [{
       id: 'clip', targetId: 'workspace-canvas:source:appendix', sourceDocId: 'source', sourcePage: page,
       sourceRect: { minX: 0, minY: 0, maxX: 160, maxY: 60 }, imageDataUrl: 'data:image/png;base64,AAAA',
       x: 0, y: 0, width: 160, height: 60, createdAt: 1,
     }] };
-    const svg = generateSvg(content, computeContentBounds(content)!);
+    const svg = await generateSvg(content, computeContentBounds(content)!);
     expect(svg).toContain(`>P.${page}</text>`);
     return Number(svg.match(/<rect x="5" y="5" width="(\d+)"/)?.[1]);
   }
-  expect(badgeWidth(99)).toEqual(badgeWidth(144));
-  expect(badgeWidth(1000)).toBeGreaterThan(badgeWidth(144));
+  expect(await badgeWidth(99)).toEqual(await badgeWidth(144));
+  expect(await badgeWidth(1000)).toBeGreaterThan(await badgeWidth(144));
 });
 
 it('preserves a page frame reference and exports its geometry when its source is unavailable', async () => {
@@ -92,9 +92,9 @@ it('preserves a page frame reference and exports its geometry when its source is
   expect(content.pageFrames[0]).not.toHaveProperty('imageDataUrl');
   const bounds = computeContentBounds(content);
   expect(bounds).not.toBeNull();
-  const placeholder = generateSvg(content, bounds!);
+  const placeholder = await generateSvg(content, bounds!);
   expect(placeholder).toContain('PDF · P.3 · linked&amp;source');
   expect(placeholder).toContain('rotate(45)');
-  const svg = generateSvg(content, bounds!, undefined, 1, undefined, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
+  const svg = await generateSvg(content, bounds!, undefined, 1, undefined, undefined, () => 'data:image/png;base64,iVBORw0KGgo=');
   expect(svg).toContain('width="240" height="144" preserveAspectRatio="xMidYMid meet"');
 });

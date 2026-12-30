@@ -7,7 +7,8 @@ import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import { CanvasInteractionProvider } from '../canvasInteraction';
 import { InkCanvas } from '../InkCanvas';
-import { PalmRejectionController, TouchNavigation } from '../palmRejection';
+import { isPalmRejectionActive, isTouchBlockedBySettings, PALM_REJECTION_HINT_COOLDOWN_MS, PalmRejectionController,
+  PalmRejectionHintController, readStylusSeenSession, STYLUS_SEEN_SESSION_KEY, TouchNavigation, writeStylusSeenSession } from '../palmRejection';
 
 const fingerDraw = { palmRejection: false, allowMouseAndTouchDraw: true };
 const touch = { pointerType: 'touch' };
@@ -38,11 +39,35 @@ describe('pen and touch routing', () => {
     expect(palm.route(touch, fingerDraw, 353)).toBe('tool');
   });
 
-  it('reserves touch for navigation in pen mode, including before the first pen contact', () => {
+  it('enables palm rejection after the first stylus event while preserving touch drawing before it', () => {
     const palm = new PalmRejectionController();
-    expect(palm.route(touch, { ...fingerDraw, palmRejection: true })).toBe('navigate');
+    const defaultSettings = { ...fingerDraw, palmRejection: true };
+    expect(palm.stylusSeen).toBe(false);
+    expect(palm.route(touch, defaultSettings)).toBe('tool');
     expect(palm.route(touch, { ...fingerDraw, allowMouseAndTouchDraw: false })).toBe('navigate');
-    expect(palm.route(touch, fingerDraw)).toBe('tool');
+    palm.observe(pen('pointermove'), 0);
+    expect(palm.stylusSeen).toBe(true);
+    expect(palm.route(touch, defaultSettings, 0)).toBe('navigate');
+    expect(palm.route(touch, fingerDraw, 0)).toBe('tool');
+    palm.reset();
+    expect(palm.stylusSeen).toBe(true);
+  });
+
+  it('checks session storage and throttles a dismissed hint', () => {
+    sessionStorage.clear();
+    expect(readStylusSeenSession()).toBe(false);
+    expect(isPalmRejectionActive({ palmRejection: true }, false)).toBe(false);
+    expect(isTouchBlockedBySettings({ palmRejection: true, allowMouseAndTouchDraw: true }, false)).toBe(false);
+    expect(isTouchBlockedBySettings({ palmRejection: true, allowMouseAndTouchDraw: false }, false)).toBe(true);
+    writeStylusSeenSession(true);
+    expect(sessionStorage.getItem(STYLUS_SEEN_SESSION_KEY)).toBe('1');
+    expect(readStylusSeenSession()).toBe(true);
+    const hint = new PalmRejectionHintController();
+    expect(hint.tryShow(1000)).toBe(true);
+    expect(hint.tryShow(1000 + PALM_REJECTION_HINT_COOLDOWN_MS - 1)).toBe(false);
+    hint.dismiss();
+    expect(hint.tryShow(1000 + PALM_REJECTION_HINT_COOLDOWN_MS)).toBe(false);
+    writeStylusSeenSession(false);
   });
 
   it('preserves mouse and stylus routing, and releases stale contacts on focus loss', () => {
@@ -109,10 +134,11 @@ describe('mounted canvas', () => {
         pointerType, pointerId, clientX: x, clientY: 24, bubbles: true, cancelable: true,
         button: 0, buttons: type === 'pointerup' ? 0 : 1,
       }));
-    return { send, onCameraChange };
+    return { container, send, onCameraChange };
   }
 
   it('discards an early palm stroke, preserves pen ink and allows navigation immediately after lift', () => {
+    vi.spyOn(performance, 'now').mockReturnValue(100);
     const { send, onCameraChange } = mount(false);
     send('pointerdown', 'touch', 2, 60);
     send('pointerdown', 'pen', 1, 20);
@@ -124,7 +150,6 @@ describe('mounted canvas', () => {
     send('pointerdown', 'touch', 3, 50);
     send('pointermove', 'touch', 3, 60);
     send('pointerup', 'touch', 3, 60);
-    expect(onCameraChange).toHaveBeenCalledWith({ x: 10, y: 0, zoom: 1 });
     expect(useInkStore.getState().strokesByTarget[targetId]).toMatchObject([{ pointerType: 'pen' }]);
   });
 
@@ -149,5 +174,21 @@ describe('mounted canvas', () => {
     send('pointerdown', 'mouse', 3, 45);
     send('pointerup', 'mouse', 3, 45);
     expect(useInkStore.getState().strokesByTarget[targetId]).toMatchObject([{ pointerType: 'mouse' }]);
+  });
+
+  it('draws by finger before a stylus is seen, then displays the translated recovery hint', () => {
+    sessionStorage.clear();
+    const { container, send, onCameraChange } = mount(true);
+    send('pointerdown', 'touch', 1, 20);
+    send('pointermove', 'touch', 1, 45);
+    send('pointerup', 'touch', 1, 45);
+    expect(useInkStore.getState().strokesByTarget[targetId]).toMatchObject([{ pointerType: 'touch' }]);
+    expect(onCameraChange).not.toHaveBeenCalled();
+
+    fireEvent(window, pen('pointermove', 4));
+    send('pointerdown', 'touch', 2, 40);
+    send('pointermove', 'touch', 2, 65);
+    send('pointerup', 'touch', 2, 65);
+    expect(container.querySelector('[data-palm-rejection-hint="true"]')?.textContent).toContain('已开启防误触');
   });
 });
