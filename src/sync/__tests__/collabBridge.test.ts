@@ -217,6 +217,55 @@ it('retries a guest operation after the WebSocket send fails', async () => {
   expect(await guestDb.syncOps.count()).toBe(1);
 });
 
+it('keeps guest export policy synchronized on welcome and live room-config changes', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const restricted = { ...bootstrap, share: { ...share, allow_fork_export: false } };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(restricted)));
+  dispose = await mountGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap: restricted });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null, allow_fork_export: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(true);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null, allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+});
+
+it.each(['rotated', 'revoked'] as const)('always keeps owner export policy enabled across mount, welcome, room-config and %s reconnect', async (reason) => {
+  await personalDb.open();
+  await personalDb.documents.put(shared);
+  const restricted = { ...share, allow_fork_export: false, protect_owner_layer: true };
+  const summary: ShareSummary = { ...restricted, createdAt: 1, updatedAt: 2, revoked: false, participants: [] };
+  useCollabStore.getState().setActiveShare(workspaceId, summary);
+  vi.stubGlobal('WebSocket', RoomSocket);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ share: summary, shares: [summary] })));
+  dispose = mountOwnerCollabRoom({ serverUrl, authToken: 'owner-token' }, summary, 'Owner');
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  let socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, role: 'owner', allow_fork_export: false, protect_owner_layer: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null,
+    allow_fork_export: false, protect_owner_layer: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  socket.receive({ type: 'room-closed', reason });
+  await vi.waitFor(() => expect(RoomSocket.socket).not.toBe(socket));
+  socket = RoomSocket.socket;
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  socket.open();
+  socket.receive({ ...welcome, role: 'owner', allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+});
+
 it.each([15, 16])('compares the bundle cursor with the room watermark %i before replaying live edits', async (roomCursor) => {
   await personalDb.open();
   vi.stubGlobal('WebSocket', RoomSocket);
