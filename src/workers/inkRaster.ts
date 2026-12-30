@@ -208,6 +208,7 @@ interface CachedStroke {
   zoom?: number;
   engineV2?: boolean;
   geometry?: PreparedStrokeGeometry;
+  geometryBytes?: number;
 }
 
 export class InkRasterCache {
@@ -238,7 +239,8 @@ export class InkRasterCache {
 
   private deleteGeometry(entry: CachedStroke): void {
     if (!entry.geometry) return;
-    this.geometryBytes = Math.max(0, this.geometryBytes - estimateRasterGeometryBytes(entry));
+    this.geometryBytes = Math.max(0, this.geometryBytes - (entry.geometryBytes ?? estimateRasterGeometryBytes(entry)));
+    entry.geometryBytes = undefined;
     strokeGeometryCache.deleteCustomGeometryPath(entry.geometry);
     strokeGeometryCache.deleteStroke(entry.stroke.id);
     entry.geometry = undefined;
@@ -371,7 +373,9 @@ export class InkRasterCache {
         if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
           this.deleteGeometry(entry);
           entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
-          this.geometryBytes += estimateRasterGeometryBytes(entry);
+          const added = estimateRasterGeometryBytes(entry);
+          entry.geometryBytes = added;
+          this.geometryBytes += added;
           entry.zoom = geometryZoom;
           entry.engineV2 = engineV2;
           this.geometryOrder.delete(stroke.id);
@@ -394,7 +398,18 @@ export class InkRasterCache {
       }
       return { stroke, geometry, opacity: opacities?.[index] };
     });
-    return { id, kind: 'bitmap', bitmap: rasterizeInkTile({ ...tile, strokes }, true) };
+    const bitmap = rasterizeInkTile({ ...tile, strokes }, true);
+    // Caching a Path2D can drop the outline arrays from the retained geometry.
+    for (const entry of entries) {
+      if (!entry.geometry) continue;
+      const post = estimateRasterGeometryBytes(entry);
+      const prev = entry.geometryBytes ?? post;
+      if (post !== prev) {
+        entry.geometryBytes = post;
+        this.geometryBytes = Math.max(0, this.geometryBytes + (post - prev));
+      }
+    }
+    return { id, kind: 'bitmap', bitmap };
   }
 }
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../strokeRenderer';
 import { InkRasterCache, maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
+import { estimatePreparedGeometryBytes } from '../../workers/inkGeometry';
 import { getCompactPointsBacking, isCompactStrokePoints } from '../../engine/compactStrokeStore';
 
 vi.mock('../strokeRenderer', () => ({
@@ -170,6 +171,40 @@ describe('static ink raster worker', () => {
     const cached = cache as unknown as { strokes: Map<string, { geometry?: unknown }> };
     expect([...cached.strokes.values()].filter((entry) => entry.geometry).length).toBeLessThanOrEqual(maxCachedRasterGeometry);
     expect(cached.strokes.size).toBe(strokes.length);
+  });
+
+  it('accounts for dropped outlines immediately and releases all geometry bytes on eviction', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const tile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+    const render = { kind: 'render' as const, id: 1, tile, strokeIds: [stroke.id] };
+    const evictions = [
+      () => cache.trim(maxCachedRasterStrokes, 0),
+      () => cache.evictToBytes(0, Number.POSITIVE_INFINITY),
+      () => cache.remove([stroke.id]),
+    ];
+
+    for (const evict of evictions) {
+      let postDropBytes = 0;
+      vi.mocked(drawStroke).mockImplementationOnce((_ctx, _stroke, _darkPaper, _cachePaths, geometry) => {
+        if (!geometry) throw new Error('Expected prepared geometry for the cached stroke');
+        const beforeDrop = estimatePreparedGeometryBytes(geometry);
+        geometry.outline = undefined;
+        geometry.outlineSubpaths = undefined;
+        const afterDrop = estimatePreparedGeometryBytes(geometry);
+        expect(afterDrop).toBeLessThan(beforeDrop);
+        postDropBytes = afterDrop + 256 + stroke.points.length * 24;
+      });
+      expect(cache.render({ ...render, delta: packRasterStrokes([stroke]) }).kind).toBe('bitmap');
+      expect(postDropBytes).toBeGreaterThan(0);
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+
+      expect(cache.render(render).kind).toBe('bitmap');
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+      evict();
+      expect(cache.getBytes().geometryBytes).toBe(0);
+    }
   });
 
   it('does not prepare or retain geometry for batched overview strokes', () => {
