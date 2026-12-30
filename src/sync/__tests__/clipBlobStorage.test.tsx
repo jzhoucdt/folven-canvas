@@ -97,8 +97,8 @@ describe('clip and canvas image blob storage', () => {
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.includes('/api/blobs/') && url.includes('/url?')) return new Response(null, { status: 404 });
-      if (url.endsWith(`/api/blobs/${metadata.imageSha256}`)) return new Response(null, { status: 403 });
-      if (url.endsWith(`/api/share/guest-token/blobs/${metadata.imageSha256}`)) {
+      if (url.endsWith(`/api/blobs/${metadata.imageSha256}?redirect=false`)) return new Response(null, { status: 403 });
+      if (url.endsWith(`/api/share/guest-token/blobs/${metadata.imageSha256}?redirect=false`)) {
         return new Response(bytes, { headers: { 'Content-Type': 'image/png' } });
       }
       return new Response(null, { status: 404 });
@@ -106,7 +106,11 @@ describe('clip and canvas image blob storage', () => {
     vi.stubGlobal('fetch', fetchMock);
     render(<ImageProbe value={{ ...image, ...metadata, imageDataUrl: '' }} />);
     await waitFor(() => expect(screen.getByAltText('probe').getAttribute('src')).toBe('blob:cached-image'));
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/api/share/guest-token/blobs/${metadata.imageSha256}`))).toBe(true);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      `${serverUrl}/api/blobs/${metadata.imageSha256}/url?ttl=1800&purpose=view`,
+      `${serverUrl}/api/blobs/${metadata.imageSha256}?redirect=false`,
+      `${serverUrl}/api/share/guest-token/blobs/${metadata.imageSha256}?redirect=false`,
+    ]);
     await waitFor(async () => expect(await inkDb.blobs.get(metadata.imageSha256)).toBeDefined());
   });
 

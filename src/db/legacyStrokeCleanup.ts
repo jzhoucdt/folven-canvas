@@ -1,6 +1,7 @@
 import type { Collection } from 'dexie';
 import { inkDb, type InkOSDB } from './inkDb';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { hasLegacyStrokeIdsInSyncOp, stripSyncOperationLegacyPayload } from '../sync/legacySyncPayload';
 
 const BATCH_SIZE = 32;
@@ -79,7 +80,7 @@ async function cleanStrokeBatch(db: InkOSDB, ids: string[]): Promise<void> {
     const rows = await db.strokes.bulkGet(ids);
     const cleaned = rows.flatMap((row) => row && hasLegacyTranscriptionStrokeIds(row)
       ? [stripLegacyTranscriptionStrokeIds(row)] : []);
-    if (cleaned.length) await db.strokes.bulkPut(cleaned);
+    if (cleaned.length) await db.strokes.bulkPut(cleaned.map(toPlainStroke));
   });
 }
 

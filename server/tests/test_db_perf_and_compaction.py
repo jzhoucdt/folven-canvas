@@ -5,7 +5,7 @@ import json
 from fastapi.testclient import TestClient
 import pytest
 
-from server.app.collab_canvas import canvas_privacy
+from server.app.collab_canvas import canvas_authorship, canvas_privacy
 from server.app.db import Database
 from server.app.main import create_app
 from server.app.services.acl_service import UserIdentity
@@ -152,6 +152,87 @@ def test_canvas_privacy_reads_indexed_private_markers_without_like(db):
     assert privacy.has_private
     assert any("private_canvas_operations" in sql for sql in statements)
     assert not any("operations" in sql.lower() and "like" in sql.lower() for sql in statements)
+
+
+def test_canvas_authorship_chunks_legacy_lookups_and_preserves_newest_matching_author(db):
+    owner_ops = [_operation(f"ink-{i:04}") for i in range(1_205)]
+    special_ops = {
+        op_id: _operation(op_id) for op_id in (
+            "shared-newest", "owner-newest", "owner-past-shared-head", "shared-only", "unrelated", "composed",
+        )
+    }
+    special_ops["composed"]["authorUserId"] = "snapshot-author"
+    special_ops["composed"]["value"] = {"authorUserId": "original-author"}
+    modern = {**_operation("modern"), "authorUserId": "modern", "authorName": "Modern Author"}
+    document = _operation("doc", collection="documents")
+    inputs = [*owner_ops, *special_ops.values(), modern, document]
+    with db.transaction(write=True) as run:
+        insert = """INSERT INTO operations (cursor, owner, op_id, ops_namespace, namespace_id,
+                                            author_user_id, author_name, payload)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '{}')"""
+        for cursor, op in enumerate(owner_ops, 1):
+            run(insert, (cursor, "host", op["opId"], "personal", "host", "local-author", "Local Author"))
+        for row in (
+            (1250, "host", "shared-newest", "personal", "host", None, "Old Host Name"),
+            (1251, "guest-a", "shared-newest", "shared", "board-1", None, "Older Guest Name"),
+            (1252, "guest-a", "owner-newest", "shared", "board-1", None, "Old Guest Name"),
+            (1253, "host", "owner-newest", "shared", "board-1", "owner-id", None),
+            (1254, "guest-b", "shared-newest", "shared", "board-1", "guest-id", "Newest Guest Name"),
+            (1255, "guest-b", "shared-only", "shared", "board-1", None, None),
+            (1256, "outsider", "shared-newest", "shared", "other-board", None, "Out of Scope"),
+            (1257, "outsider", "unrelated", "personal", "board-1", None, "Private to Outsider"),
+            (1258, "host", "owner-past-shared-head", "personal", "host", None, "Host Name"),
+            (1259, "host", "composed", "personal", "host", "database-author", "Stored Nickname"),
+        ):
+            run(insert, row)
+
+    statements = []
+    with db.transaction() as run:
+        def traced(sql, params):
+            statements.append((sql, params))
+            return run(sql, params)
+
+        outputs = canvas_authorship(db, traced, "host", "board-1", inputs)
+
+    owner_batches = [json.loads(params[-1]) for sql, params in statements if "WHERE owner = ?" in sql]
+    shared_batches = [json.loads(params[-1]) for sql, params in statements if "AND op_id IN" in sql and "owner <>" in sql]
+    assert [len(batch) for batch in owner_batches] == [500, 500, 211]
+    assert len(shared_batches) == 3 and all(len(batch) <= 500 for batch in shared_batches)
+    assert "owner-past-shared-head" not in {op_id for batch in shared_batches for op_id in batch}
+    assert all(" OR " not in sql and "ORDER BY" not in sql for sql, _ in statements[1:])
+    assert [op["opId"] for op in outputs] == [op["opId"] for op in inputs]
+    result = {op["opId"]: op for op in outputs}
+    assert all(result[op["opId"]]["authorUserId"] == "local-author" for op in owner_ops)
+    for op_id, expected in {
+        "shared-newest": ("guest-id", "Newest Guest Name"),
+        "owner-newest": ("owner-id", "owner-id"),
+        "owner-past-shared-head": ("host", "Host Name"),
+        "shared-only": ("guest-b", "guest-b"),
+        "unrelated": ("host", "host"),
+        "composed": ("snapshot-author", "Stored Nickname"),
+    }.items():
+        op = result[op_id]
+        assert (op["authorUserId"], op["authorName"]) == expected
+        if op_id != "composed":
+            assert (op["value"]["authorUserId"], op["value"]["authorName"]) == expected
+    assert result["composed"]["value"] == {"authorUserId": "original-author", "authorName": "original-author"}
+    assert result["modern"] == modern and result["doc"] == document
+
+
+def test_canvas_authorship_skips_shared_lookup_without_workspace_ops(db):
+    op = _operation("legacy")
+    db.append_operations("host", [op])
+    statements = []
+    with db.transaction() as run:
+        def traced(sql, params):
+            statements.append(sql)
+            return run(sql, params)
+
+        result = canvas_authorship(db, traced, "host", "board-1", [op])
+
+    assert result[0]["authorUserId"] == "host"
+    assert len(statements) == 2
+    assert "WHERE owner = ?" in statements[1]
 
 
 def test_initialize_has_only_partial_batch_index_and_no_dead_json_indexes(db):

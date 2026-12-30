@@ -5,6 +5,7 @@ import { documentIdForTarget, type SyncOperation } from '../sync/syncClient';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { decodeStrokeFromWire } from '../sync/strokeCompactCodec';
 import { mergeStrokeMetadata } from '../sync/strokeMetadataPatch';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import type { CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, MarkdownNote, PdfClipCard, SpatialLink, Stroke, ToolSet } from '../types/ink';
 
 export interface PopoutInkCheckpoint {
@@ -89,9 +90,9 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
         if (committed) continue;
         if (cleanOp.action === 'delete') await table.delete(cleanOp.entityId);
         else if (cleanOp.action === 'patch' && cleanOp.collection === 'strokes' && value) {
-          await inkDb.strokes.put(mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>));
+          await inkDb.strokes.put(toPlainStroke(mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>)));
         }
-        else if (value) await table.put(value);
+        else if (value) await table.put(cleanOp.collection === 'strokes' ? toPlainStroke(value as Stroke) : value);
         await putCoalescedSyncOps([cleanOp], inkDb.syncOps);
       }
       if (!committed) await markPopoutBatchCommitted(checkpoint);

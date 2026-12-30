@@ -121,7 +121,7 @@ describe('InkOS package v1', () => {
 describe('vector export and artboards', () => {
   it('generates SVG markup and a valid vector canvas PDF', async () => {
     const bounds = computeContentBounds(content, 5)!;
-    const svg = generateSvg(content, bounds);
+    const svg = await generateSvg(content, bounds);
     expect(svg).toMatch(/^<svg xmlns="http:\/\/www.w3.org\/2000\/svg"/);
     expect(svg).toContain('<path d="M');
     expect(svg).toContain(brush.color);
@@ -134,8 +134,8 @@ describe('vector export and artboards', () => {
     const covered = { ...emptySelection, strokes: [neonStroke, maskStroke] };
     const revealed = { ...covered, strokes: [neonStroke, { ...maskStroke, shape: { ...mask, revealed: true } }] };
     const bounds = computeContentBounds(covered)!;
-    const coveredSvg = generateSvg(covered, bounds);
-    const revealedSvg = generateSvg(revealed, bounds);
+    const coveredSvg = await generateSvg(covered, bounds);
+    const revealedSvg = await generateSvg(revealed, bounds);
     expect(coveredSvg).toContain('fill="#E7DDC4" opacity="1"');
     expect(coveredSvg).toContain('stroke-width="0.7"');
     expect(coveredSvg).not.toContain('stroke-dasharray="5 4"');
@@ -194,7 +194,7 @@ describe('vector export and artboards', () => {
     expect(source.getPageCount()).toBe(3);
   });
 
-  it('stacks image and ink by layer order, preserving insertion order and multiplying opacity', () => {
+  it('stacks image and ink by layer order, preserving insertion order and multiplying opacity', async () => {
     const layers = createDefaultLayers().map((layer) => layer.id === 'tool:highlighter' ? { ...layer, opacity: .5 }
       : layer.id === 'tool:text' ? { ...layer, visible: false } : layer);
     const highlighter: Stroke = { ...stroke, id: 'highlighter', layerId: 'main', brush: { ...brush, kind: 'highlighter', color: '#ffe100' } };
@@ -202,14 +202,14 @@ describe('vector export and artboards', () => {
     const note: InkSelection['notes'][number] = { ...image, layerId: 'tool:text', content: 'Hidden note', collapsed: false, height: 100, updatedAt: 1 };
     const selection = { ...emptySelection, strokes: [stroke, highlighter, second], images: [image], notes: [note] };
     const bounds = computeContentBounds(selection)!;
-    const svg = generateSvg(selection, bounds, undefined, 1, layers);
+    const svg = await generateSvg(selection, bounds, undefined, 1, layers);
     expect(svg.indexOf(image.imageDataUrl)).toBeLessThan(svg.indexOf('#ffe100'));
     expect(svg.indexOf('#ffe100')).toBeLessThan(svg.indexOf(brush.color));
     expect(svg.indexOf(brush.color)).toBeLessThan(svg.indexOf(second.brush.color));
     expect(svg).toContain('fill="#ffe100" opacity="0.4"');
     expect(svg).not.toContain('Hidden note');
     const raised = [...layers.filter(({ id }) => id !== 'tool:images'), layers.find(({ id }) => id === 'tool:images')!];
-    const raisedSvg = generateSvg(selection, bounds, undefined, 1, raised);
+    const raisedSvg = await generateSvg(selection, bounds, undefined, 1, raised);
     expect(raisedSvg.indexOf(image.imageDataUrl)).toBeGreaterThan(raisedSvg.indexOf(second.brush.color));
   });
 

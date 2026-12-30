@@ -1,4 +1,4 @@
-import { isMissingSyncEndpoint, type AccountPreferences } from '../sync/syncClient';
+import { isMissingSyncEndpoint, SyncHttpError, type AccountPreferences } from '../sync/syncClient';
 import { useI18nStore, type LanguageRevision } from './index';
 import { normalizeLanguageHint } from './types';
 
@@ -54,35 +54,43 @@ export function startLanguageSync(client: LanguagePreferenceClient, scope: strin
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let runAgain = false;
+  let unsupported = false;
 
   store.getState().selectScope(scope);
+  let poll = setInterval(onWake, pollMs);
 
   async function synchronize(): Promise<void> {
-    if (signal.aborted || debounce !== undefined || navigator.onLine === false || store.getState().scope !== scope) return;
+    if (signal.aborted || unsupported || debounce !== undefined || navigator.onLine === false || store.getState().scope !== scope) return;
     if (running) {
       runAgain = true;
       return;
     }
 
     running = true;
+    let patchEditCount: number | undefined;
     try {
       const cloud = parseCloudRevision(await client.getPreferences(signal));
       if (signal.aborted || store.getState().scope !== scope) return;
-      const { preference, updatedAt } = store.getState();
+      const { preference, updatedAt, editCount } = store.getState();
       if (cloud && (updatedAt === null || (cloud.updatedAt !== null && cloud.updatedAt >= updatedAt))) {
         store.getState().acceptCloudLanguage(scope, cloud);
         return;
       }
       if (debounce !== undefined || updatedAt === null) return;
 
+      patchEditCount = editCount;
       const response = await client.patchPreferences({
         language: preference,
         language_updated_at: new Date(updatedAt).toISOString(),
       }, signal);
       const saved = parseCloudRevision(response);
       if (saved && !signal.aborted) store.getState().acceptCloudLanguage(scope, saved);
-    } catch {
-      // Persisted local preference retries on the next poll, edit, focus, or reconnect.
+    } catch (error) {
+      if (!signal.aborted && error instanceof SyncHttpError && (error.status === 400 || error.status === 422) &&
+          store.getState().scope === scope && store.getState().editCount === patchEditCount) {
+        unsupported = true;
+        clearInterval(poll);
+      }
     } finally {
       running = false;
       if (runAgain && !signal.aborted) {
@@ -94,14 +102,17 @@ export function startLanguageSync(client: LanguagePreferenceClient, scope: strin
 
   const unsubscribe = store.subscribe((state, previous) => {
     if (state.scope !== scope || state.editCount === previous.editCount) return;
+    if (unsupported) {
+      unsupported = false;
+      poll = setInterval(onWake, pollMs);
+    }
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       debounce = undefined;
       void synchronize();
     }, editDebounceMs);
   });
-  const poll = setInterval(() => { void synchronize(); }, pollMs);
-  const onWake = () => { void synchronize(); };
+  function onWake() { void synchronize(); }
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
   void synchronize();

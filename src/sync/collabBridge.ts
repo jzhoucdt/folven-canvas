@@ -10,6 +10,7 @@ import { normalizePageFrame } from '../store/pageFrames';
 import { invalidateAnchorPreviewCache } from '../store/spatialLinkPreview';
 import { useInkStore, type InkTargetChanges } from '../store/useInkStore';
 import { stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { mergeStrokeMetadata } from './strokeMetadataPatch';
 import { decodeStrokeFromWire } from './strokeCompactCodec';
 import type { CanvasTargetId, CanvasPageFrame, InkDocument, SpatialLink, Stroke, WorkspaceSettings } from '../types/ink';
@@ -263,7 +264,7 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
     }
     await db.documents.bulkPut([...documents.values()].map((document) => preserveGuestNavigation(document, local.get(document.id))));
     await db.strokes.bulkPut(bootstrap.strokes.filter((row) => ids.has(documentIdForTarget(row.targetId)))
-      .map((row) => stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(row as unknown as Record<string, unknown>))));
+      .map((row) => toPlainStroke(stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(row as unknown as Record<string, unknown>)))));
     await db.notes.bulkPut(bootstrap.notes.filter((row) => ids.has(documentIdForTarget(row.targetId))));
     await db.clips.bulkPut(bootstrap.clips.filter((row) => ids.has(documentIdForTarget(row.targetId))));
     await db.images.bulkPut(bootstrap.images.filter((row) => ids.has(documentIdForTarget(row.targetId))));
@@ -295,7 +296,7 @@ async function writeGuestBootstrap(db: InkOSDB, bootstrap: ShareBootstrap, repla
           } else if (op.action === 'patch' && op.collection === 'strokes') {
             const current = await db.strokes.get(op.entityId);
             if (current) {
-              await db.strokes.put(mergeStrokeMetadata(current, op.value as Record<string, unknown>));
+              await db.strokes.put(toPlainStroke(mergeStrokeMetadata(current, op.value as Record<string, unknown>)));
               patchedStrokeTargets.add(current.targetId);
             }
           } else await table.delete(op.entityId);
@@ -1102,7 +1103,7 @@ export function prepareGuestCollabRoom(options: GuestRoomOptions & { onSnapshotR
             };
             await db.transaction('rw', [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames, db.syncVersions], async () => {
               await Promise.all([
-                addMissingRows(db.strokes, rows.strokes.map((row) => stripLegacyTranscriptionStrokeIds(row as unknown as Stroke)), db.syncVersions, 'guest', 'strokes'),
+                addMissingRows(db.strokes, rows.strokes.map((row) => toPlainStroke(stripLegacyTranscriptionStrokeIds(row as unknown as Stroke))), db.syncVersions, 'guest', 'strokes'),
                 addMissingRows(db.notes, rows.notes as never[], db.syncVersions, 'guest', 'notes'),
                 addMissingRows(db.clips, rows.clips as never[], db.syncVersions, 'guest', 'clips'),
                 addMissingRows(db.images, rows.images as never[], db.syncVersions, 'guest', 'images'),

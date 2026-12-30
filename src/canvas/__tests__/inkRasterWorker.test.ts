@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../strokeRenderer';
 import { InkRasterCache, maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
+import { estimatePreparedGeometryBytes } from '../../workers/inkGeometry';
+import { getCompactPointsBacking, isCompactStrokePoints } from '../../engine/compactStrokeStore';
 
 vi.mock('../strokeRenderer', () => ({
   drawStroke: vi.fn(),
@@ -72,8 +74,9 @@ describe('static ink raster worker', () => {
 
     const ready = client.rasterizeInkTileInWorker(request);
     const worker = TestWorker.current;
-    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: InkRasterRequest }>;
-    expect(message.request).toBe(request);
+    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: unknown }>;
+    expect(message.request).not.toBe(request);
+    expect(message.request.strokes).toEqual([]);
     worker.onmessage?.({ data: { id: message.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(ready).resolves.toBe(TestOffscreenCanvas.bitmap);
     expect(client.getInkRasterWorkerStats()).toEqual({ thread: 'worker', degraded: false, reasons: [] });
@@ -116,6 +119,9 @@ describe('static ink raster worker', () => {
     expect(delta.strokes[0]).not.toHaveProperty('points');
     expect([...delta.points]).toEqual([precisePoint.x, precisePoint.y, .5, 0, 0, precisePoint.timestamp]);
     expect(delta.extended?.get(0)).toEqual(precisePoint);
+    expect(delta.strokes[0]).not.toHaveProperty('transcription');
+    expect(delta.strokes[0]).not.toHaveProperty('dirty');
+    expect(delta.strokes[0]).not.toHaveProperty('createdAt');
   });
 
   it('keeps strokes in the worker cache and reports missing entries after cleanup', () => {
@@ -125,6 +131,9 @@ describe('static ink raster worker', () => {
       darkPaper: false, zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
     const delta = packRasterStrokes([stroke]);
     expect(cache.render({ kind: 'render', id: 1, tile, strokeIds: ['ink'], delta }).kind).toBe('bitmap');
+    const cached = cache as unknown as { strokes: Map<string, { stroke: typeof stroke }> };
+    expect(isCompactStrokePoints(cached.strokes.get('ink')!.stroke.points)).toBe(true);
+    expect(getCompactPointsBacking(cached.strokes.get('ink')!.stroke.points)?.data).toBeInstanceOf(Float32Array);
     cache.remove(['ink']);
     expect(cache.render({ kind: 'render', id: 2, tile, strokeIds: ['ink'] })).toEqual({ id: 2, kind: 'missing', strokeIds: ['ink'] });
   });
@@ -162,6 +171,40 @@ describe('static ink raster worker', () => {
     const cached = cache as unknown as { strokes: Map<string, { geometry?: unknown }> };
     expect([...cached.strokes.values()].filter((entry) => entry.geometry).length).toBeLessThanOrEqual(maxCachedRasterGeometry);
     expect(cached.strokes.size).toBe(strokes.length);
+  });
+
+  it('accounts for dropped outlines immediately and releases all geometry bytes on eviction', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const tile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+    const render = { kind: 'render' as const, id: 1, tile, strokeIds: [stroke.id] };
+    const evictions = [
+      () => cache.trim(maxCachedRasterStrokes, 0),
+      () => cache.evictToBytes(0, Number.POSITIVE_INFINITY),
+      () => cache.remove([stroke.id]),
+    ];
+
+    for (const evict of evictions) {
+      let postDropBytes = 0;
+      vi.mocked(drawStroke).mockImplementationOnce((_ctx, _stroke, _darkPaper, _cachePaths, geometry) => {
+        if (!geometry) throw new Error('Expected prepared geometry for the cached stroke');
+        const beforeDrop = estimatePreparedGeometryBytes(geometry);
+        geometry.outline = undefined;
+        geometry.outlineSubpaths = undefined;
+        const afterDrop = estimatePreparedGeometryBytes(geometry);
+        expect(afterDrop).toBeLessThan(beforeDrop);
+        postDropBytes = afterDrop + 256 + stroke.points.length * 24;
+      });
+      expect(cache.render({ ...render, delta: packRasterStrokes([stroke]) }).kind).toBe('bitmap');
+      expect(postDropBytes).toBeGreaterThan(0);
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+
+      expect(cache.render(render).kind).toBe('bitmap');
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+      evict();
+      expect(cache.getBytes().geometryBytes).toBe(0);
+    }
   });
 
   it('does not prepare or retain geometry for batched overview strokes', () => {
@@ -207,6 +250,7 @@ describe('static ink raster worker', () => {
     expect(firstMessage.delta?.strokes).toHaveLength(1);
     worker.onmessage?.({ data: { id: firstMessage.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await first;
+    expect(client.getInkRasterWorkerMemoryBytes().strokeBytes).toBeGreaterThan(0);
 
     const unchanged = client.rasterizeInkTileIncrementally({ tile, strokes: [stroke] })!;
     const unchangedMessage = worker.postMessage.mock.calls[1][0] as Extract<InkRasterMessage, { kind: 'render' }>;
@@ -222,7 +266,8 @@ describe('static ink raster worker', () => {
     await updated;
 
     client.releaseRasterStrokes([changed]);
-    expect(worker.postMessage.mock.calls[3][0]).toEqual({ kind: 'delete', strokeIds: ['ink'] });
+    expect(worker.postMessage.mock.calls[3][0]).toMatchObject({ kind: 'delete', strokeIds: ['ink'] });
+    expect(client.getInkRasterWorkerMemoryBytes()).toEqual({ strokeBytes: 0, geometryBytes: 0 });
   });
 
   it('drops an older bitmap when a newer stroke version is already in flight', async () => {
@@ -273,7 +318,9 @@ describe('static ink raster worker', () => {
     expect(bitmapB.close).not.toHaveBeenCalled();
 
     const revisit = client.rasterizeInkTileIncrementally({ tile, strokes: [paneA[0]] })!;
-    const revisitMsg = worker.postMessage.mock.calls[2][0] as Extract<InkRasterMessage, { kind: 'render' }>;
+    const revisitMsg = worker.postMessage.mock.calls.map(([message]) => message as InkRasterMessage)
+      .filter((message) => 'kind' in message && message.kind === 'render' && message.strokeIds.includes('a-0')).at(-1) as
+        Extract<InkRasterMessage, { kind: 'render' }>;
     expect(revisitMsg.delta?.strokes.map((item) => item.id)).toEqual(['a-0']);
     worker.onmessage?.({ data: { id: revisitMsg.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(revisit).resolves.toBe(TestOffscreenCanvas.bitmap);
