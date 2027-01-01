@@ -6,17 +6,20 @@ import { accountCacheBlocked, accountSessionGeneration, hasForeignAccountCache, 
 import { authenticatedAccountId, matchesAccountOwner } from './accountOwnerScope';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { readWorkspaceDocuments, workspaceContainsTarget, workspaceContentScope } from '../db/workspaceContent';
+import { withSyncTimestamp } from '../store/entityTimestamps';
 import { flushLibrary, refreshLibrary } from '../store/library';
 import { defaultReadingState } from '../store/libraryState';
 import { normalizePageFrame } from '../store/pageFrames';
 import { dehydrateSnapshotMedia, rehydrateSnapshotMedia } from '../store/snapshotMedia';
 import { createDocRefSpatialLink, docRefLinkId } from '../store/spatialLinks';
+import { notifyPdfBlobCached } from '../store/thumbnailPackBackfill';
 import { useTransferStore } from '../store/transferStore';
 import { emitWorkspaceDiagnostic, workspaceDiagnosticsEnabled } from './workspaceDiagnostic';
 import { parseSelectionColors, useInkStore } from '../store/useInkStore';
 import { retainMissingWorkspaceGroups } from '../store/workspaceModel';
 import type { CanvasTargetId, Folder, InkDocument, InkSelection, SpatialLink, Stroke, ToolSet } from '../types/ink';
 import { stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { multiWindowSync } from './multiWindowSync';
 import { assemblePdf, cachedPdfLength } from './pdfChunkCache';
 import { cancelBlobUploadsForDocuments, uploadBlobSmart } from './smartBlobUpload';
@@ -26,7 +29,7 @@ import {
   isRemoteSessionState, isSessionStateOperation, persistRemoteSessionState, processRemoteSessionHandoff, REMOTE_SESSION_KV_KEY,
 } from './sessionHandoff';
 import {
-  createSyncClient, createSyncOperation, documentIdForTarget, isCursorGapError, isMissingSyncEndpoint,
+  createSyncClient, createSyncOperation, documentIdForTarget, foldSyncOperation, isCursorGapError, isMissingSyncEndpoint,
   normalizeSyncUrl, resolveFreshSyncConfig, SyncHttpError,
   type BlobDownloadProgress, type BlobDownloadPurpose, type DiskSnapshotMetadata, type MetadataBootstrapResponse, type SyncCollection, type SyncConfig,
   type SyncEntityVersionMeta, type SyncOperation, type SyncSnapshot, type SyncVersion,
@@ -35,6 +38,7 @@ import {
   type WorkspaceStreamEvent,
 } from './syncClient';
 import { compactPendingSyncOps, putCoalescedSyncOps, readLatestPendingSyncOps } from './pendingSyncOps';
+import { readEntitySyncTimestamps } from './entitySyncTimestamps';
 import { registerLocalDevice, updateDeviceRecord } from './deviceSyncState';
 import { sha256Bytes, sha256Text } from '../utils/sha256';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
@@ -326,16 +330,36 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
   const pendingVersions = new Map<string, SyncOperation>();
   const starterPutIds: string[] = [];
   await Promise.all([
-    inkDb.syncVersions.where('key').startsWith(`${scope}:`).each((version) => {
-      acknowledgedVersions.set(version.key.slice(scope.length + 1), version);
+    inkDb.syncVersions.where('key').startsWith(`${scope}:`).toArray().then((versions) => {
+      for (const version of versions) {
+        acknowledgedVersions.set(version.key.slice(scope.length + 1), version);
+      }
     }),
-    inkDb.syncOps.each((raw) => {
-      const { collection, entityId, documentId, action, timestamp, opId } = stripSyncOperationLegacyPayload(raw);
-      if (collection === 'workspaceSnapshots') return;
-      const operation = { collection, entityId, documentId, action, timestamp, opId };
-      const key = entityKey(operation);
-      if (isNewer(operation, pendingVersions.get(key))) pendingVersions.set(key, operation);
-      if (isStarterDocumentPut(operation)) starterPutIds.push(opId);
+    inkDb.transaction('r', inkDb.syncOps, async () => {
+      let after: string | undefined;
+      while (true) {
+        const page = after === undefined ? inkDb.syncOps.toCollection() : inkDb.syncOps.where(':id').above(after);
+        const rows = await page.limit(seedBatchSize).toArray();
+        for (const { collection, entityId, documentId, action, timestamp, opId } of rows) {
+          if (collection === 'workspaceSnapshots') continue;
+          const operation = { collection, entityId, documentId, action, timestamp, opId };
+          const key = entityKey(operation);
+          const existing = pendingVersions.get(key);
+          if (!existing) {
+            pendingVersions.set(key, operation);
+          } else if (isNewer(operation, existing)) {
+            pendingVersions.set(key,
+              existing.action === 'delete' && operation.action === 'patch' ? existing
+                : existing.action === 'put' && operation.action === 'patch' ? { ...operation, action: 'put' }
+                  : operation);
+          } else if (operation.action === 'put' && existing.action === 'patch') {
+            pendingVersions.set(key, { ...existing, action: 'put' });
+          }
+          if (isStarterDocumentPut(operation)) starterPutIds.push(opId);
+        }
+        if (rows.length < seedBatchSize) break;
+        after = rows.at(-1)!.opId;
+      }
     }),
   ]);
 
@@ -359,19 +383,21 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
     let after: string | undefined;
     let read: number;
     do {
-      read = 0;
       const operations: SyncOperation[] = [];
+      const timestampsToReconcile = new Map<string, number>();
       const page = after === undefined ? table.toCollection() : table.where(':id').above(after);
-      await page.limit(seedBatchSize).each((row) => {
-        after = row.id;
-        read++;
+      const rows = await page.limit(seedBatchSize).toArray();
+      after = rows.at(-1)?.id;
+      read = rows.length;
+      for (const row of rows) {
         const key = `${collection}:${row.id}`;
         seenKeys.add(key);
         const docId = getDocumentId(row);
-        if (docId === undefined) return;
-        if (blockedIds.has(docId)) return;
+        if (docId === undefined) continue;
+        if (blockedIds.has(docId)) continue;
         if (workspaceCollections.some((name) => name === collection)) seenContentDocIds.add(docId);
-        let timestamp = row.updatedAt ?? row.createdAt ?? 0;
+        const rowTimestamp = row.updatedAt ?? row.createdAt ?? 0;
+        let timestamp = rowTimestamp;
         const acknowledged = acknowledgedVersions.get(key);
         if (acknowledged && !acknowledged.documentId) {
           acknowledged.documentId = docId;
@@ -379,13 +405,41 @@ async function seedEndpoint(scope: string, accountScope?: string, legacyScope?: 
         }
         if (acknowledged?.deleted) timestamp = Math.max(Date.now(), timestamp, acknowledged.timestamp + 1);
         const pending = pendingVersions.get(key);
-        if ((!acknowledged || timestamp > acknowledged.timestamp) && (!pending || timestamp > pending.timestamp)) {
+        if ((!acknowledged || timestamp > acknowledged.timestamp) &&
+            (!pending || pending.action === 'patch' || timestamp > pending.timestamp)) {
           const value = collection === 'strokes' ? stripLegacyTranscriptionStrokeIds(row as unknown as Stroke) : row;
           operations.push(createSyncOperation(collection, docId, row.id, value, timestamp));
+          if (isWorkspaceCollection(collection) && (timestamp > rowTimestamp ||
+              pending?.action === 'patch' && pending.timestamp > rowTimestamp)) {
+            timestampsToReconcile.set(row.id, rowTimestamp);
+          }
         }
-      });
-      // Finish each read-only page before opening the syncOps-only write transaction.
-      if (operations.length) await putCoalescedSyncOps(operations);
+      }
+      if (timestampsToReconcile.size) {
+        // Reconcile legacy patches and revived tombstones whose put timestamp advances beyond the row.
+        await inkDb.transaction('rw', [table, inkDb.documents, inkDb.syncOps], async () => {
+          const winners = (await putCoalescedSyncOps(operations))
+            .filter((op) => op.action === 'put' && timestampsToReconcile.has(op.entityId));
+          const current = await table.bulkGet(winners.map(({ entityId }) => entityId));
+          const rows: Row[] = [];
+          const updatedOps: SyncOperation[] = [];
+          for (const [index, winner] of winners.entries()) {
+            const row = current[index];
+            if (!row || !isRecord(winner.value) ||
+                (row.updatedAt ?? row.createdAt ?? 0) !== timestampsToReconcile.get(winner.entityId)) continue;
+            const merged = collection === 'strokes'
+              ? mergeStrokeMetadata(row as unknown as Stroke, winner.value) as unknown as Row : row;
+            rows.push(withSyncTimestamp(merged, winner.timestamp));
+            if (winner.value.updatedAt !== winner.timestamp) updatedOps.push({
+              ...winner, value: { ...winner.value, updatedAt: winner.timestamp },
+            });
+          }
+          if (rows.length) await table.bulkPut(rows);
+          if (updatedOps.length) await inkDb.syncOps.bulkPut(updatedOps);
+        });
+      } else if (operations.length) {
+        await putCoalescedSyncOps(operations);
+      }
     } while (read === seedBatchSize);
   }
 
@@ -805,6 +859,7 @@ interface BlobDownloadOptions {
 
 export async function downloadDocumentBlob(config: SyncConfig, hash: string, onProgress?: ProgressListener,
   options: BlobDownloadOptions = {}): Promise<Blob> {
+  const generation = accountSessionGeneration();
   const { signal, backgroundCache, documentId, name, purpose = 'view' } = options;
   const document = documentId ? await inkDb.documents.get(documentId) : undefined;
   const rootId = document?.parentWorkspaceId ?? document?.id;
@@ -865,6 +920,10 @@ export async function downloadDocumentBlob(config: SyncConfig, hash: string, onP
           controller.signal.throwIfAborted();
           return db.blobs.put({ sha256: hash, blob });
         });
+        if ((options.pdf || document?.kind === 'pdf') && !controller.signal.aborted &&
+          db === inkDb && generation === accountSessionGeneration()) {
+          notifyPdfBlobCached(hash, document?.id ?? documentId);
+        }
         if (rootId && root?.syncState === 'cloud-only') {
           await recordOnDemandCacheAccess(rootId, hash, blob.size,
             document?.kind === 'pdf' ? 'pdf' : blob.type.startsWith('video/') ? 'video' : 'blob');
@@ -953,7 +1012,7 @@ function groupOperations(operations: SyncOperation[]) {
     if (!group) groups.set(key, { newest: operation, ids: [operation.opId] });
     else {
       group.ids.push(operation.opId);
-      if (isNewer(operation, group.newest)) group.newest = operation;
+      group.newest = foldSyncOperation(group.newest, operation);
     }
   }
   return groups;
@@ -1316,6 +1375,12 @@ async function retainQueuedWorkspaceGroups(operation: SyncOperation, db: InkOSDB
 
 type InkRow = NonNullable<InkSelection[typeof inkCollections[number]]>[number];
 
+function rebaseStrokePut(put: SyncOperation, patch: SyncOperation): SyncOperation {
+  const value = { ...put.value as Record<string, unknown>, ...patch.value as Record<string, unknown> };
+  const timestamp = Math.max(put.timestamp, patch.timestamp + 1);
+  return { ...put, timestamp, value: { ...value, updatedAt: timestamp } };
+}
+
 function remoteInkRow(operation: SyncOperation): InkRow {
   const { collection, documentId, entityId, value } = operation;
   if (!isRecord(value) || typeof value.targetId !== 'string' ||
@@ -1325,9 +1390,10 @@ function remoteInkRow(operation: SyncOperation): InkRow {
   if (collection === 'pageFrames' && (value.id !== entityId || typeof value.docId !== 'string' || !value.docId)) {
     throw new Error('同步页框的源文档或实体 ID 无效');
   }
-  return collection === 'strokes'
+  const row = collection === 'strokes'
     ? stripLegacyTranscriptionStrokeIds(decodeStrokeFromWire(value))
     : value as unknown as InkRow;
+  return withSyncTimestamp(row, operation.timestamp);
 }
 
 async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavigation = false, accountId?: string): Promise<void> {
@@ -1348,7 +1414,9 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
     if (collection !== 'strokes' || !isRecord(value)) return;
     const current = await db.strokes.get(entityId);
     if (!current || current.targetId !== value.targetId || documentIdForTarget(current.targetId) !== operation.documentId) return;
-    await db.strokes.put(mergeStrokeMetadata(current, value));
+    const row = mergeStrokeMetadata(current, value);
+    await db.strokes.put(toPlainStroke(withSyncTimestamp(row, Math.max(
+      operation.timestamp, current.updatedAt ?? current.createdAt ?? 0))));
     return;
   }
   if (collection === 'spatialLinks' || collection === 'toolPresets') {
@@ -1358,7 +1426,9 @@ async function applyOperation(operation: SyncOperation, db = inkDb, preserveNavi
       if (current && (!('workspaceId' in current) || current.workspaceId === operation.documentId)) await table.delete(entityId);
     } else if (isRecord(value) && value.id === entityId) {
       if (collection === 'toolPresets') await db.toolSets.put(value as unknown as ToolSet);
-      else if (value.workspaceId === operation.documentId) await db.spatialLinks.put(value as unknown as SpatialLink);
+      else if (value.workspaceId === operation.documentId) {
+        await db.spatialLinks.put(withSyncTimestamp(value as unknown as SpatialLink, operation.timestamp));
+      }
     }
     return;
   }
@@ -1414,9 +1484,22 @@ export async function applyRoomOperation<T>(db: InkOSDB, operation: SyncOperatio
       if (local.documentId === operation.documentId) pending.push(local);
     });
     if (pending.some((local) => !isNewer(operation, local))) return false;
-    await applyOperation(operation, db, true, accountId);
+    let preserved: SyncOperation | undefined;
+    if (pending.length) {
+      let localMerged: SyncOperation | undefined;
+      for (const local of pending) localMerged = foldSyncOperation(localMerged, local);
+      if (operation.action === 'patch' && localMerged?.action === 'put' && isRecord(localMerged.value)) {
+        const rebased = rebaseStrokePut(localMerged, operation);
+        preserved = rebased;
+        const staleIds = pending.map(({ opId }) => opId).filter((opId) => opId !== rebased.opId);
+        if (staleIds.length) await db.syncOps.bulkDelete(staleIds);
+        await db.syncOps.put(preserved);
+      } else {
+        await db.syncOps.bulkDelete(pending.map(({ opId }) => opId));
+      }
+    }
+    await applyOperation(preserved ? { ...operation, timestamp: preserved.timestamp } : operation, db, true, accountId);
     await db.syncVersions.put(version);
-    if (pending.length) await db.syncOps.bulkDelete(pending.map(({ opId }) => opId));
     return change;
   });
 }
@@ -1510,6 +1593,7 @@ export async function applyRemoteOperations(
   let selectionColors: string[] | undefined;
   const versionsToPut: SyncVersion[] = [];
   const clearedPendingIds = new Set<string>();
+  const preservedPendingPuts: SyncOperation[] = [];
   function collect(operation: SyncOperation, track: boolean) {
     const { collection } = operation;
     if (collection === 'workspaces' || collection === 'sessionState') sessions.push(operation);
@@ -1546,10 +1630,20 @@ export async function applyRemoteOperations(
         : isRecord(value) && value.id === entityId ? parseSelectionColors(value.selectionColors) : undefined;
       if (!colors) continue;
       selectionColors = colors;
-    } else collect(operation, true);
+    }
     appliedAny = true;
     if (newer) versionsToPut.push(versions[index]);
-    for (const id of local?.ids ?? []) clearedPendingIds.add(id);
+    if (operation.action === 'patch' && local?.newest.action === 'put' && isRecord(local.newest.value)) {
+      const preserved = rebaseStrokePut(local.newest, operation);
+      collect({ ...operation, timestamp: preserved.timestamp }, true);
+      preservedPendingPuts.push(preserved);
+      for (const id of local.ids) {
+        if (id !== preserved.opId) clearedPendingIds.add(id);
+      }
+    } else {
+      if (operation.collection !== 'preferences') collect(operation, true);
+      for (const id of local?.ids ?? []) clearedPendingIds.add(id);
+    }
   }
   if (!appliedAny) return false;
 
@@ -1592,7 +1686,9 @@ export async function applyRemoteOperations(
         if (collection !== 'strokes' || !previous || !isRecord(previous) || !isRecord(value) ||
             previous.targetId !== value.targetId || typeof previous.targetId !== 'string' ||
             documentIdForTarget(previous.targetId as CanvasTargetId) !== documentId) continue;
-        const row = mergeStrokeMetadata(previous as Stroke, value);
+        const stroke = previous as Stroke;
+        const row = withSyncTimestamp(mergeStrokeMetadata(stroke, value),
+          Math.max(operation.timestamp, stroke.updatedAt ?? stroke.createdAt ?? 0));
         puts.set(row.id, row);
         deletes.delete(row.id);
         staged.set(row.id, row);
@@ -1618,13 +1714,16 @@ export async function applyRemoteOperations(
       }
       else if (collection === 'spatialLinks' || collection === 'toolPresets') {
         if (!isRecord(value) || value.id !== entityId || (collection === 'spatialLinks' && value.workspaceId !== documentId)) continue;
-        row = value as unknown as SpatialLink | ToolSet;
+        row = collection === 'spatialLinks'
+          ? withSyncTimestamp(value as unknown as SpatialLink, operation.timestamp)
+          : value as unknown as ToolSet;
       } else row = remoteInkRow(operation);
       puts.set(row.id, row);
       deletes.delete(row.id);
       staged.set(row.id, row);
     }
-    if (puts.size) await table.bulkPut([...puts.values()]);
+    if (puts.size) await table.bulkPut(collection === 'strokes'
+      ? [...puts.values()].map((row) => toPlainStroke(row as Stroke)) as RemoteRow[] : [...puts.values()]);
     if (deletes.size) await table.bulkDelete([...deletes]);
   }));
   for (const operation of sessions) await applyOperation(operation);
@@ -1632,6 +1731,7 @@ export async function applyRemoteOperations(
   await Promise.all([
     versionsToPut.length ? inkDb.syncVersions.bulkPut(versionsToPut) : undefined,
     clearedPendingIds.size ? inkDb.syncOps.bulkDelete([...clearedPendingIds]) : undefined,
+    preservedPendingPuts.length ? inkDb.syncOps.bulkPut(preservedPendingPuts) : undefined,
   ]);
   return true;
 }
@@ -1808,7 +1908,7 @@ async function streamWorkspaceBootstrap(
       if (action === 'delete') group.deleteIds.push(entityId);
       else if (collection === 'spatialLinks') {
         if (!isRecord(value) || value.id !== entityId || value.workspaceId !== workspaceId) continue;
-        group.puts.push(value as unknown as SpatialLink);
+        group.puts.push(withSyncTimestamp(value as unknown as SpatialLink, operation.timestamp));
       } else group.puts.push(remoteInkRow(operation));
       versions.set(entityKey(operation), versionFor(scope, operation));
       grouped.set(collection, group);
@@ -2481,6 +2581,7 @@ export async function restoreWorkspaceSnapshot(
     assertAccountBinding(config.accountId?.trim() ? scope : undefined);
     const current = await inkDb.documents.get(docId);
     const allOps: SyncOperation[] = [documentOp];
+    const previousRows = new Map<string, InkRow | SpatialLink>();
     for (const collection of inkCollections) {
       const currentRows = await documentRows(collection, docId);
       let snapshotRows = collection === 'docRefs' || collection === 'pageFrames' ? state[collection] ?? [] : state[collection];
@@ -2491,6 +2592,7 @@ export async function restoreWorkspaceSnapshot(
       if (collection === 'images') snapshotRows = await rehydrateSnapshotMedia(state.images, 'images');
       const saved = new Set(snapshotRows.map(({ id }) => id));
       for (const row of currentRows) {
+        previousRows.set(`${collection}:${row.id}`, row);
         if (!saved.has(row.id)) allOps.push(createSyncOperation(collection, docId, row.id));
       }
       for (const row of snapshotRows) allOps.push(createSyncOperation(collection, docId, row.id, row));
@@ -2499,6 +2601,7 @@ export async function restoreWorkspaceSnapshot(
         const deleted = currentRows.filter(({ id }) => !saved.has(id));
         const linkIds = [...deleted, ...cards].map(({ id }) => docRefLinkId(id));
         const links = await inkDb.spatialLinks.bulkGet(linkIds);
+        for (const link of links) if (link) previousRows.set(`spatialLinks:${link.id}`, link);
         for (const link of links.slice(0, deleted.length)) {
           if (link) allOps.push(createSyncOperation('spatialLinks', link.workspaceId, link.id));
         }
@@ -2509,14 +2612,20 @@ export async function restoreWorkspaceSnapshot(
         }
       }
     }
-    const versions = await inkDb.syncVersions.bulkGet(allOps.map((operation) => versionFor(scope, operation).key));
-    const localRows: SyncOperation[] = [];
-    const documentIds = [...new Set(allOps.map((operation) => operation.documentId))];
-    await inkDb.syncOps.where('documentId').anyOf(documentIds).each((operation) => localRows.push(stripSyncOperationLegacyPayload(operation)));
-    const local = groupOperations(localRows);
+    const [versions, timestamps] = await Promise.all([
+      inkDb.syncVersions.bulkGet(allOps.map((operation) => versionFor(scope, operation).key)),
+      readEntitySyncTimestamps(inkDb, allOps),
+    ]);
     for (const [index, operation] of allOps.entries()) {
+      const key = entityKey(operation);
+      const previous = previousRows.get(key);
       operation.timestamp = Math.max(operation.timestamp, (versions[index]?.timestamp ?? 0) + 1,
-        (local.get(entityKey(operation))?.newest.timestamp ?? 0) + 1);
+        (timestamps.get(key) ?? 0) + 1, (previous?.updatedAt ?? previous?.createdAt ?? 0) + 1);
+      if (isWorkspaceCollection(operation.collection) && operation.action === 'put' && isRecord(operation.value)) {
+        const row = operation.value as unknown as InkRow | SpatialLink;
+        operation.timestamp = Math.max(operation.timestamp, row.updatedAt ?? row.createdAt ?? 0);
+        operation.value = { ...row, updatedAt: operation.timestamp };
+      }
       await applyOperation(operation);
     }
     if (current) await inkDb.documents.update(docId, { syncState: 'unsynced', syncError: undefined });

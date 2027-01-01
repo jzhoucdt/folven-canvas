@@ -132,8 +132,8 @@ describe('document layers', () => {
     get().deleteClipCard(targetId, clip.id);
     expect(get().strokesByTarget[targetId]).toEqual([legacy]);
     expect(get().notesByTarget[targetId]).toEqual([{ ...note, layerId: custom }]);
-    expect(get().imagesByTarget[targetId]).toEqual([{ ...image, layerId: custom }]);
-    expect(get().clipsByTarget[targetId]).toEqual([{ ...clip, layerId: custom }]);
+    expect(get().imagesByTarget[targetId]).toEqual([{ ...image, layerId: custom, updatedAt: image.createdAt }]);
+    expect(get().clipsByTarget[targetId]).toEqual([{ ...clip, layerId: custom, updatedAt: clip.createdAt }]);
   });
 
   it('deletes a layer and its contents only on the active document and re-creates automatic layers on demand', () => {

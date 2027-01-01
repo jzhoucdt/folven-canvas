@@ -99,13 +99,26 @@ function draft(): Partial<BrushPreset> | null {
   return JSON.parse(element('[data-selection-draft]').textContent!);
 }
 
-function expectHistory(original: Stroke[], edited: Stroke[]) {
-  expect(history()).toHaveLength(1);
+function expectHistory(original: Stroke[], edited: Stroke[], previousHistoryLength = 0) {
+  expect(history()).toHaveLength(previousHistoryLength + 1);
   act(() => state().undo(target));
-  expect(stored()).toEqual(original);
-  expect(history()).toHaveLength(0);
+  const restored = stored();
+  expect(history()).toHaveLength(previousHistoryLength);
   act(() => state().redo(target));
-  expect(stored()).toEqual(edited);
+  const replayed = stored();
+  expect(restored).toHaveLength(original.length);
+  expect(replayed).toHaveLength(edited.length);
+  for (const [index, stroke] of original.entries()) {
+    if (stroke === edited[index]) {
+      expect(restored[index]).toBe(stroke);
+      expect(replayed[index]).toBe(stroke);
+    } else {
+      expect(restored[index]).toEqual({ ...stroke, updatedAt: expect.any(Number) });
+      expect(restored[index].updatedAt).toBeGreaterThan(edited[index].updatedAt);
+      expect(replayed[index]).toEqual({ ...edited[index], updatedAt: expect.any(Number) });
+      expect(replayed[index].updatedAt).toBeGreaterThan(restored[index].updatedAt);
+    }
+  }
 }
 
 function scrub(attribute: 'size' | 'opacity' | 'hue', angle: number, finish = true) {
@@ -535,12 +548,7 @@ describe('shape selection styles and live canvas preview', () => {
       expect(rendered!.shape).not.toEqual(before.shape);
       release();
       expect(stored()[0].shape).toEqual(rendered!.shape);
-      expect(history()).toHaveLength(historyLength + 1);
-      const edited = stored();
-      act(() => state().undo(target));
-      expect(stored()).toEqual(original);
-      act(() => state().redo(target));
-      expect(stored()).toEqual(edited);
+      expectHistory(original, stored(), historyLength);
     }
   });
 

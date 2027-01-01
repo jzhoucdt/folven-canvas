@@ -158,45 +158,41 @@ const paperDotSize = (dpr: number) => Math.max(1, Math.round(1.45 * dpr));
 const paperDotStart = (position: number, size: number) => Math.floor(position - size / 2);
 const maxPaperIterations = 512;
 const MAX_DOT_TILE_STEP = 512;
-const MAX_DOT_PATTERN_CACHE_ENTRIES = 8;
+const MAX_PAPER_PATTERN_CACHE_ENTRIES = 8;
 
-const dotPatternCache = new WeakMap<CanvasRenderingContext2D, Map<string, CanvasPattern>>();
+type PaperPatternContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+const paperPatternCache = new WeakMap<PaperPatternContext, Map<string, CanvasPattern>>();
 
-type DotTileContext = Pick<CanvasRenderingContext2D, 'fillStyle' | 'fillRect'>;
-type DotTileOffscreenCtor = new (width: number, height: number) => CanvasImageSource & {
-  getContext(contextId: '2d'): DotTileContext | null;
-};
-
-function createDotTileCanvas(step: number): {
+function createPaperTileCanvas(width: number, height: number, settings?: CanvasRenderingContext2DSettings): {
   canvas: CanvasImageSource;
-  ctx: DotTileContext;
+  ctx: PaperPatternContext;
 } | undefined {
   try {
-    const OffscreenCtor = (globalThis as { OffscreenCanvas?: DotTileOffscreenCtor }).OffscreenCanvas;
-    if (typeof OffscreenCtor === 'function') {
-      const offscreen = new OffscreenCtor(step, step);
-      const offscreenCtx = offscreen.getContext('2d');
+    if (typeof OffscreenCanvas === 'function') {
+      const offscreen = new OffscreenCanvas(width, height);
+      const offscreenCtx = offscreen.getContext('2d', settings);
       if (offscreenCtx) return { canvas: offscreen, ctx: offscreenCtx };
     }
   } catch {}
   if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
     const domCanvas = document.createElement('canvas');
-    domCanvas.width = step;
-    domCanvas.height = step;
-    const domCtx = domCanvas.getContext('2d');
+    domCanvas.width = width;
+    domCanvas.height = height;
+    const domCtx = domCanvas.getContext('2d', settings);
     if (domCtx) return { canvas: domCanvas, ctx: domCtx };
   }
   return undefined;
 }
 
-function getCachedDotPattern(
-  ctx: CanvasRenderingContext2D,
-  step: number,
-  dotSize: number,
-  fillStyle: string,
+function getCachedPaperPattern(
+  ctx: PaperPatternContext,
+  key: string,
+  width: number,
+  height: number,
+  draw: (ctx: PaperPatternContext) => boolean,
+  matchContext = false,
 ): CanvasPattern | null {
-  let cache = dotPatternCache.get(ctx);
-  const key = `${step}:${dotSize}:${fillStyle}`;
+  let cache = paperPatternCache.get(ctx);
   const cached = cache?.get(key);
   if (cached && cache) {
     cache.delete(key);
@@ -204,10 +200,9 @@ function getCachedDotPattern(
     return cached;
   }
 
-  const tile = createDotTileCanvas(step);
-  if (!tile) return null;
-  tile.ctx.fillStyle = fillStyle;
-  tile.ctx.fillRect(0, 0, dotSize, dotSize);
+  const settings = matchContext && 'getContextAttributes' in ctx ? ctx.getContextAttributes() : undefined;
+  const tile = createPaperTileCanvas(width, height, settings);
+  if (!tile || !draw(tile.ctx)) return null;
   let pattern: CanvasPattern | null = null;
   try {
     pattern = ctx.createPattern(tile.canvas, 'repeat');
@@ -218,14 +213,90 @@ function getCachedDotPattern(
 
   if (!cache) {
     cache = new Map();
-    dotPatternCache.set(ctx, cache);
+    paperPatternCache.set(ctx, cache);
   }
-  if (cache.size >= MAX_DOT_PATTERN_CACHE_ENTRIES) {
+  if (cache.size >= MAX_PAPER_PATTERN_CACHE_ENTRIES) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey !== undefined) cache.delete(oldestKey);
   }
   cache.set(key, pattern);
   return pattern;
+}
+
+function canUsePaperPattern(ctx: CanvasRenderingContext2D, step: number): boolean {
+  return Number.isInteger(step) && step >= 1 && step <= MAX_DOT_TILE_STEP &&
+    typeof ctx.createPattern === 'function' && typeof ctx.translate === 'function';
+}
+
+function fillPaperPattern(ctx: PaperPatternContext, pattern: CanvasPattern, tx: number, ty: number,
+  width: number, height: number): void {
+  ctx.save();
+  ctx.translate(tx, ty);
+  ctx.fillStyle = pattern;
+  ctx.fillRect(-tx, -ty, width, height);
+  ctx.restore();
+}
+
+const repeatPhase = (position: number, step: number) => ((position % step) + step) % step;
+
+function getCachedDotPattern(
+  ctx: PaperPatternContext,
+  step: number,
+  dotSize: number,
+  fillStyle: string,
+): CanvasPattern | null {
+  const key = `dot:${step}:${dotSize}:${fillStyle}`;
+  return getCachedPaperPattern(ctx, key, step, step, (tileCtx) => {
+    tileCtx.fillStyle = fillStyle;
+    tileCtx.fillRect(0, 0, dotSize, dotSize);
+    return true;
+  });
+}
+
+function canRepeatPaperLines(origin: number, extent: number, step: number): boolean {
+  const first = Math.floor(-origin / step);
+  const last = Math.ceil((extent - origin) / step);
+  return Number.isSafeInteger(Math.round(origin)) && last - first < maxPaperIterations;
+}
+
+function getCachedLinePattern(
+  ctx: CanvasRenderingContext2D,
+  kind: 'ruled' | 'grid' | 'dot-ruled',
+  step: number,
+  background: string,
+  lineStyle: string,
+  dotSize: number,
+  dotStyle: string,
+): CanvasPattern | null {
+  const width = kind === 'ruled' ? 1 : step;
+  const key = `${kind}:${step}:${background}:${lineStyle}:${dotSize}:${dotStyle}`;
+  return getCachedPaperPattern(ctx, key, width, step, (tileCtx) => {
+    // Composite on the paper color so the pattern preserves the stroke's pixel values.
+    tileCtx.fillStyle = background;
+    tileCtx.fillRect(0, 0, width, step);
+    if (kind === 'grid') {
+      // Use the same stroke as the fallback, including its compositing at crossings.
+      tileCtx.beginPath();
+      tileCtx.moveTo(0, .5);
+      tileCtx.lineTo(width, .5);
+      tileCtx.moveTo(.5, 0);
+      tileCtx.lineTo(.5, step);
+      tileCtx.lineWidth = 1;
+      tileCtx.strokeStyle = lineStyle;
+      tileCtx.stroke();
+    } else {
+      tileCtx.fillStyle = lineStyle;
+      tileCtx.fillRect(0, 0, width, 1);
+    }
+
+    if (kind === 'dot-ruled') {
+      const dotPattern = getCachedDotPattern(tileCtx, step, dotSize, dotStyle);
+      if (!dotPattern) return false;
+      const start = paperDotStart(.5, dotSize);
+      fillPaperPattern(tileCtx, dotPattern, start, start, step, step);
+    }
+    return true;
+  }, true);
 }
 
 function drawDotGrid(
@@ -241,24 +312,12 @@ function drawDotGrid(
 ): void {
   if (!Number.isFinite(originX) || !Number.isFinite(originY) || width <= 0 || height <= 0) return;
 
-  if (
-    Number.isInteger(step) &&
-    step >= 1 &&
-    step <= MAX_DOT_TILE_STEP &&
-    typeof ctx.createPattern === 'function' &&
-    typeof ctx.translate === 'function'
-  ) {
+  if (canUsePaperPattern(ctx, step)) {
     const pattern = getCachedDotPattern(ctx, step, dotSize, fillStyle);
     if (pattern) {
-      const phaseX = ((originX % step) + step) % step;
-      const phaseY = ((originY % step) + step) % step;
-      const tx = ((paperDotStart(crispPaperPosition(phaseX), dotSize) % step) + step) % step;
-      const ty = ((paperDotStart(crispPaperPosition(phaseY), dotSize) % step) + step) % step;
-      ctx.save();
-      ctx.translate(tx, ty);
-      ctx.fillStyle = pattern;
-      ctx.fillRect(-tx, -ty, width, height);
-      ctx.restore();
+      const tx = repeatPhase(paperDotStart(crispPaperPosition(repeatPhase(originX, step)), dotSize), step);
+      const ty = repeatPhase(paperDotStart(crispPaperPosition(repeatPhase(originY, step)), dotSize), step);
+      fillPaperPattern(ctx, pattern, tx, ty, width, height);
       return;
     }
   }
@@ -372,7 +431,8 @@ export function renderArtboard(ctx: CanvasRenderingContext2D, artboard: Artboard
     ctx.beginPath();
     ctx.rect(x, y, width, height);
     ctx.clip();
-    renderPaper(ctx, paper, camera, dpr);
+    // The fractional artboard clip applies coverage to each fill and stroke.
+    drawPaper(ctx, paper, camera, dpr, true);
     ctx.restore();
   }
   ctx.lineWidth = 1;
@@ -385,16 +445,21 @@ export function renderArtboard(ctx: CanvasRenderingContext2D, artboard: Artboard
 }
 
 export function renderPaper(ctx: CanvasRenderingContext2D, paper: PaperConfig, camera: Camera, pixelRatio?: number): void {
+  const { width } = ctx.canvas;
+  drawPaper(ctx, paper, camera, pixelRatio ?? width / (ctx.canvas.clientWidth || width));
+}
+
+function drawPaper(ctx: CanvasRenderingContext2D, paper: PaperConfig, camera: Camera, dpr: number,
+  clipped = false): void {
   const { width, height } = ctx.canvas;
   ctx.clearRect(0, 0, width, height);
   const bgColor = resolvePaperBackground(paper);
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(0, 0, width, height);
-  if (paper.pattern === 'blank') return;
-
-  const dpr = pixelRatio ?? width / (ctx.canvas.clientWidth || width);
-  const lattice = getPaperLattice(paper.spacing, camera.zoom, dpr);
-  if (!lattice) return;
+  const lattice = paper.pattern === 'blank' ? undefined : getPaperLattice(paper.spacing, camera.zoom, dpr);
+  if (!lattice) {
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
+    return;
+  }
   const { density, step } = lattice;
   const x = camera.x * dpr, y = camera.y * dpr;
   const each = (origin: number, extent: number, callback: (position: number, index: number) => void) => {
@@ -426,49 +491,44 @@ export function renderPaper(ctx: CanvasRenderingContext2D, paper: PaperConfig, c
   })();
 
   const baseAlpha = Math.max(0.08, Math.min(1, paper.opacity));
+  const lineStyle = `rgba(${lineRgb.join(',')},${baseAlpha})`;
+  ctx.lineWidth = 1;
+
+  const kind = paper.pattern;
+  const microDotSize = kind === 'dot-ruled' ? Math.max(1, Math.round(1.15 * dpr)) : 0;
+  const microDotStyle = kind === 'dot-ruled' ? `rgba(${lineRgb.join(',')},${Math.min(1, baseAlpha * 1.25)})` : '';
+  if (!clipped && Number.isFinite(baseAlpha) && bgColor.trim().startsWith('#') &&
+    (kind === 'ruled' || kind === 'grid' || kind === 'dot-ruled') &&
+    canUsePaperPattern(ctx, step) && canRepeatPaperLines(y, height, step) &&
+    (kind === 'ruled' || canRepeatPaperLines(x, width, step))) {
+    const pattern = getCachedLinePattern(ctx, kind, step, bgColor, lineStyle, microDotSize, microDotStyle);
+    if (pattern) {
+      const tx = kind === 'ruled' ? 0 : repeatPhase(Math.round(x), step);
+      fillPaperPattern(ctx, pattern, tx, repeatPhase(Math.round(y), step), width, height);
+      return;
+    }
+  }
+
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(0, 0, width, height);
   const line = (x1: number, y1: number, x2: number, y2: number) => {
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
   };
 
-  ctx.lineWidth = 1;
-
   // Pattern: dot
   if (paper.pattern === 'dot') {
-    const fillStyle = `rgba(${lineRgb.join(',')},${baseAlpha})`;
-    drawDotGrid(ctx, width, height, x, y, step, paperDotSize(dpr), fillStyle, each);
+    drawDotGrid(ctx, width, height, x, y, step, paperDotSize(dpr), lineStyle, each);
     return;
   }
 
-  // Pattern: ruled (pure horizontal lines, NO vertical red line!)
-  if (paper.pattern === 'ruled') {
+  if (kind === 'ruled' || kind === 'dot-ruled' || kind === 'grid') {
     ctx.beginPath();
     each(y, height, (py) => line(0, py, width, py));
-    ctx.strokeStyle = `rgba(${lineRgb.join(',')},${baseAlpha})`;
+    if (kind === 'grid') each(x, width, (px) => line(px, 0, px, height));
+    ctx.strokeStyle = lineStyle;
     ctx.stroke();
-    return;
-  }
-
-  // Pattern: dot-ruled (Kokuyo signature: horizontal lines + micro-dots on each line)
-  if (paper.pattern === 'dot-ruled') {
-    ctx.beginPath();
-    each(y, height, (py) => line(0, py, width, py));
-    ctx.strokeStyle = `rgba(${lineRgb.join(',')},${baseAlpha})`;
-    ctx.stroke();
-    // Refined dots on each horizontal line
-    const dotSize = Math.max(1, Math.round(1.15 * dpr));
-    const fillStyle = `rgba(${lineRgb.join(',')},${Math.min(1, baseAlpha * 1.25)})`;
-    drawDotGrid(ctx, width, height, x, y, step, dotSize, fillStyle, each);
-    return;
-  }
-
-  // Pattern: grid (uniform square grid)
-  if (paper.pattern === 'grid') {
-    ctx.beginPath();
-    each(y, height, (py) => line(0, py, width, py));
-    each(x, width, (px) => line(px, 0, px, height));
-    ctx.strokeStyle = `rgba(${lineRgb.join(',')},${baseAlpha})`;
-    ctx.stroke();
+    if (kind === 'dot-ruled') drawDotGrid(ctx, width, height, x, y, step, microDotSize, microDotStyle, each);
     return;
   }
 

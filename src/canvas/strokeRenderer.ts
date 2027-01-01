@@ -2,9 +2,11 @@ import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure
 import type { SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
 import { decimatePointsForZoom } from '../engine/lod';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 import { strokeGeometryCache } from './strokeGeometryCache';
+import { isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 
 const darkSurfaceColors = new Map<string, string>();
 
@@ -62,6 +64,7 @@ function traceCenterline(path: StrokePath, points: Stroke['points'], smoothing: 
 }
 
 export function strokeStyle(stroke: Stroke, points = stroke.points) {
+  if (isCompactStrokePoints(points)) points = materializeStrokePoints(points);
   const { brush, snappedShape } = stroke;
   let pencilOpacity = 1;
   if (brush.kind === 'pencil' && points.length) {
@@ -85,7 +88,8 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
     traceShapeStroke(path, shape);
     return;
   }
-  const points = geometry.points ?? stroke.points;
+  const sourcePoints = geometry.points ?? stroke.points;
+  const points = isCompactStrokePoints(sourcePoints) ? materializeStrokePoints(sourcePoints) : sourcePoints;
   if (!points.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
@@ -147,6 +151,7 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
 }
 
 export function tracePencilGrain(stroke: Stroke, points: Stroke['points'], dot: (x: number, y: number, size: number) => void): void {
+  if (isCompactStrokePoints(points)) points = materializeStrokePoints(points);
   if (stroke.brush.kind !== 'pencil' || stroke.snappedShape || stroke.shape) return;
   for (let i = 0; i < points.length; i++) {
     const { x, y, tiltX, tiltY } = points[i];
@@ -355,7 +360,8 @@ export function createOverviewStrokeBatch(
     flush,
     add(stroke, layerOpacity = 1) {
       const { brush, points } = stroke;
-      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon') {
+      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon' ||
+        shouldUseInkEngineV2(stroke)) {
         flush();
         return false;
       }

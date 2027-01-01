@@ -1,4 +1,19 @@
 import type { InkTranscription, Stroke } from '../types/ink';
+import { createStrokeInterner, isCompactStrokePoints, materializeStrokePoints } from './compactStrokeStore';
+
+export function createTranscriptionInterner(maxTranscriptions = 4096): (transcription: InkTranscription) => InkTranscription {
+  return createStrokeInterner(maxTranscriptions).transcription;
+}
+
+/** Shares canonical immutable transcription references within the caller's bounded scope. */
+export function deduplicateStrokeTranscriptions(strokes: readonly Stroke[]): Stroke[] {
+  const intern = createTranscriptionInterner();
+  return strokes.map((stroke) => {
+    if (!stroke.transcription) return stroke;
+    const transcription = intern(stroke.transcription);
+    return transcription === stroke.transcription ? stroke : { ...stroke, transcription };
+  });
+}
 
 /** Return a compact, order-independent fingerprint for a cluster's stroke IDs. */
 export function hashStrokeIds(ids: readonly string[]): string {
@@ -24,11 +39,12 @@ export function hashClusterGeometry(strokes: readonly Stroke[]): string {
 export function* hashClusterGeometrySteps(strokes: readonly Stroke[]): Generator<void, string> {
   if (!strokes.length) return hashBytes('[]');
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  const boxes: Array<{ stroke: Stroke; box: Stroke['bbox'] }> = [];
+  const boxes: Array<{ stroke: Stroke; box: Stroke['bbox']; points: Stroke['points'] }> = [];
   for (const stroke of strokes) {
-    const box = stroke.points.length ? { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity } : stroke.bbox;
-    for (let index = 0; index < stroke.points.length; index++) {
-      const { x, y } = stroke.points[index];
+    const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
+    const box = points.length ? { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity } : stroke.bbox;
+    for (let index = 0; index < points.length; index++) {
+      const { x, y } = points[index];
       box.minX = Math.min(box.minX, x);
       box.minY = Math.min(box.minY, y);
       box.maxX = Math.max(box.maxX, x);
@@ -39,7 +55,7 @@ export function* hashClusterGeometrySteps(strokes: readonly Stroke[]): Generator
     minY = Math.min(minY, box.minY);
     maxX = Math.max(maxX, box.maxX);
     maxY = Math.max(maxY, box.maxY);
-    boxes.push({ stroke, box });
+    boxes.push({ stroke, box, points });
     yield;
   }
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
@@ -47,8 +63,7 @@ export function* hashClusterGeometrySteps(strokes: readonly Stroke[]): Generator
   const coordinate = (value: number, origin: number) => Math.round((value - origin) / span * 64);
   boxes.sort((a, b) => a.stroke.id < b.stroke.id ? -1 : a.stroke.id > b.stroke.id ? 1 : 0);
   const encoded = [];
-  for (const { stroke, box } of boxes) {
-    const points = stroke.points;
+  for (const { stroke, box, points } of boxes) {
     const sampleCount = Math.min(5, points.length);
     const sampled = Array.from({ length: sampleCount }, (_, sample) => points[Math.round(sample * (points.length - 1) / Math.max(1, sampleCount - 1))]);
     encoded.push([stroke.id, coordinate(box.minX, cx), coordinate(box.minY, cy), coordinate(box.maxX, cx), coordinate(box.maxY, cy),

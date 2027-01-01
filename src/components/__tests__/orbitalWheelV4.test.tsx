@@ -105,11 +105,21 @@ function expectOneEdit(original: Stroke[], patch: Partial<BrushPreset>) {
   expect(strokes()[2]).toEqual(original[2]);
   expect(undo()).toHaveLength(1);
   const edited = strokes();
+  const withNewTimestamp = (items: Stroke[]) => items.map((item, index) =>
+    index < 2 ? { ...item, updatedAt: expect.any(Number) } : item);
   fireEvent.click(historyButton('undo'));
-  expect(strokes()).toEqual(original);
+  const restored = strokes();
+  expect(restored).toEqual(withNewTimestamp(original));
   expect(undo()).toHaveLength(0);
   fireEvent.click(historyButton('redo'));
-  expect(strokes()).toEqual(edited);
+  const replayed = strokes();
+  expect(replayed).toEqual(withNewTimestamp(edited));
+  for (const index of [0, 1]) {
+    expect(restored[index].updatedAt).toBeGreaterThan(edited[index].updatedAt);
+    expect(replayed[index].updatedAt).toBeGreaterThan(restored[index].updatedAt);
+  }
+  expect(restored[2]).toBe(edited[2]);
+  expect(replayed[2]).toBe(edited[2]);
 }
 
 function orbitalClientPoint(rect: DOMRect, scale: number, mirrored: boolean, radius: number, angle: number) {
