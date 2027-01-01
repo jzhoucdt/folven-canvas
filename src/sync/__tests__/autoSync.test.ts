@@ -76,6 +76,51 @@ describe('auto sync scheduler', () => {
     scheduler.close();
   });
 
+  it('uses four-minute idle polling when initially unfocused and polls immediately on focus', async () => {
+    Object.defineProperty(document, 'hasFocus', { value: () => false });
+    const run = vi.fn().mockResolvedValue(undefined);
+    const scheduler = installAutoSync({ run, attempts: () => 0, changed: () => false, hasConflicts: async () => false });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(run).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(239_999);
+    expect(run).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(2);
+
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(run).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(4);
+    scheduler.close();
+  });
+
+  it('backs off an existing idle wait on blur and keeps the two-second edit schedule', async () => {
+    const run = vi.fn().mockResolvedValue(undefined);
+    const scheduler = installAutoSync({ run, attempts: () => 0, changed: () => false, hasConflicts: async () => false });
+    await vi.advanceTimersByTimeAsync(150);
+    window.dispatchEvent(new Event('blur'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(run).toHaveBeenCalledOnce();
+
+    scheduler.queueChanged(true, 1);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(run).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(2);
+
+    scheduler.queueChanged(true, 1);
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(run).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(3);
+    scheduler.close();
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('halts after a non-retryable failure until explicitly reset', async () => {
     let retryable = false;
     const run = vi.fn().mockResolvedValue('access denied');

@@ -323,7 +323,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     setIncomingNavigation({ workspaceId: message.workspaceId, target: message.target });
   }), []);
   const syncRequest = useRef<{ serverUrl: string; authToken: string; promise: SyncPass;
-    controller: AbortController; startedAt: number; forceBlobReconcile: boolean } | null>(null);
+    controller: AbortController } | null>(null);
   const queuedManualSync = useRef<(SyncConnection & { after: SyncPass; promise: SyncPass }) | null>(null);
   const syncAttempts = useRef(0);
   const syncHalted = useRef(false);
@@ -433,7 +433,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     return () => db.on('blocked').unsubscribe(onBlocked);
   }, [libraryReady]);
 
-  const pullOpenWorkspace = useCallback(async (config: SyncConfig, workspaceId: string | null, signal?: AbortSignal) => {
+  const pullOpenWorkspace = useCallback(async (config: SyncConfig, workspaceId: string | null, signal?: AbortSignal,
+    onDownload?: () => void) => {
     if (!workspaceId) return;
     if (useInkStore.getState().documents.find(({ id }) => id === workspaceId)?.syncState === 'local-only') return;
     const generation = openGeneration.current;
@@ -448,12 +449,15 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       const state = await workspaceDownloadState(config, workspaceId);
       if (!isCurrent()) return;
       required = state === 'required';
-      setDownload({ id: workspaceId, state: required ? 'loading' : 'ready' });
+      const downloadState = required ? 'loading' : 'ready';
+      setDownload((previous) => previous?.id === workspaceId && previous.state === downloadState
+        ? previous : { id: workspaceId, state: downloadState });
       if (state === 'ready') return;
       if (!useInkStore.getState().workspaceSettings.syncEnabled || !config.serverUrl.trim() || (cloud && !config.authToken)) {
         if (required) setDownload({ id: workspaceId, state: 'failed' });
         return;
       }
+      onDownload?.();
       emitWorkspaceDiagnostic(workspaceId, 'workspace');
       const current = useInkStore.getState();
       const root = current.documents.find(({ id }) => id === workspaceId);
@@ -527,10 +531,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         queuedManualSync.current = { serverUrl: config.serverUrl, authToken: config.authToken, after: inFlight.promise, promise };
         return promise;
       }
-      if (matchesSyncConnection(inFlight, config)) {
-        syncDisplay.setSyncStatus(`正在同步 · 复用中 · 已耗时 ${Math.floor((Date.now() - inFlight.startedAt) / 1000)} 秒`);
-        return inFlight.promise;
-      }
+      if (matchesSyncConnection(inFlight, config)) return inFlight.promise;
       return inFlight.promise.then(() => isCurrent() ? runSyncPass(trigger) : syncUnavailableMessage());
     }
     if (manual) { syncAttempts.current = 0; syncHalted.current = false; autoScheduler.current?.resetHalt(); }
@@ -538,27 +539,35 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     const controller = new AbortController();
     const startedAt = Date.now();
     const elapsedSeconds = () => Math.floor((Date.now() - startedAt) / 1000);
-    const syncTimer = window.setInterval(() => {
-      const current = syncRequest.current;
-      if (current?.controller === controller && isCurrent()) syncDisplay.tick(elapsedSeconds());
-    }, 1000);
+    let syncTimer: number | undefined;
+    let activeProgress = false;
+    const startDisplayingProgress = () => {
+      if (activeProgress) return;
+      activeProgress = true;
+      syncTimer = window.setInterval(() => {
+        if (syncRequest.current?.controller === controller && isCurrent()) syncDisplay.tick(elapsedSeconds());
+      }, 1000);
+    };
     const work = (async () => {
       const state = useInkStore.getState();
       const syncing = new Set<string>();
       let remaining = 0;
       let repairedBlobs = 0;
-      syncDisplay.setSyncStatus('正在同步 · 刷新本地数据');
       let reason: string | undefined;
       let currentStage = 'flush';
       let progress: SyncProgress = { stage: 'flush' };
       let conflictBlocked = false;
       const reportProgress = (event: SyncProgress, failure?: string) => {
         progress = { ...progress, ...event };
+        const settled = ['done', 'pending', 'failed', 'aborted'].includes(event.stage);
+        if (!activeProgress && !conflictBlocked && event.stage !== 'failed' && event.stage !== 'aborted') return;
+        if (activeProgress && !settled) syncDisplay.setSyncStatus(`正在同步 · ${formatSyncStage(event)}`);
         syncDisplay.setSyncProgress({
           ...progress, stageLabel: syncStageLabels[event.stage], reason: failure,
           retries: syncAttempts.current, conflictBlocked, aborted: event.stage === 'aborted', elapsedSeconds: elapsedSeconds(),
         });
       };
+      if (manual) startDisplayingProgress();
       reportProgress(progress);
       const readQueue = async () => {
         const { readAccountSyncOperations } = await import('./sync/workspaceSync');
@@ -639,8 +648,12 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         }
         const { syncWorkspace } = await import('./sync/workspaceSync');
         if (!isCurrent()) return syncUnavailableMessage();
-        if (syncing.size) useInkStore.setState(({ documents }) => ({ documents: documents.map((item) => syncing.has(item.id)
-          ? { ...item, syncState: 'syncing', syncError: undefined } : item) }));
+        if (syncing.size && !conflictBlocked) {
+          startDisplayingProgress();
+          reportProgress(progress);
+          useInkStore.setState(({ documents }) => ({ documents: documents.map((item) => syncing.has(item.id)
+            ? { ...item, syncState: 'syncing', syncError: undefined } : item) }));
+        }
         const syncConfig = { serverUrl: config.serverUrl, authToken: config.authToken, accountId,
           snapshotIntervalMinutes: config.snapshotInterval };
         emitWorkspaceDiagnostic(useInkStore.getState().activeTabId, 'flush');
@@ -655,21 +668,31 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
             const generation = openGeneration.current;
             if (!activeId) return;
             controller.signal.throwIfAborted();
-            currentStage = 'workspace';
-            reportProgress({ stage: 'workspace' });
-            syncDisplay.setSyncStatus('正在同步 · 正在下载工作区内容');
-            await pullOpenWorkspace(syncConfig, activeId, controller.signal);
+            await pullOpenWorkspace(syncConfig, activeId, controller.signal, () => {
+              syncChanged.current = true;
+              startDisplayingProgress();
+              currentStage = 'workspace';
+              reportProgress({ stage: 'workspace' });
+            });
             if (!isCurrent()) return;
             if (generation === openGeneration.current && useInkStore.getState().activeTabId === activeId) return;
           }
         }, onProgress: (event) => {
           if (!isCurrent() || event.stage === 'done' || event.stage === 'pending') return;
-          if (event.stage === 'push' && event.opsTotal) syncChanged.current = true;
-          currentStage = event.stage;
+          if (event.stage === 'workspace' ||
+            ((event.stage === 'pull' || event.stage === 'apply') && (event.pageOps ?? 0) > 0) ||
+            (event.stage === 'push' && (event.opsTotal ?? 0) > 0)) {
+            syncChanged.current = true;
+            startDisplayingProgress();
+          }
+          if (event.stage !== 'failed' && event.stage !== 'aborted') currentStage = event.stage;
           reportProgress(event);
-          syncDisplay.setSyncStatus(`正在同步 · ${formatSyncStage(event)} · 已耗时 ${elapsedSeconds()} 秒`);
         } });
         if (!isCurrent()) return syncUnavailableMessage();
+        if (result.changed && !activeProgress) {
+          startDisplayingProgress();
+          reportProgress(progress);
+        }
         syncChanged.current ||= result.changed || syncing.size > 0;
         repairedBlobs = result.repairedBlobs ?? 0;
       } catch (problem) {
@@ -766,11 +789,12 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           syncHalted.current = false;
           clearCloudAccessNotice();
           syncAttempts.current = 0;
-          reportProgress({ stage: 'done' });
+          if (activeProgress) reportProgress({ stage: 'done' });
+          else if (syncDisplay.store.getState().progress?.stage !== 'done') syncDisplay.setSyncProgress();
           emitWorkspaceDiagnostic(useInkStore.getState().activeTabId, 'done');
           const lastSyncedAt = Date.now();
           syncDisplay.setSyncStatus(`上次同步 ${new Date(lastSyncedAt).toLocaleString()}`);
-          useTransferStore.getState().markSynced(lastSyncedAt);
+          useTransferStore.getState().markSynced(lastSyncedAt, activeProgress);
           void inkDb.kv.put({ key: 'lastSyncStatus', value: lastSyncedAt }).catch(() => undefined);
           void inkDb.kv.delete(pendingExitKey).catch(() => undefined);
         }
@@ -782,9 +806,9 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       if (isCurrent()) setInitialSyncAttempt((previous) => matchesSyncConnection(previous, config)
         ? previous : { serverUrl: config.serverUrl, authToken: config.authToken });
       const current = syncDisplay.store.getState().progress;
-      if (!isCurrent() && current?.stage !== 'failed' && current?.stage !== 'aborted') syncDisplay.setSyncProgress();
+      if (!isCurrent() && current && current.stage !== 'failed' && current.stage !== 'aborted') syncDisplay.setSyncProgress();
     });
-    syncRequest.current = { serverUrl: config.serverUrl, authToken: config.authToken, promise: work, controller, startedAt, forceBlobReconcile };
+    syncRequest.current = { serverUrl: config.serverUrl, authToken: config.authToken, promise: work, controller };
     return work;
   }, [pullOpenWorkspace]);
 

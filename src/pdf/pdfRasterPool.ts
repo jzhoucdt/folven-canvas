@@ -1,10 +1,13 @@
-import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/canvasMemoryGovernor';
 import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 
 export const MAX_PDF_RASTER_PIXELS = 8_000_000;
 export const MAX_PDF_RASTER_EDGE = 8192;
 export const MAX_PDF_RASTER_IN_FLIGHT = 2;
 export const MAX_PDF_POOL_PIXELS = 48_000_000;
+const IDLE_PDF_POOL_PIXELS = 12_000_000;
+const RGBA_BYTES_PER_PIXEL = 4;
+const GPU_BYTES_PER_PIXEL = RGBA_BYTES_PER_PIXEL * GPU_CANVAS_MEMORY_MULTIPLIER;
 
 export enum PdfRasterPriority {
   CachedPreview = -1,
@@ -49,6 +52,7 @@ export class PdfRasterPool {
     readonly maxInFlight: number,
     readonly maxPixels: number,
     readonly replacementPixels: number,
+    private readonly scheduleIdleTrim?: () => void,
   ) {}
 
   get usage() {
@@ -66,7 +70,9 @@ export class PdfRasterPool {
   }
 
   setPriority(surface: PdfRasterSurface, priority: PdfRasterPriority) {
+    const becameEvictable = surface.priority >= PdfRasterPriority.Visible && priority < PdfRasterPriority.Visible;
     surface.priority = priority;
+    if (becameEvictable && this.retained.has(surface)) this.scheduleIdleTrim?.();
     this.wake();
   }
 
@@ -83,6 +89,9 @@ export class PdfRasterPool {
       this.retained.delete(from);
     }
     this.retained.set(to, { pixels: raster.pixels, dispose });
+    if (from.priority >= PdfRasterPriority.Visible && to.priority < PdfRasterPriority.Visible) {
+      this.scheduleIdleTrim?.();
+    }
     this.wake();
     return true;
   }
@@ -111,9 +120,11 @@ export class PdfRasterPool {
       const retain = (dispose: DisposeRaster) => {
         signal.throwIfAborted();
         if (!surface || !job.pixels || !this.active.has(job)) throw new Error('No active PDF raster to retain');
+        const grew = job.pixels > (this.retained.get(surface)?.pixels ?? 0);
         this.drop(surface, false);
         this.retained.set(surface, { pixels: job.pixels, dispose });
         job.pixels = 0;
+        if (grew) this.scheduleIdleTrim?.();
       };
       const cancelQueued = () => {
         const index = this.queue.indexOf(job);
@@ -130,8 +141,7 @@ export class PdfRasterPool {
   }
 
   evictToBytes(targetBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
-    const bytesPerPixel = 4;
-    const retainedBytes = this.usage.retainedPixels * bytesPerPixel;
+    const retainedBytes = this.usage.retainedPixels * RGBA_BYTES_PER_PIXEL;
     if (retainedBytes <= targetBytes) return 0;
 
     const activeSurfaces = new Set<PdfRasterSurface>();
@@ -139,19 +149,21 @@ export class PdfRasterPool {
       if (running.surface) activeSurfaces.add(running.surface);
     }
 
-    const candidates: Array<{ surface: PdfRasterSurface; pixels: number }> = [];
-    for (const [surface, raster] of this.retained) {
+    const candidates: PdfRasterSurface[] = [];
+    for (const surface of this.retained.keys()) {
       if (activeSurfaces.has(surface) || surface.priority >= PdfRasterPriority.Visible) continue;
-      candidates.push({ surface, pixels: raster.pixels });
+      candidates.push(surface);
     }
-    candidates.sort((a, b) => a.surface.priority - b.surface.priority);
+    candidates.sort((a, b) => a.priority - b.priority);
 
     let freedBytes = 0;
-    for (const candidate of candidates) {
+    for (const surface of candidates) {
       if (retainedBytes - freedBytes <= targetBytes) break;
       if (performance.now() >= deadlineMs) break;
-      this.drop(candidate.surface, true);
-      freedBytes += candidate.pixels * bytesPerPixel;
+      const raster = this.retained.get(surface);
+      if (!raster || surface.priority >= PdfRasterPriority.Visible) continue;
+      this.drop(surface, true);
+      freedBytes += raster.pixels * RGBA_BYTES_PER_PIXEL;
     }
     if (freedBytes > 0) this.wake();
     return freedBytes;
@@ -238,15 +250,31 @@ export class PdfRasterPool {
   }
 }
 
-export const pdfRasterPool = new PdfRasterPool(MAX_PDF_RASTER_IN_FLIGHT, MAX_PDF_POOL_PIXELS, MAX_PDF_RASTER_PIXELS);
+export const pdfRasterPool = new PdfRasterPool(
+  MAX_PDF_RASTER_IN_FLIGHT,
+  MAX_PDF_POOL_PIXELS,
+  MAX_PDF_RASTER_PIXELS,
+  () => {
+    if (pdfRasterPool.usage.retainedPixels > IDLE_PDF_POOL_PIXELS) canvasMemoryGovernor.scheduleIdleTrim();
+  },
+);
+
+function evictPdfRastersToBytes(targetBytes: number, deadlineMs: number): number {
+  return pdfRasterPool.evictToBytes(targetBytes / GPU_CANVAS_MEMORY_MULTIPLIER, deadlineMs)
+    * GPU_CANVAS_MEMORY_MULTIPLIER;
+}
 
 canvasMemoryGovernor.register({
   id: 'pdf-raster-pool',
   tier: 2,
-  getBytes: () => pdfRasterPool.usage.totalPixels * 4,
+  getBytes: () => pdfRasterPool.usage.totalPixels * GPU_BYTES_PER_PIXEL,
+  idleTrim: {
+    targetBytes: IDLE_PDF_POOL_PIXELS * GPU_BYTES_PER_PIXEL,
+    evictToBytes: evictPdfRastersToBytes,
+  },
   evict: (targetReductionBytes, _pressure, deadlineMs) => {
-    const retainedBytes = pdfRasterPool.usage.retainedPixels * 4;
-    return pdfRasterPool.evictToBytes(Math.max(0, retainedBytes - targetReductionBytes), deadlineMs);
+    const retainedBytes = pdfRasterPool.usage.retainedPixels * GPU_BYTES_PER_PIXEL;
+    return evictPdfRastersToBytes(Math.max(0, retainedBytes - targetReductionBytes), deadlineMs);
   },
 });
 

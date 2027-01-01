@@ -22,19 +22,20 @@ export function createSyncDisplay() {
   const store = createStore<SyncDisplay>(() => ({ status: '尚未同步', pending: 0 }));
   return {
     store,
-    setSyncStatus: (status: string) => store.setState({ status }),
-    setSyncProgress: (progress?: SyncProgressState) => store.setState({ progress }),
+    setSyncStatus(status: string) {
+      if (status !== store.getState().status) store.setState({ status });
+    },
+    setSyncProgress(progress?: SyncProgressState) {
+      if (progress !== store.getState().progress) store.setState({ progress });
+    },
     setSyncDiagnostic: (diagnostic: string[]) => store.setState({ diagnostic }),
     setPendingCount(pending: number) {
       if (pending !== store.getState().pending) store.setState({ pending });
     },
     tick(elapsedSeconds: number) {
       const { progress, status } = store.getState();
-      if (!status?.startsWith('正在同步')) return;
-      store.setState({
-        status: `${status.replace(/ · 已耗时 \d+ 秒$/, '')} · 已耗时 ${elapsedSeconds} 秒`,
-        progress: progress && { ...progress, elapsedSeconds },
-      });
+      if (!status?.startsWith('正在同步') || !progress || progress.elapsedSeconds === elapsedSeconds) return;
+      store.setState({ progress: { ...progress, elapsedSeconds } });
     },
   };
 }

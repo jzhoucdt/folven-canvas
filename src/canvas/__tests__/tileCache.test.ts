@@ -1,6 +1,7 @@
 import RBush from 'rbush';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StrokeSpatialIndex } from '../../engine/spatialIndex';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
 import type { Stroke } from '../../types/ink';
 import { prepareStrokeGeometry } from '../../workers/inkGeometry';
 import * as rasterClient from '../../workers/inkRasterClient';
@@ -1526,6 +1527,38 @@ describe('static ink tiles', () => {
     }
   });
 
+  it('releases the zoom backdrop 2.5 seconds after the last zoom frame', () => {
+    vi.useFakeTimers();
+    const fullscreenCanvases: TestOffscreenCanvas[] = [];
+    vi.stubGlobal('OffscreenCanvas', class extends TestOffscreenCanvas {
+      constructor(width: number, height: number) {
+        super(width, height);
+        if (width === 800 && height === 600) fullscreenCanvases.push(this);
+      }
+    });
+    const cache = new InkTileCache();
+    const ctx = makeContext() as unknown as CanvasRenderingContext2D;
+    const paint = (zoom: number) => cache.paint(ctx, { x: 0, y: 0, zoom }, 1, 1, vi.fn());
+    setContent(cache, [makeStrokeAt('ink', 100, 100)]);
+    try {
+      paint(1);
+      paint(.5);
+      const [backdrop] = fullscreenCanvases;
+      expect(backdrop?.width).toBe(800);
+      vi.advanceTimersByTime(2000);
+      paint(.45);
+      expect(fullscreenCanvases).toHaveLength(1);
+      vi.advanceTimersByTime(2499);
+      expect(backdrop?.width).toBe(800);
+      vi.advanceTimersByTime(1);
+      expect([backdrop?.width, backdrop?.height]).toEqual([0, 0]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      cache.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('draws settled ink at exact resolution when viewport size prevents rasterization', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     const cache = new InkTileCache();
@@ -1658,6 +1691,61 @@ describe('static ink tiles', () => {
     expect(drawStroke).toHaveBeenCalled();
     expect(vi.mocked(drawStroke).mock.calls.every(([, stroke, , , , opacity]) => stroke.id === 'gel' && opacity === 0.5)).toBe(true);
     cache.clear();
+  });
+
+  it('trims offscreen and older active tiles on idle while pinning current viewport bitmaps', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const active = new InkTileCache();
+    const offscreen = new InkTileCache();
+    const unregisterActive = registerTileCache(active, vi.fn());
+    const unregisterOffscreen = registerTileCache(offscreen, vi.fn());
+    const ctx = makeContext();
+    ctx.canvas.width = ctx.canvas.height = 2048;
+    const paint = (cache: InkTileCache, x: number) => cache.paint(
+      ctx as unknown as CanvasRenderingContext2D, { x, y: 0, zoom: 1 }, 1, 1, vi.fn(),
+    );
+    const viewportOrigins = [0, 4096, 8192];
+    setContent(active, viewportOrigins.flatMap((origin) => Array.from({ length: 16 }, (_, i) =>
+      makeStrokeAt(`ink-${origin}-${i}`, origin + (i % 4) * 512 + 100, Math.floor(i / 4) * 512 + 100))));
+    setContent(offscreen, [makeStrokeAt('offscreen', 100, 100)]);
+    try {
+      paint(offscreen, 0);
+      const offscreenBytes = offscreen.stats().bytes;
+      expect(offscreenBytes).toBeGreaterThan(0);
+      setTileCacheVisibility(offscreen, true);
+      for (const origin of viewportOrigins) {
+        ctx.drawImage.mockClear();
+        paint(active, -origin);
+      }
+
+      const activeBytes = active.stats().bytes;
+      const visible = ctx.drawImage.mock.calls.map(([bitmap]) => bitmap);
+      expect(visible).toHaveLength(16);
+      expect(visible.every((bitmap) => bitmap.width > 0)).toBe(true);
+      expect(activeBytes / 4).toBeGreaterThan(12_000_000);
+      expect(canvasMemoryGovernor.snapshot().subsystems).toMatchObject({
+        'ink-tile-caches-active': { bytes: activeBytes * 2 },
+        'ink-tile-caches-offscreen': { bytes: offscreenBytes * 2 },
+      });
+
+      vi.advanceTimersByTime(14_999);
+      expect(active.stats().bytes).toBe(activeBytes);
+      expect(offscreen.stats().bytes).toBe(offscreenBytes);
+      vi.advanceTimersByTime(1);
+      expect(offscreen.stats().bytes).toBe(0);
+      expect(active.stats().bytes / 4).toBeLessThanOrEqual(12_000_000);
+      expect(visible.every((bitmap) => bitmap.width > 0)).toBe(true);
+      ctx.drawImage.mockClear();
+      active.invalidateSurface();
+      paint(active, -viewportOrigins[2]);
+      expect(ctx.drawImage.mock.calls.map(([bitmap]) => bitmap)).toEqual(visible);
+    } finally {
+      unregisterActive();
+      unregisterOffscreen();
+      canvasMemoryGovernor.trimIdleOffViewport();
+      vi.useRealTimers();
+    }
   });
 
   it('keeps cache allocations below the global budget for the adaptive tile fixture', () => {
