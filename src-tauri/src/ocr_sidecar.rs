@@ -1,18 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::{
     env,
+    ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{mpsc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
 
 const MAX_IMAGE_BASE64: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
+const STARTUP_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 enum OcrEngine {
@@ -95,6 +97,7 @@ struct OcrWorker {
     child: Child,
     input: ChildStdin,
     replies: mpsc::Receiver<String>,
+    has_responded: bool,
 }
 
 impl OcrWorker {
@@ -136,6 +139,7 @@ impl OcrWorker {
             child,
             input,
             replies,
+            has_responded: false,
         })
     }
 
@@ -159,6 +163,62 @@ impl Drop for OcrWorker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn is_windows_store_python_alias(path: &Path) -> bool {
+    let mut previous = "";
+    let path = path.to_string_lossy();
+    for component in path.split(['\\', '/']).filter(|part| !part.is_empty()) {
+        if previous.eq_ignore_ascii_case("Microsoft")
+            && component.eq_ignore_ascii_case("WindowsApps")
+        {
+            return true;
+        }
+        previous = component;
+    }
+    false
+}
+
+fn is_usable_python(path: &Path) -> bool {
+    if is_windows_store_python_alias(path) {
+        return false;
+    }
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    let usable = metadata.is_file() && metadata.len() > 0;
+    #[cfg(unix)]
+    let usable = {
+        use std::os::unix::fs::PermissionsExt;
+        usable && metadata.permissions().mode() & 0o111 != 0
+    };
+    usable
+}
+
+fn resolve_python_executable(
+    override_path: Option<&Path>,
+    search_path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|path| path.is_absolute()) {
+        let candidate = if cfg!(windows) && path.extension().is_none() {
+            path.with_extension("exe")
+        } else {
+            path.to_path_buf()
+        };
+        if is_usable_python(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    let names: &[&str] = if cfg!(windows) {
+        &["python.exe", "python3.exe"]
+    } else {
+        &["python3"]
+    };
+    env::split_paths(search_path?)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .filter_map(|candidate| std::path::absolute(candidate).ok())
+        .find(|path| is_usable_python(path))
 }
 
 fn worker_command(app: &AppHandle) -> Result<Command, String> {
@@ -190,16 +250,11 @@ fn worker_command(app: &AppHandle) -> Result<Command, String> {
             .map(|dir| dir.join("ocr_worker.py"))
             .find(|path| path.is_file())
             .ok_or_else(|| "Local OCR worker is unavailable".to_owned())?;
-        let python = env::var_os("INKOS_OCR_PYTHON")
-            .filter(|value| Path::new(value).is_absolute())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(if cfg!(windows) {
-                    "python.exe"
-                } else {
-                    "python3"
-                })
-            });
+        let python = resolve_python_executable(
+            env::var_os("INKOS_OCR_PYTHON").as_deref().map(Path::new),
+            env::var_os("PATH").as_deref(),
+        )
+        .ok_or_else(|| "Local OCR Python runtime is unavailable".to_owned())?;
         let mut python_command = Command::new(python);
         python_command.arg("-u").arg(script);
         python_command
@@ -217,8 +272,53 @@ fn worker_command(app: &AppHandle) -> Result<Command, String> {
     Ok(command)
 }
 
+struct StartupFailure {
+    error: String,
+    retry_after: Instant,
+}
+
 #[derive(Default)]
-pub struct LocalOcr(Mutex<Option<OcrWorker>>);
+struct LocalOcrState {
+    worker: Option<OcrWorker>,
+    startup_failure: Option<StartupFailure>,
+}
+
+impl LocalOcrState {
+    fn record_startup_failure(&mut self, now: Instant, error: &str) {
+        self.startup_failure = Some(StartupFailure {
+            error: error.to_owned(),
+            retry_after: now + STARTUP_RETRY_DELAY,
+        });
+    }
+
+    fn worker_or_start(
+        &mut self,
+        now: Instant,
+        start: impl FnOnce() -> Result<OcrWorker, String>,
+    ) -> Result<&mut OcrWorker, String> {
+        if let Some(failure) = &self.startup_failure {
+            if now < failure.retry_after {
+                return Err(failure.error.clone());
+            }
+        }
+        if self.worker.is_none() {
+            match start() {
+                Ok(worker) => {
+                    self.startup_failure = None;
+                    self.worker = Some(worker);
+                }
+                Err(error) => {
+                    self.record_startup_failure(now, &error);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.worker.as_mut().expect("OCR worker is initialized"))
+    }
+}
+
+#[derive(Default)]
+pub struct LocalOcr(Mutex<LocalOcrState>);
 
 #[tauri::command]
 pub async fn run_local_ocr_cluster(
@@ -233,26 +333,29 @@ pub async fn run_local_ocr_cluster(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let service = app.state::<LocalOcr>();
-        let mut slot = service.0.lock().map_err(|err| err.to_string())?;
-        if slot.is_none() {
-            *slot = Some(OcrWorker::start(&app)?);
-        }
-        let response = slot
-            .as_mut()
-            .expect("OCR worker is initialized")
-            .exchange(&request);
-        match response {
+        let mut state = service.0.lock().map_err(|err| err.to_string())?;
+        let worker = state.worker_or_start(Instant::now(), || OcrWorker::start(&app))?;
+        match worker.exchange(&request) {
             Ok(WorkerResponse::Transcription(result))
                 if result.cluster_id == request.cluster_id =>
             {
+                worker.has_responded = true;
                 Ok(*result)
             }
-            Ok(WorkerResponse::Error { error }) => Err(error),
+            Ok(WorkerResponse::Error { error }) => {
+                worker.has_responded = true;
+                Err(error)
+            }
             response => {
-                *slot = None;
-                Err(response
+                let startup_failed = !worker.has_responded;
+                let error = response
                     .err()
-                    .unwrap_or_else(|| "Mismatched OCR response".to_owned()))
+                    .unwrap_or_else(|| "Mismatched OCR response".to_owned());
+                state.worker = None;
+                if startup_failed {
+                    state.record_startup_failure(Instant::now(), &error);
+                }
+                Err(error)
             }
         }
     })
@@ -264,9 +367,141 @@ pub async fn run_local_ocr_cluster(
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::fs;
 
     const PROTOCOL_SCHEMA_JSON: &str = include_str!("../../sidecar/protocol.schema.json");
     const PROTOCOL_FIXTURES_JSON: &str = include_str!("../../sidecar/protocol.fixtures.json");
+
+    #[test]
+    fn detects_windows_store_aliases_with_either_path_separator() {
+        assert!(is_windows_store_python_alias(Path::new(
+            r"C:\Users\User\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(is_windows_store_python_alias(Path::new(
+            r"C:/Users/User/AppData/Local/mIcRoSoFt\WiNdOwSaPpS/python3.exe"
+        )));
+        assert!(!is_windows_store_python_alias(Path::new(
+            r"C:\Microsoft\WindowsAppsBackup\python.exe"
+        )));
+        assert!(!is_windows_store_python_alias(Path::new(
+            r"C:\Programs\WindowsApps\python.exe"
+        )));
+    }
+
+    #[test]
+    fn resolves_python_skipping_store_aliases_and_empty_executables() {
+        struct FixtureDirectory(PathBuf);
+
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_executable(path: &Path) {
+            fs::write(path, b"python executable fixture").expect("write executable fixture");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .expect("mark fixture executable");
+            }
+        }
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).expect("create target directory");
+        let directory = target.join(format!("ocr-python-resolution-{}", std::process::id()));
+        fs::create_dir(&directory).expect("create Python resolution fixture directory");
+        let fixture = FixtureDirectory(directory);
+        let aliases = fixture.0.join("Microsoft").join("WindowsApps");
+        let stubs = fixture.0.join("stubs");
+        let install = fixture.0.join("python install");
+        for dir in [&aliases, &stubs, &install] {
+            fs::create_dir_all(dir).expect("create PATH entry");
+        }
+
+        let name = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let alternate_name = if cfg!(windows) {
+            "python3.exe"
+        } else {
+            "python3"
+        };
+        let alias = aliases.join(name);
+        let stub = stubs.join(name);
+        let executable = install.join(alternate_name);
+        let override_path = fixture
+            .0
+            .join("custom-python")
+            .with_extension(env::consts::EXE_EXTENSION);
+        write_executable(&alias);
+        fs::write(&stub, []).expect("write empty executable");
+        write_executable(&executable);
+        write_executable(&override_path);
+
+        let invalid_path = env::join_paths([&aliases, &stubs]).expect("build invalid PATH");
+        let search_path = env::join_paths([&aliases, &stubs, &install]).expect("build PATH");
+        assert_eq!(
+            resolve_python_executable(Some(&alias), Some(&invalid_path)),
+            None
+        );
+        assert_eq!(
+            resolve_python_executable(Some(&stub), Some(&invalid_path)),
+            None
+        );
+        assert_eq!(
+            resolve_python_executable(None, Some(&search_path)),
+            Some(executable.clone())
+        );
+        assert_eq!(
+            resolve_python_executable(Some(&alias), Some(&search_path)),
+            Some(executable)
+        );
+        assert_eq!(
+            resolve_python_executable(Some(&override_path), Some(&search_path)),
+            Some(override_path)
+        );
+    }
+
+    #[test]
+    fn caches_startup_failure_until_retry_delay_elapses() {
+        let mut state = LocalOcrState::default();
+        let start = Instant::now();
+        let unavailable = "Local OCR Python runtime is unavailable";
+        let retry = start + STARTUP_RETRY_DELAY;
+        let unexpected_probe = || panic!("cached startup failure should skip the probe");
+        assert_eq!(
+            state
+                .worker_or_start(start, || Err(unavailable.to_owned()))
+                .err()
+                .as_deref(),
+            Some(unavailable)
+        );
+        assert_eq!(
+            state
+                .worker_or_start(retry - Duration::from_millis(1), unexpected_probe)
+                .err()
+                .as_deref(),
+            Some(unavailable)
+        );
+        assert_eq!(
+            state
+                .worker_or_start(retry, || Err("new startup failure".to_owned()))
+                .err()
+                .as_deref(),
+            Some("new startup failure")
+        );
+        assert_eq!(
+            state
+                .worker_or_start(retry + Duration::from_secs(1), unexpected_probe)
+                .err()
+                .as_deref(),
+            Some("new startup failure")
+        );
+    }
 
     #[test]
     fn round_trips_evaluation_fields_and_all_engines() {

@@ -272,6 +272,80 @@ describe('CanvasMemoryGovernor', () => {
     }
   });
 
+  it('trims after 15 seconds hidden even if allocations move the regular idle deadline', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor();
+    const pageWindow = new EventTarget();
+    const pageDocument = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const stop = governor.observePageLifecycle(pageWindow as unknown as Window, pageDocument as unknown as Document);
+    const trim = vi.fn(() => 0);
+    governor.register({
+      id: 'cache', tier: 1, getBytes: () => 200, evict: () => 0,
+      idleTrim: { targetBytes: 0, evictToBytes: trim },
+    });
+    try {
+      pageDocument.visibilityState = 'hidden';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(10_000);
+      governor.scheduleIdleTrim();
+      vi.advanceTimersByTime(4999);
+      expect(trim).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(trim).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('trims after 60 seconds of continuous blur and cancels on focus, visibility restore, or teardown', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor();
+    const pageWindow = new EventTarget();
+    const pageDocument = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const stop = governor.observePageLifecycle(pageWindow as unknown as Window, pageDocument as unknown as Document);
+    const trim = vi.fn(() => 0);
+    governor.register({
+      id: 'cache', tier: 1, getBytes: () => 200, evict: () => 0,
+      idleTrim: { targetBytes: 0, evictToBytes: trim },
+    });
+    try {
+      pageWindow.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(59_999);
+      expect(trim).not.toHaveBeenCalled();
+      pageWindow.dispatchEvent(new Event('focus'));
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(trim).not.toHaveBeenCalled();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      pageDocument.visibilityState = 'hidden';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(10_000);
+      pageDocument.visibilityState = 'visible';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(60_000);
+      expect(trim).not.toHaveBeenCalled();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(59_999);
+      pageWindow.dispatchEvent(new Event('blur'));
+      expect(trim).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(trim).toHaveBeenCalledOnce();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      stop();
+      pageWindow.dispatchEvent(new Event('blur'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('recovers from critical pressure after the final allocation without another caller tick', () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
