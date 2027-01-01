@@ -123,10 +123,13 @@ describe('live and committed stroke geometry', () => {
     expect(points.map(({ timestamp }) => timestamp)).toEqual([0, 8]);
   });
 
-  it('sends the live fountain flag through the worker request', () => {
-    const stroke = makeStroke(samples.slice(0, 3).map((point, index) => ({ ...point, pressure: .05, x: index, y: 0 })));
+  it.each([1, 2] as const)('preserves v%s live fountain geometry through the worker request', (engineVersion) => {
+    const points = samples.slice(0, 3).map((point, index) => ({ ...point, pressure: .05, x: index, y: 0 }));
+    const stroke = { ...makeStroke(points), engineVersion };
     const live = prepareStrokeGeometry(stroke, 1, { isFinal: false });
-    expect(live.outline).not.toEqual(prepareStrokeGeometry(stroke, 1).outline);
+    const final = prepareStrokeGeometry(stroke, 1, { isFinal: true });
+    if (engineVersion === 1) expect(live.outline).not.toEqual(final.outline);
+    else expect(live).toEqual(final);
     expect(performGeometryRequest({ kind: 'prepare', strokes: [stroke], zoom: 1, options: { isFinal: false } }))
       .toEqual({ kind: 'prepare', geometry: [live] });
   });

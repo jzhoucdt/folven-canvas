@@ -274,7 +274,7 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
       layer.paint(canvas, makeStroke(allPoints.slice(0, n), 'fountain'), [], camera, 1, false, 1, false);
     }
 
-    // Change pan, zoom, DPR, opacity, darkPaper, and snappedShape — each must repaint cleanly.
+    // Change pan, zoom, DPR, opacity, darkPaper, and snappedShape 鈥?each must repaint cleanly.
     const scenarios = [
       { camera: { x: 25, y: -15, zoom: 1 }, dpr: 1, darkPaper: false, opacity: 1, snapped: false },
       { camera: { x: 25, y: -15, zoom: 1.25 }, dpr: 1, darkPaper: false, opacity: 1, snapped: false },
@@ -300,6 +300,41 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
     }
 
     // Clear must erase every painted pixel and release internal buffers.
+    layer.clear(canvas);
+    expect(maxAlpha(canvas)).toBe(0);
+  });
+
+  it.skipIf(!nativeCanvas)('preserves V2 edge coverage on repeated baked frames and repaints cleanly when the view changes', () => {
+    vi.stubGlobal('Path2D', nativeCanvas!.Path2D);
+    const canvas = makeNativeCanvas(530, 320);
+    const reference = makeNativeCanvas(canvas.width, canvas.height);
+    const layer = new LiveInkLayer();
+    const points = makePoints(123).map((point, index) => {
+      const angle = index * Math.PI / 45;
+      return { ...point, x: 100 + 50 * Math.sin(2 * angle), y: 105 + 60 * Math.sin(angle) };
+    });
+    const strokeAt = (count: number) => makeStroke(points.slice(0, count), 'fountain', undefined, { engineVersion: 2 });
+    const frames = [{ x: 0, y: 0, zoom: 1 }, { x: 205, y: 75, zoom: 1 }, { x: 275, y: 85, zoom: .35 }];
+
+    for (let count = 3; count <= points.length; count += 3) {
+      const real = strokeAt(count);
+      layer.paint(canvas, real, [], frames[0], 1, false, 1, false);
+    }
+    expect(layer.getV2BakedCapsuleCount()).toBeGreaterThan(0);
+
+    const real = strokeAt(points.length);
+    const context = canvas.getContext('2d')!;
+    const before = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    for (let frame = 0; frame < 3; frame++) layer.paint(canvas, real, makePredicted(points, frame), frames[0], 1, false, 1, false);
+    expect(context.getImageData(0, 0, canvas.width, canvas.height).data).toEqual(before);
+
+    for (const camera of frames.slice(1)) {
+      layer.paint(canvas, real, [], camera, 1, false, 1, false);
+      paintReference(reference, real, camera, 1, false, 1, false);
+      expect(diffPixels(canvas, reference)).toEqual({ diffCount: 0, maxDiff: 0 });
+    }
+    layer.paint(canvas, real, [], frames[2], 1, false, 1, true);
+    expect(diffPixels(canvas, reference)).toEqual({ diffCount: 0, maxDiff: 0 });
     layer.clear(canvas);
     expect(maxAlpha(canvas)).toBe(0);
   });

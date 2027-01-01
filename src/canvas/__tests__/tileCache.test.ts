@@ -459,7 +459,7 @@ describe('static ink tiles', () => {
     expect(ctx.drawImage).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps the live fountain pen lean while drawing a released tap with finalized geometry', () => {
+  it('draws the same V2 fountain tap geometry live and after release', () => {
     const cache = new InkTileCache();
     const ctx = makeContext();
     const baseline = makeStroke();
@@ -472,7 +472,7 @@ describe('static ink tiles', () => {
 
     const finals = prepareStrokeGeometry(released, 1);
     const live = prepareStrokeGeometry(contact, 1, { isFinal: false });
-    expect(live.outline).not.toEqual(finals.outline);
+    expect(live).toEqual(finals);
     expect(drawStroke).toHaveBeenCalledWith(ctx, released, false, false, finals);
     expect(drawStroke).toHaveBeenCalledWith(ctx, contact, false, false, live);
   });
@@ -598,7 +598,7 @@ describe('static ink tiles', () => {
 
     cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
 
-    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outlineFlat: expect.any(Float32Array) }));
+    expect(drawStroke).toHaveBeenCalledWith(expect.any(Object), stroke, false, true, expect.objectContaining({ outlineMode: 'polyline', outlineSubpathsFlat: expect.arrayContaining([expect.any(Float64Array)]) }));
     expect(cache.renderStats()).toMatchObject({ raster: { thread: 'main', degraded: true, reasons: ['worker-unavailable'] } });
     expect(cache.renderStats().drawStrokeCalls).toBeGreaterThan(0);
     expect(ctx.drawImage).toHaveBeenCalled();
@@ -1222,7 +1222,7 @@ describe('static ink tiles', () => {
     const ctx = makeContext();
     const strokes = [makeStrokeAt('center', 100, 100), makeStrokeAt('margin', -100, 100)];
     setContent(cache, strokes.flatMap((stroke) =>
-      Array.from({ length: 1200 }, (_, i) => ({ ...stroke, id: `${stroke.id}-${i}` }))));
+      Array.from({ length: 1200 }, (_, i) => ({ ...stroke, id: `${stroke.id}-${i}`, engineVersion: 1 }))));
     try {
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: .4 }, 1, 1, vi.fn());
 
