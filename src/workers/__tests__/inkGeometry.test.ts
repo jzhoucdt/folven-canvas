@@ -33,7 +33,7 @@ describe('live and worker contour parity', () => {
     expect([.31, .29, .26].map(geometryZoomBucket)).toEqual([.5, .5, .5]);
     expect([.21, .18].map(geometryZoomBucket)).toEqual([.25, .25]);
   });
-  it('uses a single geometry bucket for V2 zooms at and above .5 and a compact low-zoom ribbon below .5', () => {
+  it('uses full capsules at and above .5 and compact capsules below .5', () => {
     const ink = stroke('fountain', .3);
     expect([.5, .75, 1, 2, 4].map((zoom) => strokeGeometryZoomBucket(ink, zoom))).toEqual([1, 1, 1, 1, 1]);
     const full = prepareStrokeGeometry(ink, .5);
@@ -41,10 +41,18 @@ describe('live and worker contour parity', () => {
     expect(full.outlineSubpaths?.[0].length).toBeGreaterThan(4);
     expect(prepareStrokeGeometry(ink, .75)).toEqual(full);
 
+    const compactBucket = strokeGeometryZoomBucket(ink, .35);
+    expect(compactBucket).toBeLessThan(.5);
+    expect([.2, .25, .499].map((zoom) => strokeGeometryZoomBucket(ink, zoom)))
+      .toEqual(Array(3).fill(compactBucket));
     const overview = prepareStrokeGeometry(ink, .2);
     expect(overview.outlineMode).toBe('polyline');
-    expect(overview.outlineSubpaths?.[0].length).toBeLessThan(25);
-    expect(overview.outlineSubpaths?.[0].flat().every(Number.isFinite)).toBe(true);
+    expect(prepareStrokeGeometry(ink, .499)).toEqual(overview);
+    expect(overview.outlineSubpaths?.length).toBeGreaterThan(1);
+    expect(overview.outlineSubpaths).toHaveLength(full.outlineSubpaths?.length ?? 0);
+    const vertexCount = (rings: number[][][] = []) => rings.reduce((count, ring) => count + ring.length, 0);
+    expect(vertexCount(overview.outlineSubpaths)).toBeLessThan(vertexCount(full.outlineSubpaths));
+    expect(overview.outlineSubpaths?.flat(2).every(Number.isFinite)).toBe(true);
   });
   it('renders unversioned legacy fountain strokes with v2 by default and keeps explicit v1 on legacy outlines', () => {
     const legacyV2 = stroke('fountain', .28);

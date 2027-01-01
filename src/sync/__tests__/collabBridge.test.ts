@@ -10,7 +10,7 @@ import { getIncrementalStrokeChanges, useInkStore } from '../../store/useInkStor
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import type { CanvasPageFrame, MarkdownNote, SpatialLink, Stroke } from '../../types/ink';
 import { leaveActiveGuestRoom, mountGuestCollabRoom, mountOwnerCollabRoom, prepareGuestCollabRoom } from '../collabBridge';
-import { MAX_ROOM_BUFFERED_BYTES, MAX_ROOM_PENDING_ACKS, type CollabEvents, type ShareBootstrap, type ShareSummary } from '../collabClient';
+import { CollabRoomClient, MAX_ROOM_BUFFERED_BYTES, MAX_ROOM_PENDING_ACKS, type CollabEvents, type ShareBootstrap, type ShareSummary } from '../collabClient';
 import { cacheShareToken, readShareToken } from '../collabShareLink';
 import * as workspaceSync from '../workspaceSync';
 import { useCloudAccessNotice } from '../cloudAccessNotice';
@@ -171,7 +171,7 @@ it('isolates a guest room from signed-in data and exchanges only its scoped edit
   const outside = note('outside', 'Outside edit', `board:${unrelated.id}`);
   const valid = note('teammate-note', 'Teammate edit');
   socket.receive({ type: 'op', clientId: 'teammate', op: { ...createSyncOperation('notes', unrelated.id, outside.id, outside), cursor: 17 } });
-  socket.receive({ type: 'op', clientId: 'teammate', op: { ...createSyncOperation('notes', workspaceId, valid.id, valid), cursor: 18 } });
+  socket.receive({ type: 'op', clientId: 'teammate', op: { ...createSyncOperation('notes', workspaceId, valid.id, valid, valid.updatedAt), cursor: 18 } });
   await vi.waitFor(() => expect(useInkStore.getState().notesByTarget[targetId]).toContainEqual(valid));
   expect(await guestDb.notes.get(outside.id)).toBeUndefined();
   expect(await guestDb.notes.get(valid.id)).toEqual(valid);
@@ -217,6 +217,55 @@ it('retries a guest operation after the WebSocket send fails', async () => {
   expect(await guestDb.syncOps.count()).toBe(1);
 });
 
+it('keeps guest export policy synchronized on welcome and live room-config changes', async () => {
+  await personalDb.open();
+  vi.stubGlobal('WebSocket', RoomSocket);
+  const restricted = { ...bootstrap, share: { ...share, allow_fork_export: false } };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(restricted)));
+  dispose = await mountGuestCollabRoom({ serverUrl, token, nickname: 'Guest', bootstrap: restricted });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  const socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null, allow_fork_export: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(true);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null, allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(false);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+});
+
+it.each(['rotated', 'revoked'] as const)('always keeps owner export policy enabled across mount, welcome, room-config and %s reconnect', async (reason) => {
+  await personalDb.open();
+  await personalDb.documents.put(shared);
+  const restricted = { ...share, allow_fork_export: false, protect_owner_layer: true };
+  const summary: ShareSummary = { ...restricted, createdAt: 1, updatedAt: 2, revoked: false, participants: [] };
+  useCollabStore.getState().setActiveShare(workspaceId, summary);
+  vi.stubGlobal('WebSocket', RoomSocket);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ share: summary, shares: [summary] })));
+  dispose = mountOwnerCollabRoom({ serverUrl, authToken: 'owner-token' }, summary, 'Owner');
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  let socket = RoomSocket.socket;
+  socket.open();
+  socket.receive({ ...welcome, role: 'owner', allow_fork_export: false, protect_owner_layer: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  socket.receive({ type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null,
+    allow_fork_export: false, protect_owner_layer: true });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+  socket.receive({ type: 'room-closed', reason });
+  await vi.waitFor(() => expect(RoomSocket.socket).not.toBe(socket));
+  socket = RoomSocket.socket;
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  socket.open();
+  socket.receive({ ...welcome, role: 'owner', allow_fork_export: false });
+  expect(useInkStore.getState().allowForkExport).toBe(true);
+  expect(useCollabStore.getState().allowForkExport).toBe(false);
+});
+
 it.each([15, 16])('compares the bundle cursor with the room watermark %i before replaying live edits', async (roomCursor) => {
   await personalDb.open();
   vi.stubGlobal('WebSocket', RoomSocket);
@@ -237,7 +286,7 @@ it.each([15, 16])('compares the bundle cursor with the room watermark %i before 
   const duplicate = note('bundle-duplicate', 'Old cursor should be skipped');
   const live = note('bundle-live', 'Live edit after the HTTP stream');
   socket.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, duplicate.id, duplicate), cursor: 15 } });
-  socket.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, live.id, live), cursor: 17 } });
+  socket.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, live.id, live, live.updatedAt), cursor: 17 } });
 
   await vi.waitFor(() => expect(useInkStore.getState().notesByTarget[targetId]).toContainEqual(live));
   expect(await inkDb.notes.get(duplicate.id)).toBeUndefined();
@@ -316,7 +365,7 @@ it('arbitrates a pending local stroke before a stale remote delete and refreshes
   const other = { ...stroke('elsewhere', 13, 400), targetId: `workspace-canvas:${workspaceId}:other` as const };
   await room.applyIncremental([
     { ...createSyncOperation('strokes', workspaceId, local.id, undefined, 1), cursor: 13 },
-    { ...createSyncOperation('strokes', workspaceId, other.id, other), cursor: 14 },
+    { ...createSyncOperation('strokes', workspaceId, other.id, other, other.updatedAt), cursor: 14 },
   ]);
   await vi.waitFor(() => expect(useInkStore.getState().strokesByTarget[other.targetId]).toEqual([other]));
   expect(refresh).toHaveBeenCalledWith([other.targetId], [], expect.any(Function), { strokesByTarget: new Set([other.targetId]) });
@@ -388,12 +437,12 @@ it('uses indexed legacy children and explicit references, and validates both lin
     to: { ...anchor, docId: reference.id, targetId: referenceNote.targetId },
   };
   const forged = { ...link, id: 'forged-link', to: { ...link.to, targetId: `board:${unrelated.id}` as const } };
-  const incoming = [createSyncOperation('spatialLinks', workspaceId, forged.id, forged),
-    createSyncOperation('spatialLinks', workspaceId, link.id, link),
-    createSyncOperation('notes', reference.id, referenceNote.id, referenceNote)];
+  const linkOp = createSyncOperation('spatialLinks', workspaceId, link.id, link, 20);
+  const incoming = [createSyncOperation('spatialLinks', workspaceId, forged.id, forged), linkOp,
+    createSyncOperation('notes', reference.id, referenceNote.id, referenceNote, referenceNote.updatedAt)];
   for (const [index, op] of incoming.entries()) socket.receive({ type: 'op', clientId: 'peer', op: { ...op, cursor: 13 + index } });
   await vi.waitFor(async () => expect(await personalDb.notes.get(referenceNote.id)).toEqual(referenceNote));
-  expect(await personalDb.spatialLinks.get(link.id)).toEqual(link);
+  expect(await personalDb.spatialLinks.get(link.id)).toEqual({ ...link, updatedAt: linkOp.timestamp });
   expect(await personalDb.spatialLinks.get(forged.id)).toBeUndefined();
   expect(scan).not.toHaveBeenCalled();
 });
@@ -486,7 +535,7 @@ it('rolls back an oversized guest edit and resumes with the remaining persisted 
   const large = note('large-guest', '字'.repeat(25_000));
   const small = note('small-guest', 'Fits the room frame');
   const largeOp = createSyncOperation('notes', workspaceId, large.id, large);
-  const smallOp = createSyncOperation('notes', workspaceId, small.id, small);
+  const smallOp = createSyncOperation('notes', workspaceId, small.id, small, small.updatedAt + 1);
   await db.syncOps.bulkPut([largeOp, smallOp]);
   const socket = RoomSocket.socket;
   socket.open();
@@ -495,7 +544,7 @@ it('rolls back an oversized guest edit and resumes with the remaining persisted 
   expect(fetchBootstrap).toHaveBeenCalledTimes(2);
   expect(await db.notes.get(large.id)).toBeUndefined();
   expect(await db.syncOps.get(largeOp.opId)).toBeUndefined();
-  expect(await db.notes.get(small.id)).toEqual(small);
+  expect(await db.notes.get(small.id)).toEqual({ ...small, updatedAt: smallOp.timestamp });
   expect(useCollabStore.getState().operationNotice).toContain('超出');
 });
 
@@ -547,13 +596,14 @@ it('refreshes a shared page frame on newer edits and retains the deletion versio
   const socket = RoomSocket.socket;
   socket.open();
   socket.receive(welcome);
-  await vi.waitFor(() => expect(useInkStore.getState().pageFramesByTarget[targetId]).toEqual([frame]));
+  await vi.waitFor(() => expect(useInkStore.getState().pageFramesByTarget[targetId]).toEqual([{ ...frame, updatedAt: 200 }]));
 
   const updated = { ...frame, x: 120 };
   const put = createSyncOperation('pageFrames', workspaceId, frame.id, updated, 210);
   socket.receive({ type: 'op', clientId: 'peer', op: { ...put, value: { ...updated, imageDataUrl: 'discard-me' }, cursor: 13 } });
-  await vi.waitFor(() => expect(useInkStore.getState().pageFramesByTarget[targetId]).toEqual([updated]));
-  expect(await inkDb.pageFrames.get(frame.id)).toEqual(updated);
+  const synced = { ...updated, updatedAt: put.timestamp };
+  await vi.waitFor(() => expect(useInkStore.getState().pageFramesByTarget[targetId]).toEqual([synced]));
+  expect(await inkDb.pageFrames.get(frame.id)).toEqual(synced);
 
   const remove = createSyncOperation('pageFrames', workspaceId, frame.id, undefined, 220);
   socket.receive({ type: 'op', clientId: 'peer', op: { ...remove, cursor: 14 } });
@@ -594,7 +644,7 @@ it('connects an owner by share ID, keeps the cloud queue and rejoins after token
   const sent = socket.sent.find(({ op }) => op?.entityId === local.id)?.op;
   socket.receive({ type: 'op-ack', opId: sent!.opId, cursor: 1 });
   const remote = note('remote-note', 'Updated by guest');
-  socket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, remote.id, remote), cursor: 2 } });
+  socket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, remote.id, remote, remote.updatedAt), cursor: 2 } });
   await vi.waitFor(() => expect(useInkStore.getState().notesByTarget[targetId]).toContainEqual(remote));
   expect(await personalDb.notes.get(remote.id)).toEqual(remote);
   expect(await personalDb.syncOps.count()).toBe(2);
@@ -812,7 +862,7 @@ it('keeps owner document operations pending during sync catch-up and sends them 
   const updated = { ...shared, title: 'Updated title', updatedAt: shared.updatedAt + 1 };
   const pending = createSyncOperation('documents', workspaceId, workspaceId, updated, updated.updatedAt);
   const liveNote = note('live-note', 'Queued during sync');
-  const liveOp = createSyncOperation('notes', workspaceId, liveNote.id, liveNote);
+  const liveOp = createSyncOperation('notes', workspaceId, liveNote.id, liveNote, liveNote.updatedAt);
   try {
     await personalDb.syncOps.bulkPut([pending, liveOp]);
     await vi.waitFor(() => expect(socket.sent.map(({ op }) => op?.opId)).toContain(liveOp.opId));
@@ -858,7 +908,7 @@ it.each(['bundle', 'bootstrap'] as const)('continues a hydrated %s join and reco
   socket.open();
   socket.receive({ ...welcome, cursor: bootstrap.cursor + 2 });
   const barrier = note('join-barrier', 'Incremental join');
-  socket.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, barrier.id, barrier), cursor: 15 } });
+  socket.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, barrier.id, barrier, barrier.updatedAt), cursor: 15 } });
   await vi.waitFor(async () => expect(await inkDb.notes.get(barrier.id)).toEqual(barrier));
   expect(fetchBootstrap).not.toHaveBeenCalled();
 
@@ -870,7 +920,7 @@ it.each(['bundle', 'bootstrap'] as const)('continues a hydrated %s join and reco
   reconnected.open();
   reconnected.receive({ ...welcome, cursor: 20 });
   const missed = note('missed-during-drop', 'Replayed over WebSocket');
-  reconnected.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, missed.id, missed), cursor: 18 } });
+  reconnected.receive({ type: 'op', clientId: 'peer', op: { ...createSyncOperation('notes', workspaceId, missed.id, missed, missed.updatedAt), cursor: 18 } });
   await vi.waitFor(async () => expect(await inkDb.notes.get(missed.id)).toEqual(missed));
   expect(await inkDb.notes.get(barrier.id)).toEqual(barrier);
   expect(fetchBootstrap).not.toHaveBeenCalled();
@@ -952,7 +1002,7 @@ it('seeds owner cursor from welcome, advances on live ops and op-ack, and replay
   firstSocket.receive({ ...welcome, role: 'owner', cursor: 10 });
 
   const liveNote = note('guest-live', 'Guest live note');
-  firstSocket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, liveNote.id, liveNote), cursor: 11 } });
+  firstSocket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, liveNote.id, liveNote, liveNote.updatedAt), cursor: 11 } });
   await vi.waitFor(async () => expect(await personalDb.notes.get(liveNote.id)).toEqual(liveNote));
 
   const ownerNote = note('owner-live', 'Owner live note');
@@ -960,8 +1010,9 @@ it('seeds owner cursor from welcome, advances on live ops and op-ack, and replay
   await personalDb.notes.put(ownerNote);
   await personalDb.syncOps.put(ownerOp);
   await vi.waitFor(() => expect(firstSocket.sent.some(({ op }) => op?.opId === ownerOp.opId)).toBe(true));
+  const setCursor = vi.spyOn(CollabRoomClient.prototype, 'setCursor');
   firstSocket.receive({ type: 'op-ack', opId: ownerOp.opId, cursor: 12 });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await vi.waitFor(() => expect(setCursor).toHaveBeenCalledWith(12));
 
   firstSocket.close(1006);
   await vi.waitFor(() => expect(RoomSocket.socket).not.toBe(firstSocket), { timeout: 2000 });
@@ -1025,7 +1076,7 @@ it('advances guest cursor on op-ack, preserves unsent syncOps across reconnect, 
   secondSocket.open();
   secondSocket.receive({ ...welcome, cursor: 16, catchUpTruncated: false });
   const replayed = note('owner-replayed', 'Replayed after drop');
-  secondSocket.receive({ type: 'op', clientId: 'owner', op: { ...createSyncOperation('notes', workspaceId, replayed.id, replayed), cursor: 16 } });
+  secondSocket.receive({ type: 'op', clientId: 'owner', op: { ...createSyncOperation('notes', workspaceId, replayed.id, replayed, replayed.updatedAt), cursor: 16 } });
   await vi.waitFor(async () => expect(await inkDb.notes.get(replayed.id)).toEqual(replayed));
   await vi.waitFor(() => expect(secondSocket.sent.some(({ op }) => op?.entityId === unsent.id)).toBe(true));
   expect(fetchBootstrap).not.toHaveBeenCalled();
@@ -1093,7 +1144,7 @@ it('applies a queued live op before advancing minCursor from a subsequent op-ack
   await vi.waitFor(() => expect(socket.sent.some(({ op }) => op?.opId === ownerOp.opId)).toBe(true));
 
   const peerNote = note('peer-before-ack', 'Peer op right before ack');
-  socket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, peerNote.id, peerNote), cursor: 19 } });
+  socket.receive({ type: 'op', clientId: 'guest', op: { ...createSyncOperation('notes', workspaceId, peerNote.id, peerNote, peerNote.updatedAt), cursor: 19 } });
   socket.receive({ type: 'op-ack', opId: ownerOp.opId, cursor: 20 });
 
   await vi.waitFor(async () => expect(await personalDb.notes.get(peerNote.id)).toEqual(peerNote));

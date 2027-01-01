@@ -14,5 +14,6 @@ export function normalizePageFrame(frame: CanvasPageFrame): CanvasPageFrame {
     ...(frame.rotation !== undefined ? { rotation: Number.isFinite(frame.rotation) ? frame.rotation : 0 } : {}),
     z: Number.isFinite(frame.z) ? frame.z : 0,
     createdAt: Number.isFinite(frame.createdAt) ? frame.createdAt : 0,
+    ...(frame.updatedAt !== undefined ? { updatedAt: frame.updatedAt } : {}),
   };
 }

@@ -358,7 +358,8 @@ export class InkRasterCache {
     const overviewZoom = zoom < .25;
     const strokes = entries.map((entry, index) => {
       const { stroke } = entry;
-      const batchableOverview = overviewZoom && stroke.points.length > 0 && !stroke.shape && !stroke.snappedShape &&
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
+      const batchableOverview = overviewZoom && !engineV2 && stroke.points.length > 0 && !stroke.shape && !stroke.snappedShape &&
         stroke.brush.kind !== 'highlighter' && stroke.brush.kind !== 'neon';
       if (batchableOverview) {
         this.deleteGeometry(entry);
@@ -367,9 +368,7 @@ export class InkRasterCache {
       }
       let geometry = this.segments.get(stroke, zoom, bounds);
       if (!geometry) {
-        const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
-        const sharedZoom = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
-        const geometryZoom = sharedZoom === 1 ? 1 : geometryZoomBucket(sharedZoom);
+        const geometryZoom = engineV2 ? strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2) : geometryZoomBucket(zoom);
         if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
           this.deleteGeometry(entry);
           entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
@@ -451,9 +450,11 @@ export function rasterizeInkTile(request: InkRasterRequest, cachePaths = false):
   const overview = zoom !== undefined && zoom < .25 ? createOverviewStrokeBatch(ctx, zoom, darkPaper) : undefined;
   for (const { stroke, geometry, opacity = 1 } of strokes) {
     if (opacity > 0) {
-      if (overview?.add(stroke, opacity)) continue;
-      const prepared = geometry ?? (previewLegacyWithV2 && stroke.engineVersion === undefined && shouldUseInkEngineV2(stroke, true)
-        ? prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 }) : undefined);
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
+      if (!engineV2 && overview?.add(stroke, opacity)) continue;
+      if (engineV2) overview?.flush();
+      const prepared = geometry ?? (engineV2 && (zoom !== undefined || previewLegacyWithV2)
+        ? prepareStrokeGeometry(stroke, zoom ?? 1, { previewLegacyWithV2 }) : undefined);
       drawStroke(ctx, stroke, darkPaper, cachePaths, prepared, opacity, false, false, previewLegacyWithV2, cachePaths);
     }
   }

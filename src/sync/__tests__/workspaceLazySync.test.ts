@@ -602,21 +602,21 @@ describe('metadata-first workspace sync', () => {
       [{ type: 'spatial-links-updated', workspaceId: workspace.id }],
     ]);
     expect(await inkDb.strokes.bulkGet([local.id, pendingDelete.id, gone.id, incoming.id, unrelated.id]))
-      .toEqual([local, undefined, undefined, incoming, unrelated]);
+      .toEqual([local, undefined, undefined, { ...incoming, updatedAt: 45 }, unrelated]);
     expect(await inkDb.syncOps.bulkGet(pending.map(({ opId }) => opId))).toEqual(pending);
     expect(await inkDb.spatialLinks.get(link.id)).toBeUndefined();
     expect(await inkDb.docRefs.get(docRef.id)).toEqual(docRef);
-    expect(await inkDb.pageFrames.get(pageFrame.id)).toEqual(pageFrame);
+    expect(await inkDb.pageFrames.get(pageFrame.id)).toEqual({ ...pageFrame, updatedAt: 45 });
     expect(await inkDb.syncVersions.get(`${scope}:pageFrames:${pageFrame.id}`)).toMatchObject({ timestamp: 45, opId: 'incoming-page-frame' });
     expect(await inkDb.syncVersions.get(`${scope}:strokes:${incoming.id}`)).toMatchObject({ timestamp: 45, opId: 'incoming' });
     expect(await inkDb.syncVersions.get(`${scope}:strokes:${gone.id}`)).toMatchObject({ timestamp: 45, opId: 'delete' });
     expect(await inkDb.syncVersions.get(`${scope}:spatialLinks:${link.id}`)).toMatchObject({ timestamp: 45, opId: 'delete-link' });
     expect(await inkDb.kv.get(stateKey)).toMatchObject({ value: { cursor: 30, remoteHydratedWorkspaces: { study: 35 } } });
     const state = useInkStore.getState();
-    expect(state.strokesByTarget).toMatchObject({ 'board:study': [local], 'pdf-page:article:2': [incoming] });
+    expect(state.strokesByTarget).toMatchObject({ 'board:study': [local], 'pdf-page:article:2': [{ ...incoming, updatedAt: 45 }] });
     expect(state.strokesByTarget['board:other']).toBeUndefined();
     expect(state.docRefsByTarget[docRef.targetId]).toEqual([docRef]);
-    expect(state.pageFramesByTarget[pageFrame.targetId]).toEqual([pageFrame]);
+    expect(state.pageFramesByTarget[pageFrame.targetId]).toEqual([{ ...pageFrame, updatedAt: 45 }]);
     expect(state.spatialLinks).toEqual([]);
   });
 

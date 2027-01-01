@@ -6,6 +6,7 @@ import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { inkDb } from '../../db/inkDb';
 import { DEEP_LINK_FALLBACK_TIMEOUT_MS, launchDesktopDeepLink } from '../../runtime/deepLink';
 import { newDocument } from '../../store/library';
+import { useCollabStore } from '../../store/collabStore';
 import { useInkStore } from '../../store/useInkStore';
 import { FloatingPenBox } from '../FloatingPenBox';
 import { RadialPenWheel } from '../RadialPenWheel';
@@ -17,6 +18,7 @@ describe('streamlined TopBar, pen-box undo/redo visibility, and desktop deep-lin
   beforeEach(async () => {
     await inkDb.open();
     useInkStore.setState(useInkStore.getInitialState(), true);
+    useCollabStore.setState(useCollabStore.getInitialState(), true);
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: noop, removeEventListener: noop }));
     window.history.replaceState({}, '', '/w/workspace-1');
@@ -91,6 +93,28 @@ describe('streamlined TopBar, pen-box undo/redo visibility, and desktop deep-lin
     expect(menuItems.some((label) => label.includes('搜索与命令'))).toBe(false);
     expect(menuItems.some((label) => label === '分享')).toBe(false);
     expect(menuItems.some((label) => label === '设置')).toBe(false);
+  });
+
+  it('shows Export to the owner while guest export is disabled', () => {
+    useInkStore.setState({ isSharedWorkspace: true, allowForkExport: false });
+    useCollabStore.setState({ mode: 'owner' });
+
+    const { container } = renderTopBar();
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+
+    expect(Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-menu-item]'))
+      .some((button) => button.textContent?.includes('导出'))).toBe(true);
+  });
+
+  it('hides Export from a guest while guest export is disabled', () => {
+    useInkStore.setState({ isSharedWorkspace: true, allowForkExport: false });
+    useCollabStore.setState({ mode: 'guest' });
+
+    const { container } = renderTopBar();
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+
+    expect(Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-menu-item]'))
+      .some((button) => button.textContent?.includes('导出'))).toBe(false);
   });
 
   it('hides TopBar undo and redo when RadialPenWheel or FloatingPenBox is mounted and shows them when absent', () => {

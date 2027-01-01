@@ -1335,17 +1335,71 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                        key).fetchone()
         action = op["action"]
         if existing is None:
-            payload = json.dumps(op.get("value")) if action == "patch" else None
+            if action == "patch":
+                if namespace == "shared":
+                    owner_id = Database.workspace_owner(run, namespace_id, None)
+                    if owner_id:
+                        base = run("""SELECT h.winner_cursor, h.timestamp, h.op_id,
+                                             h.meta_cursor, h.meta_timestamp, h.meta_payload, w.payload AS winner_payload
+                                      FROM entity_heads h
+                                      JOIN operations w ON w.cursor = h.winner_cursor
+                                      WHERE h.namespace = 'personal' AND h.namespace_id = ?
+                                        AND h.collection = ? AND h.entity_id = ?""",
+                                   (owner_id, op["collection"], op["entityId"])).fetchone()
+                        if base is not None:
+                            winner_op = json.loads(base["winner_payload"])
+                            if (winner_op.get("action") != "patch"
+                                    and winner_op.get("documentId") == op.get("documentId")):
+                                if winner_op.get("action") == "delete":
+                                    meta_cursor, meta_timestamp, meta_payload_str = None, None, None
+                                else:
+                                    meta_cursor = base["meta_cursor"]
+                                    meta_timestamp = base["meta_timestamp"]
+                                    meta_payload = json.loads(base["meta_payload"]) if base["meta_payload"] else {}
+                                    previous_meta_id = ""
+                                    if meta_cursor is not None:
+                                        prev_meta = run("SELECT op_id FROM operations WHERE cursor = ?",
+                                                        (meta_cursor,)).fetchone()
+                                        previous_meta_id = prev_meta["op_id"] if prev_meta else ""
+                                    patch_wins = (
+                                        op["timestamp"] > base["timestamp"]
+                                        and (meta_timestamp is None or op["timestamp"] > meta_timestamp
+                                             or (op["timestamp"] == meta_timestamp
+                                                 and op["opId"] > previous_meta_id))
+                                    )
+                                    if patch_wins:
+                                        meta_payload.update(op.get("value") or {})
+                                        meta_timestamp = op["timestamp"]
+                                        meta_cursor = cursor
+                                    meta_payload_str = json.dumps(meta_payload) if meta_payload else None
+                                run("""INSERT INTO entity_heads
+                                       (namespace, namespace_id, collection, entity_id, latest_cursor, winner_cursor,
+                                        timestamp, op_id, meta_cursor, meta_timestamp, meta_payload)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (*key, cursor, base["winner_cursor"], base["timestamp"], base["op_id"],
+                                     meta_cursor, meta_timestamp, meta_payload_str))
+                                return
+                payload = json.dumps(op.get("value"))
+                run("""INSERT INTO entity_heads
+                       (namespace, namespace_id, collection, entity_id, latest_cursor, winner_cursor, timestamp, op_id,
+                        meta_cursor, meta_timestamp, meta_payload)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (*key, cursor, cursor, -1, "", cursor, op["timestamp"], payload))
+                return
             run("""INSERT INTO entity_heads
                    (namespace, namespace_id, collection, entity_id, latest_cursor, winner_cursor, timestamp, op_id,
                     meta_cursor, meta_timestamp, meta_payload)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (*key, cursor, cursor, op["timestamp"], op["opId"],
-                 cursor if action == "patch" else None,
-                 op["timestamp"] if action == "patch" else None, payload))
+                (*key, cursor, cursor, op["timestamp"], op["opId"], None, None, None))
             return
 
         if action == "patch":
+            winner_row = run("SELECT payload FROM operations WHERE cursor = ?",
+                             (existing["winner_cursor"],)).fetchone()
+            if winner_row is not None and json.loads(winner_row["payload"]).get("action") == "delete":
+                run("""UPDATE entity_heads SET latest_cursor = ? WHERE namespace = ? AND namespace_id = ?
+                       AND collection = ? AND entity_id = ?""", (cursor, *key))
+                return
             meta_timestamp = existing["meta_timestamp"]
             meta_payload = json.loads(existing["meta_payload"]) if existing["meta_payload"] else {}
             meta_cursor = existing["meta_cursor"]
@@ -1368,6 +1422,11 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
 
         wins = (op["timestamp"] > existing["timestamp"]
                 or (op["timestamp"] == existing["timestamp"] and op["opId"] > existing["op_id"]))
+        if not wins and existing["meta_cursor"] is not None and existing["winner_cursor"] == existing["meta_cursor"]:
+            winner_row = run("SELECT payload FROM operations WHERE cursor = ?",
+                             (existing["winner_cursor"],)).fetchone()
+            if winner_row is not None and json.loads(winner_row["payload"]).get("action") == "patch":
+                wins = True
         meta_timestamp = existing["meta_timestamp"]
         meta_cursor = existing["meta_cursor"]
         meta_payload = existing["meta_payload"]
@@ -1399,7 +1458,9 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             personal = workspace_owner if workspace_owner is not None else self.workspace_owner(run, namespace_id, owner)
         else:
             personal = owner
-        rows = run("""SELECT h.namespace, h.namespace_id, h.timestamp, h.op_id, h.latest_cursor, winner.payload, winner.cursor,
+        rows = run("""SELECT h.namespace, h.namespace_id, h.timestamp, h.op_id, h.latest_cursor,
+                             h.meta_cursor, h.meta_timestamp, h.meta_payload,
+                             winner.payload, winner.cursor,
                              winner.author_user_id AS winner_author, winner.author_name AS winner_author_name,
                              latest.author_user_id AS latest_author
                       FROM entity_heads h
@@ -1416,18 +1477,26 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                     or json.loads(row["payload"])["documentId"] == document_id]
         if not rows:
             return None
-        winner = max(rows, key=lambda row: (row["timestamp"], row["op_id"]))
+        non_patch_rows = [row for row in rows if json.loads(row["payload"]).get("action") != "patch"]
+        winner_pool = non_patch_rows or rows
+        winner = max(winner_pool, key=lambda row: (row["timestamp"], row["op_id"]))
         latest = max(rows, key=lambda row: row["latest_cursor"])
         result = {**dict(winner), "latest_cursor": latest["latest_cursor"], "latest_author": latest["latest_author"]}
-        if collection == "strokes":
-            meta = run("""SELECT meta_payload FROM entity_heads WHERE namespace = ? AND namespace_id = ?
-                         AND collection = ? AND entity_id = ?""",
-                       (winner["namespace"], winner["namespace_id"], collection, entity_id)).fetchone()
-            if meta and meta["meta_payload"] and result.get("payload"):
-                operation = json.loads(result["payload"])
-                value = operation.get("value")
-                if isinstance(value, dict):
-                    operation["value"] = {**value, **json.loads(meta["meta_payload"])}
+        if collection == "strokes" and result.get("payload"):
+            operation = json.loads(result["payload"])
+            value = operation.get("value")
+            if operation.get("action") == "put" and isinstance(value, dict):
+                meta_rows = [
+                    row for row in rows
+                    if row["meta_payload"] and row["meta_timestamp"] is not None
+                    and row["meta_timestamp"] > winner["timestamp"]
+                ]
+                meta_rows.sort(key=lambda row: (row["meta_timestamp"], row["meta_cursor"] or 0))
+                if meta_rows:
+                    merged_value = dict(value)
+                    for meta_row in meta_rows:
+                        merged_value.update(json.loads(meta_row["meta_payload"]))
+                    operation["value"] = merged_value
                     result["payload"] = json.dumps(operation)
         return result
 
@@ -1947,6 +2016,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             params = (*params, workspace_id, *params)
         with closing(run(query, params, stream=True)) as cursor:
             winners = {} if winners is None else winners
+            pending_patches: dict[tuple[str, str], dict[str, Any]] = {}
             while rows := cursor.fetchmany(256):
                 for row in rows:
                     op = json.loads(row["payload"])
@@ -1954,7 +2024,21 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                     key = (op["collection"], op["entityId"])
                     old = winners.get(key)
                     if op["collection"] == "strokes" and op["action"] == "patch":
-                        if old is None or op["timestamp"] <= old["timestamp"]:
+                        if old is None:
+                            pending = pending_patches.get(key)
+                            pending_order = (
+                                (pending["_meta_timestamp"], pending["_meta_op_id"]) if pending else (-1, "")
+                            )
+                            if (op["timestamp"], op["opId"]) > pending_order:
+                                metadata = dict(pending["_meta_payload"]) if pending else {}
+                                metadata.update(op.get("value") or {})
+                                pending_patches[key] = {
+                                    "_meta_payload": metadata,
+                                    "_meta_timestamp": op["timestamp"],
+                                    "_meta_op_id": op["opId"],
+                                }
+                            continue
+                        if old.get("action") == "delete" or op["timestamp"] <= old["timestamp"]:
                             continue
                         meta_order = (old.get("_meta_timestamp", -1), old.get("_meta_op_id", ""))
                         if (op["timestamp"], op["opId"]) > meta_order:
@@ -1973,6 +2057,16 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                         metadata = old.get("_meta_payload") if old and op["collection"] == "strokes" else None
                         meta_timestamp = old.get("_meta_timestamp") if old else None
                         meta_op_id = old.get("_meta_op_id") if old else None
+                        pending = pending_patches.pop(key, None) if op["collection"] == "strokes" else None
+                        if pending is not None and (
+                            meta_timestamp is None
+                            or (pending["_meta_timestamp"], pending["_meta_op_id"]) > (meta_timestamp, meta_op_id or "")
+                        ):
+                            merged_meta = dict(metadata or {})
+                            merged_meta.update(pending["_meta_payload"])
+                            metadata = merged_meta
+                            meta_timestamp = pending["_meta_timestamp"]
+                            meta_op_id = pending["_meta_op_id"]
                         if op["action"] == "delete" or (op["action"] == "put" and meta_timestamp is not None
                                                            and op["timestamp"] >= meta_timestamp):
                             metadata, meta_timestamp, meta_op_id = None, None, None

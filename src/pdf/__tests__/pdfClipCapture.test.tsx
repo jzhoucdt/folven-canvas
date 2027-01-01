@@ -392,7 +392,9 @@ describe('PDF page clip capture', () => {
       x: 12, y: 21, width: 124, height: 26, rotation: 0.5, skew: 0.1, createdAt: 1 };
     const sharp: PdfClipCard = { ...legacy, id: 'already-sharp', imageDataUrl: pngHeader(400, 80),
       sourceRect: { minX: 220, minY: 20, maxX: 320, maxY: 40 } };
-    const unopened: PdfClipCard = { ...legacy, id: 'legacy-unopened', targetId: 'board:clip-upgrade-unopened' };
+    const unopened: PdfClipCard = {
+      ...legacy, id: 'legacy-unopened', targetId: 'board:clip-upgrade-unopened', updatedAt: Date.now() + 100_000,
+    };
     const spatialLink = createClipSpatialLink(source.id, legacy, 'clip-upgrade-memory');
     const stroke: Stroke = {
       id: 'ink-on-legacy-clip', targetId, layerId: 'ink', cluster_id: null, dirty: false, createdAt: 2, updatedAt: 2,
@@ -426,11 +428,14 @@ describe('PDF page clip capture', () => {
       </CanvasInteractionProvider>));
       const upgradedUrl = pngHeader(400, 80);
       await act(() => vi.waitFor(async () => {
-        expect(await inkDb.clips.get(unopened.id)).toMatchObject({ ...unopened, imageDataUrl: '',
+        const updatedAt = unopened.updatedAt! + 1;
+        expect(await inkDb.clips.get(unopened.id)).toMatchObject({ ...unopened, imageDataUrl: '', updatedAt,
           imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/), imageMime: 'image/png', imageBytes: expect.any(Number) });
+        expect(await inkDb.syncOps.where('[collection+entityId]').equals(['clips', unopened.id]).first())
+          .toMatchObject({ timestamp: updatedAt, action: 'put', value: { updatedAt, imageDataUrl: '' } });
         const state = useInkStore.getState();
         const [upgraded, untouched] = state.clipsByTarget[targetId]!;
-        expect(upgraded).toEqual({ ...legacy, imageDataUrl: upgradedUrl });
+        expect(upgraded).toEqual({ ...legacy, imageDataUrl: upgradedUrl, updatedAt: expect.any(Number) });
         expect(untouched).toBe(sharp);
         expect(state.undoByTarget).toEqual({});
         expect(state.redoByTarget).toEqual({});
@@ -486,7 +491,8 @@ describe('PDF page clip capture', () => {
 
       await upgradeLegacyClips(pdf, clip.sourceDocId, new AbortController().signal);
       expect(render).toHaveBeenCalledTimes(2);
-      expect(useInkStore.getState().clipsByTarget[targetId]).toEqual([{ ...clip, imageDataUrl: pngHeader(400, 80) }]);
+      expect(useInkStore.getState().clipsByTarget[targetId])
+        .toEqual([{ ...clip, imageDataUrl: pngHeader(400, 80), updatedAt: expect.any(Number) }]);
     } finally {
       controller.abort();
       await upgrade;
