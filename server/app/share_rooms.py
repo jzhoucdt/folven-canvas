@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
@@ -55,6 +56,8 @@ _LOGGER = logging.getLogger(__name__)
 _PALETTE = ("#527d9a", "#b47171", "#64866e", "#9279a3", "#ac8153", "#538d8b", "#9d755e", "#7880ae")
 _BLOB_FIELDS = frozenset({"sha256", "sourceSha256", "blobSha256", "imageSha256", "imageBlobHash"})
 _SESSION_TTL = 24 * 60 * 60
+_SHARE_BLOB_CACHE_SIZE = 256
+_SHARE_BLOB_CACHE_TTL = 60
 _MAX_FRAME_BYTES = 65_536
 _MAX_PENDING_MESSAGES = 512
 _ROOM_PRESENCE_INTERVAL = 30
@@ -101,6 +104,16 @@ def share_signed_url_ttl_seconds() -> int:
         return max(1, min(120, int(raw)))
     except (TypeError, ValueError):
         return 120
+
+
+def should_redirect_blob(request: Request, redirect: bool | None) -> bool:
+    if redirect is not None:
+        return redirect
+    # Authentication headers can trigger a CORS preflight when fetch follows a storage redirect.
+    return not (
+        request.headers.get("sec-fetch-mode", "").lower() == "cors"
+        and any(header in request.headers for header in ("Authorization", SHARE_TOKEN_HEADER, SHARE_SESSION_HEADER))
+    )
 
 
 def _public_anon_share_disabled():
@@ -393,6 +406,13 @@ class WorkspaceScope:
                     return False
             return remainder in self.documents
         return target in self.resource_targets
+
+
+@dataclass(frozen=True, slots=True)
+class _ShareBlobScope:
+    hashes: frozenset[str]
+    authors: dict[str, frozenset[str]]
+    annotations_loaded: bool
 
 
 def resolve_workspace_scope(document_rows: list[dict], workspace_id: str) -> WorkspaceScope:
@@ -1592,6 +1612,9 @@ class ShareService:
         self._failed_token_auth = SlidingWindow()
         self._ocr_requests = SlidingWindow()
         self._session_key = secrets.token_bytes(32)
+        self._blob_scope_lock = Lock()
+        self._blob_scopes: OrderedDict[tuple, tuple[float, _ShareBlobScope]] = OrderedDict()
+        self._blob_scope_loads: dict[tuple, Future[None]] = {}
         self._room_locks: dict[str, _RoomLock] = {}
         self._http_generation = 0
         self._catch_up_tasks: dict[str, asyncio.Task] = {}
@@ -2030,11 +2053,11 @@ class ShareService:
             summary["expiresInHours"] = hours
         return summary
 
-    def lookup_token(self, connection: Request | WebSocket, token: str) -> dict:
+    def lookup_token(self, connection: Request | WebSocket, token: str, *, run=None) -> dict:
         client_ip = _client_ip(connection)
         self._failed_auth.check(client_ip)
         digest = _token_hash(token) if _TOKEN_RE.fullmatch(token) else ""
-        share = self.db.get_share_by_token_hash(digest) if digest else None
+        share = self.db.get_share_by_token_hash(digest, run=run) if digest else None
         if not _active(share) or not hmac.compare_digest(digest, share["token_hash"]):
             self._failed_auth.check(client_ip, record=True)
             raise HTTPException(404, "Share not found")
@@ -2101,20 +2124,23 @@ class ShareService:
         return {"sessionToken": f"{until}.{self._signature(share, until)}", "expiresAt": until}
 
     def authorize_share(self, request: Request, *, token: str | None = None) -> dict:
+        account = request.app.state.resolve_explicit_owner(request)
+        return self._authorize_share(request, token, account)
+
+    def _authorize_share(self, request, token, account, *, run=None):
         if token is None:
             request.state.share_authenticated = True
             token = request.headers.get(SHARE_TOKEN_HEADER, "")
-        account = request.app.state.resolve_explicit_owner(request)
-        share = self.authorize_fork_link(request, token, account)
+        share = self.authorize_fork_link(request, token, account, run=run)
         request.state.share_viewer = account
         request.state.share_policy = share
         return share
 
-    def authorize_fork_link(self, request, token, account, *, password=None, session=None):
-        share = self.lookup_token(request, token)
+    def authorize_fork_link(self, request, token, account, *, password=None, session=None, run=None):
+        share = self.lookup_token(request, token, run=run)
         if account is None and link_access(share) == "public_view" and not public_anon_share_allowed():
             raise _public_anon_share_disabled()
-        self._require_role(share, account)
+        self._require_role(share, account, run=run)
         session = session or request.headers.get(SHARE_SESSION_HEADER)
         if not self.unlocked(share, session, account):
             if password is None:
@@ -2128,33 +2154,89 @@ class ShareService:
                 raise HTTPException(401, "Incorrect share password")
         return share
 
-    def share_blob_owner(self, share: dict, sha256: str, *, viewer=None):
-        owner = share["owner"]
-        with self.db.transaction(consistent_read=True) as run:
-            documents = self.db.read_workspace_documents(run, owner, share["workspace_id"], postgres=self.db.postgres)
-            privacy = canvas_privacy(self.db, run, owner, share["workspace_id"], documents=documents)
+    def _share_blob_scope(self, run, share, viewer, requested_hash):
+        owner, workspace_id = share["owner"], share["workspace_id"]
+        governed = share.get("link_access") is not None
+        policy = tuple(share.get(field) for field in (
+            "updated_at", "permission", "link_access", "allow_fork_export", "protect_owner_layer",
+            "allow_math_ocr", "token_hash", "password_hash", "expires_at", "revoked_at",
+        ))
+        key = (share["id"], owner, workspace_id, viewer, governed, policy,
+               self.db.share_blob_version(run, owner, workspace_id))
+        with self._blob_scope_lock:
+            if entry := self._blob_scopes.pop(key, None):
+                expires_at, cached = entry
+                if expires_at > time.monotonic():
+                    if cached.annotations_loaded or requested_hash in cached.hashes:
+                        self._blob_scopes[key] = entry
+                        return cached
+            if pending := self._blob_scope_loads.get(key):
+                return pending
+            pending = self._blob_scope_loads[key] = Future()
+
+        try:
+            documents = self.db.read_workspace_documents(run, owner, workspace_id, postgres=self.db.postgres)
+            privacy = canvas_privacy(self.db, run, owner, workspace_id, documents=documents)
             documents = privacy.filter_snapshot({"documents": documents}, viewer)["documents"]
-            scope = resolve_workspace_scope(documents, share["workspace_id"])
-            if sha256 not in scope.blob_hashes:
-                load_workspace_annotations(self.db, run, owner, scope, blobs_only=True, viewer=viewer, privacy=privacy,
-                                           governed=share.get("link_access") is not None)
-            if sha256 not in scope.blob_hashes:
-                return None
-            authors = scope.blob_authors.get(sha256)
-            if not authors:
-                return owner
-            candidates, args = self.db._ids({owner, *authors})
-            row = run(f"""SELECT owner FROM blob_owners WHERE sha256 = ? AND owner IN ({candidates})
-                          ORDER BY CASE WHEN owner = ? THEN 0 ELSE 1 END, owner LIMIT 1""",
-                      (sha256, args, owner)).fetchone()
-            return row["owner"] if row else None
+            scope = resolve_workspace_scope(documents, workspace_id)
+            source_hashes = scope.blob_hashes.copy()
+            if requested_hash in source_hashes:
+                cached = _ShareBlobScope(frozenset(source_hashes), {}, False)
+                with self._blob_scope_lock:
+                    self._blob_scopes[key] = (time.monotonic() + _SHARE_BLOB_CACHE_TTL, cached)
+                    while len(self._blob_scopes) > _SHARE_BLOB_CACHE_SIZE:
+                        self._blob_scopes.popitem(last=False)
+                    del self._blob_scope_loads[key]
+                    pending.set_result(None)
+                return cached
+            load_workspace_annotations(self.db, run, owner, scope, blobs_only=True, viewer=viewer, privacy=privacy,
+                                       governed=governed)
+            # Document sources have always been served only from the workspace owner.
+            cached = _ShareBlobScope(frozenset(scope.blob_hashes), {
+                digest: frozenset(authors) for digest, authors in scope.blob_authors.items() if digest not in source_hashes
+            }, True)
+        except BaseException as error:
+            with self._blob_scope_lock:
+                del self._blob_scope_loads[key]
+                pending.set_exception(error)
+            raise
+        with self._blob_scope_lock:
+            self._blob_scopes[key] = (time.monotonic() + _SHARE_BLOB_CACHE_TTL, cached)
+            while len(self._blob_scopes) > _SHARE_BLOB_CACHE_SIZE:
+                self._blob_scopes.popitem(last=False)
+            del self._blob_scope_loads[key]
+            pending.set_result(None)
+        return cached
+
+    def _resolve_share_blob(self, sha256, viewer, read_share):
+        while True:
+            with self.db.transaction(consistent_read=True) as run:
+                share = read_share(run)
+                if not _active(share):
+                    return None
+                scope = self._share_blob_scope(run, share, viewer, sha256)
+                if not isinstance(scope, Future):
+                    if sha256 not in scope.hashes:
+                        return None
+                    owner = share["owner"]
+                    candidates, args = self.db._ids({owner, *scope.authors.get(sha256, ())})
+                    row = run(f"""SELECT owner FROM blob_owners WHERE sha256 = ? AND owner IN ({candidates})
+                                  ORDER BY CASE WHEN owner = ? THEN 0 ELSE 1 END, owner LIMIT 1""",
+                              (sha256, args, owner)).fetchone()
+                    return row["owner"] if row else None
+            # Release the read transaction before waiting and reauthorize in a
+            # fresh snapshot, since writes may commit while the scope loads.
+            scope.result()
+
+    def share_blob_owner(self, share: dict, sha256: str, *, viewer=None):
+        return self._resolve_share_blob(sha256, viewer, lambda run: self.db.get_share_by_id(share["id"], run=run))
 
     def authorize_share_blob(self, request: Request, sha256: str, *, token: str | None = None) -> dict:
-        share = self.authorize_share(request, token=token)
-        blob_owner = self.share_blob_owner(share, sha256, viewer=request.state.share_viewer)
+        viewer = request.app.state.resolve_explicit_owner(request)
+        blob_owner = self._resolve_share_blob(sha256, viewer, lambda run: self._authorize_share(request, token, viewer, run=run))
         if not blob_owner:
             raise HTTPException(404, "Blob not found")
-        return {**share, "blob_owner": blob_owner}
+        return {**request.state.share_policy, "blob_owner": blob_owner}
 
     def authorize_share_ocr(self, request: Request) -> dict:
         share = self.authorize_share(request)
@@ -2929,9 +3011,9 @@ def register_share_routes(
 
     @app.head("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
     @app.get("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
-    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool = True):
+    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool | None = None):
         share = service.authorize_share_blob(request, sha256, token=token)
-        if redirect and request.method == "GET":
+        if request.method == "GET" and should_redirect_blob(request, redirect):
             transfer = getattr(blob_response, "__self__", None)
             download = getattr(transfer, "download", None)
             if download is not None:

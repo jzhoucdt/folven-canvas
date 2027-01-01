@@ -11,6 +11,340 @@ import type {
   StrokePoint,
 } from '../types/ink';
 
+export interface CompactPointsBacking {
+  data: Float32Array | Float64Array;
+  stride: 4 | 6;
+  baseTimestamp: number;
+}
+declare const compactStrokePointsBrand: unique symbol;
+export type CompactStrokePoints = StrokePoint[] & { readonly [compactStrokePointsBrand]: true };
+
+const compactPointBackings = new WeakMap<object, CompactPointsBacking>();
+const compactPointTargetBackings = new WeakMap<object, CompactPointsBacking>();
+function* compactPointIterator(this: StrokePoint[]): IterableIterator<StrokePoint> {
+  const backing = compactPointBackings.get(this);
+  if (!backing) return;
+  for (let index = 0; index < backing.data.length / backing.stride; index++) yield readCompactPoint(backing, index);
+}
+const compactPointsHandler: ProxyHandler<StrokePoint[]> = {
+  get(target, property, receiver) {
+    if (property === 'length') {
+      const backing = compactPointBackings.get(receiver);
+      return backing ? backing.data.length / backing.stride : 0;
+    }
+    if (property === Symbol.iterator) return compactPointIterator;
+    if (typeof property === 'string') {
+      const index = Number(property);
+      if (Number.isInteger(index) && index >= 0 && String(index) === property) {
+        const backing = compactPointBackings.get(receiver);
+        return backing && index < backing.data.length / backing.stride ? readCompactPoint(backing, index) : undefined;
+      }
+    }
+    return Reflect.get(target, property, receiver);
+  },
+  has(target, property) {
+    if (property === 'length') return true;
+    if (typeof property === 'string') {
+      const index = Number(property);
+      const backing = compactPointTargetBackings.get(target);
+      if (Number.isInteger(index) && index >= 0 && String(index) === property) return !!backing && index < backing.data.length / backing.stride;
+    }
+    return property in Array.prototype;
+  },
+  ownKeys(target) {
+    const backing = compactPointTargetBackings.get(target);
+    const keys = Array.from({ length: backing ? backing.data.length / backing.stride : 0 }, (_, index) => String(index));
+    keys.push('length');
+    return keys;
+  },
+  getOwnPropertyDescriptor(_target, property) {
+    if (property === 'length') return { value: _target.length, writable: true, enumerable: false, configurable: false };
+    if (typeof property === 'string') {
+      const index = Number(property);
+      const backing = compactPointTargetBackings.get(_target);
+      if (Number.isInteger(index) && index >= 0 && String(index) === property && backing && index < backing.data.length / backing.stride) {
+        return { value: readCompactPoint(backing, index), writable: false, enumerable: true, configurable: true };
+      }
+    }
+    return undefined;
+  },
+};
+
+function readCompactPoint(backing: CompactPointsBacking, index: number): StrokePoint {
+  const offset = index * backing.stride;
+  const data = backing.data;
+  const dtIndex = offset + backing.stride - 1;
+  return {
+    x: data[offset],
+    y: data[offset + 1],
+    pressure: data[offset + 2],
+    tiltX: backing.stride === 6 ? data[offset + 3] : 0,
+    tiltY: backing.stride === 6 ? data[offset + 4] : 0,
+    timestamp: backing.baseTimestamp + data[dtIndex],
+  };
+}
+
+export function isCompactStrokePoints(points: unknown): points is CompactStrokePoints {
+  return !!points && typeof points === 'object' && compactPointBackings.has(points);
+}
+
+export function getCompactPointsBacking(points: Stroke['points']): CompactPointsBacking | undefined {
+  return compactPointBackings.get(points);
+}
+
+export function createCompactStrokePoints(backing: CompactPointsBacking): Stroke['points'] {
+  if (backing.data.length % backing.stride !== 0) throw new RangeError('Compact point buffer has an invalid length');
+  const target: StrokePoint[] = [];
+  target.length = backing.data.length / backing.stride;
+  const proxy = new Proxy(target, compactPointsHandler);
+  compactPointBackings.set(proxy, backing);
+  compactPointTargetBackings.set(target, backing);
+  return proxy as CompactStrokePoints;
+}
+
+export function materializeStrokePoints(points: Stroke['points']): StrokePoint[] {
+  if (!isCompactStrokePoints(points)) return points;
+  const backing = compactPointBackings.get(points)!;
+  const result = new Array<StrokePoint>(backing.data.length / backing.stride);
+  for (let index = 0; index < result.length; index++) result[index] = readCompactPoint(backing, index);
+  return result;
+}
+
+export function compactStrokePoints(points: Stroke['points'], minimumPoints = 4): Stroke['points'] {
+  if (isCompactStrokePoints(points) || points.length < minimumPoints || points.length === 0) return points;
+  let tilted = false;
+  let float32Exact = true;
+  const firstTimestamp = points[0].timestamp;
+  for (let index = 0; index < points.length; index++) {
+    const point = points[index];
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.pressure) ||
+      !Number.isFinite(point.tiltX) || !Number.isFinite(point.tiltY) || !Number.isFinite(point.timestamp)) return points;
+    for (const key in point) {
+      if (key !== 'x' && key !== 'y' && key !== 'pressure' && key !== 'tiltX' && key !== 'tiltY' && key !== 'timestamp') return points;
+    }
+    if (point.tiltX !== 0 || point.tiltY !== 0) tilted = true;
+    if (float32Exact) {
+      const dt = point.timestamp - firstTimestamp;
+      if (Math.fround(point.x) !== point.x || Math.fround(point.y) !== point.y ||
+        Math.fround(point.pressure) !== point.pressure || Math.fround(point.tiltX) !== point.tiltX ||
+        Math.fround(point.tiltY) !== point.tiltY || Math.abs(dt) > FLOAT32_MAX_EXACT_INT ||
+        Math.fround(dt) !== dt || firstTimestamp + Math.fround(dt) !== point.timestamp) {
+        float32Exact = false;
+      }
+    }
+  }
+  const stride = tilted ? 6 : 4;
+  if (float32Exact) {
+    const data = new Float32Array(points.length * stride);
+    for (let index = 0; index < points.length; index++) {
+      const point = points[index];
+      const offset = index * stride;
+      data[offset] = point.x;
+      data[offset + 1] = point.y;
+      data[offset + 2] = point.pressure;
+      if (tilted) { data[offset + 3] = point.tiltX; data[offset + 4] = point.tiltY; }
+      data[offset + stride - 1] = point.timestamp - firstTimestamp;
+    }
+    return createCompactStrokePoints({ data, stride, baseTimestamp: firstTimestamp });
+  }
+  const data = new Float64Array(points.length * stride);
+  for (let index = 0; index < points.length; index++) {
+    const point = points[index];
+    const offset = index * stride;
+    data[offset] = point.x;
+    data[offset + 1] = point.y;
+    data[offset + 2] = point.pressure;
+    if (tilted) { data[offset + 3] = point.tiltX; data[offset + 4] = point.tiltY; }
+    data[offset + stride - 1] = point.timestamp;
+  }
+  return createCompactStrokePoints({ data, stride, baseTimestamp: 0 });
+}
+
+export function compactPackedStrokePoints(data: Float64Array, offset: number, count: number, minimumPoints = 4): Stroke['points'] {
+  if (count === 0) return [];
+  if (count < minimumPoints) {
+    const points = new Array<StrokePoint>(count);
+    for (let index = 0; index < count; index++) {
+      const start = offset + index * 6;
+      points[index] = { x: data[start], y: data[start + 1], pressure: data[start + 2], tiltX: data[start + 3],
+        tiltY: data[start + 4], timestamp: data[start + 5] };
+    }
+    return points;
+  }
+  let tilted = false;
+  let float32Exact = true;
+  const firstTimestamp = data[offset + 5];
+  for (let index = 0; index < count; index++) {
+    const start = offset + index * 6;
+    const x = data[start];
+    const y = data[start + 1];
+    const pressure = data[start + 2];
+    const tiltX = data[start + 3];
+    const tiltY = data[start + 4];
+    const timestamp = data[start + 5];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(pressure) ||
+      !Number.isFinite(tiltX) || !Number.isFinite(tiltY) || !Number.isFinite(timestamp)) {
+      const points = new Array<StrokePoint>(count);
+      for (let i = 0; i < count; i++) {
+        const s = offset + i * 6;
+        points[i] = { x: data[s], y: data[s + 1], pressure: data[s + 2], tiltX: data[s + 3], tiltY: data[s + 4], timestamp: data[s + 5] };
+      }
+      return points;
+    }
+    if (tiltX !== 0 || tiltY !== 0) tilted = true;
+    if (float32Exact) {
+      const dt = timestamp - firstTimestamp;
+      if (Math.fround(x) !== x || Math.fround(y) !== y || Math.fround(pressure) !== pressure ||
+        Math.fround(tiltX) !== tiltX || Math.fround(tiltY) !== tiltY || Math.abs(dt) > FLOAT32_MAX_EXACT_INT ||
+        Math.fround(dt) !== dt || firstTimestamp + Math.fround(dt) !== timestamp) {
+        float32Exact = false;
+      }
+    }
+  }
+  const stride = tilted ? 6 : 4;
+  if (float32Exact) {
+    const compact = new Float32Array(count * stride);
+    for (let index = 0; index < count; index++) {
+      const start = offset + index * 6;
+      const dst = index * stride;
+      compact[dst] = data[start];
+      compact[dst + 1] = data[start + 1];
+      compact[dst + 2] = data[start + 2];
+      if (tilted) { compact[dst + 3] = data[start + 3]; compact[dst + 4] = data[start + 4]; }
+      compact[dst + stride - 1] = data[start + 5] - firstTimestamp;
+    }
+    return createCompactStrokePoints({ data: compact, stride, baseTimestamp: firstTimestamp });
+  }
+  const compact = new Float64Array(count * stride);
+  for (let index = 0; index < count; index++) {
+    const start = offset + index * 6;
+    const dst = index * stride;
+    compact[dst] = data[start];
+    compact[dst + 1] = data[start + 1];
+    compact[dst + 2] = data[start + 2];
+    if (tilted) { compact[dst + 3] = data[start + 3]; compact[dst + 4] = data[start + 4]; }
+    compact[dst + stride - 1] = data[start + 5];
+  }
+  return createCompactStrokePoints({ data: compact, stride, baseTimestamp: 0 });
+}
+
+export function compactPointArraysEqual(left: Stroke['points'], right: Stroke['points']): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  const leftBacking = getCompactPointsBacking(left);
+  const rightBacking = getCompactPointsBacking(right);
+  if (leftBacking && rightBacking && leftBacking.stride === rightBacking.stride && leftBacking.baseTimestamp === rightBacking.baseTimestamp) {
+    for (let index = 0; index < leftBacking.data.length; index++) {
+      if (leftBacking.data[index] !== rightBacking.data[index]) return false;
+    }
+    return true;
+  }
+  return materializedPointsEqual(left, right);
+}
+
+function materializedPointsEqual(left: Stroke['points'], right: Stroke['points']): boolean {
+  const leftBacking = getCompactPointsBacking(left);
+  const rightBacking = getCompactPointsBacking(right);
+  for (let index = 0; index < left.length; index++) {
+    const leftOffset = index * (leftBacking?.stride ?? 0);
+    const rightOffset = index * (rightBacking?.stride ?? 0);
+    const leftX = leftBacking ? leftBacking.data[leftOffset] : left[index].x;
+    const leftY = leftBacking ? leftBacking.data[leftOffset + 1] : left[index].y;
+    const leftPressure = leftBacking ? leftBacking.data[leftOffset + 2] : left[index].pressure;
+    const leftTiltX = leftBacking ? (leftBacking.stride === 6 ? leftBacking.data[leftOffset + 3] : 0) : left[index].tiltX;
+    const leftTiltY = leftBacking ? (leftBacking.stride === 6 ? leftBacking.data[leftOffset + 4] : 0) : left[index].tiltY;
+    const leftTimestamp = leftBacking ? leftBacking.baseTimestamp + leftBacking.data[leftOffset + leftBacking.stride - 1] : left[index].timestamp;
+    const rightX = rightBacking ? rightBacking.data[rightOffset] : right[index].x;
+    const rightY = rightBacking ? rightBacking.data[rightOffset + 1] : right[index].y;
+    const rightPressure = rightBacking ? rightBacking.data[rightOffset + 2] : right[index].pressure;
+    const rightTiltX = rightBacking ? (rightBacking.stride === 6 ? rightBacking.data[rightOffset + 3] : 0) : right[index].tiltX;
+    const rightTiltY = rightBacking ? (rightBacking.stride === 6 ? rightBacking.data[rightOffset + 4] : 0) : right[index].tiltY;
+    const rightTimestamp = rightBacking ? rightBacking.baseTimestamp + rightBacking.data[rightOffset + rightBacking.stride - 1] : right[index].timestamp;
+    if (leftX !== rightX || leftY !== rightY || leftPressure !== rightPressure || leftTiltX !== rightTiltX ||
+      leftTiltY !== rightTiltY || leftTimestamp !== rightTimestamp) return false;
+    if (!leftBacking || !rightBacking) {
+      const leftPoint = leftBacking ? readCompactPoint(leftBacking, index) : left[index];
+      const rightPoint = rightBacking ? readCompactPoint(rightBacking, index) : right[index];
+      if (!samePointFields(leftPoint, rightPoint)) return false;
+    }
+  }
+  return true;
+}
+
+function samePointFields(left: StrokePoint, right: StrokePoint): boolean {
+  const leftFields = left as unknown as Record<string, unknown>;
+  const rightFields = right as unknown as Record<string, unknown>;
+  for (const key in leftFields) if (!Object.is(leftFields[key], rightFields[key])) return false;
+  for (const key in rightFields) if (!Object.hasOwn(leftFields, key)) return false;
+  return true;
+}
+
+export function createBrushInterner(): (brush: BrushPreset) => BrushPreset {
+  const palette = new Map<string, BrushPreset>();
+  return (brush) => {
+    const key = brushCanonicalKey(brush);
+    let canonical = palette.get(key);
+    if (!canonical) { canonical = Object.freeze(brush); palette.set(key, canonical); }
+    return canonical;
+  };
+}
+
+export interface StrokeInterner {
+  brush: (brush: BrushPreset) => BrushPreset;
+  transcription: (transcription: InkTranscription) => InkTranscription;
+}
+
+export function createStrokeInterner(maxTranscriptions = 4096): StrokeInterner {
+  const internBrush = createBrushInterner();
+  const transcriptions = new Map<string, WeakRef<InkTranscription>[]>();
+  return {
+    brush: internBrush,
+    transcription(value) {
+      const key = [value.clusterId, value.updatedAt, value.source, value.strokeCount, value.strokeHash, value.geometryHash,
+        value.bbox.minX, value.bbox.minY, value.bbox.maxX, value.bbox.maxY, value.text, value.latex ?? ''].map((part) => `${String(part).length}:${String(part)}`).join('|');
+      const bucket = transcriptions.get(key) ?? [];
+      for (let index = bucket.length - 1; index >= 0; index--) {
+        const existing = bucket[index].deref();
+        if (!existing) bucket.splice(index, 1);
+        else return existing;
+      }
+      const canonical = Object.freeze({ ...value, bbox: Object.freeze({ ...value.bbox }) });
+      bucket.push(new WeakRef(canonical));
+      transcriptions.set(key, bucket);
+      if (transcriptions.size > maxTranscriptions) transcriptions.delete(transcriptions.keys().next().value!);
+      return canonical;
+    },
+  };
+}
+
+export function compactStroke(stroke: Stroke, interner?: StrokeInterner): Stroke {
+  const points = compactStrokePoints(stroke.points);
+  const brush = interner?.brush(stroke.brush) ?? stroke.brush;
+  const transcription = stroke.transcription ? interner?.transcription(stroke.transcription) ?? stroke.transcription : undefined;
+  if (points !== stroke.points) stroke.points = points;
+  if (brush !== stroke.brush) stroke.brush = brush;
+  if (transcription !== stroke.transcription) stroke.transcription = transcription;
+  return stroke;
+}
+
+export function estimateStrokeHeapBytes(stroke: Stroke, claim?: (value: object) => boolean): number {
+  const include = (value: object) => claim ? claim(value) : true;
+  let bytes = include(stroke) ? 192 : 0;
+  if (Array.isArray(stroke.points) && include(stroke.points)) {
+    const backing = getCompactPointsBacking(stroke.points);
+    if (backing) {
+      if (include(backing)) bytes += 64 + (include(backing.data) ? backing.data.byteLength : 0);
+    } else bytes += 48 + stroke.points.length * 96;
+  }
+  if (stroke.brush && typeof stroke.brush === 'object' && include(stroke.brush)) bytes += 96;
+  if (stroke.bbox && typeof stroke.bbox === 'object' && include(stroke.bbox)) bytes += 64;
+  if (stroke.transcription && include(stroke.transcription)) bytes += 128 + stroke.transcription.text.length * 2 + (stroke.transcription.latex?.length ?? 0) * 2 + (include(stroke.transcription.bbox) ? 64 : 0);
+  if (stroke.snappedShape && include(stroke.snappedShape)) bytes += 96 + stroke.snappedShape.points.length * 32;
+  if (stroke.shape && include(stroke.shape)) bytes += 128;
+  if (stroke.rulerSnap && include(stroke.rulerSnap)) bytes += 96;
+  return bytes;
+}
+
 /** Interleaved point stride: [x, y, pressure, tiltX, tiltY, dtMs]. */
 export const COMPACT_POINT_STRIDE = 6;
 /** BBox stride: [minX, minY, maxX, maxY]. */
@@ -161,6 +495,7 @@ export class CompactStrokeStore {
   /** Deduplicated palettes (Uint16 IDs). */
   private readonly brushPalette: BrushPreset[] = [];
   private readonly brushKeyToId = new Map<string, number>();
+  private readonly strokeInterner = createStrokeInterner();
   private readonly layerPalette: LayerId[] = [];
   private readonly layerToId = new Map<LayerId, number>();
   private readonly targetPalette: CanvasTargetId[] = [];
@@ -310,6 +645,7 @@ export class CompactStrokeStore {
   }
 
   append(stroke: Stroke): number {
+    stroke = compactStroke(stroke, this.strokeInterner);
     const existing = this.idToHandle.get(stroke.id);
     if (existing !== undefined) {
       this.remove(existing);
@@ -325,22 +661,48 @@ export class CompactStrokeStore {
       this.pointsData = growFloat32(this.pointsData, requiredFloats);
     }
 
-    const baseTimestamp = pointCount > 0 ? points[0].timestamp : 0;
-    const useExactTs = pointCount > 0 && needsExactTimestamps(points, baseTimestamp);
+    const compactBacking = getCompactPointsBacking(points);
+    const pointValue = (index: number, field: keyof StrokePoint): number => {
+      if (!compactBacking) return points[index][field];
+      const offset = index * compactBacking.stride;
+      if (field === 'x') return compactBacking.data[offset];
+      if (field === 'y') return compactBacking.data[offset + 1];
+      if (field === 'pressure') return compactBacking.data[offset + 2];
+      if (field === 'tiltX') return compactBacking.stride === 6 ? compactBacking.data[offset + 3] : 0;
+      if (field === 'tiltY') return compactBacking.stride === 6 ? compactBacking.data[offset + 4] : 0;
+      return compactBacking.baseTimestamp + compactBacking.data[offset + compactBacking.stride - 1];
+    };
+    const baseTimestamp = pointCount > 0 ? pointValue(0, 'timestamp') : 0;
+    let useExactTs = false;
+    if (pointCount > 0) {
+      if (compactBacking) {
+        if (compactBacking.data instanceof Float64Array) {
+          for (let i = 0; i < pointCount; i++) {
+            const dt = pointValue(i, 'timestamp') - baseTimestamp;
+            if (!Number.isFinite(dt) || Math.abs(dt) > FLOAT32_MAX_EXACT_INT || Math.abs(Math.fround(dt) - dt) > 0.01) {
+              useExactTs = true;
+              break;
+            }
+          }
+        }
+      } else {
+        useExactTs = needsExactTimestamps(points, baseTimestamp);
+      }
+    }
     let exactTimestamps: Float64Array | undefined;
     if (useExactTs) exactTimestamps = new Float64Array(pointCount);
 
     const data = this.pointsData;
     for (let i = 0; i < pointCount; i++) {
-      const p = points[i];
       const o = (pointOffset + i) * COMPACT_POINT_STRIDE;
-      data[o] = p.x;
-      data[o + 1] = p.y;
-      data[o + 2] = p.pressure;
-      data[o + 3] = p.tiltX;
-      data[o + 4] = p.tiltY;
-      data[o + 5] = useExactTs ? 0 : p.timestamp - baseTimestamp;
-      if (exactTimestamps) exactTimestamps[i] = p.timestamp;
+      const timestamp = pointValue(i, 'timestamp');
+      data[o] = pointValue(i, 'x');
+      data[o + 1] = pointValue(i, 'y');
+      data[o + 2] = pointValue(i, 'pressure');
+      data[o + 3] = pointValue(i, 'tiltX');
+      data[o + 4] = pointValue(i, 'tiltY');
+      data[o + 5] = useExactTs ? 0 : timestamp - baseTimestamp;
+      if (exactTimestamps) exactTimestamps[i] = timestamp;
     }
 
     this.pointUsed = pointOffset + pointCount;
@@ -671,7 +1033,7 @@ export class CompactStrokeStore {
     if (id > 0xffff) {
       throw new RangeError('BrushPreset palette exceeded Uint16 capacity');
     }
-    this.brushPalette.push({ ...brush });
+    this.brushPalette.push(this.strokeInterner.brush(brush));
     this.brushKeyToId.set(key, id);
     return id;
   }
@@ -707,6 +1069,6 @@ export function toPlainStroke(stroke: Stroke): Stroke {
     ...stroke,
     brush: { ...stroke.brush },
     bbox: { ...stroke.bbox },
-    points: Array.isArray(stroke.points) ? stroke.points : Array.from(stroke.points),
+    points: materializeStrokePoints(stroke.points),
   };
 }

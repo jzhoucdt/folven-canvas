@@ -1,6 +1,7 @@
 import RBush from 'rbush';
 import { localSmoothingRadius, maximumStrokeRadius, smoothPoints } from '../engine/pressure';
 import { computePointsBBox } from '../engine/spatialIndex';
+import { isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 import type { BBox, Stroke, StrokePoint } from '../types/ink';
 import type { PreparedCenterlinePart, PreparedStrokeGeometry } from '../workers/inkGeometry';
 
@@ -53,7 +54,8 @@ export class StrokeSegmentCache {
 
   get(stroke: Stroke, zoom: number, bounds?: BBox): PreparedStrokeGeometry | undefined {
     if (!this.supports(stroke, zoom)) return;
-    const { points, brush } = stroke;
+    const { brush } = stroke;
+    const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
     const radius = maximumStrokeRadius(brush);
     let layout = this.layouts.get(points);
     if (!layout || layout.smoothing !== brush.smoothing || layout.radius !== radius) {

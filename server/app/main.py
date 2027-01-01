@@ -87,6 +87,7 @@ from .p2p_signaling import P2PSignalingHub, register_p2p_routes
 from .realtime_broker import RealtimeBroker, build_realtime_broker_from_env
 from .share_rooms import (
     SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes, share_signed_url_ttl_seconds,
+    should_redirect_blob,
 )
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
@@ -1392,7 +1393,7 @@ def create_app(
     @app.get("/api/blobs/{sha256}/url")
     def blob_url(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)],
                  ttl: Annotated[int, Query(ge=1, le=604800)] = 1800,
-                 purpose: Literal["pdf_range", "export", "thumbnail"] = "pdf_range"):
+                 purpose: Literal["pdf_range", "export", "thumbnail", "view"] = "pdf_range"):
         share = getattr(request.state, "share_policy", None)
         if purpose == "export" and share and share.get("link_access") is not None:
             role = share_role(db, share, request.state.share_viewer)
@@ -1412,9 +1413,9 @@ def create_app(
         sha256: Sha256,
         request: Request,
         account: Annotated[str, Depends(resolve_blob_owner)],
-        redirect: bool = True,
+        redirect: bool | None = None,
     ):
-        response = blobs.response(sha256, request, account, redirect=redirect)
+        response = blobs.response(sha256, request, account, redirect=should_redirect_blob(request, redirect))
         if response.status_code in (200, 206, 304):
             request.state.share_blob_immutable = True
         return response

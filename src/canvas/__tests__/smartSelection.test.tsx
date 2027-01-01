@@ -106,6 +106,12 @@ describe('smart selection in the mounted ink canvas', () => {
     return selectedElementIds(selection());
   }
 
+  function expectRestoredStroke(after: Stroke) {
+    const restored = selection().strokes;
+    expect(restored).toEqual([{ ...stroke, updatedAt: expect.any(Number) }]);
+    expect(restored[0].updatedAt).toBeGreaterThan(after.updatedAt);
+  }
+
   const filterButton = () => mount.querySelector<HTMLButtonElement>('.ink-selection-foreground-filter');
   const toolbar = () => mount.querySelector('[role="toolbar"]');
   const toolbarButton = (label: string) => toolbar()?.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
@@ -290,11 +296,12 @@ describe('smart selection in the mounted ink canvas', () => {
     expect(selectedIds()).toEqual(['stroke']);
     expect(toolbar()?.classList.contains('is-transforming')).toBe(false);
     expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(2);
-    expect(selection().strokes[0].points).toEqual(stroke.points.map((point) => ({ ...point, x: point.x + 6 })));
+    const moved = selection().strokes[0];
+    expect(moved.points).toEqual(stroke.points.map((point) => ({ ...point, x: point.x + 6 })));
     expect(contentUndoCount()).toBe(2);
     expect(undoCount()).toBe(3);
     act(() => useInkStore.getState().undo(targetId));
-    expect(selection().strokes[0]).toEqual(stroke);
+    expectRestoredStroke(moved);
   });
 
   it('starts a fresh lasso with stylus side button 1 while handwriting is selected', async () => {
@@ -366,7 +373,17 @@ describe('smart selection in the mounted ink canvas', () => {
     expect(flipped.clips[0]).toMatchObject({ sourcePage: clip.sourcePage, sourceRect: clip.sourceRect });
     expect(undoCount()).toBe(1);
     act(() => useInkStore.getState().undo(targetId));
-    expect(selection()).toEqual({ strokes: [stroke], notes: [note], images: [smallImage], clips: [smallClip], pageFrames: [] });
+    const restored = selection();
+    expect(restored).toEqual({
+      strokes: [{ ...stroke, updatedAt: expect.any(Number) }],
+      notes: [{ ...note, updatedAt: expect.any(Number) }],
+      images: [{ ...smallImage, updatedAt: expect.any(Number) }],
+      clips: [{ ...smallClip, updatedAt: expect.any(Number) }],
+      pageFrames: [],
+    });
+    for (const key of ['strokes', 'notes', 'images', 'clips'] as const) {
+      expect(restored[key][0].updatedAt).toBeGreaterThan(flipped[key][0].updatedAt!);
+    }
     expect(undoCount()).toBe(0);
   });
 
@@ -436,7 +453,7 @@ describe('smart selection in the mounted ink canvas', () => {
       expect(scaled.points[1].x).toBeCloseTo(15 + 5 * scale);
       expect(scaled.points.map(({ y }) => y)).toEqual([15, 15]);
       act(() => useInkStore.getState().undo(targetId));
-      expect(selection().strokes[0]).toEqual(stroke);
+      expectRestoredStroke(scaled);
       if (!locked) {
         act(() => lockButton().click());
         expect(lockButton().getAttribute('aria-pressed')).toBe('true');
@@ -493,7 +510,8 @@ describe('smart selection in the mounted ink canvas', () => {
     expect(useInkStore.getState().spatialLinks).toEqual([]);
     expect(useInkStore.getState().strokesByTarget[targetId]).toEqual([]);
     act(() => useInkStore.getState().undo(targetId));
-    expect(currentLink()).toEqual(scaled);
+    expect(currentLink()).toEqual({ ...scaled, updatedAt: expect.any(Number) });
+    expect(currentLink().updatedAt).toBeGreaterThan(scaled.updatedAt!);
     expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(1);
   });
 
@@ -580,7 +598,7 @@ describe('smart selection in the mounted ink canvas', () => {
       expect(rotated.brush.size).toBe(stroke.brush.size);
       expect(undoCount()).toBe(1);
       act(() => useInkStore.getState().undo(targetId));
-      expect(selection().strokes[0]).toEqual(stroke);
+      expectRestoredStroke(rotated);
     } finally {
       vi.useRealTimers();
     }
@@ -602,7 +620,7 @@ describe('smart selection in the mounted ink canvas', () => {
     act(() => useInkStore.getState().undo(targetId));
     expect(selection().strokes).toEqual([transformed]);
     act(() => useInkStore.getState().undo(targetId));
-    expect(selection().strokes).toEqual([stroke]);
+    expectRestoredStroke(transformed);
   });
   it('drops a document reference and changes its preview from crop to fit in the selection toolbar', async () => {
     const source = { ...newDocument('pdf', 'Reference PDF', 'reference'), coverDataUrl: image.imageDataUrl };

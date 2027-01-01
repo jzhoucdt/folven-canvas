@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { canvasBackingDpr } from '../../canvas/canvasBackingDpr';
+import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from '../../canvas/canvasBackingDpr';
+import { StrokeGeometryCache } from '../../canvas/strokeGeometryCache';
 import { PdfRasterPool, PdfRasterPriority, type PdfRasterSurface } from '../../pdf/pdfRasterPool';
 import type { BrushPreset, Stroke } from '../../types/ink';
 import { InkRasterCache } from '../../workers/inkRaster';
 import { CanvasMemoryGovernor, type MemoryPressureLevel } from '../canvasMemoryGovernor';
+import { enterWritingFreeze, resetWritingFreezeForTest } from '../writingFreeze';
 
 const BRUSH: BrushPreset = {
   id: 'ballpoint-gov',
@@ -34,7 +36,24 @@ function makeStroke(id: string): Stroke {
 }
 
 describe('CanvasMemoryGovernor', () => {
-  it('evicts subsystems in strict tier order (Tier 1 -> Tier 2 -> Tier 3) and notifies pressure listeners', () => {
+  it('scales desktop budgets down on low-memory devices', () => {
+    vi.stubGlobal('navigator', { deviceMemory: 8 });
+    try {
+      expect(new CanvasMemoryGovernor().snapshot()).toMatchObject({
+        softBudgetBytes: 640 * 1024 ** 2, hardBudgetBytes: 896 * 1024 ** 2,
+      });
+      vi.stubGlobal('navigator', { deviceMemory: 2 });
+      expect(new CanvasMemoryGovernor().snapshot()).toMatchObject({
+        softBudgetBytes: 320 * 1024 ** 2, hardBudgetBytes: 448 * 1024 ** 2,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('evicts subsystems in tier order before publishing pressure', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const governor = new CanvasMemoryGovernor({
       softBudgetBytes: 100,
       hardBudgetBytes: 150,
@@ -81,32 +100,224 @@ describe('CanvasMemoryGovernor', () => {
       },
     });
 
-    // Total = 200 > hardBudget(150) -> critical pressure, target = 85 -> reduction = 115
-    const freed = governor.enforceBudget();
+    // Reclaim 115 bytes from 200 before evaluating pressure against the 150-byte hard budget.
+    const freed = governor.enforceBudget(0);
     expect(freed).toBe(115);
     expect(order).toEqual(['tier-1', 'tier-2']);
     expect(tier1Bytes).toBe(0);
     expect(tier2Bytes).toBe(45);
     expect(tier3Bytes).toBe(40);
-    expect(pressures).toContain('critical');
+    expect(governor.getPressure()).toBe('normal');
+    expect(pressures).toEqual([]);
+    governor.enforceBudget(250);
+    expect(pressures).toEqual(['moderate']);
 
     // Triggering critical pressure to 0 bytes reaches Tier 3.
     order.length = 0;
-    const freedCritical = governor.triggerPressure('critical', 0);
+    const freedCritical = governor.triggerPressure('critical', 0, 251);
     expect(freedCritical).toBe(85);
     expect(order).toEqual(['tier-2', 'tier-3']);
     expect(governor.totalBytes()).toBe(0);
+    expect(pressures).toEqual(['moderate', 'critical', 'moderate']);
     unsub();
   });
 
-  it('tightens canvasBackingDpr under high and critical memory pressure', () => {
-    const normal = canvasBackingDpr(1400, 900, 2, false, 1, 'normal');
-    const high = canvasBackingDpr(1400, 900, 2, false, 1, 'high');
-    const critical = canvasBackingDpr(1400, 900, 2, false, 1, 'critical');
+  it('debounces soft threshold crossings and keeps every pressure level through its hysteresis band', () => {
+    const governor = new CanvasMemoryGovernor({ softBudgetBytes: 100, hardBudgetBytes: 150 });
+    const pressures: MemoryPressureLevel[] = [];
+    governor.subscribePressure((level) => pressures.push(level));
+    let bytes = 0;
+    governor.register({ id: 'resident', tier: 1, getBytes: () => bytes, evict: () => 0 });
+    const sample = (total: number, now: number) => {
+      bytes = total;
+      governor.enforceBudget(now);
+    };
 
-    expect(high).toBeLessThanOrEqual(normal);
-    expect(critical).toBeLessThanOrEqual(high);
-    expect(critical).toBeLessThanOrEqual(1);
+    for (let frame = 0; frame < 100; frame++) sample(frame % 2 ? 75 : 74, frame * 8);
+    expect(pressures).toEqual([]);
+    sample(75, 1050);
+    for (let frame = 0; frame < 100; frame++) sample(frame % 2 ? 100 : 99, 1100 + frame * 8);
+    expect(pressures).toEqual(['moderate']);
+    sample(100, 2150);
+    for (let frame = 0; frame < 100; frame++) sample(frame % 2 ? 100 : 99, 2200 + frame * 8);
+    expect(pressures).toEqual(['moderate', 'high']);
+    sample(150, 3100);
+    for (let frame = 0; frame < 100; frame++) sample(frame % 2 ? 150 : 149, 3200 + frame * 8);
+    sample(127.5, 4100);
+    expect(pressures).toEqual(['moderate', 'high', 'critical']);
+
+    sample(127, 4200);
+    sample(127.5, 5199);
+    sample(127, 5200);
+    sample(127, 6199);
+    expect(governor.getPressure()).toBe('critical');
+    sample(127, 6200);
+    sample(75, 6300);
+    sample(75, 7300);
+    expect(governor.getPressure()).toBe('high');
+    sample(74, 7400);
+    sample(74, 8400);
+    sample(56.25, 8500);
+    sample(56.25, 9500);
+    expect(governor.getPressure()).toBe('moderate');
+    sample(56, 9600);
+    sample(56, 10600);
+    expect(pressures).toEqual(['moderate', 'high', 'critical', 'high', 'moderate', 'normal']);
+  });
+
+  it('skips tier 1 and tier 2 eviction during writing below the hard budget', () => {
+    const governor = new CanvasMemoryGovernor({ softBudgetBytes: 100, hardBudgetBytes: 150 });
+    const evictGeometry = vi.fn(() => 0);
+    const evictRaster = vi.fn(() => 0);
+    let geometryBytes = 109;
+    governor.register({ id: 'geometry', tier: 1, getBytes: () => geometryBytes, evict: evictGeometry });
+    governor.register({ id: 'raster', tier: 2, getBytes: () => 40, evict: evictRaster });
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      enterWritingFreeze();
+      governor.enforceBudget(0);
+      governor.triggerPressure('critical', undefined, 1);
+      expect(evictGeometry).not.toHaveBeenCalled();
+      expect(evictRaster).not.toHaveBeenCalled();
+      geometryBytes = 110;
+      governor.enforceBudget(2);
+      expect(evictGeometry).toHaveBeenCalledOnce();
+      expect(evictRaster).toHaveBeenCalledOnce();
+      expect(governor.getPressure()).toBe('critical');
+    } finally {
+      resetWritingFreezeForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('debounces growth into one idle off-viewport trim without changing pressure or DPR', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor({ softBudgetBytes: 100, hardBudgetBytes: 150 });
+    const geometry = new StrokeGeometryCache(1600, 2, () => governor.scheduleIdleTrim());
+    const evict = vi.fn(() => 0);
+    const pressureChanged = vi.fn();
+    const backingDprChanged = vi.fn();
+    const unsubscribeDpr = subscribeCanvasBackingDprPressure(backingDprChanged, governor, { allowDesktopReduction: true });
+    governor.subscribePressure(pressureChanged);
+    governor.register({
+      id: 'geometry', tier: 1, getBytes: () => geometry.bytes, evict,
+      idleTrim: { targetBytes: geometry.idleTargetBytes, evictToBytes: (target, deadline) => geometry.evictOffViewportToBytes(target, deadline) },
+    });
+    let rasterBytes = 0;
+    const trimRaster = vi.fn((target: number) => {
+      const freed = rasterBytes - target;
+      rasterBytes = target;
+      return freed;
+    });
+    governor.register({
+      id: 'raster', tier: 2, getBytes: () => rasterBytes, evict,
+      idleTrim: { targetBytes: 100, evictToBytes: trimRaster },
+    });
+    const visible = makeStroke('visible');
+    const offscreen = makeStroke('outside');
+    const path = {} as Path2D;
+    geometry.registerViewport((id) => id === visible.id);
+
+    try {
+      geometry.setPath(visible, path);
+      expect(vi.getTimerCount()).toBe(0);
+      geometry.setPath(offscreen, {} as Path2D);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(10_000);
+      rasterBytes = 200;
+      governor.scheduleIdleTrim();
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(14_999);
+      expect(geometry.getPath(offscreen)).toBeDefined();
+      expect(trimRaster).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(geometry.getPath(offscreen)).toBeUndefined();
+      expect(geometry.getPath(visible)).toBe(path);
+      expect(trimRaster).toHaveBeenCalledOnce();
+      expect(rasterBytes).toBe(100);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(evict).not.toHaveBeenCalled();
+      expect(pressureChanged).not.toHaveBeenCalled();
+      expect(backingDprChanged).not.toHaveBeenCalled();
+      expect(canvasBackingDpr(1920, 1080, 2, false, 5, governor.getPressure())).toBe(2);
+    } finally {
+      unsubscribeDpr();
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips an idle trim during writing without retrying after the freeze', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor();
+    const trim = vi.fn(() => 0);
+    governor.register({
+      id: 'cache', tier: 1, getBytes: () => 200, evict: () => 0,
+      idleTrim: { targetBytes: 100, evictToBytes: trim },
+    });
+
+    try {
+      governor.scheduleIdleTrim();
+      enterWritingFreeze();
+      vi.advanceTimersByTime(15_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(governor.trimIdleOffViewport()).toBe(0);
+      resetWritingFreezeForTest();
+      vi.advanceTimersByTime(60_000);
+      expect(trim).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      resetWritingFreezeForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers from critical pressure after the final allocation without another caller tick', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const governor = new CanvasMemoryGovernor({ softBudgetBytes: 100, hardBudgetBytes: 150 });
+      const pressures: MemoryPressureLevel[] = [];
+      governor.subscribePressure((level) => pressures.push(level));
+      let bytes = 150;
+      governor.register({ id: 'resident', tier: 1, getBytes: () => bytes, evict: () => 0 });
+      governor.enforceBudget();
+      bytes = 0;
+      vi.advanceTimersByTime(1999);
+      expect(pressures).toEqual(['critical']);
+      vi.advanceTimersByTime(1);
+      expect(pressures).toEqual(['critical', 'normal']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('checks critical pressure once per change in resident bytes', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const governor = new CanvasMemoryGovernor({ softBudgetBytes: 640 * 1024 ** 2, hardBudgetBytes: 896 * 1024 ** 2 });
+      let bytes = 940 * 1024 ** 2;
+      const evict = vi.fn(() => 0);
+      governor.register({ id: 'resident', tier: 1, getBytes: () => bytes, evict });
+      governor.enforceBudget();
+      expect(governor.getPressure()).toBe('critical');
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(12_000);
+      expect(evict).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+
+      governor.enforceBudget();
+      expect(vi.getTimerCount()).toBe(0);
+      bytes++;
+      governor.enforceBudget();
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(12_000);
+      expect(governor.getPressure()).toBe('critical');
+      expect(evict).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pins visible PDF raster surfaces while evicting background/overscan surfaces', async () => {
@@ -169,5 +380,31 @@ describe('CanvasMemoryGovernor', () => {
     cache.trim(1, 0, new Set(['r1']));
     expect(internal.strokes.has('r1')).toBe(true);
     expect(internal.strokes.size).toBe(1);
+  });
+
+  it('cools down repeated non-emergency 0-byte eviction passes when all entries are pinned', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const governor = new CanvasMemoryGovernor({ softBudgetBytes: 100 * 1024 * 1024, hardBudgetBytes: 200 * 1024 * 1024 });
+      let bytes = 110 * 1024 * 1024;
+      const evict = vi.fn(() => 0);
+      governor.register({ id: 'pinned', tier: 2, getBytes: () => bytes, evict });
+
+      governor.enforceBudget();
+      governor.enforceBudget();
+      governor.enforceBudget();
+      expect(evict).toHaveBeenCalledTimes(1);
+
+      // Significant growth (> 4 MiB) bypasses cooldown immediately.
+      bytes += 5 * 1024 * 1024;
+      governor.enforceBudget();
+      expect(evict).toHaveBeenCalledTimes(2);
+
+      // Explicit pressure trigger bypasses cooldown immediately.
+      governor.triggerPressure('high');
+      expect(evict).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

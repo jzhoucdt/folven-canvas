@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { BrushPreset, StrokePoint } from "../../../types/ink";
 import { buildDynamicsProfile } from "../dynamicsProfile";
 import { buildEllipticalNibOutline } from "../ellipticalNibOutline";
-import { V2_BRUSH_PROFILES } from "../profiles";
+import { PX_PER_MM, V2_BRUSH_PROFILES } from "../profiles";
+import type { ModeledSample } from "../types";
 
 const fountain: BrushPreset = {
 	id: "fountain",
@@ -39,18 +40,13 @@ function strokeAtSpeed(
 	});
 }
 
-function build(points: readonly StrokePoint[], brush = fountain) {
+function build(points: readonly ModeledSample[], brush = fountain) {
 	const profile =
 		brush.kind === "gel" ? V2_BRUSH_PROFILES.gel : V2_BRUSH_PROFILES.fountain;
 	const dynamics = buildDynamicsProfile(points, brush, profile, 1, {
 		pointerType: "pen",
 	});
-	const { outlineSubpaths = [] } = buildEllipticalNibOutline(
-		dynamics.samples,
-		profile,
-		brush.size,
-		dynamics.flickStrength,
-	);
+	const { outlineSubpaths = [] } = buildEllipticalNibOutline(dynamics.samples, profile);
 	return { ...dynamics, outlineSubpaths };
 }
 
@@ -71,6 +67,33 @@ function widthAt(outlineSubpaths: number[][][], x: number): number {
 }
 
 describe("v2 width dynamics", () => {
+	it("uses the Japanese soft gold fountain nib calibration", () => {
+		expect(V2_BRUSH_PROFILES.fountain).toEqual({
+			aspect: 0.78,
+			nibAngleDeg: -27,
+			baseScale: 1.02,
+			thinning: 0.50,
+			pressureContrast: 1.35,
+			minBodyRatio: 0.42,
+			velocityCoupling: 0.12,
+			simulatedVelocityGain: 0.20,
+			entrySlow: 1.02,
+			entryFast: 0.90,
+			entryWidths: 0.9,
+			entryAccent: 0.05,
+			liftFlickGain: 0.25,
+			vStop: (52 * PX_PER_MM) / 1000,
+			vFlick: (135 * PX_PER_MM) / 1000,
+			minExitWidths: 1.1,
+			maxExitWidths: 2.6,
+			exitVelocitySpanMs: 12,
+			minTipRatio: 0.30,
+			exitExponent: 0.72,
+			defaultSmoothing: 0.28,
+			cornerAngleDeg: 48,
+		});
+	});
+
 	it.each(["fountain", "gel"] as const)(
 		"keeps slow starts and stops full with a %s nib",
 		(kind) => {
@@ -87,33 +110,34 @@ describe("v2 width dynamics", () => {
 	);
 
 	it.each(["fountain", "gel"] as const)(
-		"tapers a fast %s flick below 20% of body width",
+		"tapers only the catch-up samples of a fast %s flick",
 		(kind) => {
 			const stroke = strokeAtSpeed(42, 0.75, 1.5);
-			const { outlineSubpaths, flickStrength, exitVelocity, samples } = build(stroke, {
-				...fountain,
-				kind,
-			});
-			const bodyRadius = samples[Math.floor(samples.length / 2)].radius;
-			expect(exitVelocity).toBeCloseTo(0.75, 12);
+			const brush = { ...fountain, kind };
+			const contact = build(stroke, brush);
+			const { flickStrength, exitVelocity, samples } = build([
+				...stroke,
+				{ ...sample(43, 58, 0.65), isEndCatchUp: true },
+				{ ...sample(44, 60, 0.65), isEndCatchUp: true },
+			], brush);
+			const contactRadius = contact.samples.at(-1)?.radius ?? 0;
+			expect(exitVelocity).toBeCloseTo(0.75, 1);
 			expect(flickStrength).toBeGreaterThan(0.9);
-			expect(samples.at(-1)?.radius).toBeLessThan(0.2 * bodyRadius);
-			expect(widthAt(outlineSubpaths, 42)).toBeLessThan(0.2 * widthAt(outlineSubpaths, 21));
+			expect(samples.slice(0, stroke.length)).toEqual(contact.samples);
+			expect(samples[stroke.length].radius).toBeLessThan(contactRadius);
+			expect(samples.at(-1)?.radius).toBeLessThan(0.5 * contactRadius);
 		},
 	);
 
 	it.each([0, 2, 5])(
-		"protects a low-pressure %ipx mark with a full dot",
+		"keeps a full first footprint and preserves the centers of a low-pressure %ipx mark",
 		(length) => {
-			const { outlineSubpaths, dotWeight, flickStrength } = build([
-				sample(0, 0, 0.05),
-				sample(length, 12, 0.05),
-			]);
+			const points = [sample(0, 0, 0.05), sample(length, 12, 0.05)];
+			const { outlineSubpaths, samples, dotWeight } = build(points);
 			const heights = outlineSubpaths.flat().map(([, y]) => y);
-			expect(dotWeight).toBe(1);
-			expect(flickStrength).toBe(0);
-			expect(outlineSubpaths).toHaveLength(1);
-			expect(outlineSubpaths[0]).toHaveLength(16);
+			expect(dotWeight > 0).toBe(length < 2);
+			expect(samples.map(({ x, y }) => [x, y])).toEqual([[0, 0], [length, 0]]);
+			expect(samples[0]).toEqual(build(points.slice(0, 1)).samples[0]);
 			expect(
 				Math.max(...heights) - Math.min(...heights),
 			).toBeGreaterThanOrEqual(Math.max(fountain.size * 0.72, 1.35));
@@ -129,7 +153,7 @@ describe("v2 width dynamics", () => {
 	});
 
 	it.each([0, 0.2])(
-		"ignores a delayed zero-pressure pointerup with %ipx movement",
+		"retains a zero-pressure contact with %ipx movement without changing previous radii",
 		(movement) => {
 			const points = strokeAtSpeed(42, 0.75, 1.5);
 			const last = points[points.length - 1];
@@ -138,9 +162,9 @@ describe("v2 width dynamics", () => {
 				...points,
 				sample(last.x + movement, last.timestamp + 20, 0),
 			]);
-			expect(committed.exitVelocity).toBe(live.exitVelocity);
-			expect(committed.flickStrength).toBe(live.flickStrength);
-			expect(committed.outlineSubpaths).toEqual(live.outlineSubpaths);
+			expect(committed.samples.slice(0, points.length)).toEqual(live.samples);
+			expect(committed.samples.at(-1)?.x).toBe(last.x + movement);
+			expect(committed.exitVelocity).toBeLessThan(live.exitVelocity);
 		},
 	);
 
@@ -159,8 +183,7 @@ describe("v2 width dynamics", () => {
 		const lift = build(moving, smallBrush);
 		const stop = build(strokeAtSpeed(16, 0.025, 0.5), smallBrush);
 		expect(lift.flickStrength).toBeGreaterThan(0.25);
-		expect(lift.taperLength).toBeGreaterThan(0);
-		expect(lift.samples.at(-1)?.radius).toBeLessThan(0.75 * (lift.samples[Math.floor(lift.samples.length / 2)]?.radius ?? Infinity));
+		expect(lift.samples.at(-1)?.radius).toBeLessThan(0.9 * lift.samples[16].radius);
 		expect(stop.flickStrength).toBe(0);
 		expect(stop.taperLength).toBe(0);
 	});
