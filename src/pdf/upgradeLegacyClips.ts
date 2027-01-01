@@ -1,9 +1,14 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { inkDb } from '../db/inkDb';
+import { nextEntityUpdatedAt } from '../store/entityTimestamps';
 import { useInkStore } from '../store/useInkStore';
-import { type PdfClipCard } from '../types/ink';
+import type { PdfClipCard } from '../types/ink';
 import { capturePdfRegionToDataUrl, computeClipCaptureScale } from './pdfClipCapture';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
+import { readEntitySyncTimestamps } from '../sync/entitySyncTimestamps';
+import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
+import { createSyncOperation, documentIdForTarget } from '../sync/syncClient';
+import { canEditWorkspaceContent } from '../store/collabStore';
 
 const checkedLegacyClips = new Set<string>();
 let upgradeQueue: Promise<unknown> = Promise.resolve();
@@ -67,9 +72,10 @@ export function matchesClipCapture(current: PdfClipCard, expected: PdfClipCard):
 }
 
 export async function upgradeLegacyClips(pdf: PDFDocumentProxy, docId: string, signal: AbortSignal) {
+  const db = inkDb;
   try {
     await waitForIdle(signal);
-    const persisted = await inkDb.clips.where('sourceDocId').equals(docId).toArray().catch(() => []);
+    const persisted = await db.clips.where('sourceDocId').equals(docId).toArray().catch(() => []);
     const candidates = new Map(persisted.map((clip) => [clip.id, clip]));
     for (const clips of Object.values(useInkStore.getState().clipsByTarget)) {
       for (const clip of clips) if (clip.sourceDocId === docId) candidates.set(clip.id, clip);
@@ -91,6 +97,7 @@ export async function upgradeLegacyClips(pdf: PDFDocumentProxy, docId: string, s
           const page = await pdf.getPage(clip.sourcePage);
           const hiResUrl = await capturePdfRegionToDataUrl(pdf, page, clip.sourceRect, dpr, signal);
           signal.throwIfAborted();
+          if (db !== inkDb) return;
           const state = useInkStore.getState();
           const current = state.clipsByTarget[clip.targetId]?.find(({ id }) => id === clip.id);
           if (current && matchesClipCapture(current, clip)) {
@@ -103,10 +110,17 @@ export async function upgradeLegacyClips(pdf: PDFDocumentProxy, docId: string, s
             const nowLoaded = latest.clipsByTarget[clip.targetId]?.find(({ id }) => id === clip.id);
             if (nowLoaded && matchesClipCapture(nowLoaded, clip)) {
               latest.updateClipCard(clip.targetId, clip.id, { imageDataUrl: hiResUrl }, { silentImageUpgrade: true });
-            } else if (!nowLoaded) {
+            } else if (!nowLoaded && db === inkDb && canEditWorkspaceContent()) {
               const metadata = await extractInlineImageToBlob(hiResUrl);
-              await inkDb.clips.where(':id').equals(clip.id).modify((row) => {
-                if (!signal.aborted && matchesClipCapture(row, clip)) Object.assign(row, metadata, { imageDataUrl: '' });
+              await db.transaction('rw', [db.clips, db.documents, db.kv, db.syncOps, db.syncVersions], async () => {
+                const row = await db.clips.get(clip.id);
+                if (!row || !matchesClipCapture(row, clip)) return;
+                const versions = await readEntitySyncTimestamps(db, [{ collection: 'clips', entityId: row.id }]);
+                if (signal.aborted || db !== inkDb) return;
+                const updatedAt = nextEntityUpdatedAt(row, Math.max(Date.now(), (versions.get(`clips:${row.id}`) ?? 0) + 1));
+                const next = { ...row, ...metadata, imageDataUrl: '', updatedAt };
+                await db.clips.put(next);
+                await putCoalescedSyncOps([createSyncOperation('clips', documentIdForTarget(row.targetId), row.id, next, updatedAt)], db.syncOps);
               });
             }
           }

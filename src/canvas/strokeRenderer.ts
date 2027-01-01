@@ -2,6 +2,7 @@ import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure
 import type { SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
 import { decimatePointsForZoom } from '../engine/lod';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 import { strokeGeometryCache } from './strokeGeometryCache';
@@ -359,7 +360,8 @@ export function createOverviewStrokeBatch(
     flush,
     add(stroke, layerOpacity = 1) {
       const { brush, points } = stroke;
-      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon') {
+      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon' ||
+        shouldUseInkEngineV2(stroke)) {
         flush();
         return false;
       }

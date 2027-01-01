@@ -1,6 +1,7 @@
 import RBush from 'rbush';
 import { maximumStrokeRadius } from '../engine/pressure';
 import type { StrokeSpatialIndex } from '../engine/spatialIndex';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import { getIncrementalStrokeChanges } from '../store/useInkStore';
 import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { BBox, LayerId, Stroke } from '../types/ink';
@@ -589,14 +590,14 @@ function outlineSubpathDamage(a: number[][][], b: number[][][]): BBox | undefine
   return bounds;
 }
 
-function equalFlatRing(a: Float32Array, b: Float32Array): boolean {
+function equalFlatRing(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
-function flatSubpathDamage(a: Float32Array[], b: Float32Array[]): BBox | undefined {
+function flatSubpathDamage(a: ArrayLike<number>[], b: ArrayLike<number>[]): BBox | undefined {
   const shared = Math.min(a.length, b.length);
   let prefix = 0, suffix = 0;
   while (prefix < shared && equalFlatRing(a[prefix], b[prefix])) prefix++;
@@ -696,7 +697,7 @@ function placementBounds({ left, top, width, height }: TilePlacement): BBox {
   return { minX: left, minY: top, maxX: left + width, maxY: top + height };
 }
 
-function worldBounds(frame: Pick<PaintedFrame, 'screenScale' | 'offsetX' | 'offsetY'>, region: BBox, pad = 2): BBox {
+export function worldBounds(frame: Pick<PaintedFrame, 'screenScale' | 'offsetX' | 'offsetY'>, region: BBox, pad = 2): BBox {
   const { screenScale, offsetX, offsetY } = frame;
   return { minX: (region.minX - offsetX - pad) / screenScale, minY: (region.minY - offsetY - pad) / screenScale,
     maxX: (region.maxX - offsetX + pad) / screenScale, maxY: (region.maxY - offsetY + pad) / screenScale };
@@ -817,8 +818,8 @@ export class InkTileCache {
   private readonly countDraw = () => { this.frameStats.drawStrokeCalls++; };
 
   private geometryBucket(stroke: Stroke, zoom: number): number {
-    const sharedBucket = strokeGeometryZoomBucket(stroke, zoom, this.content?.previewLegacyWithV2);
-    return sharedBucket === 1 ? 1 : geometryZoomBucket(zoom);
+    return shouldUseInkEngineV2(stroke, this.content?.previewLegacyWithV2)
+      ? strokeGeometryZoomBucket(stroke, zoom, this.content?.previewLegacyWithV2) : geometryZoomBucket(zoom);
   }
 
   private getGeometry(stroke: Stroke, zoom: number): PreparedStrokeGeometry | undefined {

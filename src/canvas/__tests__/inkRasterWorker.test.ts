@@ -210,7 +210,7 @@ describe('static ink raster worker', () => {
   it('does not prepare or retain geometry for batched overview strokes', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     const cache = new InkRasterCache();
-    const overviewStroke = { ...stroke, points: [{ ...stroke.points[0], x: 1 }, { ...stroke.points[0], x: 2 }],
+    const overviewStroke = { ...stroke, engineVersion: 1 as const, points: [{ ...stroke.points[0], x: 1 }, { ...stroke.points[0], x: 2 }],
       bbox: { minX: 1, minY: 2, maxX: 2, maxY: 3 } };
     const tile = { width: 40, height: 30, scale: .1, translateX: 0, translateY: 0, darkPaper: false,
       zoom: .1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };

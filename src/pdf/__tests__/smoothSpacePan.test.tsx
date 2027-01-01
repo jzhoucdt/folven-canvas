@@ -116,6 +116,7 @@ describe('PDF scroll pane Space drag', () => {
   }
 
   it('prioritizes a pending region over remembered scroll on mount and consumes it only once', async () => {
+    vi.useFakeTimers();
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(200);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360);
     const state = useInkStore.getState();
@@ -140,6 +141,7 @@ describe('PDF scroll pane Space drag', () => {
       window.dispatchEvent(new Event('pagehide'));
     });
     expect(change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 5, cameraY: 75 }));
+    vi.useRealTimers();
   });
 
   it('calculates clamped positions from one immutable drag origin', () => {

@@ -1073,7 +1073,14 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     importFolders(docId, extraction, targetGroupId), [docId, importFolders]);
   const importFoldersOnShelf = useCallback((extraction: Promise<FolderDropExtraction>) =>
     importFolders(undefined, extraction, undefined, filter.kind === 'folder' ? filter.value : undefined), [filter, importFolders]);
-  const exportPages = useCallback((target: InkDocument, selectedPages: number[]) => setExportRequest({ documents: [target], selectedPages }), []);
+  const exportPages = useCallback((target: InkDocument, selectedPages: number[]) => {
+    const policy = useInkStore.getState();
+    if (useCollabStore.getState().mode !== 'owner' && policy.isSharedWorkspace && !policy.allowForkExport) {
+      notify('房主已关闭另存与导出');
+      return;
+    }
+    setExportRequest({ documents: [target], selectedPages });
+  }, [notify]);
   const clipSource = useCallback((id: string, sourcePage: number) => {
     void (async () => {
       let target = useInkStore.getState().documents.find((item) => item.id === id && item.trashedAt === null);
@@ -1154,7 +1161,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   function exportActive() {
     if (!doc || !workspace) return;
     const collaborationPolicy = useInkStore.getState();
-    if (collaborationPolicy.isSharedWorkspace && !collaborationPolicy.allowForkExport) {
+    if (useCollabStore.getState().mode !== 'owner' && collaborationPolicy.isSharedWorkspace && !collaborationPolicy.allowForkExport) {
       notify('房主已关闭另存与导出');
       return;
     }

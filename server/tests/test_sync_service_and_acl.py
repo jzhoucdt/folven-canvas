@@ -274,7 +274,9 @@ def test_sync_conflict_rollback_compensation_and_namespaces(acl_db):
     assert len(hub.events) == prior and not db.read_all_operations("bob")
     assert service.apply_operation(note(6, "second"), bob) == 4
     assert service.revert_batch("edits", alice) == [5]
-    assert db.read_all_operations("alice")[-1]["value"] == note(1)["value"]
+    restored = db.read_all_operations("alice")[-1]
+    assert restored["value"] == {**note(1)["value"], "updatedAt": restored["timestamp"]}
+    assert restored["timestamp"] > edit["timestamp"]
     assert service.revert_batch("edits", alice) == []
     db.upsert_acl_entry(doc["id"], "bob", "user", "viewer")
     with pytest.raises(PermissionDeniedError):
@@ -377,7 +379,8 @@ def test_migrate_legacy_history_and_compensate_as_collaborator(tmp_path):
             service.apply_operation(note(2, baseVersion=0), actor)
         service.apply_operation(note(2, baseVersion=1, batchId="new"), actor)
         assert service.revert_batch("new", actor) == [3]
-        assert db.read_all_operations("bob")[-1]["value"] == note(1)["value"]
+        restored = db.read_all_operations("bob")[-1]
+        assert restored["value"] == {**note(1)["value"], "updatedAt": restored["timestamp"]}
         assert len(db.read_all_operations("alice")) == 1
     finally:
         db.close()
@@ -447,7 +450,8 @@ def test_http_revert_coalesces_repeated_edits_and_reports_skips(acl_db):
             "skipped": [{"entityId": "card", "reason": "modified_after_batch"}],
         }
         operations = acl_db.read_all_operations("alice")
-        assert len(operations) == 6 and operations[-1]["value"] == note(1)["value"]
+        assert len(operations) == 6
+        assert operations[-1]["value"] == {**note(1)["value"], "updatedAt": operations[-1]["timestamp"]}
         assert operations[-2]["value"] == note(5, "card")["value"]
         assert client.post(path, headers=auth, json={"skipModified": False}).json() == {
             "batchId": "grading", "reverted": ["note", "card"], "skipped": [],

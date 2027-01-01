@@ -275,7 +275,7 @@ describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', ()
     });
     // Flush rAF transform preview
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
 
     const vGuide = mount.querySelector<SVGLineElement>('.ink-snap-guide-line[data-snap-axis="vertical"]');

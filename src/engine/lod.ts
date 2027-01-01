@@ -1,5 +1,11 @@
 import type { StrokePoint } from '../types/ink';
 
+export type GeometryVariant = 'capsules' | 'compactCapsules';
+
+export function resolveGeometryVariant(zoom: number): GeometryVariant {
+  return zoom < .5 ? 'compactCapsules' : 'capsules';
+}
+
 function squaredSegmentDistance(point: StrokePoint, start: StrokePoint, end: StrokePoint): number {
   const dx = end.x - start.x;
   const dy = end.y - start.y;

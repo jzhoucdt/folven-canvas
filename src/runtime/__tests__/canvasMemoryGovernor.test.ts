@@ -51,7 +51,9 @@ describe('CanvasMemoryGovernor', () => {
     }
   });
 
-  it('evicts subsystems in tier order before publishing pressure', () => {
+  it('evicts subsystems in tier order before publishing pressure', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const governor = new CanvasMemoryGovernor({
       softBudgetBytes: 100,
       hardBudgetBytes: 150,
@@ -170,8 +172,9 @@ describe('CanvasMemoryGovernor', () => {
     let geometryBytes = 109;
     governor.register({ id: 'geometry', tier: 1, getBytes: () => geometryBytes, evict: evictGeometry });
     governor.register({ id: 'raster', tier: 2, getBytes: () => 40, evict: evictRaster });
-    enterWritingFreeze();
+    vi.useFakeTimers({ toFake: ['performance'] });
     try {
+      enterWritingFreeze();
       governor.enforceBudget(0);
       governor.triggerPressure('critical', undefined, 1);
       expect(evictGeometry).not.toHaveBeenCalled();
@@ -183,6 +186,7 @@ describe('CanvasMemoryGovernor', () => {
       expect(governor.getPressure()).toBe('critical');
     } finally {
       resetWritingFreezeForTest();
+      vi.useRealTimers();
     }
   });
 

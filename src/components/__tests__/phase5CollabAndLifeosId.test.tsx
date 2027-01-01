@@ -146,6 +146,21 @@ describe('Phase 5C collaboration and Cloud ID UI', () => {
     });
   });
 
+  it('loads and updates the guest save-copy/export policy independently of its default', async () => {
+    policy = makePolicy({ link_access: 'auth_edit', allow_fork_export: false });
+    shareModal();
+    await screen.findByRole('button', { name: '登录可编辑' });
+
+    const exportSwitch = screen.getByRole('switch', { name: '允许另存副本、复制与导出' }) as HTMLInputElement;
+    expect(exportSwitch.checked).toBe(false);
+    fireEvent.click(exportSwitch);
+    fireEvent.click(screen.getByRole('button', { name: '保存分享设置' }));
+
+    await waitFor(() => expect(policy.allow_fork_export).toBe(true));
+    const saveCall = request.mock.calls.find(([url, init]) => String(url).endsWith('/share-policy') && init?.method === 'PUT');
+    expect(JSON.parse(String(saveCall?.[1]?.body))).toMatchObject({ link_access: 'auth_edit', allow_fork_export: true });
+  });
+
   it('invites an exact contact and confirms member removal with either stroke disposition', async () => {
     shareModal();
     await screen.findByText('Alex Chen');
