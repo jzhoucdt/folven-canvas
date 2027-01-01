@@ -122,8 +122,8 @@ type SelectionProxy = NonNullable<ReturnType<typeof rasterizeSelectionProxy>> & 
   fade: { ids: ReadonlySet<string>; startedAt: number } | undefined;
 };
 export function cachedPreparedGeometry(stroke: Stroke, zoom: number, previewLegacyWithV2: boolean) {
-  const sharedBucket = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
-  const bucket = sharedBucket === 1 ? 1 : geometryZoomBucket(sharedBucket);
+  const bucket = shouldUseInkEngineV2(stroke, previewLegacyWithV2)
+    ? strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2) : geometryZoomBucket(zoom);
   let geometry = strokeGeometryCache.getGeometry(stroke, bucket, previewLegacyWithV2);
   if (!geometry) {
     geometry = strokeGeometryCache.setGeometry(
@@ -2914,7 +2914,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
 
       const now = Date.now();
-      const engineVersion = selectedBrush.kind === 'fountain' || selectedBrush.kind === 'gel' ? selectedBrush.engineVersion ?? 2 : undefined;
+      const engineVersion = selectedBrush.kind === 'fountain' || selectedBrush.kind === 'gel' || selectedBrush.kind === 'ballpoint' ? selectedBrush.engineVersion ?? 2 : undefined;
       const rawPoint = sample(event, offset, timeStamp);
       const point = shouldUseInkEngineV2({ brush: selectedBrush, engineVersion }) ? canonicalizeStrokePoint(rawPoint) : rawPoint;
       const pointerType = e.pointerType === 'pen' || e.pointerType === 'touch' || e.pointerType === 'mouse' ? e.pointerType : undefined;
