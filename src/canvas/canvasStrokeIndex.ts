@@ -1,3 +1,4 @@
+import { getChunkStoreEngineForTarget } from '../boardStore/chunkClientBridge';
 import { handwrittenStrokeBounds, isHandwritten, isHandwrittenStrokeInBounds } from '../engine/handwrittenMath';
 import { StrokeSpatialIndex } from '../engine/spatialIndex';
 import { getIncrementalStrokeChanges, type ErasePreviewChange } from '../store/useInkStore';
@@ -121,7 +122,7 @@ export class CanvasStrokeIndex {
     return this.index.maskCount;
   }
 
-  setSource(strokes: readonly Stroke[], preview?: Replacements, previewLegacyWithV2 = false): void {
+  setSource(strokes: readonly Stroke[], preview?: Replacements, previewLegacyWithV2 = false, chunkBacked = false): void {
     const previous = this.source;
     const previewChanged = previewLegacyWithV2 !== this.previewLegacyWithV2;
     if (previous === strokes && !previewChanged) return;
@@ -187,37 +188,49 @@ export class CanvasStrokeIndex {
     }
     this.source = strokes;
 
-    for (const [original, fragments] of preview ?? []) {
-      const position = this.order.get(original.id);
-      if (position === undefined || strokes[position] !== original) continue;
+    for (const [row, fragments] of preview ?? []) {
+      const position = this.order.get(row.id);
+      if (position === undefined) continue;
+      const original = strokes[position];
+      if (chunkBacked ? original?.id !== row.id : original !== row) continue;
       this.index.remove(original.id);
       for (const fragment of fragments) this.index.insert(fragment);
       this.setReplacement(original, position, fragments);
     }
   }
 
-  applyErasePreview(changes: readonly ErasePreviewChange[]): { removed: Stroke[]; inserted: Stroke[] } {
+  applyErasePreview(changes: readonly ErasePreviewChange[], chunkBacked = false): { removed: Stroke[]; inserted: Stroke[] } {
     const removed: Stroke[] = [];
     const inserted: Stroke[] = [];
     for (const change of changes) {
-      const { original, current } = change;
-      const position = this.order.get(original.id);
+      const position = this.order.get(change.original.id);
       // The committed source may have changed while the preview was waiting for its frame.
-      if (position === undefined || this.source?.[position] !== original) continue;
+      if (position === undefined) continue;
+      const original = this.source?.[position];
+      if (!original || (chunkBacked ? original.id !== change.original.id : original !== change.original)) continue;
+      const current = change.current[0] === change.original ? [original] : change.current;
       const previous = this.replacements.get(original);
       if (previous === current || (!previous && current[0] === original)) continue;
-      for (const stroke of change.removed) {
+      for (const row of change.removed) {
+        const stroke: Stroke = row === change.original ? original : row;
         this.index.remove(stroke.id);
         if (stroke !== original) this.compactOrder.deleteFragment(stroke.id);
         removed.push(stroke);
       }
-      for (const stroke of change.inserted) {
+      for (const row of change.inserted) {
+        const stroke: Stroke = row === change.original ? original : row;
         this.index.insert(stroke);
         inserted.push(stroke);
       }
       this.setReplacement(original, position, current);
     }
     return { removed, inserted };
+  }
+
+  hitTestPoint(targetId: CanvasTargetId, x: number, y: number, radius: number,
+    layerIds?: LayerId[]): Stroke[] | Promise<Stroke[]> {
+    const chunk = getChunkStoreEngineForTarget(targetId);
+    return chunk ? chunk.hitTestPoint(x, y, radius, layerIds) : this.index.hitTestPoint(x, y, radius);
   }
 
   *visibleStrokes(): IterableIterator<Stroke> {

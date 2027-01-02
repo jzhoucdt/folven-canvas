@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import { applyStrokeBrushPatch, strokeBounds, type Point } from '../canvas/geometry';
+import { clearChunkStoreEngineRegistrations, enqueueChunkTargetOperation, flushChunkTargetOperations, getChunkStoreEngineForTarget, type ClientChunkStoreEngine } from '../boardStore/chunkClientBridge';
+import { applyStrokeBrushPatch, strokeBounds, type Matrix, type Point } from '../canvas/geometry';
 import { defaultStylusButtonActions } from '../canvas/stylusButtons';
 import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl } from '../config/tauriOrigin';
@@ -127,6 +128,10 @@ interface CachedStrokeIndex {
 interface EraseSession {
   source: Stroke[] | undefined;
   index: StrokeSpatialIndex;
+  chunk?: ClientChunkStoreEngine;
+  chunkEditedIds?: Set<string>;
+  finishing?: boolean;
+  cancelled?: boolean;
   owners: WeakMap<Stroke, Stroke>;
   replacements: Map<Stroke, Stroke[]>;
   removedOriginals?: Set<Stroke>;
@@ -510,7 +515,8 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   addImage(image: CanvasImage): boolean;
   addImagesBatch(targetId: CanvasTargetId, images: readonly CanvasImage[]): boolean;
   updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>): void;
-  transformSelection(targetId: CanvasTargetId, selection: InkSelection, linkTransforms?: SpatialAnchorTransform[]): void;
+  transformSelection(targetId: CanvasTargetId, selection: InkSelection, linkTransforms?: SpatialAnchorTransform[],
+    chunkTransform?: { ids: readonly string[]; matrix: Matrix; scaleStrokeWidth?: boolean }): void;
   updateSelectedStrokesBrush(targetId: CanvasTargetId, strokeIds: Iterable<string>, patch: Partial<BrushPreset>): void;
   recolorStrokes(targetId: CanvasTargetId, ids: Iterable<string>, color: string): void;
   duplicateSelection(targetId: CanvasTargetId, selection: InkSelection, routeToActiveLayer?: boolean): string[];
@@ -1150,11 +1156,13 @@ function historyWorkspaceId(state: InkStore, targetId?: CanvasTargetId, workspac
 }
 
 export function selectCanUndo(state: InkStore, targetId?: CanvasTargetId, workspaceId?: string | null): boolean {
-  return Boolean((targetId && state.undoByTarget[targetId]?.length) || state.workspaceUndoById[historyWorkspaceId(state, targetId, workspaceId)]?.length);
+  return Boolean((targetId && (getChunkStoreEngineForTarget(targetId)?.undoManager.undoDepth || state.undoByTarget[targetId]?.length)) ||
+    state.workspaceUndoById[historyWorkspaceId(state, targetId, workspaceId)]?.length);
 }
 
 export function selectCanRedo(state: InkStore, targetId?: CanvasTargetId, workspaceId?: string | null): boolean {
-  return Boolean((targetId && state.redoByTarget[targetId]?.length) || state.workspaceRedoById[historyWorkspaceId(state, targetId, workspaceId)]?.length);
+  return Boolean((targetId && (getChunkStoreEngineForTarget(targetId)?.undoManager.redoDepth || state.redoByTarget[targetId]?.length)) ||
+    state.workspaceRedoById[historyWorkspaceId(state, targetId, workspaceId)]?.length);
 }
 
 type IncrementalStrokeChange = {
@@ -1496,7 +1504,10 @@ function editableSelectionIds(state: InkStore, targetId: CanvasTargetId, ids: re
   const layers = selectDocumentLayers(state, documentIdForTarget(targetId));
   const writable = new Set(layers.filter(isWritableLayer).map(({ id }) => id));
   const visible = authorFilterHelper(state.hiddenAuthorIds, layers);
+  const chunk = getChunkStoreEngineForTarget(targetId);
+  if (chunk) for (const id of wanted) if (chunk.hasStroke(id)) existing.add(id);
   for (const collection of inkCollections) {
+    if (chunk && collection === 'strokesByTarget') continue;
     for (const entity of state[collection][targetId] ?? []) {
       if (!wanted.has(entity.id) || ('brush' in entity && !visible(entity))) continue;
       if (writable.has(entityLayerId(entity, layers))) existing.add(entity.id);
@@ -1704,6 +1715,34 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   const eraseSessions = new Map<CanvasTargetId, EraseSession>();
   const targetStrokeIndexes = new Map<CanvasTargetId, CachedStrokeIndex>();
   const erasePreviewListeners = new Map<CanvasTargetId, Set<ErasePreviewListener>>();
+  const chunkHistorySeq = new WeakMap<object, number>();
+
+  function runChunkOperation(targetId: CanvasTargetId, operation: (engine: ClientChunkStoreEngine) => void | Promise<void>,
+    recordHistory = true): void {
+    const seq = recordHistory ? ++historySeq : 0;
+    void enqueueChunkTargetOperation(targetId, async (engine) => {
+      if (!canEditWorkspaceContent()) return;
+      const previous = engine.undoManager.undoTop;
+      await operation(engine);
+      const next = engine.undoManager.undoTop;
+      if (recordHistory && next && next !== previous) {
+        chunkHistorySeq.set(next, seq);
+        const state = get();
+        const workspaceId = historyWorkspaceId(state, targetId);
+        const redoByTarget = { ...state.redoByTarget };
+        const workspaceRedoById = { ...state.workspaceRedoById };
+        deleteHistoryKey(redoByTarget, targetId);
+        deleteHistoryKey(workspaceRedoById, workspaceId);
+        set({ redoByTarget, workspaceRedoById });
+      } else set({});
+    }).catch((error: unknown) => set({ persistenceError: errorMessage(error) }));
+  }
+
+  async function editableChunkStrokes(engine: ClientChunkStoreEngine, ids: Iterable<string>): Promise<Stroke[]> {
+    const editable = editableStrokeLayers(get(), engine.targetId);
+    const rows = await Promise.all([...new Set(ids)].filter((id) => engine.hasStroke(id)).map((id) => engine.getStroke(id)));
+    return rows.filter((row): row is Stroke => Boolean(row && editable(row)));
+  }
 
   const setStoreState = api.setState;
   api.setState = ((state: Parameters<typeof setStoreState>[0], replace?: boolean) => {
@@ -1735,6 +1774,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }) as typeof setStoreState;
 
   function clearAccountWorkspaceMemory(): void {
+    clearChunkStoreEngineRegistrations();
     for (const evictionTimer of backgroundEvictionTimers.values()) clearTimeout(evictionTimer);
     backgroundEvictionTimers.clear();
     workspaceCaches.delete(inkDb);
@@ -1871,8 +1911,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }
   }
 
-  function clearErasePreview(targetId: CanvasTargetId, revertIndex = true): void {
+  function clearErasePreview(targetId: CanvasTargetId, revertIndex = true, preserveFinishing = false, publishReset = true): void {
     const session = discardEraseSession(targetId);
+    if (session?.chunk && !(preserveFinishing && session.finishing)) session.cancelled = true;
     if (session && revertIndex) revertEraseSessionIndex(session);
     if (session && get().hydratedWorkspaceIds.length > MAX_HYDRATED_WORKSPACES) {
       scheduleWorkspaceLimit(workspaceCache());
@@ -1882,7 +1923,54 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       delete preview[targetId];
       set({ erasePreviewByTarget: preview });
     }
-    if (session) resetPublishedErasePreview(targetId, session);
+    if (session && publishReset) resetPublishedErasePreview(targetId, session);
+  }
+
+  function applyEraseCandidates(targetId: CanvasTargetId, session: EraseSession, candidates: Iterable<Stroke>,
+    points: readonly Point[], radius: number, mode: EraserMode): void {
+    const state = get();
+    const layers = editableStrokeLayers(state, targetId);
+    let eraserBatch: EraserSegmentIndex | undefined;
+    for (const stroke of candidates) {
+      if (!layers(stroke)) continue;
+      eraserBatch ??= createEraserSegmentIndex(points);
+      const slices = sliceStrokeByEraserBatch(stroke, eraserBatch, radius + stroke.brush.size * .25);
+      if (slices.length === 1 && slices[0] === stroke) continue;
+
+      const original = session.owners.get(stroke) ?? stroke;
+      const previous = session.replacements.get(original);
+      let change = session.pending.get(original);
+      if (!change) {
+        change = { previous, removed: new Set(), inserted: new Set() };
+        session.pending.set(original, change);
+      }
+      if (!change.inserted.delete(stroke)) change.removed.add(stroke);
+
+      const fragments = mode === 'partial' ? slices.map((slice) =>
+        slice.pointerType ? { ...slice, bbox: strokeBounds(slice) } : slice) : [];
+      const remaining: Stroke[] = [];
+      for (const part of previous ?? [stroke]) {
+        if (part === stroke) {
+          for (const fragment of fragments) remaining.push(fragment);
+        } else remaining.push(part);
+      }
+      session.replacements.set(original, remaining);
+      session.chunkEditedIds?.add(original.id);
+      session.index.remove(stroke.id);
+      for (const fragment of fragments) {
+        session.owners.set(fragment, original);
+        session.index.insert(fragment);
+        change.inserted.add(fragment);
+      }
+    }
+    if (eraseSessions.get(targetId) !== session || !session.pending.size || session.frame !== undefined) return;
+    if (!state.erasePreviewByTarget[targetId]) {
+      set({ erasePreviewByTarget: { ...get().erasePreviewByTarget, [targetId]: session.replacements } });
+    }
+    if (eraseSessions.get(targetId) !== session) return;
+    if (typeof requestAnimationFrame === 'function') {
+      session.frame = requestAnimationFrame(() => publishErasePreview(targetId, session));
+    } else publishErasePreview(targetId, session);
   }
 
   function hasPendingRoomStroke(): boolean {
@@ -2548,7 +2636,24 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function commit(targetId: CanvasTargetId, ...edits: TargetBatchEdit[]): void {
     if (!canEditWorkspaceContent()) return;
-    const normalizedEdits = edits.map((edit) => edit.collection === 'strokesByTarget' ? {
+    const chunkEdits = new Map<CanvasTargetId, { removed: string[]; inserted: Stroke[] }>();
+    const localEdits = edits.filter((edit) => {
+      if (edit.collection !== 'strokesByTarget') return true;
+      const target = edit.targetId ?? targetId;
+      if (!getChunkStoreEngineForTarget(target)) return true;
+      let batch = chunkEdits.get(target);
+      if (!batch) {
+        batch = { removed: [], inserted: [] };
+        chunkEdits.set(target, batch);
+      }
+      for (const { entity } of edit.removed) batch.removed.push(entity.id);
+      for (const { entity } of edit.inserted) batch.inserted.push(toPlainStroke(stripLegacyTranscriptionStrokeIds(entity)));
+      return false;
+    });
+    for (const [target, { removed, inserted }] of chunkEdits) {
+      if (removed.length || inserted.length) runChunkOperation(target, (engine) => engine.editStrokes(removed, inserted));
+    }
+    const normalizedEdits = localEdits.map((edit) => edit.collection === 'strokesByTarget' ? {
       ...edit,
       removed: edit.removed.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
       inserted: edit.inserted.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
@@ -2602,6 +2707,15 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   function replayHistory(reverse: boolean, targetId?: CanvasTargetId, workspaceIdOverride?: string | null): void {
+    if (targetId && getChunkStoreEngineForTarget(targetId)) {
+      runChunkOperation(targetId, (engine) => replayLocalHistory(reverse, targetId, workspaceIdOverride, engine), false);
+      return;
+    }
+    void replayLocalHistory(reverse, targetId, workspaceIdOverride);
+  }
+
+  function replayLocalHistory(reverse: boolean, targetId?: CanvasTargetId, workspaceIdOverride?: string | null,
+    engine?: ClientChunkStoreEngine): void | Promise<void> {
     if (!canEditWorkspaceContent()) return;
     const workspaceId = historyWorkspaceId(get(), targetId, workspaceIdOverride);
     const sourceTarget = reverse ? 'undoByTarget' : 'redoByTarget';
@@ -2618,6 +2732,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const workspaceSeq = workspaceBatch ? batchSeq.get(workspaceBatch) ?? 0 : 0;
       const useTarget = !!targetBatch && (!workspaceBatch || (reverse ? targetSeq >= workspaceSeq : targetSeq <= workspaceSeq));
       const batch = useTarget ? targetBatch : workspaceBatch;
+      const chunk = reverse ? engine?.undoManager.undoTop : engine?.undoManager.redoTop;
+      const chunkSeq = chunk ? chunkHistorySeq.get(chunk) ?? 0 : 0;
+      const seq = useTarget ? targetSeq : workspaceSeq;
+      if (engine && chunk && (!batch || (reverse ? chunkSeq >= seq : chunkSeq <= seq))) {
+        historySeq++;
+        return (reverse ? engine.undo() : engine.redo()).then(() => undefined);
+      }
       if (!batch) return;
       const source = useTarget ? sourceTarget : sourceWorkspace;
       const destination = useTarget ? destinationTarget : destinationWorkspace;
@@ -2655,7 +2776,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     function edit<K extends InkCollection>(collection: K, entities: InkEntity<K>[]): TargetEdit {
       const entries = get()[collection][targetId] ?? [];
       const replacements = new Map(entities.map((entity) => [entity.id, entity]));
-      const removed = insert ? [] : entries.flatMap((entity, index) => {
+      const removed = insert || !replacements.size ? [] : entries.flatMap((entity, index) => {
         const replacement = replacements.get(entity.id);
         return replacement && layerWritable(targetId, entity) && layerWritable(targetId, replacement) ? [{ entity, index }] : [];
       });
@@ -2678,7 +2799,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const filter = <T extends { id: string }>(entries: T[] | undefined) =>
       (entries ?? []).filter(({ id }) => selected.has(id));
     return {
-      strokes: filter(state.strokesByTarget[targetId]), notes: filter(state.notesByTarget[targetId]),
+      strokes: getChunkStoreEngineForTarget(targetId) ? [] : filter(state.strokesByTarget[targetId]), notes: filter(state.notesByTarget[targetId]),
       clips: filter(state.clipsByTarget[targetId]), images: filter(state.imagesByTarget[targetId]),
       docRefs: filter(state.docRefsByTarget[targetId]),
       pageFrames: filter(state.pageFramesByTarget[targetId]),
@@ -3536,6 +3657,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   async function flushPersistence(): Promise<void> {
     cancelScheduledPersistence();
+    const chunkFlush = flushChunkTargetOperations();
+    if (chunkFlush) await chunkFlush;
     do {
       await flushInkOnly();
     } while (hasPendingInkWork() || flushInFlight);
@@ -4420,8 +4543,28 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       else set({ laserConfig: next });
     },
 
-    addStroke: (stroke, explicitId) => insertEntity('strokesByTarget', stroke, autoLayerIdForStroke(stroke), explicitId),
+    addStroke: (stroke, explicitId) => {
+      if (!getChunkStoreEngineForTarget(stroke.targetId)) {
+        return insertEntity('strokesByTarget', stroke, autoLayerIdForStroke(stroke), explicitId);
+      }
+      if (!canEditWorkspaceContent()) return false;
+      const routed = routeEntityInsertion(stroke, autoLayerIdForStroke(stroke), explicitId);
+      if (!routed) return false;
+      runChunkOperation(stroke.targetId, async (engine) => {
+        const previous = await engine.getStroke(routed.id);
+        if (previous && !layerWritable(stroke.targetId, previous)) return;
+        await engine.editStrokes([], [toPlainStroke(stripLegacyTranscriptionStrokeIds(routed))]);
+      });
+      return true;
+    },
     toggleShapeMaskReveal: (targetId, strokeId) => {
+      if (getChunkStoreEngineForTarget(targetId)) {
+        runChunkOperation(targetId, async (engine) => {
+          const [stroke] = await editableChunkStrokes(engine, [strokeId]);
+          if (stroke?.shape?.maskReveal) await engine.mutateStroke(strokeId, { shape: { ...stroke.shape, revealed: !stroke.shape.revealed } });
+        });
+        return;
+      }
       const strokes = get().strokesByTarget[targetId] ?? [];
       const index = strokes.findIndex(({ id }) => id === strokeId);
       const stroke = strokes[index];
@@ -4484,12 +4627,32 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     },
     eraseStrokeIds: (targetId, ids) => {
       const idSet = new Set(ids);
+      if (getChunkStoreEngineForTarget(targetId)) {
+        runChunkOperation(targetId, async (engine) => {
+          const rows = await editableChunkStrokes(engine, idSet);
+          await engine.deleteStrokes(rows.map(({ id }) => id));
+        });
+        return;
+      }
       const entries = get().strokesByTarget[targetId] ?? [];
       const editable = editableStrokeLayers(get(), targetId);
       const removed = entries.flatMap((entity, index) => idSet.has(entity.id) && editable(entity) ? [{ entity, index }] : []);
       commit(targetId, { collection: 'strokesByTarget', removed, inserted: [] });
     },
     replaceStrokeWithSlices: (targetId, strokeId, slices) => {
+      if (getChunkStoreEngineForTarget(targetId)) {
+        runChunkOperation(targetId, async (engine) => {
+          const [original] = await editableChunkStrokes(engine, [strokeId]);
+          if (!original || (slices.length === 1 && sameValue(slices[0], original))) return;
+          const ids = new Set<string>();
+          for (const { id, targetId: target } of slices) {
+            if (target !== targetId || ids.has(id) || (id !== strokeId && await engine.getStroke(id))) return;
+            ids.add(id);
+          }
+          await engine.editStrokes([strokeId], slices.map((slice) => toPlainStroke({ ...slice, layerId: original.layerId })));
+        });
+        return;
+      }
       const entries = get().strokesByTarget[targetId] ?? [];
       const index = entries.findIndex((stroke) => stroke.id === strokeId);
       const original = entries[index];
@@ -4634,10 +4797,25 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     updateImage: (targetId, id, patch) => changeSingle(
       'imagesByTarget', targetId, id, (image) => image && { ...image, ...patch },
     ),
-    transformSelection: (targetId, selection, linkTransforms = []) => {
+    transformSelection: (targetId, selection, linkTransforms = [], chunkTransform) => {
       const pageFrames = selection.pageFrames;
       const zById = pageFrames.length ? new Map(get().pageFramesByTarget[targetId]?.map(({ id, z }) => [id, z])) : undefined;
       const transformed = zById ? { ...selection, pageFrames: pageFrames.map((frame) => ({ ...frame, z: zById.get(frame.id) ?? frame.z })) } : selection;
+      if (getChunkStoreEngineForTarget(targetId)) {
+        const ids = chunkTransform?.ids ?? transformed.strokes.map(({ id }) => id);
+        if (ids.length) runChunkOperation(targetId, async (engine) => {
+          const rows = await editableChunkStrokes(engine, ids);
+          const editable = new Set(rows.map(({ id }) => id));
+          if (chunkTransform) {
+            const { matrix, scaleStrokeWidth } = chunkTransform;
+            await engine.chunkTransform([...editable], { matrix, scaleStrokeWidth });
+          } else {
+            await engine.editStrokes([], transformed.strokes.filter((stroke) => editable.has(stroke.id) && layerWritable(targetId, stroke)).map(toPlainStroke));
+          }
+        });
+        commit(targetId, ...selectionBatch(targetId, { ...transformed, strokes: [] }, false), anchorEdits(targetId, linkTransforms));
+        return;
+      }
       commit(targetId, ...selectionBatch(targetId, transformed, false), anchorEdits(targetId, linkTransforms));
     },
     updateSelectedStrokesBrush: (targetId, strokeIds, patch) => {
@@ -4648,6 +4826,18 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
       const { color, size, opacity } = patch;
       const shapePatch = { color, size, opacity };
+      if (getChunkStoreEngineForTarget(targetId)) {
+        runChunkOperation(targetId, async (engine) => {
+          const rows = await editableChunkStrokes(engine, selected);
+          const next = rows.flatMap((stroke) => {
+            const patched = applyStrokeBrushPatch(stroke, stroke.shape ? shapePatch : patch, get().magneticSnapEnabled);
+            return patched === stroke || properties.every((key) => Object.is(stroke.brush[key], patched.brush[key])) ? [] : [{ ...patched, dirty: true }];
+          });
+          await engine.editStrokes([], next);
+        });
+        if (typeof patch.color === 'string') get().addRecentColor(patch.color);
+        return;
+      }
       const removed: Positioned<Stroke>[] = [];
       const inserted: Positioned<Stroke>[] = [];
       const state = get();
@@ -4707,6 +4897,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return inserts.reduce((count, edit) => count + edit.inserted.length, 0);
     },
     deleteSelection: (targetId, ids, linkIds = []) => {
+      if (getChunkStoreEngineForTarget(targetId)) {
+        ids = [...ids];
+        get().eraseStrokeIds(targetId, ids);
+      }
       const selectedLinks = new Set(linkIds);
       const edits = selectionBatch(targetId, selectedContent(targetId, ids), false);
       const removed = selectedLinks.size ? get().spatialLinks.flatMap((entity, index) =>
@@ -4715,12 +4909,26 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       commit(targetId, ...edits.map((edit) => ({ ...edit, inserted: [] })), { collection: 'spatialLinks', removed, inserted: [] });
     },
     eraseStrokes: (targetId, replacements) => {
+      if (getChunkStoreEngineForTarget(targetId)) {
+        runChunkOperation(targetId, async (engine) => {
+          const rows = await editableChunkStrokes(engine, replacements.keys());
+          await engine.editStrokes(rows.map(({ id }) => id), rows.flatMap((stroke) =>
+            (replacements.get(stroke.id) ?? []).map((slice) => toPlainStroke({ ...slice, layerId: stroke.layerId }))));
+        });
+        return;
+      }
       const editable = editableStrokeLayers(get(), targetId);
       commit(targetId, strokeEraseEdit(get().strokesByTarget[targetId] ?? [], (stroke) => editable(stroke)
         ? replacements.get(stroke.id)?.map((slice) => slice.layerId === stroke.layerId ? slice : { ...slice, layerId: stroke.layerId }) : undefined));
     },
     beginEraseSession: (targetId) => {
-      clearErasePreview(targetId);
+      clearErasePreview(targetId, true, true);
+      const chunk = getChunkStoreEngineForTarget(targetId);
+      if (chunk) {
+        eraseSessions.set(targetId, { source: undefined, index: new StrokeSpatialIndex(), owners: new WeakMap(),
+          chunk, chunkEditedIds: new Set(), replacements: new Map(), pending: new Map() });
+        return;
+      }
       const source = get().strokesByTarget[targetId];
       const { index } = syncTargetStrokeIndex(targetId, source);
       eraseSessions.set(targetId, {
@@ -4731,6 +4939,23 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     applyLiveErase: (targetId, points, radius, mode) => {
       const session = eraseSessions.get(targetId);
       if (!session || !points.length || !Number.isFinite(radius) || radius < 0) return;
+      if (session.chunk) {
+        void enqueueChunkTargetOperation(targetId, async (engine) => {
+          if (engine !== session.chunk || session.cancelled || !canEditWorkspaceContent()) return;
+          const layerIds = selectDocumentLayers(get(), documentIdForTarget(targetId)).filter(isWritableLayer).map(({ id }) => id);
+          const candidates = new Map<string, Stroke>();
+          for (let i = 0; i < Math.max(1, points.length - 1); i++) {
+            const a = points[i];
+            const b = points[i + 1] ?? a;
+            const hits = await engine.hitTestSegment(a.x, a.y, b.x, b.y, radius, layerIds);
+            for (const stroke of hits) if (!session.chunkEditedIds?.has(stroke.id)) candidates.set(stroke.id, stroke);
+          }
+          if (session.cancelled) return;
+          for (const fragment of session.index.queryViewport(computePointsBBox(points, radius))) candidates.set(fragment.id, fragment);
+          applyEraseCandidates(targetId, session, candidates.values(), points, radius, mode);
+        }, false).catch((error: unknown) => console.error('Chunk eraser query failed', error));
+        return;
+      }
       const state = get();
       const source = state.strokesByTarget[targetId];
       if (session.source !== source) {
@@ -4750,55 +4975,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const cached = targetStrokeIndexes.get(targetId);
         if (cached && cached.index === session.index) cached.source = source;
       }
-      const layers = editableStrokeLayers(state, targetId);
-      let eraserBatch: EraserSegmentIndex | undefined;
-      for (const stroke of session.index.queryViewport(computePointsBBox(points, radius))) {
-        if (!layers(stroke)) continue;
-        eraserBatch ??= createEraserSegmentIndex(points);
-        const slices = sliceStrokeByEraserBatch(stroke, eraserBatch, radius + stroke.brush.size * .25);
-        if (slices.length === 1 && slices[0] === stroke) continue;
-
-        const original = session.owners.get(stroke) ?? stroke;
-        const previous = session.replacements.get(original);
-        let change = session.pending.get(original);
-        if (!change) {
-          change = { previous, removed: new Set(), inserted: new Set() };
-          session.pending.set(original, change);
-        }
-        if (!change.inserted.delete(stroke)) change.removed.add(stroke);
-
-        const fragments = mode === 'partial' ? slices.map((slice) =>
-          slice.pointerType ? { ...slice, bbox: strokeBounds(slice) } : slice) : [];
-        if (previous) {
-          const remaining: Stroke[] = [];
-          for (const part of previous) {
-            if (part === stroke) {
-              for (const fragment of fragments) remaining.push(fragment);
-            } else {
-              remaining.push(part);
-            }
-          }
-          session.replacements.set(original, remaining);
-        } else {
-          session.replacements.set(original, fragments);
-        }
-        session.index.remove(stroke.id);
-        for (const fragment of fragments) {
-          session.owners.set(fragment, original);
-          session.index.insert(fragment);
-          change.inserted.add(fragment);
-        }
-      }
-      if (!session.pending.size || session.frame !== undefined) return;
-      if (!state.erasePreviewByTarget[targetId]) {
-        set({ erasePreviewByTarget: { ...get().erasePreviewByTarget, [targetId]: session.replacements } });
-      }
-      if (eraseSessions.get(targetId) !== session) return;
-      if (typeof requestAnimationFrame === 'function') {
-        session.frame = requestAnimationFrame(() => publishErasePreview(targetId, session));
-      } else {
-        publishErasePreview(targetId, session);
-      }
+      applyEraseCandidates(targetId, session, session.index.queryViewport(computePointsBBox(points, radius)), points, radius, mode);
     },
     getPublishedErasePreview,
     subscribeErasePreview: (targetId, listener) => {
@@ -4813,6 +4990,24 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     commitEraseSession: (targetId) => {
       const session = eraseSessions.get(targetId);
       if (!session) return;
+      if (session.chunk) {
+        if (session.finishing) return;
+        session.finishing = true;
+        runChunkOperation(targetId, async (engine) => {
+          if (engine !== session.chunk || session.cancelled) return;
+          let committed = false;
+          try {
+            const editable = editableStrokeLayers(get(), targetId);
+            const rows = [...session.replacements].filter(([stroke]) => editable(stroke));
+            await engine.editStrokes(rows.map(([stroke]) => stroke.id), rows.flatMap(([, fragments]) => fragments));
+            committed = rows.length === session.replacements.size;
+          } finally {
+            // Keep the erased fragments painted until the committed viewport arrives.
+            if (eraseSessions.get(targetId) === session) clearErasePreview(targetId, false, false, !committed);
+          }
+        });
+        return;
+      }
       let committedCleanly = false;
       if (session.replacements.size) {
         const state = get();

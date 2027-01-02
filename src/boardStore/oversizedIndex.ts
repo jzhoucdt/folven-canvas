@@ -38,63 +38,24 @@ export class OversizedIndex {
 
   replace(entries: OversizedEntry[]): void {
     const unique = new Map(entries.map((entry) => [entry.strokeId, { ...entry, bbox: { ...entry.bbox } }]));
-    const values = [...unique.values()];
-    if (values.length <= Math.floor((OVERSIZED_INDEX_MAX_BYTES - 8) / ENTRY_BYTES)) {
-      this.items = values;
-      return;
+    this.items = compact([...unique.values()]);
+  }
+
+  /** Retargets the affected home cells. Wildcard unions stay conservative until rebuilt. */
+  replaceChunks(chunks: ReadonlyMap<string, readonly OversizedEntry[]>): void {
+    const next = this.items.filter((item) => !chunks.has(item.chunkKey));
+    for (const entries of chunks.values()) {
+      for (const entry of entries) next.push(entry);
     }
-    const groups = new Map<string, OversizedEntry[]>();
-    for (const entry of values) {
-      const key = `${entry.chunkKey}\u0000${entry.layerId}`;
-      const group = groups.get(key) ?? [];
-      group.push(entry);
-      groups.set(key, group);
-    }
-    this.items = [...groups.values()].map((group) => ({
-      bbox: group.reduce((bbox, entry) => unionBbox(bbox, entry.bbox), { ...group[0].bbox }),
-      chunkKey: group[0].chunkKey,
-      chunkId: group[0].chunkId,
-      layerId: group[0].layerId,
-      union: true,
-    }));
-    if (this.items.length > Math.floor((OVERSIZED_INDEX_MAX_BYTES - 8) / ENTRY_BYTES)) {
-      const byLayer = new Map<string, IndexItem[]>();
-      for (const item of this.items) {
-        const group = byLayer.get(item.layerId) ?? [];
-        group.push(item);
-        byLayer.set(item.layerId, group);
-      }
-      this.items = [...byLayer.entries()].map(([layerId, group]) => ({
-        bbox: group.reduce((bbox, item) => unionBbox(bbox, item.bbox), { ...group[0].bbox }),
-        chunkKey: '*', chunkId: '*', layerId, union: true,
-      }));
-    }
-    if (this.items.length > OVERSIZED_INDEX_MAX_ENTRIES || estimatedBytes(this.items) > OVERSIZED_INDEX_MAX_BYTES) {
-      const byLayer = new Map<string, IndexItem[]>();
-      for (const item of this.items) {
-        const group = byLayer.get(item.layerId) ?? [];
-        group.push(item);
-        byLayer.set(item.layerId, group);
-      }
-      this.items = [...byLayer.entries()].map(([layerId, group]) => ({
-        bbox: group.reduce((bbox, item) => unionBbox(bbox, item.bbox), { ...group[0].bbox }),
-        chunkKey: '*', chunkId: '*', layerId, union: true,
-      }));
-      if (this.items.length > OVERSIZED_INDEX_MAX_ENTRIES || estimatedBytes(this.items) > OVERSIZED_INDEX_MAX_BYTES) {
-        const all = this.items;
-        this.items = all.length ? [{ bbox: all.reduce((bbox, item) => unionBbox(bbox, item.bbox), { ...all[0].bbox }), chunkKey: '*', chunkId: '*', layerId: '*', union: true }] : [];
-      }
-    }
+    this.items = compact(next);
   }
 
   upsert(entry: OversizedEntry): void {
-    const entries = this.entries().filter((item): item is OversizedEntry => !('union' in item) && item.strokeId !== entry.strokeId);
-    entries.push(entry);
-    this.replace(entries);
+    this.items = compact([...this.items.filter((item) => 'union' in item || item.strokeId !== entry.strokeId), { ...entry, bbox: { ...entry.bbox } }]);
   }
 
   remove(strokeId: string): void {
-    this.replace(this.entries().filter((item): item is OversizedEntry => !('union' in item) && item.strokeId !== strokeId));
+    this.items = this.items.filter((item) => 'union' in item || item.strokeId !== strokeId);
   }
 
   entries(): IndexItem[] { return this.items.map((item) => ({ ...item, bbox: { ...item.bbox } })); }
@@ -142,6 +103,27 @@ export class OversizedIndex {
     });
     return result;
   }
+}
+
+function compact(items: IndexItem[]): IndexItem[] {
+  if (estimatedBytes(items) <= OVERSIZED_INDEX_MAX_BYTES) return items;
+  const byChunkLayer = groupUnions(items, (item) => [item.chunkKey, item.layerId]);
+  if (estimatedBytes(byChunkLayer) <= OVERSIZED_INDEX_MAX_BYTES) return byChunkLayer;
+  const byLayer = groupUnions(byChunkLayer, (item) => ['*', item.layerId]);
+  if (estimatedBytes(byLayer) <= OVERSIZED_INDEX_MAX_BYTES) return byLayer;
+  return groupUnions(byLayer, () => ['*', '*']);
+}
+
+function groupUnions(items: IndexItem[], group: (item: IndexItem) => [string, string]): UnionEntry[] {
+  const unions = new Map<string, UnionEntry>();
+  for (const item of items) {
+    const [chunkKey, layerId] = group(item);
+    const key = `${chunkKey}\u0000${layerId}`;
+    const prior = unions.get(key);
+    const bbox = prior ? unionBbox(prior.bbox, item.bbox) : { ...item.bbox };
+    unions.set(key, { bbox, chunkKey, chunkId: chunkKey, layerId, union: true });
+  }
+  return [...unions.values()];
 }
 
 function intersects(a: BBox, b: BBox): boolean { return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY; }

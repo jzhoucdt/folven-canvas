@@ -1,3 +1,4 @@
+import type { ClientChunkStoreEngine } from '../boardStore/chunkClientBridge';
 import { computePointsBBox, strokePaths } from '../engine/spatialIndex';
 import { isClosedShape } from '../engine/shapeStroke';
 import type { SpatialAnchorTransform, TargetSpatialLink } from '../store/spatialLinks';
@@ -93,15 +94,23 @@ export interface AreaSelectionOptions {
   readonly filterNote?: (note: MarkdownNote) => boolean;
   readonly filterCard?: (card: BackgroundCard) => boolean;
   readonly isRect?: boolean;
+  readonly preselectedStrokeIds?: readonly string[];
+}
+
+export async function chunkAreaStrokeIds(engine: ClientChunkStoreEngine, polygon: Point[], region: BBox,
+  layerIds: string[], visible?: (stroke: Stroke) => boolean): Promise<string[]> {
+  const selection = await engine.queryLassoPolygon(polygon, region, layerIds);
+  if (!visible) return engine.selectionStrokeIds(selection);
+  return (await engine.resolveSelection(selection)).filter(visible).map(({ id }) => id);
 }
 
 export function areaSelectionIds(polygon: Point[], region: BBox, candidates: readonly Stroke[],
   objects: Omit<InkSelection, 'strokes'>,
-  { getCardLayerRank = () => 0, entityIndex, filterNote, filterCard, isRect }: AreaSelectionOptions = {}): string[] {
+  { getCardLayerRank = () => 0, entityIndex, filterNote, filterCard, isRect, preselectedStrokeIds }: AreaSelectionOptions = {}): string[] {
   const prepared = preparePolygon(polygon, region, isRect);
   const preparedOpts = { prepared };
   const strokeOpts: { prepared: typeof prepared; pathBounds?: BBox } = { prepared };
-  const strokes = candidates.filter((stroke) => {
+  const strokeIds = preselectedStrokeIds ?? candidates.filter((stroke) => {
     const { shape } = stroke;
     if (!shape && !stroke.snappedShape && !stroke.rulerSnap) {
       strokeOpts.pathBounds = stroke.bbox;
@@ -109,7 +118,7 @@ export function areaSelectionIds(polygon: Point[], region: BBox, candidates: rea
     }
     const filled = !!shape && isClosedShape(shape) && (shape.fillMode !== 'stroke' || Boolean(shape.maskReveal));
     return strokePaths(stroke).some((path) => intersectsPolygon(path, polygon, filled, preparedOpts));
-  });
+  }).map(({ id }) => id);
   const regionObjects = entityIndex ? entityIndex.queryRegion(region) : objects;
   const candidateNotes = filterNote ? regionObjects.notes.filter(filterNote) : regionObjects.notes;
   const notes = candidateNotes.filter((note) => intersectsPolygon(objectCorners(note), polygon, true, preparedOpts));
@@ -132,8 +141,8 @@ export function areaSelectionIds(polygon: Point[], region: BBox, candidates: rea
     return [{ card, coverageRatio: intersectionArea / cardArea }];
   });
   const coveredCards = intersectingCards.filter(({ coverageRatio }) => coverageRatio >= backdropCoverageThreshold);
-  if (hasForeground({ strokes, notes }) || coveredCards.length) {
-    return [...foregroundSelectionIds({ strokes, notes }), ...coveredCards.map(({ card }) => card.id)];
+  if (strokeIds.length || notes.length || coveredCards.length) {
+    return [...strokeIds, ...notes.map(({ id }) => id), ...coveredCards.map(({ card }) => card.id)];
   }
 
   let topmost: BackgroundCard | undefined;

@@ -39,6 +39,23 @@ export interface StorageAdapter {
   close(): Promise<void>;
 }
 
+export interface ChunkStorageAdapter {
+  read(key: string): Promise<Uint8Array | undefined>;
+  writeAtomic(key: string, bytes: Uint8Array): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+export function createChunkStorageAdapter(storage: StorageAdapter): ChunkStorageAdapter {
+  return {
+    async read(key) {
+      const size = await storage.size(key);
+      return size ? storage.readRange(key, 0, size) : undefined;
+    },
+    writeAtomic: (key, bytes) => storage.writeAtomic(key, bytes),
+    remove: (key) => storage.remove(key),
+  };
+}
+
 function assertRange(offset: number, length: number): void {
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
     throw new RangeError('Range offset and length must be nonnegative safe integers');

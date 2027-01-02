@@ -1,228 +1,709 @@
+import { preparePolygon, type Point } from '../canvas/geometry';
+import { materializeStrokePoints } from '../engine/compactStrokeStore';
 import type { BBox, Stroke } from '../types/ink';
-import { encodeFchkChunk, hitTestFchkChunk } from './fchkCodec';
-import { OversizedIndex, type OversizedEntry } from './oversizedIndex';
+import {
+  type ChunkAwareSelection, hitTestChunkSegment, polygonEnclosesBbox, polygonMayHitBbox,
+  queryChunkLasso, queryChunkRect, segmentMayHitBbox,
+} from './chunkHitTest';
+import { type ChunkSnapshot, type ChunkTombstone, readChunkSnapshot, writeChunkSnapshot } from './chunkSnapshot';
+import { copyStroke, correctInversion, strokeDelta, transformChunkStroke, transformCorrection, withChunkStrokeBounds } from './chunkStrokeEdits';
+import {
+  type ChunkHistoryDirection, type ChunkStrokeDelta, type ChunkTransform, type ChunkTransformCorrection,
+  type ChunkUndoCommand, ChunkUndoManager, invertChunkTransform,
+} from './chunkUndoManager';
+import { decodeFchkRow, FCHK_CHUNK_SIZE } from './fchkCodec';
+import { type OversizedEntry, OversizedIndex } from './oversizedIndex';
+import type { ChunkStorageAdapter } from './storageAdapter';
 
-const CELL = 1024;
+export type { ChunkStorageAdapter } from './storageAdapter';
+
+const CELL = FCHK_CHUNK_SIZE;
 const HALO = 64;
-
-export interface ChunkStorageAdapter {
-  writeAtomic(key: string, data: Uint8Array): Promise<void>;
-  remove?(key: string): Promise<void>;
-}
+const DEFAULT_RESIDENT_CHUNKS = 64;
 
 export interface ChunkStoreEngineOptions {
   targetId: Stroke['targetId'];
   adapter?: ChunkStorageAdapter;
   shardId?: number;
+  undoByteCap?: number;
+  maxResidentChunks?: number;
 }
 
-interface Change { before: Stroke | null; after: Stroke | null; }
-interface Tombstone { stroke: Stroke; deletedAt: number; tombstone: true; }
+export interface ChunkHeader {
+  cx: number;
+  cy: number;
+  layerHist: Readonly<Record<string, number>>;
+  tightBbox: BBox | null;
+  liveCount: number;
+  tombstoneCount: number;
+  dirtyLsn: number;
+  oversizedCount: number;
+  hasEmptyRows: boolean;
+}
 
-/** Client-side chunk catalog. Chunk buffers may be dropped and rebuilt from durable storage. */
-export class ChunkStoreEngine {
+interface Location { key: string; row: number; deleted: boolean }
+interface ChunkRows { live: Map<string, Stroke>; tombstones: Map<string, ChunkTombstone>; priorTombstoneIds: string[] }
+interface Change { before?: Stroke; after?: Stroke; tombstone?: ChunkTombstone }
+interface ChunkQuery<R> {
+  keys: Iterable<string>;
+  visit: (key: string, chunk: ChunkSnapshot) => void;
+  result: () => R;
+}
+
+type ReadResult<A, R> = A extends ChunkStorageAdapter ? Promise<R> : R;
+type EngineRead<O extends ChunkStoreEngineOptions, R> = 'adapter' extends keyof O ? ReadResult<O['adapter'], R> : R;
+
+/** A board catalog with independently loadable chunks and a bounded resident buffer cache. */
+export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStoreEngineOptions, 'targetId'>> {
   readonly targetId: Stroke['targetId'];
   readonly oversizedIndex = new OversizedIndex();
-  readonly dirShards = new Map<string, string[]>();
-  readonly headers = new Map<string, { layerHist: Record<string, number>; tightBbox: BBox | null; liveCount: number; tombstoneCount: number; dirtyLsn: number }>();
+  readonly dirShards = new Map<string, readonly string[]>();
+  readonly headers = new Map<string, ChunkHeader>();
+  readonly undoManager: ChunkUndoManager;
+
   private readonly adapter?: ChunkStorageAdapter;
   private readonly shardId: number;
-  private readonly strokes = new Map<string, Stroke>();
-  private readonly tombstones = new Map<string, Tombstone>();
-  private readonly chunkBuffers = new Map<string, ArrayBuffer>();
-  private undoStack: Change[][] = [];
-  private redoStack: Change[][] = [];
+  private readonly maxResidentChunks: number;
+  private readonly locations = new Map<string, Location>();
+  private readonly oversizedHomes = new Set<string>();
+  private readonly resident = new Map<string, ChunkSnapshot>();
+  // Synchronous backing for standalone Phase 1A callers. Adapter-backed engines
+  // do not retain backing bytes once a chunk leaves the resident cache.
+  private readonly memoryStorage = new Map<string, Uint8Array>();
   private lsn = 0;
+  private evictionEpoch = 0;
+  private tail = Promise.resolve();
 
-  constructor(options: ChunkStoreEngineOptions) {
+  constructor(options: O) {
     this.targetId = options.targetId;
     this.adapter = options.adapter;
     this.shardId = options.shardId ?? 0;
+    this.maxResidentChunks = options.maxResidentChunks ?? DEFAULT_RESIDENT_CHUNKS;
+    if (!Number.isSafeInteger(this.maxResidentChunks) || this.maxResidentChunks < 0) throw new RangeError('Invalid resident chunk cap');
+    this.undoManager = new ChunkUndoManager(options.undoByteCap);
   }
 
-  async createStroke(stroke: Stroke): Promise<void> {
-    if (stroke.targetId !== this.targetId) throw new Error('Stroke target does not match engine target');
-    if (this.strokes.has(stroke.id)) throw new Error(`Stroke already exists: ${stroke.id}`);
-    await this.commit([{ before: null, after: structuredClone(stroke) }], true);
+  get residentChunkCount(): number { return this.resident.size; }
+
+  evictChunk(key: string): void {
+    this.evictionEpoch += 1;
+    this.resident.delete(key);
   }
 
-  async mutateStroke(id: string, patch: Partial<Stroke>): Promise<void> {
-    const before = this.strokes.get(id);
-    if (!before) throw new Error(`Missing stroke ${id}`);
-    const after = recomputeStroke({ ...before, ...patch, id, targetId: this.targetId, points: patch.points ?? before.points });
-    await this.commit([{ before, after }], true);
+  evictAllResident(): void {
+    this.evictionEpoch += 1;
+    this.resident.clear();
   }
 
-  async deleteStroke(id: string): Promise<void> {
-    const before = this.strokes.get(id);
-    if (!before) return;
-    await this.commit([{ before, after: null }], true);
+  evictAllBuffers(): void { this.evictAllResident(); }
+
+  hasStroke(id: string): boolean {
+    return this.locations.get(id)?.deleted === false;
   }
 
-  /** Permanently removes deleted rows whose undo horizon has expired. Returns the number purged. */
-  async purgeTombstones(cutoffMs: number): Promise<number> {
-    const expired = [...this.tombstones.entries()].filter(([, tombstone]) => tombstone.deletedAt <= cutoffMs);
-    if (!expired.length) return 0;
-    for (const [id] of expired) this.tombstones.delete(id);
+  createStroke(stroke: Stroke): Promise<void> { return this.createStrokes([stroke]); }
+  createStrokes(strokes: readonly Stroke[]): Promise<void> { return this.edit([], strokes, true); }
 
-    const changedKeys = new Set(expired.map(([, tombstone]) => homeKey(tombstone.stroke)));
+  deleteStroke(id: string): Promise<void> { return this.deleteStrokes([id]); }
+  deleteStrokes(ids: readonly string[]): Promise<void> { return this.edit(ids, [], false); }
+
+  editStrokes(removedIds: readonly string[], upsert: readonly Stroke[]): Promise<void> {
+    return this.edit(removedIds, upsert, false);
+  }
+
+  mutateStroke(id: string, patch: Partial<Stroke>): Promise<void> { return this.mutateStrokes([{ id, patch }]); }
+
+  mutateStrokes(updates: readonly { id: string; patch: Partial<Stroke> }[]): Promise<void> {
+    return this.serial(async () => {
+      const originals = new Map<string, Stroke>();
+      const results = new Map<string, Stroke>();
+      for (const { id, patch } of updates) {
+        const current = results.get(id) ?? await this.requireStroke(id);
+        if (!originals.has(id)) originals.set(id, current);
+        const points = materializeStrokePoints(patch.points ?? current.points);
+        const updated = copyStroke({ ...current, ...patch, points, id, targetId: this.targetId });
+        results.set(id, withChunkStrokeBounds(updated));
+      }
+      const changes: Change[] = [];
+      const deltas: ChunkStrokeDelta[] = [];
+      for (const [id, before] of originals) {
+        const after = results.get(id)!;
+        const delta = strokeDelta(before, after);
+        if (!Object.keys(delta.after).length) continue;
+        changes.push({ before, after });
+        deltas.push(delta);
+      }
+      await this.commit(changes);
+      if (deltas.length) this.undoManager.record({ kind: 'mutate', changes: deltas });
+    });
+  }
+
+  applyChunkTransform(ids: readonly string[] | ChunkAwareSelection, transform: ChunkTransform): Promise<void> {
+    return this.chunkTransform(ids, transform);
+  }
+
+  chunkTransform(selection: readonly string[] | ChunkAwareSelection, transform: ChunkTransform): Promise<void> {
+    const operation = structuredClone(transform);
+    if ('matrix' in operation) operation.updatedAt ??= Date.now();
+    return this.serial(async () => {
+      const ids = typeof selection[0] === 'object'
+        ? this.selectionStrokeIds(selection as ChunkAwareSelection)
+        : [...new Set(selection as readonly string[])];
+      if (!ids.length) return;
+      const inverse = invertChunkTransform(operation);
+      const changes: Change[] = [];
+      const corrections: ChunkTransformCorrection[] = [];
+      for (const id of ids) {
+        const before = await this.requireStroke(id);
+        const after = transformChunkStroke(before, operation);
+        const correction = transformCorrection(before, transformChunkStroke(after, inverse));
+        if (correction) corrections.push(correction);
+        changes.push({ before, after });
+      }
+      await this.commit(changes);
+      this.undoManager.record({ kind: 'chunkTransform', ids, transform: operation, corrections });
+    });
+  }
+
+  undo(): Promise<boolean> {
+    return this.serial(() => this.undoManager.undo((command, direction) => this.replay(command, direction)));
+  }
+
+  redo(): Promise<boolean> {
+    return this.serial(() => this.undoManager.redo((command, direction) => this.replay(command, direction)));
+  }
+
+  /** Permanently removes deleted rows whose undo horizon has expired. */
+  purgeTombstones(cutoffMs: number): Promise<number> {
+    return this.serial(async () => {
+      const expired = new Set<string>();
+      const updates = new Map<string, ChunkRows>();
+      for (const [key, header] of this.headers) {
+        if (!header.tombstoneCount) continue;
+        const rows = await this.loadRows(key);
+        for (const [id, tombstone] of rows.tombstones) {
+          if (!(tombstone.deletedAt <= cutoffMs)) continue;
+          expired.add(id);
+          rows.tombstones.delete(id);
+          updates.set(key, rows);
+        }
+      }
+      await this.publish(updates);
+      if (expired.size) this.undoManager.forgetStrokeIds(expired);
+      return expired.size;
+    });
+  }
+
+  hitTestPoint(x: number, y: number, radius = 0, layerIds?: readonly string[]): EngineRead<O, Stroke[]> {
+    return this.hitTestSegment(x, y, x, y, radius, layerIds);
+  }
+
+  hitTestSegment(x0: number, y0: number, x1: number, y1: number, radius = 0, layerIds?: readonly string[]): EngineRead<O, Stroke[]> {
+    const bbox = {
+      minX: Math.min(x0, x1) - radius, minY: Math.min(y0, y1) - radius,
+      maxX: Math.max(x0, x1) + radius, maxY: Math.max(y0, y1) + radius,
+    };
+    return this.spatialRead(bbox, layerIds,
+      (box) => segmentMayHitBbox(x0, y0, x1, y1, radius, box),
+      ({ live }) => hitTestChunkSegment(live, x0, y0, x1, y1, radius, layerIds));
+  }
+
+  queryRect(bbox: BBox, layerIds?: readonly string[]): EngineRead<O, Stroke[]> {
+    return this.spatialRead(bbox, layerIds, () => true, ({ live }) => queryChunkRect(live, bbox, layerIds));
+  }
+
+  queryTileDrawList(bbox: BBox, layerIds?: readonly string[]): EngineRead<O, Stroke[]> {
+    return this.queryRect(bbox, layerIds);
+  }
+
+  queryLassoPolygon(polygon: readonly Point[], bbox: BBox, layerIds?: readonly string[]): EngineRead<O, ChunkAwareSelection> {
+    return this.read(() => {
+      const prepared = preparePolygon(polygon, bbox);
+      const matches: ChunkAwareSelection = [];
+      const keys: string[] = [];
+      if (polygon.length >= 3) {
+        for (const key of this.candidateKeys(bbox, layerIds)) {
+          const header = this.headers.get(key)!;
+          if (!header.tightBbox) continue;
+          const allLayers = !layerIds || Object.keys(header.layerHist).every((layer) => layerIds.includes(layer));
+          if (allLayers && !header.hasEmptyRows && contains(bbox, header.tightBbox) && polygonEnclosesBbox(polygon, header.tightBbox, prepared)) {
+            matches.push({ chunkKey: key, allRows: true });
+          } else if (polygonMayHitBbox(polygon, header.tightBbox, prepared)) {
+            keys.push(key);
+          }
+        }
+      }
+      return {
+        keys,
+        visit(key, { live }) {
+          const strokeIds = queryChunkLasso(live, polygon, bbox, layerIds, prepared);
+          if (strokeIds.length) matches.push({ chunkKey: key, strokeIds });
+        },
+        result: () => matches,
+      };
+    });
+  }
+
+  selectionStrokeIds(selection: ChunkAwareSelection): string[] {
+    const ids = new Set<string>();
+    for (const { chunkKey, allRows, strokeIds } of selection) {
+      if (allRows) {
+        for (const id of this.dirShards.get(chunkKey) ?? []) ids.add(id);
+      } else {
+        for (const id of strokeIds ?? []) {
+          const location = this.locations.get(id);
+          if (location?.key === chunkKey && !location.deleted) ids.add(id);
+        }
+      }
+    }
+    return [...ids];
+  }
+
+  resolveSelection(selection: ChunkAwareSelection): EngineRead<O, Stroke[]> {
+    return this.read(() => {
+      const rowsByKey = new Map<string, number[]>();
+      for (const id of this.selectionStrokeIds(selection)) {
+        const { key, row } = this.locations.get(id)!;
+        const rows = rowsByKey.get(key) ?? [];
+        rows.push(row);
+        rowsByKey.set(key, rows);
+      }
+      const selected: Stroke[] = [];
+      return {
+        keys: rowsByKey.keys(),
+        visit(key, { live }) {
+          for (const row of rowsByKey.get(key)!) selected.push(decodeFchkRow(live, row));
+        },
+        result: () => selected.sort(orderStrokes),
+      };
+    });
+  }
+
+  getStroke(id: string): EngineRead<O, Stroke | undefined> {
+    return this.read(() => {
+      const location = this.locations.get(id);
+      let stroke: Stroke | undefined;
+      return {
+        keys: location && !location.deleted ? [location.key] : [],
+        visit(_, { live }) { stroke = decodeFchkRow(live, location!.row); },
+        result: () => stroke,
+      };
+    });
+  }
+
+  /** Explicit full export. Interactive reads use the spatial or ID directory. */
+  getAllStrokes(): EngineRead<O, Stroke[]> {
+    return this.read(() => {
+      const strokes: Stroke[] = [];
+      return {
+        keys: this.dirShards.keys(),
+        visit(_, { live }) {
+          for (let row = 0; row < live.header.rowCount; row++) strokes.push(decodeFchkRow(live, row));
+        },
+        result: () => strokes,
+      };
+    });
+  }
+
+  private edit(removedIds: readonly string[], upsert: readonly Stroke[], onlyCreate: boolean): Promise<void> {
+    return this.serial(async () => {
+      const changes: Change[] = [];
+      const created: string[] = [];
+      const deleted: string[] = [];
+      const deltas: ChunkStrokeDelta[] = [];
+      const recreated: Array<{ before: Stroke; after: Stroke; deletedAt: number }> = [];
+      const touched = new Set<string>();
+      for (const stroke of upsert) {
+        if (stroke.targetId !== this.targetId) throw new Error('Stroke target does not match engine target');
+        if (touched.has(stroke.id) || (onlyCreate && this.hasStroke(stroke.id))) throw new Error(`Stroke already exists: ${stroke.id}`);
+        touched.add(stroke.id);
+        const before = await this.findStroke(stroke.id);
+        const after = withChunkStrokeBounds(copyStroke(stroke));
+        if (before) {
+          const delta = strokeDelta(before, after);
+          if (!Object.keys(delta.after).length) continue;
+          deltas.push(delta);
+        } else {
+          const tombstone = await this.findTombstone(stroke.id);
+          if (tombstone) recreated.push({ before: tombstone.stroke, after, deletedAt: tombstone.deletedAt });
+          else created.push(stroke.id);
+        }
+        changes.push({ before, after });
+      }
+      for (const id of removedIds) {
+        if (touched.has(id)) continue;
+        touched.add(id);
+        const before = await this.findStroke(id);
+        if (!before) continue;
+        changes.push({ before });
+        deleted.push(id);
+      }
+      if (!changes.length) return;
+      await this.commit(changes);
+      if (created.length === changes.length) this.undoManager.record({ kind: 'create', ids: created });
+      else if (deleted.length === changes.length) this.undoManager.record({ kind: 'delete', ids: deleted });
+      else if (deltas.length === changes.length) this.undoManager.record({ kind: 'mutate', changes: deltas });
+      else this.undoManager.record({ kind: 'edit', created, deleted, changes: deltas, recreated });
+    });
+  }
+
+  private async replay(command: ChunkUndoCommand, direction: ChunkHistoryDirection): Promise<void> {
+    const undoing = direction === 'undo';
+    const changes: Change[] = [];
+    const setDeleted = async (ids: readonly string[], deleted: boolean) => {
+      for (const id of ids) {
+        if (deleted) changes.push({ before: await this.requireStroke(id) });
+        else {
+          const tombstone = await this.findTombstone(id);
+          if (!tombstone) throw new Error(`Missing tombstone ${id}`);
+          changes.push({ after: tombstone.stroke });
+        }
+      }
+    };
+    if (command.kind === 'chunkTransform') {
+      const transform = undoing ? invertChunkTransform(command.transform) : command.transform;
+      const corrections = new Map(undoing ? command.corrections?.map((correction) => [correction.id, correction]) : undefined);
+      for (const id of command.ids) {
+        const before = await this.requireStroke(id);
+        const after = transformChunkStroke(before, transform);
+        const correction = corrections.get(id);
+        changes.push({ before, after: correction ? correctInversion(after, correction) : after });
+      }
+    } else if (command.kind === 'create' || command.kind === 'delete') {
+      await setDeleted(command.ids, (command.kind === 'create') === undoing);
+    } else if ('changes' in command) {
+      for (const delta of command.changes) {
+        const before = await this.requireStroke(delta.id);
+        changes.push({ before, after: { ...before, ...(undoing ? delta.before : delta.after) } });
+      }
+      if (command.kind === 'edit') {
+        await setDeleted(command.created, undoing);
+        await setDeleted(command.deleted, !undoing);
+        for (const item of command.recreated ?? []) {
+          changes.push(undoing
+            ? { before: await this.requireStroke(item.after.id), tombstone: { stroke: item.before, deletedAt: item.deletedAt } }
+            : { after: item.after });
+        }
+      }
+    }
+    await this.commit(changes);
+  }
+
+  private async commit(changes: Change[]): Promise<void> {
+    const updates = new Map<string, ChunkRows>();
+    const getRows = async (key: string) => {
+      let rows = updates.get(key);
+      if (!rows) {
+        rows = await this.loadRows(key);
+        updates.set(key, rows);
+      }
+      return rows;
+    };
+    const deletedAt = Date.now();
+    for (const { before, after, tombstone } of changes) {
+      const stroke = before ?? after;
+      if (!stroke) continue;
+      const oldLocation = this.locations.get(stroke.id);
+      if (oldLocation) {
+        const rows = await getRows(oldLocation.key);
+        if (oldLocation.deleted) rows.tombstones.delete(stroke.id);
+        else rows.live.delete(stroke.id);
+      }
+      if (after) {
+        const rows = await getRows(homeKey(after));
+        rows.live.set(after.id, after);
+      } else if (before) {
+        const deleted = tombstone ?? { stroke: before, deletedAt };
+        const rows = await getRows(homeKey(deleted.stroke));
+        rows.tombstones.set(before.id, deleted);
+      }
+    }
+    await this.publish(updates);
+  }
+
+  private async publish(updates: Map<string, ChunkRows>): Promise<void> {
+    if (!updates.size) return;
     const nextLsn = this.lsn + 1;
+    const evictionEpoch = this.evictionEpoch;
+    const oversized = new Map<string, OversizedEntry[]>();
+    const obsolete: string[] = [];
+    const pending = new Map<string, { header: ChunkHeader; snapshot: ChunkSnapshot; bytes: Uint8Array }>();
+    for (const [key, { live, tombstones }] of updates) {
+      const current = this.headers.get(key);
+      if (current) obsolete.push(this.storageKey(key, current.dirtyLsn));
+      const [cx, cy] = key.split(',').map(Number);
+      const layerHist: Record<string, number> = Object.create(null);
+      const entries: OversizedEntry[] = [];
+      let tightBbox: BBox | null = null;
+      let hasEmptyRows = false;
+      for (const stroke of live.values()) {
+        layerHist[stroke.layerId] = (layerHist[stroke.layerId] ?? 0) + 1;
+        tightBbox = tightBbox ? union(tightBbox, stroke.bbox) : { ...stroke.bbox };
+        hasEmptyRows ||= stroke.points.length === 0;
+        if (isOversized(stroke.bbox, cx, cy)) entries.push(indexEntry(stroke, key));
+      }
+      if (entries.length || current?.oversizedCount) oversized.set(key, entries);
+      if (!live.size && !tombstones.size) continue;
+      const { snapshot, bytes } = writeChunkSnapshot([...live.values()], [...tombstones.values()], { cx, cy, shardId: this.shardId, lsn: nextLsn });
+      const header = {
+        cx, cy, layerHist, tightBbox, liveCount: live.size, tombstoneCount: tombstones.size,
+        dirtyLsn: nextLsn, oversizedCount: entries.length, hasEmptyRows,
+      };
+      pending.set(key, { header, snapshot, bytes });
+    }
+
+    // Write replacement versions first. Readers continue using the previous
+    // directory if any write fails, including during a cross-cell migration.
+    const staged: string[] = [];
+    try {
+      for (const [key, { bytes }] of pending) {
+        const storageKey = this.storageKey(key, nextLsn);
+        staged.push(storageKey);
+        if (this.adapter) await this.adapter.writeAtomic(storageKey, bytes);
+        else this.memoryStorage.set(storageKey, bytes);
+      }
+    } catch (error) {
+      await this.removeObsolete(staged);
+      throw error;
+    }
+
+    // Remove old row locators for every affected home before installing new
+    // ones, since an ID may move between two of the affected homes.
+    for (const [key, { priorTombstoneIds }] of updates) {
+      for (const id of this.dirShards.get(key) ?? []) this.locations.delete(id);
+      for (const id of priorTombstoneIds) this.locations.delete(id);
+    }
+    if (oversized.size) this.oversizedIndex.replaceChunks(oversized);
     this.lsn = nextLsn;
-    for (const key of changedKeys) {
-      const group = [...this.strokes.values()].filter((stroke) => homeKey(stroke) === key);
-      const tombstoneCount = [...this.tombstones.values()].filter((item) => homeKey(item.stroke) === key).length;
-      if (!group.length && !tombstoneCount) {
+    for (const [key, { live, tombstones }] of updates) {
+      const next = pending.get(key);
+      if (!next) {
         this.headers.delete(key);
         this.dirShards.delete(key);
-        this.chunkBuffers.delete(key);
-        await this.adapter?.remove?.(this.storageKey(key));
+        this.resident.delete(key);
+        this.oversizedHomes.delete(key);
         continue;
       }
-      const header = this.headers.get(key);
-      if (header) this.headers.set(key, { ...header, tombstoneCount, dirtyLsn: nextLsn });
-      else this.headers.set(key, { layerHist: {}, tightBbox: null, liveCount: 0, tombstoneCount, dirtyLsn: nextLsn });
+      const ids = [...live.keys()];
+      ids.forEach((id, row) => { this.locations.set(id, { key, row, deleted: false }); });
+      let row = 0;
+      for (const id of tombstones.keys()) this.locations.set(id, { key, row: row++, deleted: true });
+      this.headers.set(key, next.header);
+      this.dirShards.set(key, ids);
+      if (this.evictionEpoch === evictionEpoch) this.cache(key, next.snapshot);
+      else this.resident.delete(key);
+      if (next.header.oversizedCount) this.oversizedHomes.add(key);
+      else this.oversizedHomes.delete(key);
     }
-    const expiredIds = new Set(expired.map(([id]) => id));
-    this.undoStack = this.undoStack.map((changes) => changes.filter((change) => ![change.before?.id, change.after?.id].some((id) => id && expiredIds.has(id)))).filter((changes) => changes.length > 0);
-    this.redoStack = this.redoStack.map((changes) => changes.filter((change) => ![change.before?.id, change.after?.id].some((id) => id && expiredIds.has(id)))).filter((changes) => changes.length > 0);
-    return expired.length;
+    if (!this.oversizedHomes.size) this.oversizedIndex.replace([]);
+    await this.removeObsolete(obsolete);
   }
 
-  async undo(): Promise<boolean> {
-    const changes = this.undoStack.pop();
-    if (!changes) return false;
-    await this.commit(changes.map(({ before, after }) => ({ before: after, after: before })), false);
-    this.redoStack.push(changes);
-    return true;
-  }
-
-  async redo(): Promise<boolean> {
-    const changes = this.redoStack.pop();
-    if (!changes) return false;
-    await this.commit(changes, false);
-    this.undoStack.push(changes);
-    return true;
-  }
-
-  async applyChunkTransform(ids: string[], transform: { origin: [number, number]; scale: number; delta: [number, number] }): Promise<void> {
-    const changes = ids.map((id) => {
-      const before = this.strokes.get(id);
-      if (!before) throw new Error(`Missing stroke ${id}`);
-      const points = before.points.map((point) => ({ ...point, x: transform.origin[0] + (point.x - transform.origin[0]) * transform.scale + transform.delta[0], y: transform.origin[1] + (point.y - transform.origin[1]) * transform.scale + transform.delta[1] }));
-      return { before, after: recomputeStroke({ ...before, points, brush: { ...before.brush, size: before.brush.size * transform.scale } }) };
-    });
-    await this.commit(changes, true);
-  }
-
-  chunkTransform(ids: string[], transform: { origin: [number, number]; scale: number; delta: [number, number] }): Promise<void> {
-    return this.applyChunkTransform(ids, transform);
-  }
-
-  hitTestPoint(x: number, y: number, radius = 0, layerIds?: string[]): Stroke[] {
-    const query = { minX: x - radius, minY: y - radius, maxX: x + radius, maxY: y + radius };
-    const keys = this.chunkKeysIntersecting(query);
-    const hits = new Map<string, Stroke>();
+  private async removeObsolete(keys: string[]): Promise<void> {
     for (const key of keys) {
-      const buffer = this.chunkBuffers.get(key);
-      if (buffer) {
-        for (const stroke of hitTestFchkChunk(buffer, x, y, radius)) if (!layerIds || layerIds.includes(stroke.layerId)) hits.set(stroke.id, stroke);
+      if (!this.adapter) this.memoryStorage.delete(key);
+      else {
+        try { await this.adapter.remove(key); }
+        catch { /* A version outside the published directory is unreachable. */ }
+      }
+    }
+  }
+
+  private spatialRead(bbox: BBox, layerIds: readonly string[] | undefined, mayHit: (bbox: BBox) => boolean,
+    query: (chunk: ChunkSnapshot) => Stroke[]): EngineRead<O, Stroke[]> {
+    return this.read(() => {
+      const keys = [...this.candidateKeys(bbox, layerIds)].filter((key) => mayHit(this.headers.get(key)!.tightBbox!));
+      const hits: Stroke[] = [];
+      return {
+        keys,
+        visit(_, chunk) { for (const stroke of query(chunk)) hits.push(stroke); },
+        result: () => hits.sort(orderStrokes),
+      };
+    });
+  }
+
+  private candidateKeys(bbox: BBox, layerIds?: readonly string[]): Set<string> {
+    const keys = new Set<string>();
+    if (![bbox.minX, bbox.minY, bbox.maxX, bbox.maxY].every(Number.isFinite)
+      || bbox.minX > bbox.maxX || bbox.minY > bbox.maxY || layerIds?.length === 0) return keys;
+    const add = (key: string, header = this.headers.get(key)) => {
+      if (header?.tightBbox && intersects(header.tightBbox, bbox)
+        && (!layerIds || layerIds.some((layer) => Object.hasOwn(header.layerHist, layer)))) keys.add(key);
+    };
+    const minX = Math.max(-0x80000000, Math.ceil((bbox.minX - HALO) / CELL) - 1);
+    const minY = Math.max(-0x80000000, Math.ceil((bbox.minY - HALO) / CELL) - 1);
+    const maxX = Math.min(0x7fffffff, Math.floor((bbox.maxX + HALO) / CELL));
+    const maxY = Math.min(0x7fffffff, Math.floor((bbox.maxY + HALO) / CELL));
+    if (minX <= maxX && minY <= maxY) {
+      if ((maxX - minX + 1) * (maxY - minY + 1) <= this.headers.size) {
+        for (let cx = minX; cx <= maxX; cx++) {
+          for (let cy = minY; cy <= maxY; cy++) add(`${cx},${cy}`);
+        }
       } else {
-        for (const stroke of this.strokes.values()) if (homeKey(stroke) === key && bboxIntersects(stroke.bbox, query) && (!layerIds || layerIds.includes(stroke.layerId)) && exactHit(stroke, x, y, radius)) hits.set(stroke.id, stroke);
+        for (const [key, header] of this.headers) {
+          if (minX <= header.cx && header.cx <= maxX && minY <= header.cy && header.cy <= maxY) add(key, header);
+        }
       }
     }
-    for (const item of this.oversizedIndex.query(query)) {
-      const candidates = 'union' in item ? [...this.strokes.values()].filter((stroke) => isOversized(stroke) && (item.chunkKey === '*' || homeKey(stroke) === item.chunkKey) && (item.layerId === '*' || stroke.layerId === item.layerId)) : [this.strokes.get(item.strokeId)].filter((stroke): stroke is Stroke => !!stroke);
-      for (const stroke of candidates) if ((!layerIds || layerIds.includes(stroke.layerId)) && exactHit(stroke, x, y, radius)) hits.set(stroke.id, stroke);
-    }
-    return [...hits.values()].sort(orderStrokes);
-  }
-
-  queryTileDrawList(bbox: BBox, layerIds?: string[]): Stroke[] {
-    const hits = new Map<string, Stroke>();
-    for (const stroke of this.strokes.values()) if (bboxIntersects(stroke.bbox, bbox) && (!layerIds || layerIds.includes(stroke.layerId))) hits.set(stroke.id, stroke);
+    const overflowLayers = new Set<string>();
     for (const item of this.oversizedIndex.query(bbox)) {
-      const candidates = 'union' in item ? [...this.strokes.values()].filter((stroke) => isOversized(stroke) && (item.chunkKey === '*' || homeKey(stroke) === item.chunkKey) && (item.layerId === '*' || stroke.layerId === item.layerId)) : [this.strokes.get(item.strokeId)].filter((stroke): stroke is Stroke => !!stroke);
-      for (const stroke of candidates) if (bboxIntersects(stroke.bbox, bbox) && (!layerIds || layerIds.includes(stroke.layerId))) hits.set(stroke.id, stroke);
+      if (layerIds && item.layerId !== '*' && !layerIds.includes(item.layerId)) continue;
+      if (item.chunkKey !== '*') add(item.chunkKey);
+      else overflowLayers.add(item.layerId);
     }
-    return [...hits.values()].sort(orderStrokes);
-  }
-
-  getStroke(id: string): Stroke | undefined { const value = this.strokes.get(id); return value && structuredClone(value); }
-  getAllStrokes(): Stroke[] { return [...this.strokes.values()].map((stroke) => structuredClone(stroke)); }
-  evictAllBuffers(): void { this.chunkBuffers.clear(); }
-
-  private async commit(changes: Change[], remember: boolean): Promise<void> {
-    const next = new Map(this.strokes);
-    for (const { before, after } of changes) {
-      if (before) next.delete(before.id);
-      if (after) {
-        next.set(after.id, recomputeStroke(after));
-        this.tombstones.delete(after.id);
-      } else if (before) {
-        this.tombstones.set(before.id, { stroke: structuredClone(before), deletedAt: Date.now(), tombstone: true });
+    if (overflowLayers.size) {
+      for (const key of this.oversizedHomes) {
+        const header = this.headers.get(key)!;
+        if (overflowLayers.has('*') || Object.keys(header.layerHist).some((layer) => overflowLayers.has(layer))) add(key, header);
       }
     }
-    const changedKeys = new Set<string>();
-    for (const { before, after } of changes) { if (before) changedKeys.add(homeKey(before)); if (after) changedKeys.add(homeKey(after)); }
-    const nextLsn = this.lsn + 1;
-    const encoded = new Map<string, ArrayBuffer>();
-    for (const key of changedKeys) {
-      const [cx, cy] = key.split(',').map(Number);
-      const chunkStrokes = [...next.values()].filter((stroke) => homeKey(stroke) === key);
-      if (chunkStrokes.length) encoded.set(key, encodeFchkChunk(chunkStrokes, { cx, cy, shardId: this.shardId, lsn: nextLsn }).buffer);
-    }
-    if (this.adapter) for (const [key, buffer] of encoded) await this.adapter.writeAtomic(this.storageKey(key), new Uint8Array(buffer));
-    this.strokes.clear(); for (const [id, stroke] of next) this.strokes.set(id, stroke);
-    this.lsn = nextLsn;
-    for (const key of changedKeys) {
-      const group = [...this.strokes.values()].filter((stroke) => homeKey(stroke) === key);
-      const tombstoneCount = [...this.tombstones.values()].filter((item) => homeKey(item.stroke) === key).length;
-      if (!group.length && !tombstoneCount) { this.headers.delete(key); this.dirShards.delete(key); this.chunkBuffers.delete(key); await this.adapter?.remove?.(this.storageKey(key)); continue; }
-      const layerHist: Record<string, number> = {};
-      let tightBbox: BBox | null = null;
-      for (const stroke of group) { layerHist[stroke.layerId] = (layerHist[stroke.layerId] ?? 0) + 1; tightBbox = tightBbox ? union(tightBbox, stroke.bbox) : { ...stroke.bbox }; }
-      this.headers.set(key, { layerHist, tightBbox, liveCount: group.length, tombstoneCount, dirtyLsn: nextLsn });
-      this.dirShards.set(key, group.map((stroke) => stroke.id));
-      const buffer = encoded.get(key); if (buffer) this.chunkBuffers.set(key, buffer);
-      else if (!group.length) { this.chunkBuffers.delete(key); await this.adapter?.remove?.(this.storageKey(key)); }
-    }
-    this.oversizedIndex.replace([...this.strokes.values()].filter(isOversized).map((stroke) => this.indexEntry(stroke)));
-    if (remember) { this.undoStack.push(changes.map(({ before, after }) => ({ before: before && structuredClone(before), after: after && structuredClone(after) }))); this.redoStack = []; }
+    return keys;
   }
 
-  private indexEntry(stroke: Stroke): OversizedEntry { return { bbox: { ...stroke.bbox }, chunkKey: homeKey(stroke), chunkId: homeKey(stroke), rid: hashId(stroke.id), zOrder: stroke.createdAt, strokeId: stroke.id, layerId: stroke.layerId }; }
-  private storageKey(key: string): string { return `chunk:${this.targetId}:${key}`; }
-  private chunkKeysIntersecting(bbox: BBox): string[] {
-    const result: string[] = [];
-    const minX = Math.floor((bbox.minX - HALO) / CELL); const maxX = Math.floor((bbox.maxX + HALO) / CELL);
-    const minY = Math.floor((bbox.minY - HALO) / CELL); const maxY = Math.floor((bbox.maxY + HALO) / CELL);
-    for (let cx = minX; cx <= maxX; cx++) for (let cy = minY; cy <= maxY; cy++) result.push(`${cx},${cy}`);
+  private read<R>(createQuery: () => ChunkQuery<R>): EngineRead<O, R> {
+    if (this.adapter) {
+      return this.serial(async () => {
+        const { keys, visit, result } = createQuery();
+        for (const key of keys) {
+          const chunk = await this.load(key);
+          if (chunk) visit(key, chunk);
+        }
+        return result();
+      }) as EngineRead<O, R>;
+    }
+    const { keys, visit, result } = createQuery();
+    for (const key of keys) {
+      const chunk = this.loadMemory(key);
+      if (chunk) visit(key, chunk);
+    }
+    return result() as EngineRead<O, R>;
+  }
+
+  private serial<R>(run: () => Promise<R>): Promise<R> {
+    const result = this.tail.then(run);
+    this.tail = result.then(() => undefined, () => undefined);
     return result;
   }
+
+  private async requireStroke(id: string): Promise<Stroke> {
+    const stroke = await this.findStroke(id);
+    if (!stroke) throw new Error(`Missing stroke ${id}`);
+    return stroke;
+  }
+
+  private async findStroke(id: string): Promise<Stroke | undefined> {
+    const location = this.locations.get(id);
+    if (!location || location.deleted) return undefined;
+    const chunk = await this.load(location.key);
+    if (!chunk) throw new Error(`Missing chunk ${location.key}`);
+    return decodeFchkRow(chunk.live, location.row);
+  }
+
+  private async findTombstone(id: string): Promise<ChunkTombstone | undefined> {
+    const location = this.locations.get(id);
+    if (!location?.deleted) return undefined;
+    const dead = (await this.load(location.key))?.tombstones;
+    if (!dead) throw new Error(`Missing tombstone ${id}`);
+    return { stroke: decodeFchkRow(dead.chunk, location.row), deletedAt: dead.deletedAt[location.row] };
+  }
+
+  private async loadRows(key: string): Promise<ChunkRows> {
+    const chunk = await this.load(key);
+    const live = new Map<string, Stroke>();
+    const tombstones = new Map<string, ChunkTombstone>();
+    if (chunk) {
+      for (let row = 0; row < chunk.live.header.rowCount; row++) {
+        const stroke = decodeFchkRow(chunk.live, row);
+        live.set(stroke.id, stroke);
+      }
+      const dead = chunk.tombstones;
+      if (dead) {
+        for (let row = 0; row < dead.chunk.header.rowCount; row++) {
+          const stroke = decodeFchkRow(dead.chunk, row);
+          tombstones.set(stroke.id, { stroke, deletedAt: dead.deletedAt[row] });
+        }
+      }
+    }
+    return { live, tombstones, priorTombstoneIds: [...tombstones.keys()] };
+  }
+
+  private async load(key: string): Promise<ChunkSnapshot | undefined> {
+    if (!this.adapter) return this.loadMemory(key);
+    const cached = this.fromCache(key);
+    if (cached) return cached;
+    const header = this.headers.get(key);
+    if (!header) return undefined;
+    const epoch = this.evictionEpoch;
+    const bytes = await this.adapter.read(this.storageKey(key, header.dirtyLsn));
+    if (!bytes) throw new Error(`Missing stored chunk ${key}`);
+    const chunk = readChunkSnapshot(bytes);
+    if (epoch === this.evictionEpoch) this.cache(key, chunk);
+    return chunk;
+  }
+
+  private loadMemory(key: string): ChunkSnapshot | undefined {
+    const cached = this.fromCache(key);
+    if (cached) return cached;
+    const header = this.headers.get(key);
+    if (!header) return undefined;
+    const bytes = this.memoryStorage.get(this.storageKey(key, header.dirtyLsn));
+    if (!bytes) throw new Error(`Missing stored chunk ${key}`);
+    const chunk = readChunkSnapshot(bytes);
+    this.cache(key, chunk);
+    return chunk;
+  }
+
+  private fromCache(key: string): ChunkSnapshot | undefined {
+    const value = this.resident.get(key);
+    if (value) this.cache(key, value);
+    return value;
+  }
+
+  private cache(key: string, chunk: ChunkSnapshot): void {
+    if (!this.maxResidentChunks) return;
+    this.resident.delete(key);
+    this.resident.set(key, chunk);
+    if (this.resident.size > this.maxResidentChunks) this.resident.delete(this.resident.keys().next().value!);
+  }
+
+  private storageKey(key: string, lsn: number): string {
+    return `chunk-${encodeURIComponent(this.targetId)}-${key}-${lsn}`;
+  }
 }
 
-function recomputeStroke(stroke: Stroke): Stroke {
-  if (!stroke.points.length) return { ...stroke, bbox: { minX: 0, minY: 0, maxX: 0, maxY: 0 } };
-  const padding = Math.max(0, stroke.brush.size / 2);
-  const xs = stroke.points.map((point) => point.x); const ys = stroke.points.map((point) => point.y);
-  return { ...stroke, bbox: { minX: Math.min(...xs) - padding, minY: Math.min(...ys) - padding, maxX: Math.max(...xs) + padding, maxY: Math.max(...ys) + padding } };
-}
-function homeKey(stroke: Stroke): string { const point = stroke.points[0]; return `${Math.floor(point.x / CELL)},${Math.floor(point.y / CELL)}`; }
-function isOversized(stroke: Stroke): boolean {
-  const [cx, cy] = homeKey(stroke).split(',').map(Number); const bbox = stroke.bbox;
-  return bbox.minX < cx * CELL - HALO || bbox.minY < cy * CELL - HALO || bbox.maxX > (cx + 1) * CELL + HALO || bbox.maxY > (cy + 1) * CELL + HALO;
-}
-function bboxIntersects(a: BBox, b: BBox): boolean { return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY; }
-function union(a: BBox, b: BBox): BBox { return { minX: Math.min(a.minX, b.minX), minY: Math.min(a.minY, b.minY), maxX: Math.max(a.maxX, b.maxX), maxY: Math.max(a.maxY, b.maxY) }; }
-function orderStrokes(a: Stroke, b: Stroke): number { return a.layerId.localeCompare(b.layerId) || a.createdAt - b.createdAt || a.id.localeCompare(b.id); }
-function hashId(id: string): number { let hash = 2166136261; for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619); return hash >>> 0; }
-function exactHit(stroke: Stroke, x: number, y: number, radius: number): boolean {
-  const points = stroke.points; const threshold = radius + stroke.brush.size / 2;
-  if (points.length === 1) return Math.hypot(points[0].x - x, points[0].y - y) <= threshold;
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1]; const b = points[i]; const dx = b.x - a.x; const dy = b.y - a.y;
-    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
-    if (Math.hypot(x - (a.x + t * dx), y - (a.y + t * dy)) <= threshold) return true;
+function homeKey(stroke: Stroke): string {
+  const first = stroke.points[0];
+  const cx = Math.floor((first?.x ?? 0) / CELL);
+  const cy = Math.floor((first?.y ?? 0) / CELL);
+  if (cx < -0x80000000 || cx > 0x7fffffff || cy < -0x80000000 || cy > 0x7fffffff) {
+    throw new RangeError('Stroke home cell is outside the FCHK grid');
   }
-  return false;
+  return `${cx},${cy}`;
+}
+
+function isOversized(bbox: BBox, cx: number, cy: number): boolean {
+  return bbox.minX < cx * CELL - HALO || bbox.minY < cy * CELL - HALO
+    || bbox.maxX > (cx + 1) * CELL + HALO || bbox.maxY > (cy + 1) * CELL + HALO;
+}
+
+function intersects(a: BBox, b: BBox): boolean {
+  return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
+}
+
+function contains(a: BBox, b: BBox): boolean {
+  return a.minX <= b.minX && a.minY <= b.minY && a.maxX >= b.maxX && a.maxY >= b.maxY;
+}
+
+function union(a: BBox, b: BBox): BBox {
+  return { minX: Math.min(a.minX, b.minX), minY: Math.min(a.minY, b.minY), maxX: Math.max(a.maxX, b.maxX), maxY: Math.max(a.maxY, b.maxY) };
+}
+
+function indexEntry(stroke: Stroke, key: string): OversizedEntry {
+  let hash = 2166136261;
+  for (const char of stroke.id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return { bbox: { ...stroke.bbox }, chunkKey: key, chunkId: key, rid: hash >>> 0, zOrder: stroke.createdAt, strokeId: stroke.id, layerId: stroke.layerId };
+}
+
+function orderStrokes(a: Stroke, b: Stroke): number {
+  return a.layerId.localeCompare(b.layerId) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
 }
