@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applyHostMemoryTier, getHostMemoryTier, resolveHostMemoryTier } from '../../runtime/hostMemoryTier';
 import type { BrushPreset, Stroke } from '../../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../../workers/inkGeometry';
 import { StrokeGeometryCache, strokeGeometryCache } from '../strokeGeometryCache';
@@ -45,14 +46,18 @@ describe('StrokeGeometryCache', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each([[undefined, 192], [8, 192], [4, 96], [2, 64]])(
+  it.each([[undefined, 192], [8, 192], [4, 48], [2, 48]])(
     'uses a %s GiB device memory hint to choose a %s MiB cache budget',
     (deviceMemory, maxMiB) => {
-      vi.stubGlobal('navigator', { deviceMemory });
-
-      expect(new StrokeGeometryCache().stats().maxBytes).toBe(maxMiB * 1024 * 1024);
-      expect(new StrokeGeometryCache().idleTargetBytes).toBe(maxMiB / 4 * 1024 * 1024);
-      expect(new StrokeGeometryCache(512).stats().maxBytes).toBe(512);
+      const previousTier = getHostMemoryTier();
+      try {
+        applyHostMemoryTier(resolveHostMemoryTier(undefined, deviceMemory));
+        expect(new StrokeGeometryCache().stats().maxBytes).toBe(maxMiB * 1024 * 1024);
+        expect(new StrokeGeometryCache().idleTargetBytes).toBe(maxMiB / 4 * 1024 * 1024);
+        expect(new StrokeGeometryCache(512).stats().maxBytes).toBe(512);
+      } finally {
+        applyHostMemoryTier(previousTier);
+      }
     },
   );
 

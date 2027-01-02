@@ -17,6 +17,37 @@ describe('PDF raster pool', () => {
     vi.useRealTimers();
   });
 
+  it('evicts hidden rasters immediately when the pool budget shrinks and keeps visible pages', async () => {
+    const pool = new PdfRasterPool(2, 24, 4);
+    const visible = { priority: PdfRasterPriority.Visible };
+    const hidden = { priority: PdfRasterPriority.Visible };
+    const disposeVisible = vi.fn();
+    const disposeHidden = vi.fn();
+    for (const [surface, dispose] of [[visible, disposeVisible], [hidden, disposeHidden]] as const) {
+      await pool.schedule({ pixels: 6, priority: surface.priority, surface, signal: newSignal(),
+        run: (_, retain) => retain(dispose) }).promise;
+    }
+    pool.setPriority(hidden, PdfRasterPriority.Background);
+    pool.setMaxPixels(12);
+    expect(pool.usage.retainedPixels).toBe(6);
+    expect(disposeHidden).toHaveBeenCalledWith(true);
+    expect(disposeVisible).not.toHaveBeenCalled();
+  });
+
+  it('fits adjacent high-DPR pages and a replacement in the compact pixel budget', async () => {
+    const pool = new PdfRasterPool(2, 16_000_000, 4_000_000);
+    const { width, height } = pdfRasterSize(2400, 3200, 2, pool.replacementPixels);
+    const renderPage = (surface: { priority: PdfRasterPriority }) => pool.schedule({
+      pixels: width * height, priority: surface.priority, surface, signal: newSignal(),
+      run: (_, retain) => retain(() => undefined),
+    }).promise;
+    const page = { priority: PdfRasterPriority.FocusedPage };
+    await Promise.all([renderPage(page), renderPage({ priority: PdfRasterPriority.Visible })]);
+    await renderPage(page);
+    expect(pool.usage.retainedPixels).toBe(2 * width * height);
+    expect(pool.usage.totalPixels).toBeLessThanOrEqual(8_000_000);
+  });
+
   it('holds only background and thumbnail jobs without reserving pixels and wakes after cooldown', async () => {
     vi.useFakeTimers();
     const pool = new PdfRasterPool(2, 12, 4);

@@ -92,6 +92,23 @@ describe('Time Machine drawer', () => {
     return Array.from(mount.querySelectorAll('.tm-auto-row .tm-snapshot-label'), (label) => label.textContent);
   }
 
+  it('opens the history drawer as a labelled native modal and restores focus on unmount', async () => {
+    const trigger = document.body.appendChild(document.createElement('button'));
+    trigger.focus();
+    await render([backups[0]]);
+    const dialog = mount.querySelector<HTMLDialogElement>('dialog.tm-drawer');
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(document.getElementById(dialog!.getAttribute('aria-labelledby')!)?.textContent).toBe('版本时光机');
+    const cancel = new Event('cancel', { cancelable: true });
+    dialog!.dispatchEvent(cancel);
+    expect(cancel.defaultPrevented).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+    await act(() => root.render(null));
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
   it('shows restore progress and cancellation beside the disabled restore action, then reports the rollback', async () => {
     const milestone = snapshot('restore-progress', '恢复测试', 'manual', 1);
     const onCancelRestore = vi.fn();
@@ -273,7 +290,7 @@ describe('Time Machine drawer', () => {
     expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
 
     await act(() => button(t('app.cancel')).click());
-    expect(mount.querySelector('dialog')).toBeNull();
+    expect(mount.querySelector('dialog.ink-compact-dialog')).toBeNull();
     expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
 
     await act(() => button(deleteLabel).click());

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { StrokeSpatialIndex } from "../../engine/spatialIndex";
 import { V2_BRUSH_PROFILES } from "../../engine/v2/profiles";
 import { modelStrokeV2, StrokeModelerV2 } from "../../engine/v2/strokeModeler";
+import { getHostMemoryBudgets } from "../../runtime/hostMemoryTier";
 import { newDocument } from "../../store/library";
 import { useInkStore } from "../../store/useInkStore";
 import type {
@@ -180,8 +181,9 @@ describe("large-canvas regression and performance coverage", () => {
 		expect(css).toContain('.ink-canvas[data-nib-visible="true"]');
 	});
 
-	it("keeps the worker raster stroke cache cap at 16,384", () => {
-		expect(maxCachedRasterStrokes).toBe(16384);
+	it("keeps a 16,384-stroke compact raster cache and grows full budgets to 24,576", () => {
+		expect(getHostMemoryBudgets("compact").workerStrokes).toBe(16384);
+		expect(maxCachedRasterStrokes).toBe(24576);
 	});
 
 	it("commits a 1,000-stroke selection transform with exact coordinates and locked widths", () => {

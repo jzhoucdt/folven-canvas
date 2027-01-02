@@ -829,7 +829,31 @@ describe('static ink tiles', () => {
     }
   });
 
-  it('bounds main-thread raster slices when visible geometry exceeds a tiny cache budget', async () => {
+  it('queues initial hydration after an empty frame without drawing the populated viewport synchronously', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const worker = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const queueRaster = vi.spyOn(rasterClient, 'rasterizeInkTileIncrementally')
+      .mockReturnValue(new Promise(() => {}));
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const paint = () => cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
+    try {
+      setContent(cache, []);
+      paint();
+      setContent(cache, Array.from({ length: 600 }, (_, index) =>
+        makeStrokeAt(`hydrated-${index}`, index % 2 ? 100 : 600, 50)));
+      paint();
+      expect(queueRaster).toHaveBeenCalledTimes(2);
+      expect(drawStroke).not.toHaveBeenCalled();
+      expect(cache['mainThreadRaster']).toBeUndefined();
+    } finally {
+      worker.mockRestore();
+      queueRaster.mockRestore();
+      cache.clear();
+    }
+  });
+
+  it('bounds initial and subsequent main-thread raster slices when visible geometry exceeds a tiny cache budget', async () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     vi.stubGlobal('Worker', undefined);
     const previousMaxBytes = strokeGeometryCache.stats().maxBytes;
@@ -837,15 +861,13 @@ describe('static ink tiles', () => {
     const cache = new InkTileCache();
     const ctx = makeContext();
     const strokes = Array.from({ length: 1200 }, (_, index) => makeStrokeAt('slice-' + index, 20 + index % 4, 20));
-    setContent(cache, strokes);
     const ready = vi.fn();
     try {
+      setContent(cache, []);
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 0.5 }, 1, 0.5, ready);
-      await vi.waitFor(() => {
-        expect(cache['pending']).toBe(false);
-        expect(cache['attemptedGeomIds'].size).toBeGreaterThan(0);
-      });
+      setContent(cache, strokes);
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 0.5 }, 1, 0.5, ready);
+      expect(cache['pending']).toBe(false);
       expect(cache['mainThreadRaster']).toBeDefined();
       const afterFirstSlice = cache['mainThreadRaster']!.next;
       expect(afterFirstSlice).toBeGreaterThan(0);
@@ -1999,6 +2021,78 @@ describe('static ink tiles', () => {
       cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, vi.fn());
       expect(query).not.toHaveBeenCalled();
     } finally {
+      cache.clear();
+    }
+  });
+
+  it('draws pen-lift edits immediately with zero blank frame even when the tile bitmap is evicted or worker-pending', async () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const worker = vi.spyOn(rasterClient, 'canRasterizeInWorker').mockReturnValue(true);
+    const finish: Array<(bitmap: ImageBitmap | undefined) => void> = [];
+    const queueRaster = vi.spyOn(rasterClient, 'rasterizeInkTileIncrementally')
+      .mockImplementation(() => new Promise((resolve) => { finish.push(resolve); }));
+    const cache = new InkTileCache();
+    const ctx = makeContext();
+    const first = makeStrokeAt('pen-1', 40, 40);
+    const second = makeStrokeAt('pen-2', 60, 60);
+    const ready = vi.fn();
+    const paint = () => cache.paint(ctx as unknown as CanvasRenderingContext2D, { x: 0, y: 0, zoom: 1 }, 1, 1, ready);
+    try {
+      setContent(cache, []);
+      paint();
+      vi.mocked(drawStroke).mockClear();
+      setContent(cache, [first]);
+      paint();
+      expect(queueRaster).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke)).toEqual([first]);
+      const tile = cache['tiles'].get('0:0:0')!;
+      expect(tile.bitmap).toBeUndefined();
+      expect(tile.needsImmediateFallback).toBe(true);
+
+      vi.mocked(drawStroke).mockClear();
+      setContent(cache, [first, second]);
+      paint();
+      const updatedTile = cache['tiles'].get('0:0:0')!;
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke)).toEqual([second]);
+      expect(updatedTile.needsImmediateFallback).toBe(true);
+
+      const staleBitmap = { width: 576, height: 576, close: vi.fn() } as unknown as ImageBitmap;
+      const freshBitmap = { width: 576, height: 576, close: vi.fn() } as unknown as ImageBitmap;
+      finish[0](staleBitmap);
+      await Promise.resolve();
+      expect(staleBitmap.close).toHaveBeenCalledOnce();
+      expect(updatedTile.bitmap).toBeUndefined();
+
+      paint();
+      expect(queueRaster).toHaveBeenCalledTimes(2);
+      finish[1](freshBitmap);
+      await Promise.resolve();
+      expect(updatedTile.bitmap?.canvas).toBe(freshBitmap);
+      expect(updatedTile.needsImmediateFallback).toBe(false);
+
+      // Simulate bitmap evicted while tile entry remains in cache, then a 3rd stroke arrives on pen-lift
+      updatedTile.bitmap = undefined;
+      const third = makeStrokeAt('pen-3', 80, 80);
+      vi.mocked(drawStroke).mockClear();
+      setContent(cache, [first, second, third]);
+      paint();
+      const afterEvictTile = cache['tiles'].get('0:0:0')!;
+      expect(vi.mocked(drawStroke).mock.calls.map(([, stroke]) => stroke)).toEqual([first, second, third]);
+      expect(afterEvictTile.needsImmediateFallback).toBe(true);
+      const thirdBitmap = { width: 576, height: 576, close: vi.fn() } as unknown as ImageBitmap;
+      finish[2](thirdBitmap);
+      await Promise.resolve();
+      expect(afterEvictTile.bitmap?.canvas).toBe(thirdBitmap);
+      expect(afterEvictTile.needsImmediateFallback).toBe(false);
+
+      ctx.drawImage.mockClear();
+      vi.mocked(drawStroke).mockClear();
+      paint();
+      expect(ctx.drawImage).toHaveBeenCalledWith(thirdBitmap, 32, 32, 512, 512, 0, 0, 512, 512);
+      expect(drawStroke).not.toHaveBeenCalled();
+    } finally {
+      worker.mockRestore();
+      queueRaster.mockRestore();
       cache.clear();
     }
   });

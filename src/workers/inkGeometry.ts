@@ -127,8 +127,8 @@ export function geometryZoomBucket(zoom: number): number {
 export function prepareStrokeGeometry(stroke: Stroke, zoom: number, options?: PrepareStrokeOptions,
   previous?: PreparedStrokeGeometry): PreparedStrokeGeometry {
   const { brush, snappedShape, shape } = stroke;
+  if (shape || snappedShape || !stroke.points.length) return {};
   const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
-  if (shape || snappedShape || !points.length) return {};
   if (shouldUseInkEngineV2(stroke, options?.previewLegacyWithV2)) {
     return buildStrokeOutlineV2(points, brush, stroke.pressureGamma ?? 1, {
       pointerType: stroke.pointerType,

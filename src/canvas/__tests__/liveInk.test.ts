@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as pressure from '../../engine/pressure';
+import * as dynamics from '../../engine/v2/dynamicsProfile';
 import type { BrushKind, Stroke, StrokePoint } from '../../types/ink';
 import { prepareStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
@@ -337,6 +338,38 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
     expect(diffPixels(canvas, reference)).toEqual({ diffCount: 0, maxDiff: 0 });
     layer.clear(canvas);
     expect(maxAlpha(canvas)).toBe(0);
+  });
+
+  it.skipIf(!nativeCanvas).each([
+    { smoothing: .4, opacity: 1, bakes: true },
+    { smoothing: .4, opacity: .5, bakes: false },
+    { smoothing: .9, opacity: 1, bakes: false },
+  ])('limits V2 dynamics to the active tail at smoothing $smoothing and opacity $opacity', ({ smoothing, opacity, bakes }) => {
+    vi.stubGlobal('Path2D', nativeCanvas!.Path2D);
+    const canvas = makeNativeCanvas(1000, 350);
+    const ref = makeNativeCanvas(canvas.width, canvas.height);
+    const layer = new LiveInkLayer();
+    const points = makePoints(300);
+    const camera = { x: 0, y: 0, zoom: 1 };
+    const build = vi.spyOn(dynamics, 'buildDynamicsProfile');
+    const strokeAt = (count: number) => makeStroke(points.slice(0, count), 'fountain',
+      { smoothing, opacity }, { engineVersion: 2 });
+
+    for (let count = 4; count <= points.length; count++) {
+      layer.paint(canvas, strokeAt(count), [], camera, 1, false, 1, false);
+      if (count === 100) build.mockClear();
+    }
+
+    if (bakes) expect(layer.getV2BakedCapsuleCount()).toBeGreaterThan(250);
+    else expect(layer.getV2BakedCapsuleCount()).toBe(0);
+    expect(build).toHaveBeenCalledTimes(200);
+    expect(Math.max(...build.mock.calls.map(([samples]) => samples.length))).toBeLessThan(24);
+    const moved = { ...camera, x: 12, y: 6 };
+    const real = strokeAt(points.length);
+    layer.paint(canvas, real, [], moved, 1, false, 1, false);
+    paintReference(ref, real, moved, 1, false, 1, false);
+    expect(diffPixels(canvas, ref)).toEqual({ diffCount: 0, maxDiff: 0 });
+    layer.clear(canvas);
   });
 
   it.skipIf(!nativeCanvas)('keeps full-stroke fallback for short strokes, smoothing > 0.75, ruler mode, and tilt width drift', () => {

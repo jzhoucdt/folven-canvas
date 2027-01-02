@@ -1,5 +1,5 @@
 import { Check, ChevronRight, History, Trash2, X } from 'lucide-react';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { useCollabStore } from '../store/collabStore';
 import {
@@ -10,6 +10,7 @@ import { useInkStore } from '../store/useInkStore';
 import type { RestoreProgress } from '../store/timeMachine';
 import type { InkDocument, WorkspaceSnapshotEntry } from '../types/ink';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
+import { useNativeDialogFocus } from '../ui/glass/useNativeDialogFocus';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
 import { Dialog } from './Dialog';
 import './timeMachine.css';
@@ -89,6 +90,8 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
   const [autoExpandedOverride, setAutoExpandedOverride] = useState<boolean>();
   const [confirmingSnapshotId, setConfirmingSnapshotId] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const drawerTitleId = useId();
   const [confirmAutoDeleteId, setConfirmAutoDeleteId] = useState<string | null>(null);
   const [pendingManualDelete, setPendingManualDelete] = useState<WorkspaceSnapshotEntry | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -96,6 +99,10 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
   const autoListId = useId();
   const autoExpanded = autoExpandedOverride ?? (manualSnapshots.length === 0 || autoSnapshots.length <= 3);
   const showTeaser = autoExpandedOverride === undefined && !autoExpanded;
+
+  useNativeDialogFocus(dialogRef, {
+    onFallbackEscape: () => { if (!restoring && !pendingManualDelete) onClose(); },
+  });
 
   useEffect(() => {
     void refreshWorkspaceSnapshots(doc.id).catch(() => setError('无法加载快照'));
@@ -251,13 +258,19 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
 
   return (
     <>
-    <div className="tm-drawer-overlay" aria-label="版本时光机">
-      <aside className="tm-drawer lg-modal" data-dial-zone="time-machine" role="dialog" aria-label="版本时光机">
+    <dialog ref={dialogRef} tabIndex={-1} role="dialog" className="tm-drawer lg-modal" data-dial-zone="time-machine"
+      aria-label="版本时光机" aria-labelledby={drawerTitleId} aria-modal="true"
+      onCancel={(event) => { event.preventDefault(); if (!restoring && !pendingManualDelete) onClose(); }}
+      onClick={(event) => {
+        if (restoring || pendingManualDelete || event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+      }}>
         <span className="lg-refract-backdrop" data-refract-bucket="sidebar" aria-hidden="true" />
         <div className="tm-drawer-header">
           <History size={16} strokeWidth={1.5} aria-hidden="true" className="tm-header-icon" />
           <div className="tm-drawer-title">
-            <span className="tm-drawer-title-main">版本时光机</span>
+            <h2 id={drawerTitleId} className="tm-drawer-title-main">版本时光机</h2>
             <span className="tm-drawer-title-sub">{doc.title}</span>
           </div>
           <button type="button" className="ink-dialog-close-btn" aria-label="关闭时光机" disabled={restoring} onClick={onClose}>
@@ -310,8 +323,7 @@ export function TimeMachineDrawer({ doc, onClose, onRestore, restoring, restoreS
           </section>
         </div>
         <footer className="tm-drawer-footer">{`自动快照仅存本机 · 滚动保留最近 ${AUTO_SNAPSHOT_MAX_COUNT} 版`}</footer>
-      </aside>
-    </div>
+    </dialog>
     {pendingManualDelete && <Dialog title={t('timeMachine.deleteMilestoneTitle')} className="ink-compact-dialog"
       onClose={() => { if (!deletingId) setPendingManualDelete(null); }}>
       <div className="tm-delete-dialog-body">
