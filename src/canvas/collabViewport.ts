@@ -10,8 +10,15 @@ export type PageFrame = { top: number; height: number; width?: number };
 
 export function isPresentationLocked(): boolean {
   const room = useCollabStore.getState();
-  return Boolean(room.presentationMode && !room.presentationDetached &&
-    room.followingClientId && room.followingClientId === room.presenterClientId);
+  return Boolean(
+    room.connectionStatus === 'connected' &&
+    room.presentationMode &&
+    !room.presentationDetached &&
+    room.followingClientId &&
+    room.presenterClientId &&
+    room.followingClientId === room.presenterClientId &&
+    room.participants.some((peer) => peer?.clientId === room.presenterClientId),
+  );
 }
 
 export function pauseFollowingViewport(): void {
@@ -121,20 +128,24 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
   const latest = useRef({ target, read, apply, blocked });
   const wake = useRef<(() => void) | null>(null);
   const needsSnap = useRef(false);
-  const hadTarget = useRef(false);
+  const lastMeasured = useRef<{ clientId: string; targetKey?: string; targetZoom: number; renderedZoom: number } | null>(null);
   useLayoutEffect(() => { latest.current = { target, read, apply, blocked }; });
 
-  // Snap once when following begins, switches target, or becomes measured after 0x0.
+  // Snap on target and zoom changes that put scroll coordinates in a different layout.
   useLayoutEffect(() => {
-    if (snapOnStart && clientId) needsSnap.current = true;
-    hadTarget.current = Boolean(target);
-  }, [clientId, snapOnStart, targetKey]);
-
-  useLayoutEffect(() => {
-    const hasTarget = Boolean(target);
-    if (snapOnStart && clientId && hasTarget && !hadTarget.current) needsSnap.current = true;
-    hadTarget.current = hasTarget;
-  }, [clientId, snapOnStart, target]);
+    if (!snapOnStart || !clientId || !target) {
+      lastMeasured.current = null;
+      needsSnap.current = false;
+      return;
+    }
+    const { zoom: renderedZoom } = latest.current.read();
+    const previous = lastMeasured.current;
+    if (!previous || previous.clientId !== clientId || previous.targetKey !== targetKey ||
+      Math.abs(previous.targetZoom - target.zoom) > .002 || Math.abs(previous.renderedZoom - renderedZoom) > .002) {
+      needsSnap.current = true;
+    }
+    lastMeasured.current = { clientId, targetKey, targetZoom: target.zoom, renderedZoom };
+  }, [clientId, snapOnStart, target, targetKey]);
 
   // A session owns one clock. Packets only move its destination, including during a stroke.
   useLayoutEffect(() => {
@@ -184,7 +195,7 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
     };
   }, [clientId]);
 
-  useLayoutEffect(() => { wake.current?.(); }, [clientId, target?.x, target?.y, target?.zoom]);
+  useLayoutEffect(() => { wake.current?.(); }, [clientId, targetKey, target?.x, target?.y, target?.zoom]);
 }
 
 export function useDocumentFollow(follow: RemoteViewportEvent | null, pane: RefObject<HTMLDivElement | null>,

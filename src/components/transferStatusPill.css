@@ -648,7 +648,8 @@ html.is-kbd-nav .transfer-pill-anchor > button[data-transfer-pill].dynamic-statu
   color: var(--transfer-blue, var(--info, #007AFF));
 }
 
-.sync-panel-status[data-status="conflict"] {
+.sync-panel-status[data-status="conflict"],
+.sync-panel-status[data-status="pending"] {
   color: var(--sync-warn);
 }
 

@@ -3,14 +3,17 @@ import { act } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExitDirtyState } from '../../sync/exitSyncGuard';
+import { NetworkResilienceError } from '../../sync/networkGuard';
 import { ExitSyncGuardModal } from '../ExitSyncGuardModal';
 
 const waitLabel = '等待同步完成并自动退出（推荐）';
 const nowLabel = '立即退出（下次打开继续同步）';
 const clean: ExitDirtyState = { pendingSyncOps: 0, hasActiveUploads: false, dirtyLocalPersistence: false };
 const missing = (['showModal', 'close'] as const).filter((method) => !(method in HTMLDialogElement.prototype));
+const originalLanguage = document.documentElement.lang;
 
 beforeEach(() => {
+  document.documentElement.lang = 'zh-CN';
   vi.useFakeTimers();
   for (const method of missing) {
     Object.defineProperty(HTMLDialogElement.prototype, method, {
@@ -21,11 +24,12 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  document.documentElement.lang = originalLanguage;
   for (const method of missing) Reflect.deleteProperty(HTMLDialogElement.prototype, method);
   vi.useRealTimers();
 });
 
-async function mountGuard(initial: Partial<ExitDirtyState>) {
+async function mountGuard(initial: Partial<ExitDirtyState>, online = true) {
   const dirty = { ...clean, ...initial };
   const unlisten = vi.fn();
   const invoke = vi.fn(async (_command: string) => {});
@@ -38,7 +42,7 @@ async function mountGuard(initial: Partial<ExitDirtyState>) {
     push: vi.fn(async () => {}),
     persistPending: vi.fn(async (_state: ExitDirtyState) => {}),
   };
-  const view = render(<ExitSyncGuardModal {...deps} />);
+  const view = render(<ExitSyncGuardModal {...deps} online={online} />);
   const requestClose = () => act(async () => { listen.mock.calls.at(-1)![1](); });
   await requestClose();
   function expectExit() {
@@ -89,11 +93,11 @@ describe('desktop exit guard', () => {
     await click(waitLabel);
     expect(guard.flush).toHaveBeenCalledBefore(guard.push);
     const bar = screen.getByRole('progressbar');
-    const start = Number(bar.getAttribute('aria-valuenow'));
+    const start = Number(bar.getAttribute('value'));
     guard.dirty.pendingSyncOps = 2;
     await advance(1000);
     expect(screen.getByRole('status').textContent).toContain('2 条更改待同步');
-    expect(Number(bar.getAttribute('aria-valuenow'))).toBeGreaterThan(start);
+    expect(Number(bar.getAttribute('value'))).toBeGreaterThan(start);
     guard.dirty.pendingSyncOps = 0;
     await act(async () => { complete(); });
     expect(screen.getByRole('status').textContent).toContain('文件上传中');
@@ -183,5 +187,49 @@ describe('desktop exit guard', () => {
     await advance(46_000);
     expect(guard.unlisten).toHaveBeenCalledOnce();
     expect(guard.invoke).not.toHaveBeenCalled();
+  });
+
+  it('retries a transient push failure preserved as the cause of a display error', async () => {
+    const guard = await mountGuard({ pendingSyncOps: 2 });
+    const cause = new NetworkResilienceError('timeout');
+    guard.push
+      .mockRejectedValueOnce(new Error('同步未能完成', { cause }))
+      .mockImplementationOnce(async () => { guard.dirty.pendingSyncOps = 0; });
+    await click(waitLabel);
+    expect(guard.push).toHaveBeenCalledOnce();
+    expect(guard.invoke).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('正在重试');
+    await advance(1500);
+    expect(guard.push).toHaveBeenCalledTimes(2);
+    guard.expectExit();
+  });
+
+  it('persists pending work at the deadline when every push times out', async () => {
+    const guard = await mountGuard({ pendingSyncOps: 2 });
+    guard.push.mockRejectedValue(new NetworkResilienceError('timeout'));
+    await click(waitLabel);
+    await advance(44_999);
+    expect(guard.push.mock.calls.length).toBeGreaterThan(1);
+    expect(guard.invoke).not.toHaveBeenCalled();
+    await advance(1);
+    expect(guard.persistPending).toHaveBeenCalledExactlyOnceWith({ ...clean, pendingSyncOps: 2 });
+    guard.expectExit();
+  });
+
+  it('keeps the window open and offers the exit options on a non-transient push failure', async () => {
+    const guard = await mountGuard({ pendingSyncOps: 2 });
+    guard.push.mockRejectedValueOnce(new Error('HTTP 403 Forbidden'));
+    await click(waitLabel);
+    expect(guard.invoke).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('HTTP 403 Forbidden');
+    expect((screen.getByRole('button', { name: waitLabel }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('recommends saving locally and exiting now when offline', async () => {
+    await mountGuard({ pendingSyncOps: 3 }, false);
+    expect(screen.getByRole('status').textContent).toContain('当前处于离线状态');
+    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual([
+      '等待同步完成并自动退出', '保存到本地并立即退出（推荐）', '取消',
+    ]);
   });
 });
