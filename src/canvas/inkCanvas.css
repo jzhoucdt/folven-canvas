@@ -99,6 +99,10 @@
   pointer-events: none;
 }
 .ink-object-world { transform-origin: 0 0; }
+.ink-selected-strokes {
+  width: var(--selected-ink-cache-width, var(--selected-ink-viewport-width, 100%));
+  height: var(--selected-ink-cache-height, var(--selected-ink-viewport-height, 100%));
+}
 .ink-selection-focus .ink-object:not([data-selected="true"]) {
   filter: grayscale(0.85) opacity(0.36);
   transition: filter 150ms ease;

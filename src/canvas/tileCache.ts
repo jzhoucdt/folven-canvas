@@ -18,6 +18,8 @@ import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/c
 import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { strokeGeometryCache } from './strokeGeometryCache';
+import { isLongCapsuleGeometry } from './capsuleRaster';
+import type { LiveInkLayer, LiveV2Overlay } from './liveInk';
 
 const baseTileSize = 512;
 let { tilePixels: pixelBudget, globalTilePixels: globalPixelBudget, idleTilePixels: activeIdlePixelBudget } = getHostMemoryBudgets();
@@ -97,7 +99,7 @@ function compareStrokes(content: Content, a: Stroke, b: Stroke): number {
 }
 
 function drawLayerStroke(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, content: Content,
-  stroke: Stroke, geometry?: PreparedStrokeGeometry, cache = true, dimmed = false): boolean {
+  stroke: Stroke, geometry?: PreparedStrokeGeometry, cache = true, dimmed = false, deviceClip?: BBox): boolean {
   const authorOpacity = content.strokeOpacity?.(stroke) ?? 1;
   let opacity = content.layerOpacity?.get(layerId(content, stroke));
   if (authorOpacity !== 1) opacity = (opacity ?? 1) * authorOpacity;
@@ -105,7 +107,9 @@ function drawLayerStroke(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderin
     opacity = (opacity ?? 1) * strokeFadeOpacity(content.fade.startedAt, performance.now());
   }
   if (opacity !== undefined && opacity <= 0) return false;
-  if (dimmed) drawStroke(ctx, stroke, content.darkPaper, cache, geometry, opacity ?? 1, true);
+  if (deviceClip && isLongCapsuleGeometry(geometry)) drawStroke(ctx, stroke, content.darkPaper, cache, geometry, opacity ?? 1, dimmed, false,
+    content.previewLegacyWithV2, false, { deviceClip });
+  else if (dimmed) drawStroke(ctx, stroke, content.darkPaper, cache, geometry, opacity ?? 1, true);
   else if (opacity === undefined) drawStroke(ctx, stroke, content.darkPaper, cache, geometry);
   else drawStroke(ctx, stroke, content.darkPaper, cache, geometry, opacity);
   return true;
@@ -233,6 +237,7 @@ interface LiveInk {
   final: boolean;
   bounds: BBox;
   geometry: PreparedStrokeGeometry;
+  incremental?: LiveV2Overlay;
 }
 
 interface MountedCacheEntry {
@@ -1005,7 +1010,7 @@ export class InkTileCache {
 
   paint(ctx: CanvasRenderingContext2D, camera: Camera, dpr: number, rasterZoom: number, onReady: () => void,
     overlay: readonly Stroke[] = [], focusedStrokes?: ReadonlySet<string>, liveStroke?: Stroke, dirty?: readonly BBox[],
-    overlayHidden?: ReadonlySet<string>): void {
+    overlayHidden?: ReadonlySet<string>, liveLayer?: LiveInkLayer): void {
     const content = this.content;
     this.frameStats = emptyFrameStats();
     ctx.resetTransform();
@@ -1156,7 +1161,7 @@ export class InkTileCache {
     };
     this.frame = frame;
     touchMountedCache(this);
-    this.live = this.prepareOverlay(frame, overlay, liveStroke, oldFrame?.zoom === zoom ? oldLive : [], overlayHidden);
+    this.live = this.prepareOverlay(frame, overlay, liveStroke, oldFrame?.zoom === zoom ? oldLive : [], liveLayer, overlayHidden);
     const zoomSettledNow = partial && zoomSettled && oldFrame.rasterZoom !== rasterZoom;
     const zoomTransition = rasterZoom > 0 && oldFrame && oldFrame.revision === this.contentRevision &&
       oldFrame.width === width && oldFrame.height === height && !oldFrame.focused && !focusedStrokes &&
@@ -1548,14 +1553,14 @@ export class InkTileCache {
   }
 
   /** Restore the affected pixels from the last static frame, then composite the live ink in layer order. */
-  paintOverlay(ctx: CanvasRenderingContext2D, strokes: readonly Stroke[], liveStroke?: Stroke): void {
+  paintOverlay(ctx: CanvasRenderingContext2D, strokes: readonly Stroke[], liveStroke?: Stroke, liveLayer?: LiveInkLayer): void {
     const frame = this.frame;
     if (!frame || frame.width !== ctx.canvas.width || frame.height !== ctx.canvas.height) return;
     touchMountedCache(this);
     this.frameStats = emptyFrameStats();
     this.recordIndex(frame.scanned, frame.hit);
     const before = this.live;
-    const after = this.prepareOverlay(frame, strokes, liveStroke, before);
+    const after = this.prepareOverlay(frame, strokes, liveStroke, before, liveLayer);
     this.live = after;
     if (after.length) this.releaseZoomBackdrop();
     const fallbackBudget = frame.zoomSettled ? undefined : { remaining: maxZoomFallbackStrokes };
@@ -1570,7 +1575,9 @@ export class InkTileCache {
     for (const ink of after) {
       const previous = before.find(({ stroke }) => stroke === ink.stroke);
       if (previous === ink) continue;
-      const bounds = previous ? overlayDamage(previous, ink) : ink.bounds;
+      const bounds = previous?.incremental && ink.incremental && previous.incremental.variant === ink.incremental.variant
+        ? combineBounds(previous.incremental.tailBounds, ink.incremental.tailBounds)
+        : previous ? overlayDamage(previous, ink) : ink.bounds;
       if (bounds) changed.push(bounds);
     }
     return changed;
@@ -1585,7 +1592,7 @@ export class InkTileCache {
   }
 
   private prepareOverlay(frame: PaintedFrame, strokes: readonly Stroke[], liveStroke: Stroke | undefined,
-    previous: readonly LiveInk[], hidden?: ReadonlySet<string>): LiveInk[] {
+    previous: readonly LiveInk[], liveLayer?: LiveInkLayer, hidden?: ReadonlySet<string>): LiveInk[] {
     const content = this.content!;
     return strokes.filter((stroke) => contentShown(content, stroke, hidden)).flatMap((stroke) => {
       const { points, snappedShape, rulerSnap } = stroke;
@@ -1593,13 +1600,21 @@ export class InkTileCache {
       const before = previous.find((ink) => ink.stroke === stroke);
       if (before?.points === points && before.samples === points.length && before.snappedShape === snappedShape &&
         before.rulerSnap === rulerSnap && before.final === final) return boundsTouch(before.bounds, frame.bounds) ? [before] : [];
+      const incremental = final ? undefined : liveLayer?.prepareV2Overlay(stroke, frame.zoom);
+      if (incremental) {
+        return boundsTouch(incremental.bounds, frame.bounds)
+          ? [{ stroke, points, samples: points.length, snappedShape, rulerSnap, final, bounds: incremental.bounds,
+            geometry: {}, incremental }]
+          : [];
+      }
       const appending = before && before.points === points && before.samples < points.length && !rulerSnap &&
         !before.rulerSnap && !snappedShape && !before.snappedShape && !stroke.shape;
       const bounds = appending ? combineBounds(before.bounds, strokeBounds({ ...stroke, points: points.slice(before.samples) })) :
         strokeBounds(stroke);
       if (!boundsTouch(bounds, frame.bounds)) return [];
+      const cached = final ? this.getGeometry(stroke, frame.zoom) : undefined;
       return [{ stroke, points, samples: points.length, snappedShape, rulerSnap, final, bounds,
-        geometry: prepareStrokeGeometry(stroke, frame.zoom, {
+        geometry: cached ?? prepareStrokeGeometry(stroke, frame.zoom, {
           isFinal: final, previewLegacyWithV2: content.previewLegacyWithV2,
         }, appending ? before.geometry : undefined) }];
     }).sort((a, b) => compareStrokes(content, a.stroke, b.stroke));
@@ -1697,7 +1712,8 @@ export class InkTileCache {
             ctx.setTransform(screenScale, 0, 0, screenScale, frame.offsetX, frame.offsetY);
             const pendingBounds = worldBounds(frame, covered);
             for (const stroke of pending) {
-              if (drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, pendingBounds))) this.countDraw();
+              if (drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, pendingBounds), true, false, covered))
+                this.countDraw();
             }
             ctx.restore();
             ctx.resetTransform();
@@ -1740,10 +1756,10 @@ export class InkTileCache {
         (content.strokeOpacity?.(stroke) ?? 1))) { this.countDraw(); continue; }
       if (moving) {
         batch?.flush();
-        if (drawLayerStroke(ctx, content, stroke, moving.geometry, false)) this.countDraw();
+        if (drawLayerStroke(ctx, content, stroke, moving.incremental?.getGeometry(bounds) ?? moving.geometry, false)) this.countDraw();
       } else {
         const geometry = this.strokeGeometry(stroke, zoom, bounds);
-        if (drawLayerStroke(ctx, content, stroke, geometry, true, Boolean(focused))) this.countDraw();
+        if (drawLayerStroke(ctx, content, stroke, geometry, true, Boolean(focused), clipped ? region : undefined)) this.countDraw();
       }
     }
     batch?.flush();
@@ -1805,7 +1821,8 @@ export class InkTileCache {
       const stroke = strokes[i];
       const opacity = (content.layerOpacity?.get(layerId(content, stroke)) ?? 1) * (content.strokeOpacity?.(stroke) ?? 1);
       if (batch?.add(stroke, opacity) ||
-        drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, missingBounds))) this.countDraw();
+        drawLayerStroke(ctx, content, stroke, this.strokeGeometry(stroke, zoom, missingBounds), true, false, partial ? region : undefined))
+        this.countDraw();
     }
     batch?.flush();
     ctx.restore();
@@ -1826,8 +1843,9 @@ export class InkTileCache {
 
   private drawLive(ctx: CanvasRenderingContext2D, frame: PaintedFrame, region: BBox, live: readonly LiveInk[]): void {
     const clipped = this.beginRegion(ctx, frame, region);
-    for (const { stroke, geometry } of live) {
-      if (drawLayerStroke(ctx, this.content!, stroke, geometry, false)) this.countDraw();
+    const bounds = worldBounds(frame, region);
+    for (const { stroke, geometry, incremental } of live) {
+      if (drawLayerStroke(ctx, this.content!, stroke, incremental?.getGeometry(bounds) ?? geometry, false)) this.countDraw();
     }
     if (clipped) ctx.restore();
     ctx.resetTransform();

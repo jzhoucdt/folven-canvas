@@ -2,8 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as pressure from '../../engine/pressure';
 import * as dynamics from '../../engine/v2/dynamicsProfile';
+import * as nib from '../../engine/v2/ellipticalNibOutline';
 import type { BrushKind, Stroke, StrokePoint } from '../../types/ink';
-import { prepareStrokeGeometry } from '../../workers/inkGeometry';
+import { compactPreparedGeometry, prepareStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
 import { LiveInkLayer } from '../liveInk';
 import { drawStroke } from '../strokeRenderer';
@@ -341,10 +342,10 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
   });
 
   it.skipIf(!nativeCanvas).each([
-    { smoothing: .4, opacity: 1, bakes: true },
-    { smoothing: .4, opacity: .5, bakes: false },
-    { smoothing: .9, opacity: 1, bakes: false },
-  ])('limits V2 dynamics to the active tail at smoothing $smoothing and opacity $opacity', ({ smoothing, opacity, bakes }) => {
+    { smoothing: .4, opacity: 1 },
+    { smoothing: .4, opacity: .5 },
+    { smoothing: .9, opacity: 1 },
+  ])('limits V2 dynamics to the active tail at smoothing $smoothing and opacity $opacity', ({ smoothing, opacity }) => {
     vi.stubGlobal('Path2D', nativeCanvas!.Path2D);
     const canvas = makeNativeCanvas(1000, 350);
     const ref = makeNativeCanvas(canvas.width, canvas.height);
@@ -360,8 +361,7 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
       if (count === 100) build.mockClear();
     }
 
-    if (bakes) expect(layer.getV2BakedCapsuleCount()).toBeGreaterThan(250);
-    else expect(layer.getV2BakedCapsuleCount()).toBe(0);
+    expect(layer.getV2BakedCapsuleCount()).toBeGreaterThan(250);
     expect(build).toHaveBeenCalledTimes(200);
     expect(Math.max(...build.mock.calls.map(([samples]) => samples.length))).toBeLessThan(24);
     const moved = { ...camera, x: 12, y: 6 };
@@ -369,6 +369,85 @@ describe('LiveInkLayer incremental smoothing and prefix baking', () => {
     layer.paint(canvas, real, [], moved, 1, false, 1, false);
     paintReference(ref, real, moved, 1, false, 1, false);
     expect(diffPixels(canvas, ref)).toEqual({ diffCount: 0, maxDiff: 0 });
+    layer.clear(canvas);
+  });
+
+  it.skipIf(!nativeCanvas)('reuses dense frozen paths with exact overlapping translucent coverage', () => {
+    vi.stubGlobal('Path2D', nativeCanvas!.Path2D);
+    const addPath = vi.spyOn(nativeCanvas!.Path2D.prototype, 'addPath');
+    const canvas = makeNativeCanvas(180, 160);
+    const reference = makeNativeCanvas(canvas.width, canvas.height);
+    const layer = new LiveInkLayer();
+    const camera = { x: .3, y: .2, zoom: 1.2 };
+    const points = makePoints(420).map((point, index) => ({
+      ...point, x: 60 + 12 * Math.cos(index / 10), y: 62 + 10 * Math.sin(index / 10),
+    }));
+    const stroke = makeStroke(points.slice(0, 4), 'fountain', { smoothing: .9, opacity: .6 }, { engineVersion: 2 });
+    for (let count = 4; count < points.length; count += 4) {
+      stroke.points.push(...points.slice(count, count + 4));
+      layer.paint(canvas, stroke, [], camera, 1, false, 1, false);
+    }
+    expect(addPath).toHaveBeenCalled();
+    paintReference(reference, stroke, camera, 1, false, 1, false);
+    expect(diffPixels(canvas, reference)).toEqual({ diffCount: 0, maxDiff: 0 });
+    layer.paint(canvas, stroke, [], camera, 1, false, 1, true);
+    expect(diffPixels(canvas, reference)).toEqual({ diffCount: 0, maxDiff: 0 });
+    layer.clear(canvas);
+  });
+
+  it('keeps 8,000-point V2 fountain frames bounded and hands off exact geometry at lift', () => {
+    let vertices = 0;
+    vi.stubGlobal('Path2D', class {
+      moveTo() {}
+      lineTo() { vertices++; }
+      closePath() {}
+      addPath() {}
+    });
+    const noop = () => undefined;
+    const ctx = { beginPath: noop, clearRect: noop, clip: noop, fill: noop, rect: noop,
+      resetTransform: noop, restore: noop, save: noop, setTransform: noop };
+    const canvas = { width: 1200, height: 600, style: {}, getContext: () => ctx } as unknown as HTMLCanvasElement;
+    const layer = new LiveInkLayer();
+    const camera = { x: 0, y: 0, zoom: 1 };
+    const points = makePoints(8040).map((point, index) => {
+      const row = Math.floor(index / 400);
+      const column = index % 400;
+      return { ...point, x: 25 + (row % 2 ? 399 - column : column) * 2.2, y: 30 + row * 22 + Math.sin(index / 20) * 6 };
+    });
+    const stroke = makeStroke(points.slice(0, 1), 'fountain', { smoothing: .9, opacity: .6 }, { engineVersion: 2 });
+    const paint = (final: boolean) => layer.paint(canvas, stroke, [], camera, 1, false, 1, final);
+    for (let i = 1; i < 8000; i += 8) {
+      stroke.points.push(...points.slice(i, Math.min(8000, i + 8)));
+      paint(false);
+    }
+
+    const outlines = vi.spyOn(nib, 'buildEllipticalNibOutline');
+    let peakVertices = 0;
+    const times: number[] = [];
+    for (const point of points.slice(8000, -1)) {
+      stroke.points.push(point);
+      vertices = 0;
+      const start = performance.now();
+      paint(false);
+      times.push(performance.now() - start);
+      peakVertices = Math.max(peakVertices, vertices);
+    }
+    expect(layer.getV2BakedCapsuleCount()).toBeGreaterThan(8000);
+    expect(outlines).toHaveBeenCalled();
+    expect(Math.max(...outlines.mock.calls.map(([samples]) => samples.length))).toBeLessThan(80);
+    expect(peakVertices).toBeLessThan(2000);
+    expect(median(times)).toBeLessThan(12);
+
+    // Include a point delivered between the last animation frame and pointer-up.
+    stroke.points.push(points.at(-1)!);
+    const cached = layer.finalGeometry(stroke, camera.zoom);
+    expect(cached).toBeDefined();
+    expect(Math.max(...outlines.mock.calls.map(([samples]) => samples.length))).toBeLessThan(80);
+    const reference = compactPreparedGeometry(prepareStrokeGeometry(stroke, camera.zoom, { isFinal: true }));
+    const rings = cached?.outlineSubpathsFlat ?? [];
+    expect(rings.length).toBe(reference.outlineSubpathsFlat?.length);
+    for (let i = 0; i < rings.length; i++) expect(rings[i]).toEqual(reference.outlineSubpathsFlat?.[i]);
+    paint(true);
     layer.clear(canvas);
   });
 

@@ -1,8 +1,9 @@
 import RBush from 'rbush';
 import type { BBox, SnappedShape, Stroke, StrokePoint } from '../types/ink';
-import { COMPACT_BBOX_STRIDE, CompactStrokeStore, isCompactStrokePoints, materializeStrokePoints } from './compactStrokeStore';
+import { COMPACT_BBOX_STRIDE, CompactStrokeStore, getCompactPointsBacking, isCompactStrokePoints, materializeStrokePoints } from './compactStrokeStore';
 import { activeRulerSnap, smoothPoints } from './pressure';
 import { pointInShapeFill, shapeStrokePaths } from './shapeStroke';
+import { getStrokePointBlocks } from './strokePointBlocks';
 
 type Point = Pick<StrokePoint, 'x' | 'y'>;
 
@@ -60,20 +61,29 @@ const EPSILON = 1e-10;
 
 /** Returns the bounds of the sampled centerline with optional canvas-unit padding. */
 export function computePointsBBox(points: readonly Point[], padding = 0): BBox {
-  if (isCompactStrokePoints(points as Stroke['points'])) points = materializeStrokePoints(points as Stroke['points']);
   if (points.length === 0) {
     return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   }
-
-  let { x: minX, y: minY } = points[0];
+  const backing = getCompactPointsBacking(points as Stroke['points']);
+  let minX = backing ? backing.data[0] : points[0].x;
+  let minY = backing ? backing.data[1] : points[0].y;
   let maxX = minX;
   let maxY = minY;
-
-  for (const { x, y } of points) {
-    minX = Math.min(minX, x);
-    minY = Math.min(minY, y);
-    maxX = Math.max(maxX, x);
-    maxY = Math.max(maxY, y);
+  if (backing) {
+    const { data, stride } = backing;
+    for (let i = stride; i < data.length; i += stride) {
+      minX = Math.min(minX, data[i]);
+      minY = Math.min(minY, data[i + 1]);
+      maxX = Math.max(maxX, data[i]);
+      maxY = Math.max(maxY, data[i + 1]);
+    }
+  } else {
+    for (const { x, y } of points) {
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
   }
 
   const inset = Number.isFinite(padding) ? Math.max(0, padding) : 0;
@@ -358,10 +368,25 @@ export class StrokeSpatialIndex {
     if (!Number.isFinite(radius) || radius < 0) return [];
 
     const point = { x, y };
-    return this.queryViewport(computePointsBBox([point], radius)).filter((stroke) => {
+    const query = computePointsBBox([point], radius);
+    return this.queryViewport(query).filter((stroke) => {
       const shape = stroke.shape;
       if (shape && (shape.fillMode !== 'stroke' || shape.maskReveal) && pointInShapeFill(shape, point)) return true;
       const radiusSquared = (radius + (shape?.strokeWidth ?? 0) / 2) ** 2;
+      const blocks = !shape && !stroke.snappedShape && !activeRulerSnap(stroke) && getStrokePointBlocks(stroke.points);
+      if (blocks) {
+        const { points } = stroke;
+        return blocks.some(({ start, end, minX, minY, maxX, maxY }) => {
+          if (minX > query.maxX || maxX < query.minX || minY > query.maxY || maxY < query.minY) return false;
+          let previous = points[start];
+          for (let i = start + 1; i < end; i++) {
+            const next = points[i];
+            if (squaredDistanceToSegment(point, previous, next) <= radiusSquared) return true;
+            previous = next;
+          }
+          return false;
+        });
+      }
       return strokePaths(stroke).some((path) => path.some((start, index) =>
         squaredDistanceToSegment(point, start, path[index + 1] ?? start) <= radiusSquared,
       ));

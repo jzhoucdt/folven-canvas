@@ -1,6 +1,7 @@
 import RBush from 'rbush';
 import { decimatePointsForZoom, resolveGeometryVariant, type GeometryVariant } from '../engine/lod';
 import {
+  activeRulerSnap,
   appendSmoothedPoints,
   applyPressureCurve,
   buildStrokeOutline,
@@ -16,12 +17,14 @@ import { shouldUseInkEngineV2, StrokeModelerV2, V2_BRUSH_PROFILES } from '../eng
 import { buildDynamicsProfile, type DynamicsCheckpoint } from '../engine/v2/dynamicsProfile';
 import { buildEllipticalNibOutline } from '../engine/v2/ellipticalNibOutline';
 import { predictStrokeEndTail } from '../engine/v2/strokeModeler';
-import type { V2BuildOptions, V2OutlineSample } from '../engine/v2/types';
+import type { V2OutlineSample } from '../engine/v2/types';
 import type { BBox, Stroke, StrokePoint } from '../types/ink';
-import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
+import { compactPreparedGeometry, prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
+import { getHostMemoryTier } from '../runtime/hostMemoryTier';
+import type { CommittedCapsulePixels } from './capsuleRaster';
 import { combineBounds } from './dirtyRects';
 import { strokeBounds, type Camera } from './geometry';
-import { adaptStrokeColorForSurface, drawStroke, tracePencilGrain } from './strokeRenderer';
+import { adaptStrokeColorForSurface, drawStroke, tracePencilGrain, traceStroke } from './strokeRenderer';
 import { overlayDamage, pixelBounds, worldBounds } from './tileCache';
 
 const contexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
@@ -31,6 +34,8 @@ const BAKE_CHUNK_POINTS = 24;
 const OVERLAP_POINTS = 14;
 const TILT_WIDTH_TOLERANCE = 0.02;
 const PEN_PLACEHOLDER_SAMPLE_COUNT = 6;
+const DENSE_CAPSULE_COUNT = 96;
+const RETAINED_LIFT_MIN_POINTS = 512;
 
 export function getLowLatency2DContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
   if (contexts.has(canvas)) return contexts.get(canvas)!;
@@ -121,7 +126,7 @@ interface PrefixCache {
 
 interface FrozenCapsule extends BBox {
   order: number;
-  ring: number[][];
+  ring: Float64Array;
 }
 
 interface V2PrefixCache {
@@ -134,6 +139,8 @@ interface V2PrefixCache {
   frozenSamples: V2OutlineSample[];
   bounds?: BBox;
   rings: RBush<FrozenCapsule>;
+  orderedRings: Float64Array[];
+  denseRegion?: { bounds: BBox; path: Path2D };
   width: number;
   height: number;
 }
@@ -154,6 +161,22 @@ interface LiveFrame {
   predicted: boolean;
   baked: boolean;
   tailStart: number;
+}
+
+export interface LiveV2Overlay {
+  bounds: BBox;
+  tailBounds: BBox;
+  variant: GeometryVariant;
+  getGeometry: (bounds: BBox) => PreparedStrokeGeometry;
+}
+
+interface V2Frame {
+  cache: V2PrefixCache;
+  geometry: PreparedStrokeGeometry;
+  bounds: BBox;
+  tailBounds: BBox;
+  bakedBounds?: BBox;
+  reuse: boolean;
 }
 
 function clear(context: CanvasRenderingContext2D, area: BBox) {
@@ -196,6 +219,14 @@ function v2DirtyTailBounds(stroke: Stroke): BBox {
   return strokeBounds({ ...stroke, points: points.slice(start) });
 }
 
+function containsBounds(outer: BBox, inner: BBox): boolean {
+  return outer.minX <= inner.minX && outer.minY <= inner.minY && outer.maxX >= inner.maxX && outer.maxY >= inner.maxY;
+}
+
+function intersectsBounds(a: BBox, b: BBox): boolean {
+  return a.minX <= b.maxX && b.minX <= a.maxX && a.minY <= b.maxY && b.minY <= a.maxY;
+}
+
 function clampRect(area: BBox, width: number, height: number): { x: number; y: number; w: number; h: number } | undefined {
   const x = Math.max(0, Math.floor(area.minX));
   const y = Math.max(0, Math.floor(area.minY));
@@ -221,6 +252,21 @@ function capsuleBounds(rings: readonly number[][][] | undefined): BBox | undefin
     bounds.maxY = Math.max(bounds.maxY, y);
   }
   return Number.isFinite(bounds.minX) ? bounds : undefined;
+}
+
+function freezeCapsule(ring: number[][], order: number): FrozenCapsule {
+  const flat = new Float64Array(ring.length * 2);
+  const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (let i = 0; i < ring.length; i++) {
+    const [x, y] = ring[i];
+    flat[i * 2] = x;
+    flat[i * 2 + 1] = y;
+    bounds.minX = Math.min(bounds.minX, x);
+    bounds.maxX = Math.max(bounds.maxX, x);
+    bounds.minY = Math.min(bounds.minY, y);
+    bounds.maxY = Math.max(bounds.maxY, y);
+  }
+  return { ...bounds, ring: flat, order };
 }
 
 function canBakeStroke(stroke: Stroke, geometryZoom: number): boolean {
@@ -304,6 +350,13 @@ export class LiveInkLayer {
   private prefixCache?: PrefixCache;
   private v2PrefixCache?: V2PrefixCache;
   private scratch?: { canvas: OffscreenBuffer; ctx: OffscreenContext };
+  private contact?: {
+    id: string;
+    count: number;
+    first?: StrokePoint;
+    last?: StrokePoint;
+    bounds: BBox;
+  };
   private v2Modeler?: {
     strokeId: string;
     pointCount: number;
@@ -317,6 +370,189 @@ export class LiveInkLayer {
 
   getV2BakedCapsuleCount(): number {
     return this.v2PrefixCache?.bakedCapsules ?? 0;
+  }
+
+  contactBounds(stroke: Stroke, predicted: readonly StrokePoint[] = []): BBox {
+    const { points } = stroke;
+    if (stroke.shape || stroke.snappedShape || activeRulerSnap(stroke) || !points.length) return strokeBounds(stroke);
+    let contact = this.contact;
+    if (!contact || contact.id !== stroke.id || contact.count > points.length ||
+      contact.first !== points[0] || contact.last !== points[contact.count - 1]) {
+      contact = { id: stroke.id, count: 0, first: points[0],
+        bounds: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity } };
+      this.contact = contact;
+    }
+    const include = (bounds: BBox, { x, y }: StrokePoint) => {
+      bounds.minX = Math.min(bounds.minX, x);
+      bounds.minY = Math.min(bounds.minY, y);
+      bounds.maxX = Math.max(bounds.maxX, x);
+      bounds.maxY = Math.max(bounds.maxY, y);
+    };
+    for (let i = contact.count; i < points.length; i++) include(contact.bounds, points[i]);
+    contact.count = points.length;
+    contact.last = points.at(-1);
+    const bounds = { ...contact.bounds };
+    for (const point of predicted) include(bounds, point);
+    const first = points[0];
+    return strokeBounds({ ...stroke, points: [
+      { ...first, x: bounds.minX, y: bounds.minY },
+      { ...first, x: bounds.maxX, y: bounds.maxY },
+    ] });
+  }
+
+  /** Reuse the exact frozen outline for committed rendering, with the last contact geometry updated. */
+  finalGeometry(stroke: Stroke, zoom: number): PreparedStrokeGeometry | undefined {
+    const active = this.v2Modeler;
+    const cache = this.v2PrefixCache;
+    const { brush, points } = stroke;
+    if (!active || !cache?.bakedCapsules || active.strokeId !== stroke.id ||
+      cache.variant !== resolveGeometryVariant(zoom) || cache.pointerType !== stroke.pointerType ||
+      cache.pressureGamma !== (stroke.pressureGamma ?? 1) || active.brushKind !== brush.kind ||
+      active.smoothing !== brush.smoothing || active.size !== brush.size || active.pointCount > points.length ||
+      points[0] !== active.firstPoint || points[active.pointCount - 1] !== active.lastPoint ||
+      !shouldUseInkEngineV2(stroke)) return undefined;
+
+    if (brush.kind !== 'fountain' && brush.kind !== 'gel' && brush.kind !== 'ballpoint') return undefined;
+    const profile = V2_BRUSH_PROFILES[brush.kind];
+    if (active.pointCount < points.length) {
+      active.modeler.feedBatch(points.slice(active.pointCount));
+      active.pointCount = points.length;
+      active.lastPoint = points.at(-1);
+    }
+    const committed = active.modeler.getCommittedSamples();
+    const pending = committed.slice(cache.dynamics?.count ?? 0).concat(predictStrokeEndTail(committed, brush));
+    const { samples } = buildDynamicsProfile(pending, brush, profile, cache.pressureGamma,
+      { pointerType: stroke.pointerType }, { checkpoint: cache.dynamics, frozenCount: cache.dynamics?.count ?? 0 });
+    const suffix = compactPreparedGeometry(buildEllipticalNibOutline(cache.frozenSamples.concat(samples), profile,
+      { variant: cache.variant, sampleOffset: cache.bakedCapsules })).outlineSubpathsFlat ?? [];
+    return { outlineMode: 'polyline', outlineSubpathsFlat: [...cache.orderedRings, ...suffix] };
+  }
+
+  /** Keep a device-aligned copy of the live ink for the static paint at lift. */
+  captureFinalPixels(canvas: HTMLCanvasElement, stroke: Stroke, camera: Camera, dpr: number,
+    previewLegacyWithV2: boolean, retainFrozenPrefix = false): CommittedCapsulePixels | undefined {
+    const before = this.previous;
+    const prefix = this.v2PrefixCache;
+    if (typeof OffscreenCanvas !== 'function' || !before?.baked || before.stroke.id !== stroke.id ||
+      before.geometry.outlineMode !== 'polyline' || prefix?.width !== canvas.width || prefix.height !== canvas.height ||
+      before.screenScale !== camera.zoom * dpr || before.offsetX !== camera.x * dpr || before.offsetY !== camera.y * dpr)
+      return undefined;
+    if (!this.paint(canvas, stroke, [], camera, dpr, before.darkPaper, before.opacity, true,
+      previewLegacyWithV2, retainFrozenPrefix)) return undefined;
+    const frame = this.previous;
+    if (!frame) return undefined;
+    const visible = clampRect(frame.pixels, canvas.width, canvas.height);
+    const maxPixels = getHostMemoryTier() === 'compact' ? 1_048_576 : 2_097_152;
+    if (!visible || visible.w * visible.h > maxPixels) return undefined;
+    const { x, y, w, h } = visible;
+    try {
+      const copy = new OffscreenCanvas(w, h);
+      const ctx = copy.getContext('2d');
+      if (!ctx) return undefined;
+      ctx.drawImage(canvas, x, y, w, h, 0, 0, w, h);
+      return { canvas: copy, scale: frame.screenScale, offsetX: frame.offsetX - x, offsetY: frame.offsetY - y, bounds: frame.bounds,
+        color: adaptStrokeColorForSurface(stroke.brush.color, frame.darkPaper, stroke.brush.kind),
+        alpha: stroke.brush.opacity * frame.opacity };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private prepareV2Frame(real: Stroke, zoom: number, canBake: boolean): V2Frame | undefined {
+    const { brush, points } = real;
+    if (!points.length || !shouldUseInkEngineV2(real) ||
+      (brush.kind !== 'fountain' && brush.kind !== 'gel' && brush.kind !== 'ballpoint')) return;
+    const profile = V2_BRUSH_PROFILES[brush.kind];
+    let active = this.v2Modeler;
+    if (!active || active.strokeId !== real.id || active.smoothing !== brush.smoothing ||
+      active.size !== brush.size || active.brushKind !== brush.kind || active.pointCount > points.length ||
+      (active.pointCount > 0 && (points[0] !== active.firstPoint || points[active.pointCount - 1] !== active.lastPoint))) {
+      this.v2PrefixCache = undefined;
+      active = {
+        strokeId: real.id, pointCount: 0, brushKind: brush.kind, size: brush.size, smoothing: brush.smoothing,
+        modeler: new StrokeModelerV2(brush, profile),
+      };
+      this.v2Modeler = active;
+    }
+    if (active.pointCount < points.length) active.modeler.feedBatch(points.slice(active.pointCount));
+    active.pointCount = points.length;
+    active.firstPoint = points[0];
+    active.lastPoint = points.at(-1);
+    // Both endpoints of each frozen capsule are stable across live frames and lift.
+    const frozenCount = active.modeler.getFrozenCount();
+    const frozenCapEnd = frozenCount - 1;
+    const prefixEligible = canBake && frozenCapEnd >= BAKE_CHUNK_POINTS;
+    const variant = resolveGeometryVariant(zoom);
+    const pressureGamma = real.pressureGamma ?? 1;
+    let cache = this.v2PrefixCache;
+    const reuse = cache?.variant === variant && cache.pointerType === real.pointerType &&
+      cache.pressureGamma === pressureGamma && (cache.dynamics?.count ?? 0) <= frozenCount &&
+      (prefixEligible || cache.bakedCapsules === 0);
+    if (!cache || !reuse) {
+      cache = { variant, pointerType: real.pointerType, pressureGamma, bakedCapsules: 0, frozenSamples: [],
+        rings: new RBush<FrozenCapsule>(), orderedRings: [], width: 0, height: 0 };
+      this.v2PrefixCache = cache;
+    }
+    const committed = active.modeler.getCommittedSamples();
+    const continuation = { checkpoint: cache.dynamics, frozenCount };
+    const modeledTail = committed.slice(cache.dynamics?.count ?? 0).concat(predictStrokeEndTail(committed, brush));
+    const { samples: tailSamples } = buildDynamicsProfile(modeledTail, brush, profile, pressureGamma,
+      { pointerType: real.pointerType }, continuation);
+    cache.dynamics = continuation.checkpoint;
+    if (!prefixEligible) {
+      const samples = cache.frozenSamples;
+      for (const sample of tailSamples) samples.push(sample);
+      const geometry = buildEllipticalNibOutline(samples, profile, { variant });
+      samples.length = frozenCount;
+      const bounds = expandBoundsWithOutline(this.contactBounds(real), geometry);
+      return { cache, geometry, bounds, tailBounds: bounds, reuse };
+    }
+
+    const sampleOffset = cache.bakedCapsules;
+    const samples = cache.frozenSamples.concat(tailSamples);
+    let bakedBounds: BBox | undefined;
+    if (!reuse || frozenCapEnd - cache.bakedCapsules >= BAKE_CHUNK_POINTS / 2) {
+      const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, profile, {
+        variant, sampleOffset, startCapsuleIndex: cache.bakedCapsules, endCapsuleIndex: frozenCapEnd,
+      });
+      const additions = outlineSubpaths.map((ring) => {
+        const capsule = freezeCapsule(ring, cache.orderedRings.length);
+        cache.orderedRings.push(capsule.ring);
+        return capsule;
+      });
+      cache.rings.load(additions);
+      for (const capsule of additions) {
+        bakedBounds = bakedBounds ? combineBounds(bakedBounds, capsule) : capsule;
+        if (cache.denseRegion && intersectsBounds(cache.denseRegion.bounds, capsule)) {
+          traceStroke(cache.denseRegion.path, real, { outlineSubpathsFlat: [capsule.ring] });
+        }
+      }
+      if (bakedBounds) cache.bounds = cache.bounds ? combineBounds(cache.bounds, bakedBounds) : bakedBounds;
+      cache.bakedCapsules = frozenCapEnd;
+    }
+    const tailStart = cache.bakedCapsules;
+    cache.frozenSamples = samples.slice(tailStart - sampleOffset, frozenCount - sampleOffset);
+    const geometry = buildEllipticalNibOutline(samples, profile, { variant, sampleOffset, startCapsuleIndex: tailStart });
+    const tailBounds = capsuleBounds(geometry.outlineSubpaths) ?? strokeBounds({ ...real, points: [points[points.length - 1]] });
+    const bounds = cache.bounds ? combineBounds(cache.bounds, tailBounds) : tailBounds;
+    return { cache, geometry, bounds, tailBounds, bakedBounds, reuse };
+  }
+
+  private overlayGeometry(tail: PreparedStrokeGeometry, candidates: FrozenCapsule[]): PreparedStrokeGeometry {
+    const rings = candidates.sort((a, b) => a.order - b.order).map(({ ring }) => ring);
+    const suffix = compactPreparedGeometry(tail).outlineSubpathsFlat ?? [];
+    return { outlineMode: 'polyline', outlineSubpathsFlat: [...rings, ...suffix] };
+  }
+
+  prepareV2Overlay(stroke: Stroke, zoom: number): LiveV2Overlay | undefined {
+    const frame = this.prepareV2Frame(stroke, zoom, true);
+    if (!frame) return;
+    return {
+      bounds: frame.bounds,
+      tailBounds: frame.bakedBounds ? combineBounds(frame.bakedBounds, frame.tailBounds) : frame.tailBounds,
+      variant: frame.cache.variant,
+      getGeometry: (bounds) => this.overlayGeometry(frame.geometry, frame.cache.rings.search(bounds)),
+    };
   }
 
   private releasePrefix(): void {
@@ -492,6 +728,11 @@ export class LiveInkLayer {
     this.releaseBuffers();
     this.realCache = undefined;
     this.v2Modeler = undefined;
+    this.contact = undefined;
+    this.clearPixels(canvas);
+  }
+
+  clearPixels(canvas: HTMLCanvasElement | null) {
     if (!this.previous || !canvas) {
       this.previous = undefined;
       return;
@@ -522,129 +763,105 @@ export class LiveInkLayer {
       this.releasePrefix();
       this.releaseScratch();
       this.realCache = undefined;
-      const tail = final ? [] : predicted.length && resolveSimulatePressure(real.points, real.pointerType)
-        ? predicted.map((point) => ({ ...point, pressure: real.points.at(-1)!.pressure })) : predicted;
-      const stroke = tail.length ? { ...real, points: real.points.concat(tail) } : real;
-      // Prediction stays visible in the live frame's contact payload while V2
-      // computes its outline from confirmed pointer samples only.
-      let modelSamples: V2BuildOptions['modelSamples'];
-      let liveGeometry: PreparedStrokeGeometry | undefined;
-      const { brush, points } = real;
-      if (useV2 && (real.brush.kind === 'fountain' || real.brush.kind === 'gel' || real.brush.kind === 'ballpoint')) {
-        const profile = V2_BRUSH_PROFILES[real.brush.kind];
-        const current = this.v2Modeler;
-        if (!current || current.strokeId !== real.id || current.smoothing !== brush.smoothing ||
-          current.size !== brush.size || current.brushKind !== brush.kind || current.pointCount > points.length ||
-          (current.pointCount > 0 && (points[0] !== current.firstPoint || points[current.pointCount - 1] !== current.lastPoint))) {
-          this.v2PrefixCache = undefined;
-          this.v2Modeler = {
-            strokeId: real.id, pointCount: 0, brushKind: brush.kind, size: brush.size, smoothing: brush.smoothing,
-            modeler: new StrokeModelerV2(brush, profile),
-          };
-        }
-        const active = this.v2Modeler!;
-        if (active.pointCount < points.length) active.modeler.feedBatch(points.slice(active.pointCount));
-        active.pointCount = points.length;
-        active.firstPoint = points[0];
-        active.lastPoint = points.at(-1);
-        // Capsule i is safe to bake when both its endpoints are frozen.
-        const frozenCount = active.modeler.getFrozenCount();
-        const frozenCapEnd = frozenCount - 1;
-        const prefixEligible = !final && frozenCapEnd >= BAKE_CHUNK_POINTS &&
-          !isTranslucentStroke(real, opacity) && canvas.width > 0 && canvas.height > 0 && brush.smoothing < .75;
-        if (!final && points.length) {
-          const variant = resolveGeometryVariant(geometryZoom);
-          const pressureGamma = real.pressureGamma ?? 1;
-          let cache = this.v2PrefixCache;
-          const reuse = cache?.variant === variant && cache.pointerType === real.pointerType &&
-            cache.pressureGamma === pressureGamma && (cache.dynamics?.count ?? 0) <= frozenCount &&
-            (prefixEligible || cache.bakedCapsules === 0);
-          if (!cache || !reuse) {
-            cache = { variant, pointerType: real.pointerType, pressureGamma, bakedCapsules: 0, frozenSamples: [],
-              rings: new RBush<FrozenCapsule>(), width: canvas.width, height: canvas.height };
-            this.v2PrefixCache = cache;
-          }
-          const committed = active.modeler.getCommittedSamples();
-          const continuation = { checkpoint: cache.dynamics, frozenCount };
-          const modeledTail = committed.slice(cache.dynamics?.count ?? 0).concat(predictStrokeEndTail(committed, brush));
-          const { samples: tailSamples } = buildDynamicsProfile(modeledTail, brush, profile, pressureGamma,
-            { pointerType: real.pointerType }, continuation);
-          cache.dynamics = continuation.checkpoint;
-          if (!prefixEligible) {
-            // Full-outline paint still uses the same frozen radii, including for translucent ink.
-            const samples = cache.frozenSamples;
-            for (const sample of tailSamples) samples.push(sample);
-            liveGeometry = buildEllipticalNibOutline(samples, profile, { variant });
-            samples.length = frozenCount;
-          } else {
-            const sampleOffset = cache.bakedCapsules;
-            const samples = cache.frozenSamples.concat(tailSamples);
-            let bakedBounds: BBox | undefined;
-            if (!reuse || frozenCapEnd - cache.bakedCapsules >= BAKE_CHUNK_POINTS / 2) {
-              const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, profile, {
-                variant, sampleOffset, startCapsuleIndex: cache.bakedCapsules, endCapsuleIndex: frozenCapEnd,
-              });
-              const additions = outlineSubpaths.map((ring, index) => ({
-                ...capsuleBounds([ring])!, ring, order: cache.bakedCapsules + index,
-              }));
-              cache.rings.load(additions);
-              bakedBounds = capsuleBounds(outlineSubpaths);
-              if (bakedBounds) cache.bounds = cache.bounds ? combineBounds(cache.bounds, bakedBounds) : bakedBounds;
-              cache.bakedCapsules = frozenCapEnd;
-            }
-            const tailStart = cache.bakedCapsules;
-            cache.frozenSamples = samples.slice(tailStart - sampleOffset, frozenCount - sampleOffset);
-            const tailGeometry = buildEllipticalNibOutline(samples, profile, { variant, sampleOffset, startCapsuleIndex: tailStart });
-            const tailBounds = capsuleBounds(tailGeometry.outlineSubpaths) ?? v2DirtyTailBounds(stroke);
-            const bounds = cache.bounds ? combineBounds(cache.bounds, tailBounds) : tailBounds;
-            const pixels = pixelBounds(transform, bounds);
-            const reusePixels = reuse && sameView && before.baked && cache.width === canvas.width && cache.height === canvas.height;
-            const next: LiveFrame = {
-              ...transform, stroke, geometry: tailGeometry, bounds, tailBounds, pixels, darkPaper, opacity,
-              predicted: !!tail.length, snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap, baked: true, tailStart,
-            };
-            this.previous = next;
-            if (reusePixels && !bakedBounds && !overlayDamage(before, next)) return true;
-
-            cache.width = canvas.width;
-            cache.height = canvas.height;
-            let damage = reusePixels ? pixelBounds(transform, combineBounds(before.tailBounds, tailBounds)) : pixels;
-            if (reusePixels && bakedBounds) damage = combineBounds(damage, pixelBounds(transform, bakedBounds));
-            if (!reusePixels && before) damage = combineBounds(damage, before.pixels);
-
-            // The live canvas retains baked pixels outside damage. Refill the dirty region
-            // with one winding fill so intersecting frozen and active edges share coverage.
-            const rings = cache.rings.search(worldBounds(transform, damage)).sort((a, b) => a.order - b.order).map(({ ring }) => ring);
-            const geometry: PreparedStrokeGeometry = {
-              outlineMode: 'polyline', outlineSubpaths: rings.concat(tailGeometry.outlineSubpaths ?? []),
-            };
-            context.save();
-            context.resetTransform();
-            context.beginPath();
-            context.rect(damage.minX, damage.minY, damage.maxX - damage.minX, damage.maxY - damage.minY);
-            context.clip();
-            clear(context, damage);
-            context.setTransform(transform.screenScale, 0, 0, transform.screenScale, transform.offsetX, transform.offsetY);
-            drawStroke(context, stroke, darkPaper, false, geometry, opacity);
-            context.restore();
-            canvas.style.mixBlendMode = '';
-            return true;
-          }
-        } else {
-          if (!retainFrozenPrefix) this.v2PrefixCache = undefined;
-          modelSamples = final ? active.modeler.finish() : active.modeler.getPreviewSamples();
-        }
-      } else {
+      const tail = final ? [] : predicted;
+      // V2 models its own catch-up from confirmed points. Its contact payload
+      // may include hardware predictions, but the renderer only needs the end.
+      const stroke = tail.length ? { ...real, points: useV2 ? real.points.slice(-1).concat(tail) :
+        real.points.concat(resolveSimulatePressure(real.points, real.pointerType)
+          ? tail.map((point) => ({ ...point, pressure: real.points.at(-1)!.pressure })) : tail) } : real;
+      // Short strokes can cheaply establish committed antialias coverage in one fill.
+      // Keep their existing baked pixels when chunk presentation still needs the live layer.
+      const keepChunkPrefix = retainFrozenPrefix && this.v2Modeler?.strokeId === real.id &&
+        (this.v2PrefixCache?.bakedCapsules ?? 0) > 0;
+      const reuseLiveAtLift = !final || keepChunkPrefix || real.points.length >= RETAINED_LIFT_MIN_POINTS;
+      const frame = useV2 && reuseLiveAtLift
+        ? this.prepareV2Frame(real, geometryZoom, canvas.width > 0 && canvas.height > 0)
+        : undefined;
+      if (!frame) {
         this.v2Modeler = undefined;
         this.v2PrefixCache = undefined;
+      } else if (frame.cache.bakedCapsules > 0) {
+        const { cache, bounds, tailBounds, geometry: tailGeometry, bakedBounds, reuse } = frame;
+        const pixels = pixelBounds(transform, bounds);
+        const reusePixels = reuse && sameView && before.baked && cache.width === canvas.width && cache.height === canvas.height;
+        const next: LiveFrame = {
+          ...transform, stroke, geometry: tailGeometry, bounds, tailBounds, pixels, darkPaper, opacity,
+          predicted: !!tail.length, snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap, baked: true,
+          tailStart: cache.bakedCapsules,
+        };
+        this.previous = next;
+        cache.width = canvas.width;
+        cache.height = canvas.height;
+        if (reusePixels && !bakedBounds && !overlayDamage(before, next)) return true;
+
+        let damage = reusePixels ? pixelBounds(transform, combineBounds(before.tailBounds, tailBounds)) : pixels;
+        if (reusePixels && bakedBounds) damage = combineBounds(damage, pixelBounds(transform, bakedBounds));
+        if (!reusePixels && before) damage = combineBounds(damage, before.pixels);
+
+        // The live canvas retains baked pixels outside damage. Refill the dirty region
+        // with one winding fill so intersecting frozen and active edges share coverage.
+        const visible = clampRect(damage, canvas.width, canvas.height);
+        if (!visible) return true;
+        const { x, y, w, h } = visible;
+        let query = worldBounds(transform, { minX: x, minY: y, maxX: x + w, maxY: y + h });
+        const dense = cache.denseRegion;
+        const candidates = dense && containsBounds(dense.bounds, query) ? [] : cache.rings.search(query);
+        const useDensePath = candidates.length > DENSE_CAPSULE_COUNT && typeof Path2D.prototype.addPath === 'function';
+        const cachedDensePath = dense && containsBounds(dense.bounds, query);
+        if (cachedDensePath || useDensePath) {
+          // Rasterize a compact cluster together so repeated local clipping cannot
+          // leave a patchwork of subpixel coverage along its intersecting edges.
+          const cluster = before ? combineBounds(before.pixels, pixels) : pixels;
+          if (cluster.maxX - cluster.minX <= 128 && cluster.maxY - cluster.minY <= 128) {
+            damage = cluster;
+            query = worldBounds(transform, cluster);
+          }
+        }
+        let path: Path2D | undefined;
+        let geometry: PreparedStrokeGeometry = tailGeometry;
+        if (dense && containsBounds(dense.bounds, query)) {
+          path = new Path2D();
+          path.addPath(dense.path);
+          traceStroke(path, real, tailGeometry);
+        } else {
+          if (cachedDensePath || useDensePath) {
+            // Keep one native path at the last dense scribble. Expand by a small guard
+            // so adjacent dirty rectangles can reuse it without tracing older rings.
+            const guard = 16 / transform.screenScale;
+            const bounds = {
+              minX: query.minX - guard, minY: query.minY - guard,
+              maxX: query.maxX + guard, maxY: query.maxY + guard,
+            };
+            const frozenPath = new Path2D();
+            const frozen = cache.rings.search(bounds).sort((a, b) => a.order - b.order).map(({ ring }) => ring);
+            traceStroke(frozenPath, real, { outlineSubpathsFlat: frozen });
+            cache.denseRegion = { bounds, path: frozenPath };
+            path = new Path2D();
+            path.addPath(frozenPath);
+            traceStroke(path, real, tailGeometry);
+          } else {
+            geometry = this.overlayGeometry(tailGeometry, candidates);
+          }
+        }
+        context.save();
+        context.resetTransform();
+        context.beginPath();
+        context.rect(damage.minX, damage.minY, damage.maxX - damage.minX, damage.maxY - damage.minY);
+        context.clip();
+        clear(context, damage);
+        context.setTransform(transform.screenScale, 0, 0, transform.screenScale, transform.offsetX, transform.offsetY);
+        drawStroke(context, stroke, darkPaper, false, geometry, opacity, false, false, false, false, { path });
+        context.restore();
+        canvas.style.mixBlendMode = '';
+        return true;
       }
-      const geometry = liveGeometry ?? prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
-        { isFinal: final, previewLegacyWithV2, modelSamples });
-      if (final && !retainFrozenPrefix) this.v2PrefixCache = undefined;
+      const geometry = frame?.geometry ?? prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
+        { isFinal: final, previewLegacyWithV2 });
+      if (final) this.v2PrefixCache = undefined;
       if (final) this.v2Modeler = undefined;
-      const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
+      const bounds = expandBoundsWithOutline(this.contactBounds(real, tail), geometry);
       const pixels = pixelBounds(transform, bounds);
-      const tailBounds = useV2 && stroke.points.length ? v2DirtyTailBounds(stroke) : bounds;
+      const tailBounds = useV2 && real.points.length ? v2DirtyTailBounds(real) : bounds;
       const next: LiveFrame = {
         ...transform, stroke, geometry, bounds, tailBounds, pixels, darkPaper, opacity,
         predicted: !!tail.length, snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap,
@@ -653,11 +870,7 @@ export class LiveInkLayer {
       this.previous = next;
       canvas.style.mixBlendMode = stroke.brush.kind === 'highlighter' ? (darkPaper ? 'screen' : 'multiply') : '';
       let damage = pixels;
-      const frozen = this.v2PrefixCache;
-      if (final && retainFrozenPrefix && useV2 && sameView && before.baked &&
-        frozen?.width === canvas.width && frozen.height === canvas.height) {
-        damage = pixelBounds(transform, combineBounds(before.tailBounds, tailBounds));
-      } else if ((!final || useV2) && sameView && !before.baked) {
+      if ((!final || useV2) && sameView && !before.baked) {
         const changed = overlayDamage(before, next);
         if (!changed) return true;
         damage = pixelBounds(transform, useV2

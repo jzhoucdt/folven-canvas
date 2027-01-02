@@ -308,14 +308,18 @@ import {
 	computeSelectionProxySpec,
 	drawSelectionProxy,
 	LARGE_SELECTION_PROXY_THRESHOLD,
+	LONG_SELECTION_STROKE_POINTS,
 	rasterizeSelectionProxy,
 	releaseSelectionProxy,
+	SelectionTranslationRaster,
 	shouldUseSelectionProxy,
 } from "./selectionProxy";
 import { clampCropActionBarTop } from "./selectionToolbarPlacement";
 import { clearMaskShapePeek, setMaskShapePeek } from "./shapePaint";
 import { strokeGeometryCache } from "./strokeGeometryCache";
+import { isLongCapsuleGeometry, retainCommittedCapsulePixels } from "./capsuleRaster";
 import { drawStroke } from "./strokeRenderer";
+import { rasterizeInkTileIncrementally } from "../workers/inkRasterClient";
 import type { HeldStylusButton } from "./stylusButtons";
 import {
 	detectStylusButton,
@@ -1177,6 +1181,7 @@ function InkCanvasTarget({
 	const tileCachePool = useRef(new Map<string, InkTileCache>());
 	const tileCacheCleanups = useRef(new Map<string, () => void>());
 	const liveCanvas = useRef<HTMLCanvasElement>(null);
+	const committedPixels = useRef(new Map<string, () => void>());
 	const [liveLayer] = useState(() => new LiveInkLayer());
 	const predicted = useRef<StrokePoint[]>([]);
 	const overlayVisible = useRef(false);
@@ -1184,6 +1189,9 @@ function InkCanvasTarget({
 	const selectionCanvas = useRef<HTMLCanvasElement>(null);
 	const overlayBackingSizeRef = useRef({ width: 1, height: 1 });
 	const selectionProxy = useRef<SelectionProxy | null>(null);
+	const [selectionTranslation] = useState(() => new SelectionTranslationRaster());
+	const selectionInBase = useRef<string | null>(null);
+	const [selectionRasterRevision, setSelectionRasterRevision] = useState(0);
 	const nib = useRef<HTMLDivElement>(null);
 	const nibLocate = useRef(createNibLocateState());
 	const lastNibRippleAt = useRef(Number.NEGATIVE_INFINITY);
@@ -2150,7 +2158,8 @@ function InkCanvasTarget({
 			.map((stroke) => ({
 				stroke,
 				bounds: strokeDisplayBounds(stroke, previewLegacyWithV2),
-				...(draftedStrokes.length <= LARGE_SELECTION_PROXY_THRESHOLD
+				...(draftedStrokes.length <= LARGE_SELECTION_PROXY_THRESHOLD &&
+					(draftedStrokes.length > 1 || stroke.points.length < LONG_SELECTION_STROKE_POINTS)
 					? {
 							geometry: cachedPreparedGeometry(
 								stroke,
@@ -2204,6 +2213,7 @@ function InkCanvasTarget({
 	}, [
 		baseSelectedGeometry,
 		draftedStrokes,
+		geometryZoom,
 		layerOrder,
 		previewLegacyWithV2,
 		rebuildLockedScaleStrokes,
@@ -2226,6 +2236,9 @@ function InkCanvasTarget({
 			),
 		[selectedGeometry],
 	);
+	const selectionPaintSource = useMemo(() => ({
+		selectedGeometry, darkPaper, layerOpacity, authorOpacity, resolveLayer,
+	}), [selectedGeometry, darkPaper, layerOpacity, authorOpacity, resolveLayer]);
 	useLayoutEffect(() => {
 		const surface = root.current;
 		if (offscreen || !surface) return;
@@ -2372,11 +2385,14 @@ function InkCanvasTarget({
 				zeroDomCanvas(canvas);
 			zeroDomCanvas(liveCanvas.current);
 			liveLayer.clear(liveCanvas.current);
+			for (const release of committedPixels.current.values()) release();
+			committedPixels.current.clear();
 			zeroDomCanvas(activeCanvas.current);
 			zeroDomCanvas(selectionCanvas.current);
+			selectionTranslation.clear();
 			selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
 		},
-		[],
+		[selectionTranslation],
 	);
 
 	const local = useCallback(
@@ -2982,13 +2998,7 @@ function InkCanvasTarget({
 				const occluded =
 					higherInk &&
 					index
-						.queryViewport(
-							strokeBounds(
-								tail.length
-									? { ...stroke, points: stroke.points.concat(tail) }
-									: stroke,
-							),
-						)
+						.queryViewport(liveLayer.contactBounds(stroke, tail))
 						.some((other) => isAbove(resolveLayer(other)));
 				if (
 					!occluded &&
@@ -3007,7 +3017,9 @@ function InkCanvasTarget({
 				)
 					return noStrokes;
 			}
-			liveLayer.clear(canvas);
+			if (current?.kind === "draw" && live.includes(current.stroke))
+				liveLayer.clearPixels(canvas);
+			else liveLayer.clear(canvas);
 			if (!live.length) shrinkIdleOverlayCanvas(canvas);
 			return live;
 		},
@@ -3165,17 +3177,23 @@ function InkCanvasTarget({
 						peeking ? -1 : rasterZoom.current,
 						tilesReady,
 						bandOverlay,
-						hasSelection ? selectedIds : undefined,
+						hasSelection && !selectionInBase.current ? selectedIds : undefined,
 						liveStroke,
 						[
 							...affected.map(({ stroke }) => stroke.bbox),
 							...(tileContent.fade?.bounds ?? []),
 						],
 						chunkEngine ? noHiddenStrokes : undefined,
+						liveLayer,
 					);
 				});
 			}
 			if (!maskOnly) {
+				for (const [id, release] of committedPixels.current) {
+					if (hiddenPending.has(id)) continue;
+					release();
+					committedPixels.current.delete(id);
+				}
 				paintedLive.current = live.length > 0;
 				overlayVisible.current = overlay.length > 0;
 			}
@@ -3196,6 +3214,7 @@ function InkCanvasTarget({
 			visibleLayers,
 			paintWithMaskPeeks,
 			paintForeground,
+			liveLayer,
 		],
 	);
 
@@ -3223,18 +3242,22 @@ function InkCanvasTarget({
 				if (!ctx) continue;
 				if (maskPeeks.current.size)
 					paintWithMaskPeeks(entry.ids, () =>
-						entry.cache.paintOverlay(ctx, overlay, liveStroke),
+						entry.cache.paintOverlay(ctx, overlay, liveStroke, liveLayer),
 					);
-				else entry.cache.paintOverlay(ctx, overlay, liveStroke);
+				else entry.cache.paintOverlay(ctx, overlay, liveStroke, liveLayer);
 			}
 		},
-		[stack, visibleLayers, paintWithMaskPeeks, paintForeground, paintStatic],
+		[stack, visibleLayers, paintWithMaskPeeks, paintForeground, paintStatic, liveLayer],
 	);
 
 	const paintSelection = useCallback(() => {
 		const hasSelectedInk = hasSelection && selectedGeometry.length > 0;
-		if (!hasSelectedInk)
+		const wasInBase = selectionInBase.current;
+		selectionInBase.current = null;
+		if (!hasSelectedInk || offscreen) {
+			selectionTranslation.clear();
 			selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
+		}
 		if (offscreen) {
 			zeroDomCanvas(selectionCanvas.current);
 			return;
@@ -3245,8 +3268,8 @@ function InkCanvasTarget({
 		}
 		const ctx = selectionCanvas.current?.getContext("2d");
 		if (!ctx) return;
-		restoreOverlayCanvas(ctx.canvas);
-		const { x, y, zoom: z } = liveCamera.current;
+		const live = liveCamera.current;
+		const { x, y, zoom: z } = live;
 		const { width, height, dpr } = viewport;
 		const worldVisible: BBox = {
 			minX: -x / z,
@@ -3254,6 +3277,53 @@ function InkCanvasTarget({
 			maxX: (width - x) / z,
 			maxY: (height - y) / z,
 		};
+		const drawSelectedInk = (target: CanvasRenderingContext2D, cull: BBox | null) => {
+			for (const { stroke, bounds, geometry } of selectedGeometry) {
+				if (cull && !boxesIntersect(bounds, cull)) continue;
+				const shape = stroke.shape;
+				const peek = shape && maskPeeks.current.get(stroke.id);
+				if (shape && peek) setMaskShapePeek(shape, peek.opacity);
+				try {
+					const alpha = fade?.ids.has(stroke.id)
+						? strokeFadeOpacity(fade.startedAt, performance.now())
+						: 1;
+					drawStroke(
+						target,
+						stroke,
+						darkPaper,
+						true,
+						geometry ?? cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2),
+						alpha * (layerOpacity.get(resolveLayer(stroke)) ?? 1) * authorOpacity(stroke),
+					);
+				} finally {
+					if (shape && peek) clearMaskShapePeek(shape);
+				}
+			}
+		};
+		const stroke = draftedStrokes.length === 1 ? draftedStrokes[0] : undefined;
+		if (stroke && stroke.points.length >= LONG_SELECTION_STROKE_POINTS && !stroke.shape &&
+			!stroke.snappedShape && !stroke.rulerSnap && stroke.brush.kind !== "neon" && selectedStrokeBounds && !fade) {
+			const backing = overlayBackingSizeRef.current;
+			selectionProxy.current = releaseSelectionProxy(selectionProxy.current);
+			const result = selectionTranslation.paint(ctx, selectionPaintSource, stroke.id, selectedStrokeBounds,
+				{ camera: live, dpr, ...backing, matrix: transform?.matrix }, drawSelectedInk,
+				!effectiveBrushDraft && geometryZoom >= 0.25 && shouldUseInkEngineV2(stroke, previewLegacyWithV2)
+					? {
+						request: (spec) => rasterizeInkTileIncrementally({
+							strokes: [stroke],
+							tile: { ...spec, darkPaper, zoom: geometryZoom, previewLegacyWithV2,
+								opacities: [(layerOpacity.get(resolveLayer(stroke)) ?? 1) * authorOpacity(stroke)] },
+						}),
+						ready: () => setSelectionRasterRevision((revision) => revision + 1),
+					}
+					: undefined);
+			if (result === "pending-in-base") selectionInBase.current = stroke.id;
+			if (result !== "unsupported") {
+				if (wasInBase && !selectionInBase.current) repaintStatic.current?.();
+				return;
+			}
+		} else selectionTranslation.clear();
+		restoreOverlayCanvas(ctx.canvas);
 		ctx.resetTransform();
 		ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
 		ctx.setTransform(dpr * z, 0, 0, dpr * z, dpr * x, dpr * y);
@@ -3344,32 +3414,11 @@ function InkCanvasTarget({
 		}
 		if (largeTransform && selectionProxy.current) {
 			drawSelectionProxy(ctx, selectionProxy.current);
+			if (wasInBase) repaintStatic.current?.();
 			return;
 		}
-		for (const { stroke, bounds, geometry } of selectedGeometry) {
-			if (cullBounds && !boxesIntersect(bounds, cullBounds)) continue;
-			const shape = stroke.shape;
-			const peek = shape && maskPeeks.current.get(stroke.id);
-			if (shape && peek) setMaskShapePeek(shape, peek.opacity);
-			try {
-				const alpha = fade?.ids.has(stroke.id)
-					? strokeFadeOpacity(fade.startedAt, performance.now())
-					: 1;
-				drawStroke(
-					ctx,
-					stroke,
-					darkPaper,
-					true,
-					geometry ??
-						cachedPreparedGeometry(stroke, geometryZoom, previewLegacyWithV2),
-					alpha *
-						(layerOpacity.get(resolveLayer(stroke)) ?? 1) *
-						authorOpacity(stroke),
-				);
-			} finally {
-				if (shape && peek) clearMaskShapePeek(shape);
-			}
-		}
+		drawSelectedInk(ctx, cullBounds);
+		if (wasInBase) repaintStatic.current?.();
 	}, [
 		hasSelection,
 		camera.x,
@@ -3378,6 +3427,9 @@ function InkCanvasTarget({
 		viewport,
 		selectedGeometry,
 		selectedStrokeBounds,
+		selectionPaintSource,
+		selectionTranslation,
+		effectiveBrushDraft,
 		draftedStrokes,
 		transform,
 		rebuildLockedScaleStrokes,
@@ -3391,7 +3443,7 @@ function InkCanvasTarget({
 		previewLegacyWithV2,
 		restoreOverlayCanvas,
 	]);
-	useLayoutEffect(paintSelection, [paintSelection]);
+	useLayoutEffect(paintSelection, [paintSelection, selectionRasterRevision]);
 	useLayoutEffect(() => {
 		if (!fade || offscreen) return;
 		let frame = requestAnimationFrame(repaint);
@@ -3600,7 +3652,7 @@ function InkCanvasTarget({
 				}
 				ctx.beginPath();
 				ctx.moveTo(points[0].x, points[0].y);
-				for (const p of points.slice(1)) ctx.lineTo(p.x, p.y);
+				for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
 				ctx.closePath();
 				ctx.lineWidth = 1 / z;
 				ctx.setLineDash([4 / z, 3 / z]);
@@ -3896,6 +3948,8 @@ function InkCanvasTarget({
 		}
 		if (offscreen) {
 			liveLayer.clear(liveCanvas.current);
+			for (const release of committedPixels.current.values()) release();
+			committedPixels.current.clear();
 			zeroDomCanvas(liveCanvas.current);
 			zeroDomCanvas(activeCanvas.current);
 			zeroDomCanvas(selectionCanvas.current);
@@ -3979,10 +4033,11 @@ function InkCanvasTarget({
 						peeking ? -1 : rasterZoom.current,
 						tilesReady,
 						live.filter((stroke) => entry.ids.has(resolveLayer(stroke))),
-						hasSelection ? selectedIds : undefined,
+						hasSelection && !selectionInBase.current ? selectedIds : undefined,
 						current?.kind === "draw" ? current.stroke : undefined,
 						dirty,
 						chunkEngine ? noHiddenStrokes : undefined,
+						liveLayer,
 					);
 				});
 			}
@@ -4000,6 +4055,7 @@ function InkCanvasTarget({
 		chunkEngine,
 		chunkLiveInk,
 		hasSelection,
+		liveLayer,
 		liveStrokes,
 		paintForeground,
 		paintWithMaskPeeks,
@@ -5415,7 +5471,7 @@ function InkCanvasTarget({
 		if (current.kind === "draw") {
 			setWriting(false);
 			if (!cancel) {
-				let bbox = strokeBounds(current.stroke);
+				let bbox = liveLayer.contactBounds(current.stroke);
 				if (finite && viewport.width > 0 && viewport.height > 0) {
 					const camera = liveCamera.current;
 					const pageBounds =
@@ -5432,12 +5488,31 @@ function InkCanvasTarget({
 					bbox = clampFiniteStrokeBBox(bbox, pageBounds, pad);
 				}
 				const stroke = { ...current.stroke, bbox };
+				const camera = liveCamera.current;
+				const geometry = liveLayer.finalGeometry(stroke, camera.zoom);
+				const canvas = liveCanvas.current;
+				const pixels = canvas && isLongCapsuleGeometry(geometry)
+					? liveLayer.captureFinalPixels(canvas, stroke, camera, viewport.dpr, previewLegacyWithV2,
+						Boolean(chunkRenderer.current))
+					: undefined;
 				if (commitStroke(stroke)) {
+					if (geometry) {
+						const stored = useInkStore.getState().strokesByTarget[targetId]?.at(-1);
+						const prepared = strokeGeometryCache.setGeometry(
+							stored?.id === stroke.id ? stored : stroke,
+							strokeGeometryZoomBucket(stroke, camera.zoom, previewLegacyWithV2),
+							geometry,
+							previewLegacyWithV2,
+						);
+						if (pixels) {
+							committedPixels.current.set(stroke.id, retainCommittedCapsulePixels(prepared, pixels));
+						}
+					}
 					observeStylusStroke(stroke.pointerType ?? "");
 					sync?.machine.recordLocalStroke(stroke.id);
 					onUserInteract?.(liveCamera.current);
 					if (strokeComplete) queueMathAnswer(stroke);
-				}
+				} else if (pixels) pixels.canvas.width = pixels.canvas.height = 0;
 			}
 		} else if (current.kind === "shape") {
 			setWriting(false);
@@ -8244,7 +8319,10 @@ function InkCanvasTarget({
 				<canvas
 					ref={selectionCanvas}
 					className="ink-static-canvas ink-selected-strokes"
-					style={finiteCanvasStyle}
+					style={finiteCanvasStyle ? ({
+						"--selected-ink-viewport-width": `${finiteCanvasStyle.width}px`,
+						"--selected-ink-viewport-height": `${finiteCanvasStyle.height}px`,
+					} as React.CSSProperties) : undefined}
 					aria-hidden="true"
 				/>
 			)}

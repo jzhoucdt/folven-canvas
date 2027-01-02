@@ -1,11 +1,12 @@
 import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure } from '../engine/pressure';
-import type { SnappedShape, Stroke } from '../types/ink';
+import type { BBox, SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
 import { decimatePointsForZoom } from '../engine/lod';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 import { strokeGeometryCache } from './strokeGeometryCache';
+import { fillLongCapsuleStroke } from './capsuleRaster';
 import { getCompactPointsBacking, isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 
 const darkSurfaceColors = new Map<string, string>();
@@ -249,6 +250,7 @@ export function drawStroke(
   opaqueComposite = false,
   previewLegacyWithV2 = false,
   compactGeometryAfterPathCache = false,
+  raster?: { deviceClip?: BBox; path?: Path2D },
 ): void {
   const { brush, snappedShape, shape } = stroke;
   if (!shape && !stroke.points.length) return;
@@ -258,14 +260,18 @@ export function drawStroke(
   const style = strokeStyle(stroke);
   ctx.globalAlpha = opaqueComposite ? 1 : style.opacity * layerOpacity * (dimmed ? .34 : 1);
   if (!opaqueComposite && brush.kind === 'highlighter' && !shape) ctx.globalCompositeOperation = isDarkSurface ? 'screen' : 'multiply';
-  let path = cache
+  let path = raster?.path ?? (cache
     ? (geometry ? strokeGeometryCache.getPathForGeometry(stroke, geometry) : strokeGeometryCache.getPath(stroke, 1, previewLegacyWithV2))
-    : undefined;
+    : undefined);
   const pencilGrain = !opaqueComposite && brush.kind === 'pencil' && !snappedShape && !shape;
   let prepared = geometry ?? (cache ? strokeGeometryCache.getGeometry(stroke, 1, previewLegacyWithV2) : undefined);
   if (!prepared && (!path || pencilGrain)) {
     const rawPrepared = prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 });
     prepared = cache ? strokeGeometryCache.setGeometry(stroke, 1, rawPrepared, previewLegacyWithV2) : rawPrepared;
+  }
+  if (!raster?.path && style.fill && fillLongCapsuleStroke(ctx, prepared, raster?.deviceClip, color)) {
+    ctx.restore();
+    return;
   }
   if (!path) {
     path = new Path2D();
