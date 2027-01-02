@@ -51,7 +51,10 @@
   background: var(--accent-soft);
   color: var(--accent);
 }
-.ink-capsule-wheel-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ink-capsule-wheel-pill:focus-visible {
+  outline-offset: -2px;
+  box-shadow: inset 0 0 0 4px var(--fv-focus-inner);
+}
 
 @media (max-width: 480px) {
   :root { --pen-dock-inset: max(12px, env(safe-area-inset-bottom)); }

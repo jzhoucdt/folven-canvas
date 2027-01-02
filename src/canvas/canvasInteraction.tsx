@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
+import { announceLiveMessage } from '../components/LiveAnnouncer';
 import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
 import { canEditWorkspaceContent } from '../store/collabStore';
 import { resolveFocusedContext } from '../store/focusedContext';
@@ -112,6 +113,7 @@ function useInteraction(onOpenPdf: (file: File) => void) {
   const getSelection = useCallback((target: CanvasTargetId) => commands.current.get(target)?.selection(), []);
   const notify = useCallback((message: string) => {
     setStatus(message);
+    announceLiveMessage(message);
     clearTimeout(statusTimer.current);
     statusTimer.current = window.setTimeout(() => setStatus(''), 2800);
   }, []);

@@ -241,7 +241,7 @@ function AppearanceSettings() {
       <Row label={t('settings.appearance.uiScale')} desc={t('settings.appearance.uiScaleDesc')}>
         <LiquidSegmented compact ariaLabel={t('settings.appearance.uiScale')} value={theme.uiScale} onChange={(uiScale) => setTheme({ uiScale })}
           options={([[100, t('settings.appearance.uiScale100')], [110, t('settings.appearance.uiScale110')], [120, t('settings.appearance.uiScale120')]] as const).map(([value, label]) => ({
-            value, label, dataProps: { 'data-ui-scale-option': String(value), 'aria-pressed': String(theme.uiScale === value) },
+            value, label, dataProps: { 'data-ui-scale-option': String(value) },
           }))} />
       </Row>
     </Section>

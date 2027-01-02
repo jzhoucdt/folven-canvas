@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { inkDb } from '../../db/inkDb';
@@ -58,10 +58,21 @@ it('loads the newly visible PDF when a read-only public share guest switches tab
     expect(visiblePanes).toHaveLastReturnedWith([{ paneId: group.id, resourceId: first.id }]);
     expect(loadPdf).toHaveBeenCalledExactlyOnceWith(share, expect.objectContaining({ docId: first.id, sha256: first.sourceSha256 }));
 
-    const secondTab = view.getByRole('tab', { name: 'Second chapter' });
-    fireEvent.click(secondTab);
+    const tabs = within(view.getByRole('navigation', { name: '标签' }));
+    const firstTab = tabs.getByRole('button', { name: 'First chapter' });
+    const secondTab = tabs.getByRole('button', { name: 'Second chapter' });
+    expect(firstTab.getAttribute('aria-current')).toBe('page');
+    expect(secondTab.tabIndex).toBe(0);
 
-    expect(secondTab.getAttribute('aria-selected')).toBe('true');
+    secondTab.focus();
+    fireEvent.keyDown(secondTab, { key: 'ArrowLeft' });
+    expect(document.activeElement).toBe(firstTab);
+    fireEvent.keyDown(firstTab, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(secondTab);
+
+    expect(secondTab.getAttribute('aria-current')).toBe('page');
+    const pane = view.getByRole('region', { name: 'Second chapter' });
+    expect(secondTab.getAttribute('aria-controls')).toBe(pane.id);
     expect(visiblePanes).toHaveLastReturnedWith([{ paneId: group.id, resourceId: second.id }]);
     const viewer = await view.findByTestId('pdf-viewer');
     expect(viewer.textContent).toBe(second.id);

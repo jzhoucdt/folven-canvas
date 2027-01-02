@@ -179,6 +179,32 @@ export type LibraryFilter =
 	| { kind: "all" | "recent" | "starred" | "trash" | "shared" }
 	| { kind: "folder" | "tag"; value: string };
 
+export function getLibraryFilterTitle(
+	filter: LibraryFilter,
+	folders: readonly Folder[],
+	t: (key: MessageKey) => string,
+): string {
+	switch (filter.kind) {
+		case "folder":
+			return (
+				folders.find((folder) => folder.id === filter.value)?.name ??
+				t("library.folderFallback")
+			);
+		case "tag":
+			return `#${filter.value}`;
+		case "recent":
+			return t("library.recent");
+		case "starred":
+			return t("library.favorites");
+		case "trash":
+			return t("library.trash");
+		case "shared":
+			return t("library.shared");
+		case "all":
+			return t("library.allDocuments");
+	}
+}
+
 export type LibrarySort = "recent" | "updated" | "created" | "title";
 const sortOptionKeys: readonly { value: LibrarySort; labelKey: MessageKey }[] =
 	[
@@ -465,10 +491,10 @@ export function WorkspaceTabs() {
 		() => shelfSummaries(documents, openIds),
 		[documents, openIds],
 	);
-	const strip = useRef<HTMLDivElement>(null);
+	const strip = useRef<HTMLElement>(null);
 	useEffect(() => {
 		const list = strip.current;
-		const selected = list?.querySelector('[aria-selected="true"]');
+		const selected = list?.querySelector('[aria-current="page"]');
 		if (!list || !selected) return;
 		const revealSelected = () =>
 			selected.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -479,10 +505,9 @@ export function WorkspaceTabs() {
 		return () => observer.disconnect();
 	}, [active, openIds]);
 	return (
-		<div
+		<nav
 			ref={strip}
 			className="ink-workspace-tabs flex min-w-0 items-center gap-1 overflow-x-auto"
-			role="tablist"
 			aria-label={t("library.tabsAria")}
 		>
 			{openIds.map((id) => {
@@ -499,8 +524,7 @@ export function WorkspaceTabs() {
 				return (
 					<div
 						key={id}
-						role="tab"
-						aria-selected={selected}
+						data-active={selected ? "true" : "false"}
 						draggable
 						onDragStart={(event) => {
 							event.dataTransfer.setData("application/x-inkos-tab", id);
@@ -551,7 +575,7 @@ export function WorkspaceTabs() {
 					</div>
 				);
 			})}
-		</div>
+		</nav>
 	);
 }
 
@@ -2731,20 +2755,7 @@ export function LibraryView({
 			},
 		];
 	};
-	const title =
-		filter.kind === "folder"
-			? (activeFolder?.name ?? t("library.folderFallback"))
-			: filter.kind === "tag"
-				? `#${filter.value}`
-				: filter.kind === "recent"
-					? t("library.recent")
-					: filter.kind === "starred"
-						? t("library.favorites")
-						: filter.kind === "trash"
-							? t("library.trash")
-							: filter.kind === "shared"
-								? t("library.shared")
-								: t("library.allDocuments");
+	const title = getLibraryFilterTitle(filter, folders, t);
 	const sharedVisible = sharedItems.filter((item) =>
 		`${item.title} ${item.owner_name ?? ""}`
 			.normalize("NFKC")
@@ -3085,7 +3096,7 @@ export function LibraryView({
 					onClick={() => setSidebarOpen(false)}
 				/>
 			)}
-			<main
+			<div
 				className="lib-fullbleed-stage"
 				onDragOver={(event) => {
 					if (onImportFolders && hasWorkspaceFileDrag(event.dataTransfer))
@@ -4227,7 +4238,7 @@ export function LibraryView({
 						/>
 					</LiquidSurface>
 				)}
-			</main>
+			</div>
 			{folderContextMenu && (
 				<FolderContextMenu
 					state={folderContextMenu}

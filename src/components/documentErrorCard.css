@@ -67,7 +67,6 @@ html.dark .document-error-card {
   background: var(--ink-surface, var(--surface));
   color: var(--ink-text-primary, var(--text-primary));
   font-size: 13.5px;
-  outline: none;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
@@ -78,6 +77,10 @@ html.dark .document-error-card {
 .document-error-password-input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.document-error-password-input:focus-visible {
+  box-shadow: 0 0 0 2px var(--fv-focus-inner);
 }
 
 .document-error-password-error {

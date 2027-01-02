@@ -189,4 +189,3 @@ body:has(.ink-cloud-auth-dialog[data-cloud-captcha])::after {
   background: var(--fv-accent-fill);
   color: var(--fv-accent-text-on) !important;
 }
-.ink-cloud-auth-dialog :focus-visible { outline-color: var(--fv-focus-ring); }

@@ -9,19 +9,6 @@
  *  - Keyboard-only focus rings + Visually-Silent InkWritingLock
  * ============================================================================ */
 
-button:focus,
-input:focus,
-select:focus,
-[tabindex]:focus {
-  outline: none;
-}
-html.is-kbd-nav button:focus-visible,
-html.is-kbd-nav input:focus-visible,
-html.is-kbd-nav select:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2.5px var(--accent-ring);
-}
-
 .ink-material-l2 {
   -webkit-backdrop-filter: blur(var(--mat-l2-blur)) saturate(var(--mat-l2-saturate)) brightness(var(--mat-l2-brightness));
   backdrop-filter: blur(var(--mat-l2-blur)) saturate(var(--mat-l2-saturate)) brightness(var(--mat-l2-brightness));
@@ -76,6 +63,9 @@ html.is-kbd-nav select:focus-visible {
     inset 0 0.5px 0 0 var(--lg-rim-top),
     var(--lg-shadow-md);
 }
+.lg-control:focus-visible {
+  box-shadow: 0 0 0 2px var(--fv-focus-inner), inset 0 0.5px 0 0 var(--lg-rim-top), var(--lg-shadow-md);
+}
 
 /* ── Tier 3: Pure Quartz Crystal / Smoked Obsidian Active Lenses ──────────── */
 .lg-lens {
@@ -84,6 +74,13 @@ html.is-kbd-nav select:focus-visible {
   backdrop-filter: blur(var(--lg-lens-blur)) saturate(var(--lg-lens-sat));
   border: 1px solid var(--lg-outer-border);
   box-shadow:
+    inset 0 0.75px 0.75px 0 var(--lg-rim-top),
+    inset 0 -0.5px 1px 0 rgba(0, 0, 0, 0.04),
+    var(--lg-shadow-compass);
+}
+.lg-lens:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--fv-focus-inner),
     inset 0 0.75px 0.75px 0 var(--lg-rim-top),
     inset 0 -0.5px 1px 0 rgba(0, 0, 0, 0.04),
     var(--lg-shadow-compass);
@@ -638,7 +635,6 @@ html.dark .lg-switch:is([aria-checked="true"], [data-checked="true"]) {
   width: 100%;
   height: 100%;
   margin: 0;
-  opacity: 0;
   cursor: pointer;
   touch-action: pan-y;
   z-index: 4;
@@ -649,10 +645,6 @@ html.dark .lg-switch:is([aria-checked="true"], [data-checked="true"]) {
 }
 .lg-switch-input:disabled {
   cursor: not-allowed;
-}
-html.is-kbd-nav .lg-switch:has(> .lg-switch-input:focus-visible) {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 2px;
 }
 .lg-switch-thumb {
   position: relative;
@@ -792,9 +784,23 @@ html.dark .lg-slider-track,
   width: 100%;
   height: 100%;
   margin: 0;
-  opacity: 0;
   cursor: pointer;
   z-index: 4;
+}
+
+@supports selector(:has(*)) {
+  .lg-switch-input,
+  .lg-glass-slider input[type="range"] {
+    opacity: 0;
+  }
+
+  .lg-switch:has(> .lg-switch-input:focus-visible),
+  .lg-glass-slider:has(> input[type="range"]:focus-visible) {
+    border-radius: var(--r-pill);
+    outline: 2px solid var(--fv-focus-outer);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--fv-focus-inner);
+  }
 }
 
 .lg-segmented-lens.is-liquid-open::before,
@@ -928,10 +934,8 @@ body:has(.ink-cloud-auth-dialog[data-cloud-captcha])::after {
   color: var(--ink-text-primary);
 }
 
-html.is-kbd-nav :is(.ink-dialog-close-btn, .ink-glass-input):focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 2px;
-  box-shadow: none;
+.ink-dialog-close-btn:focus-visible {
+  box-shadow: 0 0 0 2px var(--fv-focus-inner), inset 0 0.5px 0 var(--lg-rim-top), var(--lg-shadow-sm);
 }
 
 .lg-select-trigger {

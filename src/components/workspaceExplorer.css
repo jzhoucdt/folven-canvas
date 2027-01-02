@@ -225,8 +225,8 @@
 .workspace-explorer-row-main:focus-visible,
 .workspace-explorer-header button:focus-visible,
 .workspace-explorer-icon:focus-visible {
-  outline: 1px solid var(--accent-ring);
-  outline-offset: -1px;
+  outline-offset: -2px;
+  box-shadow: inset 0 0 0 4px var(--fv-focus-inner);
 }
 
 .workspace-explorer-label {
@@ -435,7 +435,6 @@
   border-radius: 6px;
   background: var(--lg-well-bg);
   color: var(--ink-text-primary);
-  outline: none;
   user-select: text;
 }
 
@@ -444,7 +443,6 @@
   inset-block: 10px;
   inset-inline-end: -6px;
   width: 10px;
-  outline: none;
   cursor: col-resize;
   touch-action: none;
 }

@@ -1,9 +1,10 @@
 import { ArrowLeft, ArrowRight, Clock, FileCode2, FileText, Folder, Globe, Hash, Image as ImageIcon, Link2, LoaderCircle, PenTool, Pin, Search, Sparkles, Video, X, Zap, type LucideIcon } from 'lucide-react';
 import { liveQuery } from 'dexie';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isSearchableFtsQuery, searchFts, type FtsEntry } from '../db/ftsIndex';
 import { inkDb } from '../db/inkDb';
 import { indexPdfDocument } from '../db/pdfTextIndex';
+import { useI18n } from '../i18n';
 import { focusOrOpenDockResource, openTab, removeRecent, updateDocument } from '../store/library';
 import { openResourceAnchor } from '../store/spatialLinkNavigation';
 import { formatSpatialAnchorLabel } from '../store/spatialLinks';
@@ -20,6 +21,10 @@ type Action = { label: string; keywords?: string; run(): void };
 type Group = '操作' | '最近打开' | '文档' | '文件夹' | '标签' | '工作区资源' | '空间链接' | FtsEntry['source'];
 type Result = Action & { id: string; group: Group; doc?: InkDocument; entry?: FtsEntry; excerpt?: string; location?: string; keepOpen?: boolean; icon?: LucideIcon };
 type SourceFilter = 'all' | FtsEntry['source'];
+
+function resultKey(result: Result) {
+  return `${result.group}:${result.id}`;
+}
 
 function fuzzyScore(value: string, query: string): number {
   const text = value.normalize('NFKC').toLowerCase();
@@ -97,6 +102,8 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
   onClose(): void; actions: Action[]; onFilter(filter: LibraryFilter): void; onJump(entry: FtsEntry): void; activePdf?: InkDocument;
   onInsertDocRef?(docId: string): void;
 }) {
+  const { t } = useI18n();
+  const listId = useId();
   const documents = useInkStore((state) => state.documents);
   const folders = useInkStore((state) => state.folders);
   const recentIds = useInkStore((state) => state.recentIds);
@@ -105,12 +112,13 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
   const spatialLinks = useInkStore((state) => state.spatialLinks);
   const [persistedLinks, setPersistedLinks] = useState<SpatialLink[]>([]);
   const [query, setQuery] = useState('');
-  const [index, setIndex] = useState(0);
+  const [activeResult, setActiveResult] = useState<string>();
   const [filter, setFilter] = useState<SourceFilter>('all');
   const [selectingDocRef, setSelectingDocRef] = useState(false);
   const [matches, setMatches] = useState<{ query: string; entries: FtsEntry[] }>({ query: '', entries: [] });
   const [opener] = useState(() => typeof document === 'undefined' ? null : document.activeElement);
   const searchRowRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const lensRef = useRef<ReturnType<typeof mountSpringLens>>(null);
   useEffect(() => {
@@ -119,7 +127,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
     const cycleFocus = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || event.defaultPrevented) return;
       const controls = [...dialog.querySelectorAll<HTMLElement>('input, button:not(:disabled)')]
-        .filter((control) => control.getClientRects().length > 0);
+        .filter((control) => control.tabIndex >= 0 && control.getClientRects().length > 0);
       const from = event.shiftKey ? controls.at(0) : controls.at(-1);
       const to = event.shiftKey ? controls.at(-1) : controls.at(0);
       if (event.target === from && to) {
@@ -264,7 +272,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
         run: () => { if (workspace) void focusOrOpenDockResource(workspace.id, resource.id); },
       })),
       ...(onInsertDocRef && available.length ? [{ id: 'action:doc-ref', label: '插入文档引用卡', keywords: 'docRef reference insert card 添加到画布',
-        group: '操作' as const, keepOpen: true, run: () => { setSelectingDocRef(true); setQuery(''); setIndex(0); } }] : []),
+        group: '操作' as const, keepOpen: true, run: () => { setSelectingDocRef(true); setQuery(''); setActiveResult(undefined); } }] : []),
       ...recents.map((doc) => ({ label: doc.title, id: `recent:${doc.id}`, group: '最近打开' as const, doc, run: () => open(doc) })),
       ...documentEntries,
       ...folders.map((folder) => ({ label: folder.name, id: folder.id, group: '文件夹' as const, run: () => onFilter({ kind: 'folder', value: folder.id }) })),
@@ -275,10 +283,12 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
       .sort((a, b) => b.score - a.score).slice(0, 60).map(({ entry }) => entry) : entries.filter((entry) => selectingDocRef || entry.group !== '文档').slice(0, 40);
     return [...content.slice(0, 40), ...ranked].slice(0, 80);
   }, [activeTabId, availableById, folders, recentIds, actions, matches, onFilter, onJump, onInsertDocRef, query, filter, selectingDocRef, liveWorkspaces, documents, spatialLinks, persistedLinks]);
-  const activeIndex = Math.min(index, results.length - 1);
+  const activeIndex = Math.max(0, results.findIndex((result) => resultKey(result) === activeResult));
   const current = results[activeIndex];
+  const activeRecentDoc = !selectingDocRef && current?.group === '最近打开' ? current.doc : undefined;
   const preview = current?.entry ? current : results.find((result) => result.entry);
   const hasResults = results.length > 0;
+  const canClearRecents = !query && recentIds.some((id) => !documents.find((doc) => doc.id === id)?.pinned);
 
   useEffect(() => {
     const list = listRef.current;
@@ -297,7 +307,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
   }, [hasResults]);
   useEffect(() => {
     lensRef.current?.sync(true);
-  }, [index, results.length]);
+  }, [activeIndex, results.length]);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
@@ -311,24 +321,27 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
     result.run();
   }
   return <div className="ink-spotlight-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <LiquidSurface tier="modal" role="dialog" aria-modal="true" aria-label={selectingDocRef ? '选择引用文档' : '搜索与命令'} className="ink-command-dialog ink-spotlight-dialog">
+    <LiquidSurface tier="modal" role="dialog" aria-modal="true" aria-label={selectingDocRef ? t('command.selectDocument') : t('topbar.searchCommands')} className="ink-command-dialog ink-spotlight-dialog">
     <div ref={searchRowRef} className="ink-spotlight-search">
       {selectingDocRef ? <LiquidPillButton iconOnly variant="subtle" size="sm" aria-label="返回命令"
-        className="shrink-0" onClick={() => { setSelectingDocRef(false); setQuery(''); setIndex(0); }}>
+        className="shrink-0" onClick={() => { setSelectingDocRef(false); setQuery(''); setActiveResult(undefined); }}>
         <ArrowLeft size={15} strokeWidth={1.5} aria-hidden="true" />
       </LiquidPillButton> : <Search className="ink-spotlight-search-icon" size={17} strokeWidth={1.5} aria-hidden="true" />}
-      <input key={selectingDocRef ? 'doc-ref' : 'search'} autoFocus autoComplete="off" aria-label={selectingDocRef ? '搜索要引用的文档' : '搜索文档和内容'}
+      <input key={selectingDocRef ? 'doc-ref' : 'search'} ref={searchRef} autoFocus autoComplete="off"
+        role="combobox" aria-autocomplete="list" aria-expanded={hasResults} aria-controls={hasResults ? listId : undefined}
+        aria-activedescendant={hasResults ? `${listId}-${activeIndex}` : undefined}
+        aria-label={selectingDocRef ? t('command.searchDocument') : t('command.search')}
         placeholder={selectingDocRef ? '搜索要引用的文档…' : '搜索文档、PDF 正文、Markdown 笔记或手写…'} value={query}
         className="ink-spotlight-input"
-        onChange={(event) => { setQuery(event.currentTarget.value); setIndex(0); }}
+        onChange={(event) => { setQuery(event.currentTarget.value); setActiveResult(undefined); }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || !results.length) return;
           if (event.key === 'Enter') { event.preventDefault(); run(current ?? results[0]); }
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             const next = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
-            setIndex(next);
-            document.getElementById(`ink-command-result-${next}`)?.scrollIntoView?.({ block: 'nearest' });
+            setActiveResult(resultKey(results[next]));
+            document.getElementById(`${listId}-${next}`)?.scrollIntoView?.({ block: 'nearest' });
           }
         }} />
       <kbd className="ink-spotlight-escape font-mono-tabular">ESC</kbd>
@@ -338,7 +351,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
     </div>
     {!selectingDocRef && <div className="ink-spotlight-filters">
       <div className="ink-spotlight-source-scroll">
-        <LiquidSegmented compact ariaLabel="内容来源" value={filter} onChange={(next) => { setFilter(next); setIndex(0); }}
+        <LiquidSegmented compact ariaLabel="内容来源" value={filter} onChange={(next) => { setFilter(next); setActiveResult(undefined); }}
           options={sources.map((source) => ({ value: source.id, label: source.label }))} />
       </div>
       <span className="ink-spotlight-count font-mono-tabular">{results.length} 项</span>
@@ -348,7 +361,7 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
         {!results.length ? <div className="flex h-44 flex-col items-center justify-center text-center">
           <p className="m-0 text-[13px] font-medium text-[var(--ink-text-primary)]">{query ? `没有匹配「${query}」的结果` : '输入关键词开始搜索'}</p>
           {!selectingDocRef && <p className="mt-1 text-[12px] text-[var(--ink-text-secondary)]">支持 PDF 正文、Markdown / LaTeX 笔记与离线手写识别结果。</p>}
-        </div> : <div className="ink-spotlight-list" ref={listRef} role="listbox" aria-label="结果">
+        </div> : <div className="ink-spotlight-list" ref={listRef} id={listId} role="listbox" aria-label={t('command.results')}>
           <span className="lg-sel-lens lg-sel-lens-nav ink-spotlight-lens" aria-hidden="true">
             <span className="lg-refract-backdrop" data-refract-bucket="lens" />
           </span>
@@ -356,35 +369,36 @@ export function CommandPalette({ onClose, actions, onFilter, onJump, activePdf: 
             const meta = groupMeta[result.group];
             const Icon = result.icon ?? (result.doc?.kind === 'board' && result.group !== '操作' ? Sparkles : meta.icon);
             const active = position === activeIndex;
-            const doc = result.group === '最近打开' ? result.doc : undefined;
-            return <div key={`${result.group}:${result.id}`} id={`ink-command-result-${position}`} role="option" aria-selected={active}
-              onMouseEnter={() => setIndex(position)}
-              className="ink-spotlight-option group flex items-start gap-1">
-              <button type="button" onClick={() => run(result)} className="flex min-w-0 flex-1 items-start gap-2.5 px-2.5 py-2 text-left">
-                <Icon strokeWidth={1.5} aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-text-secondary)]" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-text-primary)]">{result.label}</span>
-                    <span className="font-mono-tabular shrink-0 text-[10.5px] text-[var(--ink-text-secondary)]">{result.location ?? meta.label}</span>
-                  </div>
-                  {result.excerpt && <p className={`mt-0.5 mb-0 line-clamp-2 text-[11.5px] leading-snug text-[var(--ink-text-secondary)] ${result.group === 'handwriting' ? 'font-handwriting text-[15px]' : ''}`}>{result.excerpt}</p>}
+            return <div key={resultKey(result)} id={`${listId}-${position}`} role="option" aria-selected={active}
+              onClick={() => run(result)} onMouseEnter={() => setActiveResult(resultKey(result))}
+              className="ink-spotlight-option flex w-full cursor-pointer items-start gap-2.5 px-2.5 py-2 text-left">
+              <Icon strokeWidth={1.5} aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-text-secondary)]" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[12.5px] font-medium text-[var(--ink-text-primary)]">{result.label}</span>
+                  <span className="font-mono-tabular shrink-0 text-[10.5px] text-[var(--ink-text-secondary)]">{result.location ?? meta.label}</span>
                 </div>
-              </button>
-              {doc && <div className="flex shrink-0 items-center self-center pr-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                <button type="button" title={doc.pinned ? '取消固定' : '固定'} aria-label={doc.pinned ? '取消固定' : '固定'} aria-pressed={doc.pinned}
-                  onClick={() => void updateDocument(doc.id, { pinned: !doc.pinned })}
-                  className={`flex h-6 w-6 items-center justify-center rounded-[6px] ${doc.pinned ? 'text-[var(--accent)]' : 'text-[var(--ink-text-secondary)] hover:text-[var(--ink-text-primary)]'}`}>
-                  <Pin className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" /></button>
-                <button type="button" aria-label="移出最近打开" title="移出最近打开" onClick={() => removeRecent(doc.id)}
-                  className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--ink-text-secondary)] hover:text-[var(--ink-text-primary)]">
-                  <X className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" /></button>
-              </div>}
+                {result.excerpt && <p className={`mt-0.5 mb-0 line-clamp-2 text-[11.5px] leading-snug text-[var(--ink-text-secondary)] ${result.group === 'handwriting' ? 'font-handwriting text-[15px]' : ''}`}>{result.excerpt}</p>}
+              </div>
             </div>;
           })}
         </div>}
-        {!selectingDocRef && recentIds.some((id) => !documents.find((doc) => doc.id === id)?.pinned) && !query && <div className="mt-3 border-t border-[var(--ink-border)] pt-2">
-          <button type="button" onClick={() => { removeRecent(); setIndex(0); }}
-            className="rounded-[7px] px-2 py-1.5 text-[11.5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)] hover:text-[var(--ink-text-primary)]">清除未固定的最近记录</button>
+        {!selectingDocRef && (activeRecentDoc || canClearRecents) && <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ink-border)] pt-2">
+          {activeRecentDoc && <div className="flex items-center gap-1" role="group" aria-label={t('command.recentActions', { title: activeRecentDoc.title })}>
+            <button type="button"
+              onClick={() => void updateDocument(activeRecentDoc.id, { pinned: !activeRecentDoc.pinned })}
+              className={`inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--ink-subtle)] ${activeRecentDoc.pinned ? 'text-[var(--accent)]' : 'text-[var(--ink-text-secondary)] hover:text-[var(--ink-text-primary)]'}`}>
+              <Pin className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+              <span>{t(activeRecentDoc.pinned ? 'command.unpinRecent' : 'command.pinRecent')}</span>
+            </button>
+            <button type="button" onClick={() => { searchRef.current?.focus(); removeRecent(activeRecentDoc.id); }}
+              className="inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] text-[var(--ink-text-secondary)] transition-colors hover:bg-[var(--ink-subtle)] hover:text-[var(--ink-text-primary)]">
+              <X className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+              <span>{t('command.removeRecent')}</span>
+            </button>
+          </div>}
+          {canClearRecents && <button type="button" onClick={() => { searchRef.current?.focus(); removeRecent(); setActiveResult(undefined); }}
+            className="rounded-[7px] px-2 py-1.5 text-[11.5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)] hover:text-[var(--ink-text-primary)]">{t('command.clearRecents')}</button>}
         </div>}
       </div>
       {!selectingDocRef && <aside className="ink-spotlight-preview">
