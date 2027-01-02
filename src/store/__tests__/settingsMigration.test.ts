@@ -323,3 +323,46 @@ describe('Settings migration v10 to v11', () => {
     expect(useInkStore.getState().magneticSnapEnabled).toBe(false);
   });
 });
+
+describe('Toolbar preferences', () => {
+  beforeEach(async () => {
+    await inkDb.open();
+  });
+
+  afterEach(async () => {
+    await useInkStore.getState().flushPersistence();
+    await inkDb.delete();
+    useInkStore.setState(useInkStore.getInitialState(), true);
+  });
+
+  it('defaults a fresh store to an undismissed guide and the capsule, before and after hydration', async () => {
+    const defaults = { penBoxStyle: 'capsule', wheelGuideDismissed: false };
+    expect(useInkStore.getState()).toMatchObject(defaults);
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState()).toMatchObject(defaults);
+  });
+
+  it.each([
+    [4, 'capsule', 'wheel'],
+    [11, 'wheel', 'wheel'],
+    [11, 'capsule', 'capsule'],
+  ])('hydrates version %i preference %s as %s', async (settingsVersion, storedStyle, penBoxStyle) => {
+    await inkDb.kv.put({ key: 'settings', value: { settingsVersion, penBoxStyle: storedStyle } });
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState().penBoxStyle).toBe(penBoxStyle);
+    await useInkStore.getState().flushPersistence();
+    expect(await inkDb.kv.get('settings')).toMatchObject({ value: { settingsVersion: CURRENT_SETTINGS_VERSION, penBoxStyle } });
+  });
+
+  it('persists guide dismissal together with the toolbar preference and reloads it', async () => {
+    await useInkStore.getState().hydrateFromDb();
+    const state = useInkStore.getState();
+    state.setPenBoxStyle('wheel');
+    state.dismissWheelGuide();
+    await state.flushPersistence();
+
+    useInkStore.setState(useInkStore.getInitialState(), true);
+    await useInkStore.getState().hydrateFromDb();
+    expect(useInkStore.getState()).toMatchObject({ penBoxStyle: 'wheel', wheelGuideDismissed: true });
+  });
+});

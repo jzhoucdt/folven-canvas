@@ -15,6 +15,7 @@ import { CloudAccessNoticeBanner } from './components/CloudAccessNoticeBanner';
 import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } from './components/PdfImportDialog';
 import { DocRefDestinationDialog } from './components/DocRefDestinationDialog';
 import { FloatingPenBox } from './components/FloatingPenBox';
+import type { HelpModalTab } from './components/helpCatalog';
 import { InkMark, LibraryView, type LibraryFilter } from './components/LibraryView';
 import { MobileReaderCapture, useMobileReader } from './components/MobileReaderCapture';
 import { PopoutWindowView } from './components/PopoutWindowView';
@@ -104,6 +105,24 @@ const syncUnavailableMessage = () => translate('app.connectSyncFirst');
 
 type SyncConnection = Pick<SyncConfig, 'serverUrl' | 'authToken'>;
 type SyncPass = Promise<string | Error | ManualSyncResult>;
+type WorkspaceModal = 'settings' | 'about' | 'command' | null;
+
+export function isHelpShortcutEvent(
+  event: KeyboardEvent,
+  activeModal: WorkspaceModal,
+  settings?: Pick<WorkspaceSettings, 'singleKeyShortcutsEnabled'>,
+): boolean {
+  if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || isEditing(event.target)) return false;
+  if (activeModal === 'settings' || activeModal === 'command') return false;
+  const modified = event.ctrlKey || event.metaKey;
+  const question = !modified && event.key === '?' && allowsSingleKeyShortcuts(settings);
+  const slash = modified && !event.shiftKey && (event.key === '/' || event.code === 'Slash');
+  if (!question && !slash) return false;
+  const selector = activeModal === 'about'
+    ? 'dialog[open]:not(.ink-about-dialog), [aria-modal="true"]:not(.ink-about-dialog)'
+    : 'dialog[open], [aria-modal="true"]';
+  return !document.querySelector(selector);
+}
 
 export function resolveZoomShortcutAction(
   event: KeyboardEvent,
@@ -300,8 +319,14 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const error = useInkStore((state) => state.persistenceError);
   const { setActiveTarget, status, fitCanvas, getActiveTarget, getCanvasCamera, getCanvasCenter, zoomCanvas, getSelection,
     notify, revealSearchResult } = useCanvasInteraction();
-  const [modal, setModal] = useState<'settings' | 'about' | 'command' | null>(null);
+  const [modal, setModal] = useState<WorkspaceModal>(null);
+  const [helpTab, setHelpTab] = useState<HelpModalTab>('quickstart');
   const [settingsTab, setSettingsTab] = useState<'sync' | undefined>();
+  const openHelp = useCallback((tab: HelpModalTab) => {
+    setSettingsTab(undefined);
+    setHelpTab(tab);
+    setModal('about');
+  }, []);
   useEffect(() => {
     const openSyncSettings = () => { setSettingsTab('sync'); setModal('settings'); };
     window.addEventListener('folven-open-sync-settings', openSyncSettings);
@@ -520,6 +545,18 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     window.addEventListener('keydown', keydown);
     return () => window.removeEventListener('keydown', keydown);
   }, [exportRequest, waitingForContent, mobileReader]);
+
+  useEffect(() => {
+    if (mobileReader || waitingForContent || exportRequest) return;
+    const keydown = (event: KeyboardEvent) => {
+      if (!isHelpShortcutEvent(event, modal, useInkStore.getState().workspaceSettings)) return;
+      event.preventDefault();
+      if (modal === 'about') setModal(null);
+      else openHelp('shortcuts');
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [exportRequest, waitingForContent, mobileReader, modal, openHelp]);
 
   const runSyncPass = useCallback((trigger: 'manual' | 'automatic' | 'lifecycle'): SyncPass => {
     const forceBlobReconcile = trigger === 'manual';
@@ -1301,17 +1338,24 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={closeCloudAuth}>
     <Suspense fallback={null}>
       <CloudAuthModal serverUrl={switchLoginServer} onClose={closeCloudAuth} onSuccess={() => {
-        const { serverUrl, authToken, accountId } = useInkStore.getState().workspaceSettings;
+        const { libraryReady, workspaceSettings } = useInkStore.getState();
+        const { serverUrl, authToken, accountId } = workspaceSettings;
         checkedSession.current = { serverUrl, authToken, accountId };
         setInitialSyncAttempt(undefined);
         closeCloudAuth();
-        const settings = useInkStore.getState().workspaceSettings;
-        void prepareAccountCache(settings).then(async () => {
-          await initializeLibrary();
-          await refreshLibrary();
-          await runSync('lifecycle');
-        }).catch(() => {
-          if (mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings)) {
+        const isCurrent = () => mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings);
+        void (async () => {
+          if (libraryReady) {
+            await prepareAccountCache(workspaceSettings);
+            if (isCurrent()) await refreshLibrary();
+          } else {
+            await initializeLibrary();
+            // An initialization already in flight may have captured the previous account.
+            if (isCurrent() && !useInkStore.getState().libraryReady) await initializeLibrary();
+          }
+          if (isCurrent()) await runSync('lifecycle');
+        })().catch(() => {
+          if (isCurrent()) {
             setInitialSyncAttempt({ serverUrl, authToken });
             notify('无法载入本机账号缓存');
           }
@@ -1417,7 +1461,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       onOpen={open} historyTarget={historyTarget} onScratchpad={onScratchpad}
       onSync={runManualSync} onCancelSync={cancelSync}
       onSyncForShare={syncForShare}
-      onSettings={() => setModal('settings')} onAbout={() => setModal('about')} onExport={exportActive} onCommand={() => setModal('command')}
+      onSettings={() => setModal('settings')} onAbout={() => openHelp('quickstart')} onExport={exportActive} onCommand={() => setModal('command')}
       onCloudAuth={showCloudAuth} onAttachResource={doc ? () => void attachToWorkspace(doc.id) : undefined} />
     <main className="ink-workspace" onContextMenuCapture={(event) => {
       if (event.target instanceof Element && event.target.closest('[data-spatial-link-badge], [data-dock-tab-id], [data-wheel-slot], [data-folder-context-trigger]')) return;
@@ -1458,7 +1502,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         onResetPdfMode={pdfMode ? () => rememberPdfMode() : undefined}
         onExport={(documents, folderName) => setExportRequest({ documents, forceZip: Boolean(folderName), folderName })} onSync={runManualSync}
         onExportAll={openBackupExport}
-        onSettings={() => setModal('settings')} onAbout={() => setModal('about')} onCommand={() => setModal('command')}
+        onSettings={() => setModal('settings')} onAbout={() => openHelp('quickstart')} onCommand={() => setModal('command')}
         onCloudAuth={showCloudAuth} onCancelSync={cancelSync}
         onAttach={(id) => void attachToWorkspace(id)} onAttachFiles={attachFromShelf} onAttachInitialFiles={attachInitialFiles}
         onAttachFolders={importFolders} onImportFolders={importFoldersOnShelf} />}
@@ -1532,7 +1576,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       <Suspense fallback={
         <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">{t('app.loadingSettings')}</LiquidSurface>
       }>
-        <SettingsModal initialTab={settingsTab} onClose={() => { setModal(null); setSettingsTab(undefined); }} onSync={() => void runSync()} onAbout={() => setModal('about')}
+        <SettingsModal initialTab={settingsTab} onClose={() => { setModal(null); setSettingsTab(undefined); }} onSync={() => void runSync()}
+          onAbout={() => openHelp('about')} onOpenShortcuts={() => openHelp('shortcuts')}
           onBackupExport={openBackupExport}
           externalDriveWorkspace={docId ? { workspaceId: docId, onAttachFiles: attachToActiveWorkspace, onMounted: (resource) => {
             void focusOrOpenDockResource(docId, resource.id).catch(() => notify('无法打开已添加的云盘资料'));
@@ -1543,7 +1588,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
           }} updater={updater} />
       </Suspense>
     </ModalErrorBoundary>}
-    {modal === 'about' && <AboutModal onClose={() => setModal(null)} updater={updater} />}
+    {modal === 'about' && <AboutModal initialTab={helpTab} onClose={() => setModal(null)} updater={updater} />}
     {modal === 'command' && <CommandPalette activePdf={activeReader?.kind === 'pdf' ? activeReader : undefined} onClose={() => setModal(null)}
       onFilter={navigateLibrary} onJump={jumpToSearchResult} onInsertDocRef={insertDocRef} actions={[
       { label: t('app.newWorkspace'), keywords: 'new board 白板 canvas', run: () => void addBoard().catch(() => notify(translate('app.newWorkspaceFailed'))) },
@@ -1553,6 +1598,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       ...(doc ? [{ label: t('topbar.newBlockDoc'), keywords: 'new blockdoc notion', run: newBlockDocument }] : []),
       ...(doc ? [{ label: t('topbar.export'), keywords: 'export', run: exportActive }] : []),
       { label: t('settings.title'), keywords: 'settings', run: () => setModal('settings') },
+      { label: t('help.title'), keywords: 'help shortcuts gestures guide about 帮助 快捷键 手势 快速上手 关于', run: () => openHelp('shortcuts') },
       { label: t('app.toggleZen'), keywords: 'zen', run: () => useInkStore.getState().toggleZenMode() },
     ]} />}
     {docRefSource && <DocRefDestinationDialog source={docRefSource} onClose={() => setDocRefSource(null)} />}

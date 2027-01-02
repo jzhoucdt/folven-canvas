@@ -25,6 +25,7 @@ import { guestDockLayoutDiffers, guestDockStorageKey, getGuestDockOverride, init
 import { documentReferenceWorkspace, openDocumentReference, openResourceAnchor } from '../store/spatialLinkNavigation';
 import { addBlockDocument } from '../store/blockDocuments';
 import { BlockDocumentPane } from '../blocknote/blockWorkspace';
+import { createAndOpenBlockDocument } from '../store/blockDocuments';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
 import { buildWorkspaceVideoPlaylist, resolveAdjacentVideo, type WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
@@ -36,6 +37,7 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInk
 import { setCurrentReaderPage } from '../store/focusedContext';
 import { readCanvasCamera, saveCanvasCamera } from '../store/canvasCameraStore';
 import { applyRemoteSessionState } from '../sync/sessionHandoff';
+import { useInertRef } from '../utils/useInert';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { registerWorkspacePreview, WorkspaceSyncContext, WorkspaceSyncStateMachine } from '../sync/workspaceSyncUiState';
 import { createSyncClient, documentIdForTarget, SyncHttpError, type BlobDownloadProgress } from '../sync/syncClient';
@@ -266,6 +268,7 @@ interface PaneContentProps {
   onClosePane?(paneId: string, tabId?: string): void;
   registerFit?(fit: (() => void) | null): void;
   onExportPages?(docId: string, pages: number[]): void;
+  onImportMedia?(): unknown;
   onImportPageFrames?(docId: string, pages: readonly ImportPageSize[]): Promise<void>;
   onShowImportCanvas?(paneId: string): Promise<void>;
   onCanvasZoom?(zoom: number): void;
@@ -354,7 +357,7 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
 });
 
 const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
-  organizerOpen, onOrganizerToggle, onRetryBlob, onRelinkDocument, onClosePane, registerFit, onExportPages, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
+  organizerOpen, onOrganizerToggle, onRetryBlob, onRelinkDocument, onClosePane, registerFit, onExportPages, onImportMedia, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
   onQuickStartImport, onQuickStartBlockNote, onEmptyPaneImport, onEmptyPaneCanvas, onEmptyPaneBlockNote,
   resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
@@ -427,7 +430,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
 
   if (resource.kind === 'blockdoc') {
     return <div className="study-pane-content" onPointerDownCapture={onFocus} onFocusCapture={onFocus}>
-      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing} />
+      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing}
+        onImportMedia={!readOnly && !previewing ? onImportMedia : undefined} />
     </div>;
   }
   if (resource.kind === 'video' || resource.kind === 'image' || resource.kind === 'web') {
@@ -709,6 +713,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   pptxToast, onDismissPptxToast, preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
   registerFit, onAuthExpired, onExportPages, readOnly: readOnlyProp = false, onCanvasZoom, renderDockTabActions, popout,
   incomingNavigation, enablePopout = false, allowedResourceIds, shareScopeKey }: StudyWorkspaceViewProps) {
+  const { t: translate } = useI18n();
   const workspaceDocs = useWorkspaceDocuments(rootDoc, allDocuments);
   const guest = useCollabStore((state) => state.mode === 'guest' && state.workspaceId === rootDoc.id);
   const activeShareToken = useCollabStore((state) => state.mode === 'guest' && state.workspaceId === rootDoc.id ? state.shareToken : null);
@@ -801,6 +806,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const [linkName, setLinkName] = useState('');
   const [restoreStatus, setRestoreStatus] = useState<TimeMachineRestoreStatus | null>(null);
   const restoring = restoreStatus?.kind === 'running';
+  const restoringPanesRef = useInertRef(restoring);
   const restoreRequest = useRef<AbortController | null>(null);
   const [previewCanvasZoom, setPreviewCanvasZoom] = useState(1);
   const fitReader = useRef<(() => void) | null>(null);
@@ -1513,6 +1519,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onRelinkDocument={!readOnly && !previewing && !restoring && !guest ? relinkDocument : undefined}
       onClosePane={handleClosePane} registerFit={registerReaderFit} thumbnailConcurrency={thumbnailConcurrency}
       onExportPages={onExportPages ? exportPanePages : undefined}
+      onImportMedia={!browseOnly && !previewing ? onImport : undefined}
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
       onQuickStartImport={!browseOnly && onImport ? handleQuickStartImport : undefined}
@@ -1594,7 +1601,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           focusedTarget={focusedTarget} readerId={focusedReader?.id} />
       </>}
       {popout && focusedGroup ? renderGroup(focusedGroup) : <div className="study-workspace-stage">
-        <div className="study-workspace-panes" inert={restoring}>
+        <div ref={restoringPanesRef} className="study-workspace-panes" inert={restoring}>
           {config.mode !== 'quick-pdf' && <WorkspaceExplorer workspaceId={doc.id} config={config} documents={documents} onAttach={onImport} readOnly={readOnly}
             allowExternalFolderManagement={!guest && !readOnly}
             allowedResourceIds={allowedResourceIds} onAttachFiles={onAttachFiles} onImportFolders={onImportFolders}
@@ -1611,6 +1618,9 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
                 void addNamedCanvasToWorkspace(doc.id, DEFAULT_GLOBAL_CANVAS_TITLE)
                   .then((resource) => focusOrOpenDockResource(doc.id, resource.id)).catch(() => notify('无法新建画布'));
               }}><Plus size={15} />新建画布</LiquidPillButton>
+              {!previewing && <LiquidPillButton variant="subtle" onClick={() => {
+                void createAndOpenBlockDocument(doc.id).catch(() => notify(translate('workspace.createBlockDocFailed')));
+              }}><Plus size={15} aria-hidden />{translate('topbar.newBlockDoc')}</LiquidPillButton>}
             </div>}
             </div> : <DockViewport root={config.dockRoot} preset={config.dockPreset} renderGroup={renderGroup} onResize={resize} layoutReadOnly={false} />}
         </div>

@@ -1,6 +1,6 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
 import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl, isTauriLocalOrigin } from '../config/tauriOrigin';
+import { invokeTauri, isTauriRuntime } from '../runtime/tauriIpc';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import { getGuestSyncAccount, isSameTrustedOrigin, type ShareAuthHeaders } from '../sync/syncClient';
 import type { BBox, Stroke, WorkspaceSettings } from '../types/ink';
@@ -239,7 +239,7 @@ const isLocalHostname = (hostname: string) => ['localhost', '127.0.0.1', '[::1]'
 type WorkspaceOcrSettings = Pick<WorkspaceSettings, 'serverUrl' | 'authToken'> & { ocrBackendUrl?: string };
 
 function localWebBackend(): boolean {
-  if (typeof window === 'undefined' || isTauri() || isTauriLocalOrigin(window.location.href)) return false;
+  if (typeof window === 'undefined' || isTauriRuntime() || isTauriLocalOrigin(window.location.href)) return false;
   const { hostname, protocol } = window.location;
   return ['http:', 'https:'].includes(protocol) && (import.meta.env.DEV || isLocalHostname(hostname));
 }
@@ -348,7 +348,7 @@ export function getWorkspaceMathEvalEndpoints(settings: WorkspaceOcrSettings): {
       const endpoint = serviceEndpoint(url, mathEvalPath, noBrowser ? 'http://localhost' : undefined);
       return url && endpoint ? [{ endpoint, relative: isRootRelative(url) }] : [];
     })[0];
-  if (!configured) return { endpoints: isTauri() ? [loopbackMathEndpoint] : [] };
+  if (!configured) return { endpoints: isTauriRuntime() ? [loopbackMathEndpoint] : [] };
   const { endpoint, relative } = configured;
   const endpoints = [relative ? `${endpoint.pathname}${endpoint.search}` : endpoint.href];
   if ((relative || isLocalHostname(endpoint.hostname)) && endpoint.href !== loopbackMathEndpoint) endpoints.push(loopbackMathEndpoint);
@@ -368,7 +368,7 @@ function availablePayload(result: unknown, clusterId: string, rejectUnavailable 
 
 export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
   const { shareHeaders } = options;
-  const native = !shareHeaders && useCollabStore.getState().mode !== 'guest' && isTauri();
+  const native = !shareHeaders && useCollabStore.getState().mode !== 'guest' && isTauriRuntime();
   return {
     async recognize(cluster, signal) {
       signal?.throwIfAborted();
@@ -386,7 +386,7 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
         };
         if (native && (!endpoint || Date.now() >= (sidecarRetryAt.get(options.engine) ?? 0))) {
           try {
-            const result = await invoke<OcrPayload>('run_local_ocr_cluster', { request });
+            const result = await invokeTauri('run_local_ocr_cluster', { request });
             signal?.throwIfAborted();
             const payload = availablePayload(result, cluster.clusterId, options.rejectUpstreamFailures && !endpoint);
             if (payload) {
