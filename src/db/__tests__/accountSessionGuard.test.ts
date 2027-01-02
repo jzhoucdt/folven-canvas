@@ -112,9 +112,12 @@ describe('account session guard', () => {
   it('wipes cached sources, snapshots, metadata and queued operations and preserves device workspaces', async () => {
     useInkStore.setState({ workspaceSettings: sessionA, hydrated: true });
     await seed(sessionA.accountId);
+    await inkDb.chunkBlobs.bulkPut(['chunk-snapshot:private:content', 'chunk-snapshot:device:content', 'migration-content']
+      .map((contentHash) => ({ contentHash, createdAt: 1, data: new ArrayBuffer(0) })));
     await initializeLibrary();
     await signOutAccount('wipe');
     expect(await inkDb.documents.toCollection().primaryKeys()).toEqual(['device']);
+    expect(await inkDb.chunkBlobs.toCollection().primaryKeys()).toEqual(['chunk-snapshot:device:content', 'migration-content']);
     for (const table of [inkDb.folders, inkDb.notes, inkDb.blobs, inkDb.blob_chunks, inkDb.thumbnails,
       inkDb.syncOps, inkDb.workspaceSnapshots]) expect(await table.count()).toBe(0);
     expect(await inkDb.kv.get('workspace-sync:scope-a')).toBeUndefined();

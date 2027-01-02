@@ -1,3 +1,4 @@
+import { chunkSnapshotBlobPrefix } from '../boardStore/chunkTimeMachine';
 import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type CachedFolder, type InkOSDB } from './inkDb';
 import { workspaceContentScope, workspaceContainsTarget } from './workspaceContent';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
@@ -582,6 +583,11 @@ export async function purgeAccountLocalCache(accountId?: string | null, db = per
     const keptIds = new Set(remaining.map(({ id }) => id));
     const keptFolders = new Set(folders.filter(({ id }) => !folderIds.has(id)).map(({ id }) => id));
     const removeId = (id: string) => ids.has(id) || (all && !keptIds.has(id));
+    const chunkBlobKeys = await db.chunkBlobs.where(':id').startsWith(chunkSnapshotBlobPrefix).primaryKeys();
+    const chunkBlobsToDelete = chunkBlobKeys.filter((key) => {
+      const separator = key.indexOf(':', chunkSnapshotBlobPrefix.length);
+      return separator !== -1 && removeId(decodeURIComponent(key.slice(chunkSnapshotBlobPrefix.length, separator)));
+    });
     const snapshotMetaPrefix = 'workspace-snapshot-meta:v1:';
     const snapshotMediaPrefix = 'snapshot-media:';
     const snapshotMediaToKeep = new Set<string>();
@@ -610,6 +616,9 @@ export async function purgeAccountLocalCache(accountId?: string | null, db = per
           (documentId ? ids.has(documentId) || folderIds.has(documentId) : all);
       }).delete(),
       db.ftsEntries.filter(({ docId }) => removeId(docId)).delete(),
+      db.chunkFts.filter(({ docId }) => removeId(docId)).delete(),
+      db.chunkFtsTerms.filter(({ docId }) => removeId(docId)).delete(),
+      db.chunkBlobs.bulkDelete(chunkBlobsToDelete),
       db.spatialLinks.filter(({ workspaceId, from, to }) => removeId(workspaceId) || privateTarget(from.targetId) || privateTarget(to.targetId)).delete(),
       db.workspaceSnapshots.filter(({ workspaceId }) => removeId(workspaceId)).delete(),
     ]);

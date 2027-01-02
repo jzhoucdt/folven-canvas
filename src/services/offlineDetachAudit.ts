@@ -230,6 +230,8 @@ async function pruneWorkspaceCaches(db: InkOSDB, workspaceIds: readonly string[]
     await db.documents.bulkDelete([...ids]);
     await db.syncOps.filter((op) => ids.has(op.documentId)).delete();
     await db.ftsEntries.filter((row) => ids.has(row.docId)).delete();
+    await db.chunkFts.where('docId').anyOf([...ids]).delete();
+    await db.chunkFtsTerms.where('docId').anyOf([...ids]).delete();
     await db.workspaceSnapshots.filter((row) => ids.has(row.workspaceId)).delete();
     await db.spatialLinks.filter((row) => ids.has(row.workspaceId) || removeTarget(row.from.targetId) || removeTarget(row.to.targetId)).delete();
   });

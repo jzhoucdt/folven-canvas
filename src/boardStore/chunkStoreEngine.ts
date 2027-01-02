@@ -1,3 +1,5 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { preparePolygon, type Point } from '../canvas/geometry';
 import { materializeStrokePoints } from '../engine/compactStrokeStore';
 import { MAIN_CHUNK_GEOMETRY_MAX_BYTES, WORKER_CHUNK_GEOMETRY_MAX_BYTES } from '../runtime/canvasMemoryGovernor';
@@ -6,13 +8,16 @@ import {
   type ChunkAwareSelection, hitTestChunkSegment, polygonEnclosesBbox, polygonMayHitBbox,
   queryChunkLasso, queryChunkRect, segmentMayHitBbox,
 } from './chunkHitTest';
-import { type ChunkSnapshot, type ChunkTombstone, readChunkSnapshot, writeChunkSnapshot } from './chunkSnapshot';
+import {
+  type ChunkSnapshot, type ChunkTombstone, getChunkSnapshotContentHash, readChunkSnapshot,
+  rebaseChunkSnapshot, writeChunkSnapshot,
+} from './chunkSnapshot';
 import { copyStroke, correctInversion, strokeDelta, transformChunkStroke, transformCorrection, withChunkStrokeBounds } from './chunkStrokeEdits';
 import {
   type ChunkHistoryDirection, type ChunkStrokeDelta, type ChunkTransform, type ChunkTransformCorrection,
   type ChunkUndoCommand, ChunkUndoManager, invertChunkTransform,
 } from './chunkUndoManager';
-import { decodeFchkRow, FCHK_CHUNK_SIZE } from './fchkCodec';
+import { decodeFchkRow, FCHK_CHUNK_SIZE, getFchkLayerContentHashes, readFchkRow } from './fchkCodec';
 import type { BaseTileDependencies } from './merkleMipmap';
 import { type OversizedEntry, OversizedIndex } from './oversizedIndex';
 import type { ChunkStorageAdapter } from './storageAdapter';
@@ -45,6 +50,61 @@ export interface ChunkHeader {
   dirtyLsn: number;
   oversizedCount: number;
   hasEmptyRows: boolean;
+  contentHash: string;
+  liveContentHash: string;
+  oversizedContentHash?: string;
+  bytes: number;
+}
+
+export interface ChunkManifestEntry {
+  readonly contentHash: string;
+  readonly liveCount: number;
+  readonly bytes: number;
+  readonly tightBbox: BBox | null;
+  readonly layerBounds: Readonly<Record<string, BBox>>;
+}
+
+export interface ChunkManifest {
+  readonly targetId: Stroke['targetId'];
+  readonly committedRev: number;
+  readonly totalStrokes: number;
+  readonly layerCounts: Readonly<Record<string, number>>;
+  readonly chunks: Readonly<Record<string, ChunkManifestEntry>>;
+  readonly oversizedDigest: string;
+}
+
+export interface PinnedChunkManifest {
+  readonly manifest: ChunkManifest;
+  release(): Promise<void>;
+}
+
+interface ChunkCatalog {
+  headers: ReadonlyMap<string, ChunkHeader>;
+  oversizedIndex: OversizedIndex;
+  oversizedHomes: ReadonlySet<string>;
+}
+
+interface ChunkIterationOptions {
+  pin?: PinnedChunkManifest;
+  keys?: Iterable<string>;
+}
+
+interface ChunkBatchOptions extends ChunkIterationOptions {
+  bounds?: BBox;
+  layerIds?: readonly string[];
+  evict?: boolean;
+}
+
+export interface ChunkBatch {
+  chunkKey: string;
+  contentHash: string;
+  strokes: Stroke[];
+}
+
+export interface ChunkBlob {
+  chunkKey: string;
+  contentHash: string;
+  bytes: Uint8Array;
 }
 
 export interface ChunkTileChange {
@@ -53,7 +113,14 @@ export interface ChunkTileChange {
 }
 
 interface Location { key: string; row: number; deleted: boolean }
-interface ChunkRows { live: Map<string, Stroke>; tombstones: Map<string, ChunkTombstone>; priorTombstoneIds: string[] }
+interface ChunkRows { live: Map<string, Stroke>; tombstones: Map<string, ChunkTombstone> }
+interface ChunkVersion { key: string; lsn: number }
+interface PreparedChunk {
+  header: ChunkHeader;
+  liveIds: string[];
+  tombstoneIds: string[];
+  oversized: OversizedEntry[];
+}
 interface Change { before?: Stroke; after?: Stroke; tombstone?: ChunkTombstone }
 interface ChunkQuery<R> {
   keys: Iterable<string>;
@@ -82,7 +149,11 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
   private readonly resident = new Map<string, ChunkSnapshot>();
   private readonly pinnedChunks = new Map<string, number>();
   private readonly tileChangeListeners = new Set<(changes: readonly ChunkTileChange[]) => void>();
+  private readonly chunkChangeListeners = new Set<(keys: readonly string[]) => void>();
   private readonly residencyListeners = new Set<(incomingBytes: number) => boolean>();
+  private readonly retainedCatalogs = new Map<PinnedChunkManifest, ChunkCatalog>();
+  private readonly obsoleteVersions = new Map<string, ChunkVersion>();
+  private readonly tombstoneShards = new Map<string, readonly string[]>();
   // Synchronous backing for standalone Phase 1A callers. Adapter-backed engines
   // do not retain backing bytes once a chunk leaves the resident cache.
   private readonly memoryStorage = new Map<string, Uint8Array>();
@@ -111,9 +182,179 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
   get currentLsn(): number { return this.lsn; }
   get strokeCount(): number { return this.liveStrokes; }
 
+  getTotalLiveStrokeCount(): number { return this.liveStrokes; }
+
+  getChunkManifest(): ChunkManifest {
+    const chunks: Record<string, ChunkManifestEntry> = Object.create(null);
+    for (const [key, header] of this.headers) {
+      chunks[key] = {
+        contentHash: header.contentHash, liveCount: header.liveCount, bytes: header.bytes,
+        tightBbox: header.tightBbox && { ...header.tightBbox },
+        layerBounds: Object.fromEntries([...header.layerBounds].map(([layer, box]) => [layer, { ...box }])),
+      };
+    }
+    return { targetId: this.targetId, committedRev: this.lsn, chunks, ...catalogTotals(this.headers) };
+  }
+
+  /** Keep a catalog and its immutable disk versions readable while newer edits commit. */
+  pinChunkManifest(): Promise<PinnedChunkManifest> {
+    return this.serial(async () => {
+      const pin: PinnedChunkManifest = {
+        manifest: this.getChunkManifest(),
+        release: () => this.serial(async () => {
+          if (!this.retainedCatalogs.delete(pin)) return;
+          const versions = [...this.obsoleteVersions.values()];
+          this.obsoleteVersions.clear();
+          await this.removeObsoleteVersions(versions);
+        }),
+      };
+      this.retainedCatalogs.set(pin, {
+        headers: new Map(this.headers), oversizedHomes: new Set(this.oversizedHomes),
+        oversizedIndex: this.oversizedIndex.snapshot(),
+      });
+      return pin;
+    });
+  }
+
+  async *iterateChunkBlobs(options: ChunkIterationOptions = {}): AsyncGenerator<ChunkBlob> {
+    const pin = options.pin ?? await this.pinChunkManifest();
+    try {
+      const { headers } = this.retainedCatalog(pin);
+      for (const chunkKey of options.keys ? new Set(options.keys) : headers.keys()) {
+        const header = headers.get(chunkKey);
+        if (!header) continue;
+        const bytes = await this.readChunkVersion({ key: chunkKey, lsn: header.dirtyLsn });
+        yield { chunkKey, contentHash: header.contentHash, bytes };
+      }
+    } finally {
+      if (!options.pin) await pin.release();
+    }
+  }
+
+  /** Batch iteration never grows the resident cache unless explicitly requested. */
+  async *iterateChunkBatches(options: ChunkBatchOptions = {}): AsyncGenerator<ChunkBatch> {
+    const pin = options.pin ?? (options.keys ? undefined : await this.pinChunkManifest());
+    try {
+      const catalog = pin && this.retainedCatalog(pin);
+      const { bounds, layerIds } = options;
+      const keys = options.keys ? new Set(options.keys) : bounds
+        ? this.candidateKeys(bounds, layerIds, undefined, catalog) : catalog?.headers.keys() ?? [];
+      for (const chunkKey of keys) {
+        const read = async () => {
+          const header = (catalog?.headers ?? this.headers).get(chunkKey);
+          if (!header?.liveCount || (layerIds && !layerIds.some((layer) => header.layerHist[layer]))) return undefined;
+          const isCurrent = this.headers.get(chunkKey) === header;
+          const cached = isCurrent ? this.resident.get(chunkKey) : undefined;
+          const snapshot = cached ?? (options.evict === false && isCurrent
+            ? await this.load(chunkKey)
+            : readChunkSnapshot(await this.readChunkVersion({ key: chunkKey, lsn: header.dirtyLsn })));
+          if (!snapshot) return undefined;
+          const strokes = bounds ? queryChunkRect(snapshot.live, bounds, layerIds) : chunkRows(snapshot, layerIds);
+          return { chunkKey, contentHash: header.liveContentHash, strokes };
+        };
+        const batch = catalog && options.evict !== false ? await read() : await this.serial(read);
+        if (batch) yield batch;
+      }
+    } finally {
+      if (!options.pin) await pin?.release();
+    }
+  }
+
+  /** Stage differing chunk blobs one by one before publishing the replacement catalog. */
+  restoreChunkManifest(expectedRev: number, manifest: ChunkManifest,
+    readBlob: (hash: string) => Promise<Uint8Array | undefined>): Promise<void> {
+    return this.serial(async () => {
+      if (manifest.targetId !== this.targetId) throw new Error('Chunk snapshot target does not match engine target');
+      if (this.lsn !== expectedRev) throw new Error('Chunk target changed before snapshot restore');
+      const pending = new Map<string, PreparedChunk | undefined>();
+      for (const key of this.headers.keys()) {
+        if (!Object.hasOwn(manifest.chunks, key)) pending.set(key, undefined);
+      }
+      const nextLsn = this.lsn + 1;
+      const staged: string[] = [];
+      try {
+        for (const [key, entry] of Object.entries(manifest.chunks)) {
+          const current = this.headers.get(key);
+          if (current?.contentHash === entry.contentHash) {
+            assertChunkManifestEntry(current, entry);
+            continue;
+          }
+          const bytes = await readBlob(entry.contentHash);
+          if (!bytes || bytes.byteLength !== entry.bytes) throw new Error(`Missing or invalid chunk blob ${key}`);
+          const snapshot = readChunkSnapshot(bytes);
+          const { cx, cy } = snapshot.live.header;
+          const dead = snapshot.tombstones?.chunk;
+          if (`${cx},${cy}` !== key || (dead && (dead.header.cx !== cx || dead.header.cy !== cy))) {
+            throw new Error(`Chunk blob has incorrect home ${key}`);
+          }
+          const live = chunkRows(snapshot);
+          const tombstoneIds: string[] = [];
+          if (dead) {
+            for (let row = 0; row < dead.header.rowCount; row++) {
+              const { stroke } = readFchkRow(dead, row);
+              if (stroke.targetId !== this.targetId) throw new Error('Tombstone target does not match engine target');
+              tombstoneIds.push(stroke.id);
+            }
+          }
+          if (live.some((stroke) => stroke.targetId !== this.targetId || homeKey(stroke) !== key)) {
+            throw new Error(`Chunk stroke has incorrect target or home ${key}`);
+          }
+          const layerHashes = getFchkLayerContentHashes(snapshot.live);
+          const prepared = prepareChunk(key, live, tombstoneIds, snapshot, bytes.byteLength, nextLsn, layerHashes);
+          assertChunkManifestEntry(prepared.header, entry);
+          await this.stageChunk(key, nextLsn, rebaseChunkSnapshot(bytes, nextLsn), staged);
+          pending.set(key, prepared);
+        }
+        this.validateRestore(pending, manifest);
+      } catch (error) {
+        await this.removeObsolete(staged);
+        throw error;
+      }
+      if (!pending.size) return;
+      const changes: ChunkTileChange[] = [];
+      for (const [key, prepared] of pending) {
+        for (const header of [this.headers.get(key), prepared?.header]) {
+          for (const [layerId, bounds] of header?.layerBounds ?? []) changes.push({ layerId, bounds: { ...bounds } });
+        }
+      }
+      this.undoManager.clear();
+      await this.publishCatalog(pending, nextLsn, changes);
+    });
+  }
+
+  private validateRestore(pending: ReadonlyMap<string, PreparedChunk | undefined>, manifest: ChunkManifest): void {
+    const projected = new Map(this.headers);
+    const restoredIds = new Set<string>();
+    for (const [key, prepared] of pending) {
+      if (!prepared) {
+        projected.delete(key);
+        continue;
+      }
+      projected.set(key, prepared.header);
+      for (const ids of [prepared.liveIds, prepared.tombstoneIds]) {
+        for (const id of ids) {
+          const current = this.locations.get(id);
+          if (restoredIds.has(id) || (current && !pending.has(current.key))) throw new Error(`Duplicate snapshot stroke ${id}`);
+          restoredIds.add(id);
+        }
+      }
+    }
+    const { totalStrokes, layerCounts, oversizedDigest } = catalogTotals(projected);
+    if (totalStrokes !== manifest.totalStrokes || oversizedDigest !== manifest.oversizedDigest
+      || Object.keys(layerCounts).length !== Object.keys(manifest.layerCounts).length
+      || Object.entries(layerCounts).some(([layer, count]) => manifest.layerCounts[layer] !== count)) {
+      throw new Error('Chunk snapshot manifest does not match stored content');
+    }
+  }
+
   subscribeTileChanges(listener: (changes: readonly ChunkTileChange[]) => void): () => void {
     this.tileChangeListeners.add(listener);
     return () => { this.tileChangeListeners.delete(listener); };
+  }
+
+  subscribeChunkChanges(listener: (keys: readonly string[]) => void): () => void {
+    this.chunkChangeListeners.add(listener);
+    return () => { this.chunkChangeListeners.delete(listener); };
   }
 
   subscribeChunkResidency(listener: (incomingBytes: number) => boolean): () => void {
@@ -153,7 +394,7 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
 
   mutateStroke(id: string, patch: Partial<Stroke>): Promise<void> { return this.mutateStrokes([{ id, patch }]); }
 
-  mutateStrokes(updates: readonly { id: string; patch: Partial<Stroke> }[]): Promise<void> {
+  mutateStrokes(updates: readonly { id: string; patch: Partial<Stroke> }[], options?: { recordHistory?: boolean }): Promise<void> {
     return this.serial(async () => {
       const originals = new Map<string, Stroke>();
       const results = new Map<string, Stroke>();
@@ -174,7 +415,7 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
         deltas.push(delta);
       }
       await this.commit(changes);
-      if (deltas.length) this.undoManager.record({ kind: 'mutate', changes: deltas });
+      if (deltas.length && options?.recordHistory !== false) this.undoManager.record({ kind: 'mutate', changes: deltas });
     });
   }
 
@@ -505,81 +746,70 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     if (!updates.size) return;
     const nextLsn = this.lsn + 1;
     const evictionEpoch = this.evictionEpoch;
-    const oversized = new Map<string, OversizedEntry[]>();
-    const obsolete: string[] = [];
-    const pending = new Map<string, { header: ChunkHeader; snapshot: ChunkSnapshot; bytes: Uint8Array }>();
-    for (const [key, { live, tombstones }] of updates) {
-      const current = this.headers.get(key);
-      if (current) obsolete.push(this.storageKey(key, current.dirtyLsn));
-      const [cx, cy] = key.split(',').map(Number);
-      const layerHist: Record<string, number> = Object.create(null);
-      const layerBounds = new Map<string, BBox>();
-      const entries: OversizedEntry[] = [];
-      let tightBbox: BBox | null = null;
-      let hasEmptyRows = false;
-      for (const stroke of live.values()) {
-        layerHist[stroke.layerId] = (layerHist[stroke.layerId] ?? 0) + 1;
-        const prior = layerBounds.get(stroke.layerId);
-        layerBounds.set(stroke.layerId, prior ? union(prior, stroke.bbox) : { ...stroke.bbox });
-        tightBbox = tightBbox ? union(tightBbox, stroke.bbox) : { ...stroke.bbox };
-        hasEmptyRows ||= stroke.points.length === 0;
-        if (isOversized(stroke.bbox, cx, cy)) entries.push(indexEntry(stroke, key));
-      }
-      if (entries.length || current?.oversizedCount) oversized.set(key, entries);
-      if (!live.size && !tombstones.size) continue;
-      const { snapshot, bytes } = writeChunkSnapshot([...live.values()], [...tombstones.values()], {
-        cx, cy, shardId: this.shardId, lsn: nextLsn, hashLayers: true, preferV2Points: true,
-      });
-      const header = {
-        cx, cy, layerHist, layerBounds, layerContentHashes: snapshot.live.layerContentHashes!,
-        tightBbox, liveCount: live.size, tombstoneCount: tombstones.size,
-        dirtyLsn: nextLsn, oversizedCount: entries.length, hasEmptyRows,
-      };
-      pending.set(key, { header, snapshot, bytes });
-    }
+    const pending = new Map<string, PreparedChunk | undefined>();
+    const cache = new Map<string, ChunkSnapshot>();
 
     // Write replacement versions first. Readers continue using the previous
     // directory if any write fails, including during a cross-cell migration.
     const staged: string[] = [];
     try {
-      for (const [key, { bytes }] of pending) {
-        const storageKey = this.storageKey(key, nextLsn);
-        staged.push(storageKey);
-        if (this.adapter) await this.adapter.writeAtomic(storageKey, bytes);
-        else this.memoryStorage.set(storageKey, bytes);
+      for (const [key, { live, tombstones }] of updates) {
+        if (!live.size && !tombstones.size) {
+          pending.set(key, undefined);
+          continue;
+        }
+        const [cx, cy] = key.split(',').map(Number);
+        const strokes = [...live.values()];
+        const { snapshot, bytes } = writeChunkSnapshot(strokes, [...tombstones.values()], {
+          cx, cy, shardId: this.shardId, lsn: nextLsn, hashLayers: true, preferV2Points: true,
+        });
+        pending.set(key, prepareChunk(key, strokes, [...tombstones.keys()], snapshot, bytes.byteLength, nextLsn,
+          snapshot.live.layerContentHashes!));
+        await this.stageChunk(key, nextLsn, bytes, staged);
+        cache.set(key, snapshot);
       }
     } catch (error) {
       await this.removeObsolete(staged);
       throw error;
     }
+    await this.publishCatalog(pending, nextLsn, changes, cache, evictionEpoch);
+  }
 
+  private async publishCatalog(pending: ReadonlyMap<string, PreparedChunk | undefined>, nextLsn: number,
+    changes: readonly ChunkTileChange[], cache?: ReadonlyMap<string, ChunkSnapshot>, evictionEpoch?: number): Promise<void> {
+    const obsolete: ChunkVersion[] = [];
+    const oversized = new Map<string, OversizedEntry[]>();
     // Remove old row locators for every affected home before installing new
     // ones, since an ID may move between two of the affected homes.
-    for (const [key, { priorTombstoneIds }] of updates) {
+    for (const [key, next] of pending) {
+      const current = this.headers.get(key);
+      if (current) obsolete.push({ key, lsn: current.dirtyLsn });
+      if (next?.oversized.length || current?.oversizedCount) oversized.set(key, next?.oversized ?? []);
       for (const id of this.dirShards.get(key) ?? []) this.locations.delete(id);
-      for (const id of priorTombstoneIds) this.locations.delete(id);
+      for (const id of this.tombstoneShards.get(key) ?? []) this.locations.delete(id);
     }
     if (oversized.size) this.oversizedIndex.replaceChunks(oversized);
     this.lsn = nextLsn;
-    for (const [key, { live, tombstones }] of updates) {
-      const next = pending.get(key);
-      this.liveStrokes += live.size - (this.headers.get(key)?.liveCount ?? 0);
+    for (const [key, next] of pending) {
+      this.liveStrokes += (next?.header.liveCount ?? 0) - (this.headers.get(key)?.liveCount ?? 0);
+      this.removeResident(key);
       if (!next) {
         this.headers.delete(key);
         this.dirShards.delete(key);
-        this.removeResident(key);
+        this.tombstoneShards.delete(key);
         this.oversizedHomes.delete(key);
         continue;
       }
-      const ids = [...live.keys()];
-      ids.forEach((id, row) => { this.locations.set(id, { key, row, deleted: false }); });
-      let row = 0;
-      for (const id of tombstones.keys()) this.locations.set(id, { key, row: row++, deleted: true });
-      this.headers.set(key, next.header);
-      this.dirShards.set(key, ids);
-      if (this.evictionEpoch === evictionEpoch || this.pinnedChunks.has(key)) this.cache(key, next.snapshot);
-      else this.removeResident(key);
-      if (next.header.oversizedCount) this.oversizedHomes.add(key);
+      const { liveIds, tombstoneIds, header } = next;
+      liveIds.forEach((id, row) => { this.locations.set(id, { key, row, deleted: false }); });
+      tombstoneIds.forEach((id, row) => { this.locations.set(id, { key, row, deleted: true }); });
+      this.headers.set(key, header);
+      this.dirShards.set(key, liveIds);
+      if (tombstoneIds.length) this.tombstoneShards.set(key, tombstoneIds);
+      else this.tombstoneShards.delete(key);
+      const snapshot = cache?.get(key);
+      if (snapshot && (this.evictionEpoch === evictionEpoch || this.pinnedChunks.has(key))) this.cache(key, snapshot);
+      if (header.oversizedCount) this.oversizedHomes.add(key);
       else this.oversizedHomes.delete(key);
     }
     if (!this.oversizedHomes.size) this.oversizedIndex.replace([]);
@@ -587,7 +817,34 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
       try { listener(changes); }
       catch (error) { console.error('Chunk tile change listener failed', error); }
     }
-    await this.removeObsolete(obsolete);
+    if (this.chunkChangeListeners.size) {
+      const keys = [...pending.keys()];
+      for (const listener of this.chunkChangeListeners) {
+        try { listener(keys); }
+        catch (error) { console.error('Chunk change listener failed', error); }
+      }
+    }
+    await this.removeObsoleteVersions(obsolete);
+  }
+
+  private async stageChunk(key: string, lsn: number, bytes: Uint8Array, staged: string[]): Promise<void> {
+    const storageKey = this.storageKey(key, lsn);
+    staged.push(storageKey);
+    if (this.adapter) await this.adapter.writeAtomic(storageKey, bytes);
+    else this.memoryStorage.set(storageKey, bytes);
+  }
+
+  private async removeObsoleteVersions(versions: Iterable<ChunkVersion>): Promise<void> {
+    const removable: string[] = [];
+    const retained = [...this.retainedCatalogs.values()];
+    for (const version of versions) {
+      const { key, lsn } = version;
+      const storageKey = this.storageKey(key, lsn);
+      if (retained.some((catalog) => catalog.headers.get(key)?.dirtyLsn === lsn)) {
+        this.obsoleteVersions.set(storageKey, version);
+      } else removable.push(storageKey);
+    }
+    await this.removeObsolete(removable);
   }
 
   private async removeObsolete(keys: string[]): Promise<void> {
@@ -613,11 +870,12 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     });
   }
 
-  private candidateKeys(bbox: BBox, layerIds?: readonly string[], oversizedKeys?: Set<string>): Set<string> {
+  private candidateKeys(bbox: BBox, layerIds?: readonly string[], oversizedKeys?: Set<string>,
+    { headers, oversizedIndex, oversizedHomes }: ChunkCatalog = this.catalog()): Set<string> {
     const keys = new Set<string>();
     if (![bbox.minX, bbox.minY, bbox.maxX, bbox.maxY].every(Number.isFinite)
       || bbox.minX > bbox.maxX || bbox.minY > bbox.maxY || layerIds?.length === 0) return keys;
-    const add = (key: string, header = this.headers.get(key), oversized = false) => {
+    const add = (key: string, header = headers.get(key), oversized = false) => {
       if (header?.tightBbox && intersects(header.tightBbox, bbox)
         && (!layerIds || layerIds.some((layer) => {
           const bounds = header.layerBounds.get(layer);
@@ -632,29 +890,39 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     const maxX = Math.min(0x7fffffff, Math.floor((bbox.maxX + HALO) / CELL));
     const maxY = Math.min(0x7fffffff, Math.floor((bbox.maxY + HALO) / CELL));
     if (minX <= maxX && minY <= maxY) {
-      if ((maxX - minX + 1) * (maxY - minY + 1) <= this.headers.size) {
+      if ((maxX - minX + 1) * (maxY - minY + 1) <= headers.size) {
         for (let cx = minX; cx <= maxX; cx++) {
           for (let cy = minY; cy <= maxY; cy++) add(`${cx},${cy}`);
         }
       } else {
-        for (const [key, header] of this.headers) {
+        for (const [key, header] of headers) {
           if (minX <= header.cx && header.cx <= maxX && minY <= header.cy && header.cy <= maxY) add(key, header);
         }
       }
     }
     const overflowLayers = new Set<string>();
-    for (const item of this.oversizedIndex.query(bbox)) {
+    for (const item of oversizedIndex.query(bbox)) {
       if (layerIds && item.layerId !== '*' && !layerIds.includes(item.layerId)) continue;
       if (item.chunkKey !== '*') add(item.chunkKey, undefined, true);
       else overflowLayers.add(item.layerId);
     }
     if (overflowLayers.size) {
-      for (const key of this.oversizedHomes) {
-        const header = this.headers.get(key)!;
+      for (const key of oversizedHomes) {
+        const header = headers.get(key)!;
         if (overflowLayers.has('*') || Object.keys(header.layerHist).some((layer) => overflowLayers.has(layer))) add(key, header, true);
       }
     }
     return keys;
+  }
+
+  private catalog(): ChunkCatalog {
+    return { headers: this.headers, oversizedIndex: this.oversizedIndex, oversizedHomes: this.oversizedHomes };
+  }
+
+  private retainedCatalog(pin: PinnedChunkManifest): ChunkCatalog {
+    const catalog = this.retainedCatalogs.get(pin);
+    if (!catalog) throw new Error('Chunk manifest pin is no longer active on this engine');
+    return catalog;
   }
 
   private read<R>(createQuery: () => ChunkQuery<R>): EngineRead<O, R> {
@@ -721,7 +989,14 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
         }
       }
     }
-    return { live, tombstones, priorTombstoneIds: [...tombstones.keys()] };
+    return { live, tombstones };
+  }
+
+  private async readChunkVersion({ key, lsn }: ChunkVersion): Promise<Uint8Array> {
+    const storageKey = this.storageKey(key, lsn);
+    const bytes = this.adapter ? await this.adapter.read(storageKey) : this.memoryStorage.get(storageKey)?.slice();
+    if (!bytes) throw new Error(`Missing stored chunk ${key}`);
+    return bytes;
   }
 
   private async load(key: string): Promise<ChunkSnapshot | undefined> {
@@ -791,6 +1066,70 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
   private storageKey(key: string, lsn: number): string {
     return `chunk-${encodeURIComponent(this.targetId)}-${key}-${lsn}`;
   }
+}
+
+const manifestEncoder = new TextEncoder();
+
+function prepareChunk(key: string, live: readonly Stroke[], tombstoneIds: string[], snapshot: ChunkSnapshot,
+  bytes: number, dirtyLsn: number, layerContentHashes: ReadonlyMap<string, Uint8Array>): PreparedChunk {
+  const { cx, cy } = snapshot.live.header;
+  const layerHist: Record<string, number> = Object.create(null);
+  const layerBounds = new Map<string, BBox>();
+  const oversized: OversizedEntry[] = [];
+  let tightBbox: BBox | null = null;
+  let hasEmptyRows = false;
+  for (const stroke of live) {
+    layerHist[stroke.layerId] = (layerHist[stroke.layerId] ?? 0) + 1;
+    const prior = layerBounds.get(stroke.layerId);
+    layerBounds.set(stroke.layerId, prior ? union(prior, stroke.bbox) : { ...stroke.bbox });
+    tightBbox = tightBbox ? union(tightBbox, stroke.bbox) : { ...stroke.bbox };
+    hasEmptyRows ||= stroke.points.length === 0;
+    if (isOversized(stroke.bbox, cx, cy)) oversized.push(indexEntry(stroke, key));
+  }
+  const oversizedContentHash = oversized.length ? bytesToHex(blake3(manifestEncoder.encode(JSON.stringify(oversized.map((entry) => {
+    const { minX, minY, maxX, maxY } = entry.bbox;
+    return [entry.strokeId, entry.layerId, entry.zOrder, minX, minY, maxX, maxY];
+  }))), { dkLen: 16 })) : undefined;
+  return {
+    header: {
+      cx, cy, layerHist, layerBounds, layerContentHashes, tightBbox, liveCount: live.length,
+      tombstoneCount: tombstoneIds.length, dirtyLsn, oversizedCount: oversized.length, hasEmptyRows,
+      contentHash: getChunkSnapshotContentHash(snapshot), liveContentHash: bytesToHex(snapshot.live.header.hash),
+      oversizedContentHash, bytes,
+    },
+    liveIds: live.map((stroke) => stroke.id), tombstoneIds, oversized,
+  };
+}
+
+function catalogTotals(headers: ReadonlyMap<string, ChunkHeader>): Pick<ChunkManifest, 'totalStrokes' | 'layerCounts' | 'oversizedDigest'> {
+  const layerCounts: Record<string, number> = Object.create(null);
+  const oversizedHashes = new Map<string, string>();
+  let totalStrokes = 0;
+  for (const [key, header] of headers) {
+    totalStrokes += header.liveCount;
+    for (const [layer, count] of Object.entries(header.layerHist)) layerCounts[layer] = (layerCounts[layer] ?? 0) + count;
+    if (header.oversizedContentHash) oversizedHashes.set(key, header.oversizedContentHash);
+  }
+  const digest = blake3.create({ dkLen: 16 });
+  for (const key of [...oversizedHashes.keys()].sort()) {
+    digest.update(manifestEncoder.encode(`${key}\0`)).update(hexToBytes(oversizedHashes.get(key)!));
+  }
+  return { totalStrokes, layerCounts, oversizedDigest: bytesToHex(digest.digest()) };
+}
+
+function assertChunkManifestEntry(header: ChunkHeader, entry: ChunkManifestEntry): void {
+  if (header.contentHash !== entry.contentHash || header.liveCount !== entry.liveCount || header.bytes !== entry.bytes) {
+    throw new Error(`Chunk blob does not match manifest ${header.cx},${header.cy}`);
+  }
+}
+
+function chunkRows({ live }: ChunkSnapshot, layerIds?: readonly string[]): Stroke[] {
+  const strokes: Stroke[] = [];
+  for (let row = 0; row < live.header.rowCount; row++) {
+    const metadata = readFchkRow(live, row);
+    if (!layerIds || layerIds.includes(metadata.stroke.layerId)) strokes.push(decodeFchkRow(live, row, metadata));
+  }
+  return strokes;
 }
 
 function snapshotBytes({ live, tombstones }: ChunkSnapshot): number {

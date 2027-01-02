@@ -19,7 +19,7 @@ it('adds v13 stores, dual-reads legacy rows, and commits verified FCHK backfill'
   const db = new InkOSDB('InkOSDB-v13-migration-test');
   try {
     await db.open();
-    expect(db.verno).toBe(14);
+    expect(db.verno).toBe(15);
     expect(db.boardMeta.schema.indexes.map(({ name }) => name)).toEqual(['workspaceIds', 'migrationStatus']);
     expect(db.chunks.schema.indexes.map(({ name }) => name)).toEqual(['[targetId+dirtyLsn]', 'targetId']);
     const original = [stroke('a', 'ink', 10), stroke('b', 'highlighter', 1100)];

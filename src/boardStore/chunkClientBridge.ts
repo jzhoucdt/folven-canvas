@@ -5,10 +5,11 @@ import { isChunkedBoardEngineEnabled, subscribeChunkedBoardEngineEnabled } from 
 
 export type ClientChunkStoreEngine = Pick<ChunkStoreEngine<ChunkStoreEngineOptions>,
   'targetId' | 'undoManager' | 'undo' | 'redo' | 'hasStroke' | 'getStroke' | 'editStrokes' | 'deleteStrokes' |
-  'mutateStroke' | 'chunkTransform' | 'hitTestPoint' | 'hitTestSegment' | 'queryRect' | 'queryLassoPolygon' |
+  'mutateStroke' | 'mutateStrokes' | 'chunkTransform' | 'hitTestPoint' | 'hitTestSegment' | 'queryRect' | 'queryLassoPolygon' |
   'selectionStrokeIds' | 'resolveSelection' | 'queryTileDrawList' | 'getTileDependencies' | 'strokeCount' |
   'currentLsn' | 'subscribeTileChanges' | 'pinSelectionChunks' | 'residency' | 'residentChunkBytes' |
-  'evictResidentBytes' | 'subscribeChunkResidency'>;
+  'evictResidentBytes' | 'subscribeChunkResidency' | 'headers' | 'getTotalLiveStrokeCount' | 'getChunkManifest' |
+  'pinChunkManifest' | 'iterateChunkBlobs' | 'iterateChunkBatches' | 'subscribeChunkChanges' | 'restoreChunkManifest'>;
 
 interface Registration {
   engine: ClientChunkStoreEngine;
@@ -19,6 +20,7 @@ interface Registration {
 
 const registrations = new Map<CanvasTargetId, Registration>();
 const listeners = new Map<CanvasTargetId, Set<() => void>>();
+const registrationListeners = new Set<(targetId: CanvasTargetId, engine?: ClientChunkStoreEngine) => void>();
 const revisions = new WeakMap<Registration, number>();
 let revision = 0;
 
@@ -26,6 +28,11 @@ function publish(targetId: CanvasTargetId): void {
   const registered = registrations.get(targetId);
   if (registered) revisions.set(registered, ++revision);
   for (const listener of listeners.get(targetId) ?? []) listener();
+}
+
+function publishRegistration(targetId: CanvasTargetId): void {
+  const engine = getChunkStoreEngineForTarget(targetId);
+  for (const listener of registrationListeners) listener(targetId, engine);
 }
 
 /** Attach a loaded engine for the lifetime of its workspace or account. */
@@ -38,7 +45,11 @@ export function registerChunkStoreEngine(engine: ClientChunkStoreEngine, governo
     unregisterMemory = isChunkedBoardEngineEnabled() ? registerChunkGeometryMemory(governor, engine) : undefined;
   };
   connectMemory();
-  const unsubscribeActivation = subscribeChunkedBoardEngineEnabled(() => { connectMemory(); publish(targetId); });
+  const unsubscribeActivation = subscribeChunkedBoardEngineEnabled(() => {
+    connectMemory();
+    publish(targetId);
+    publishRegistration(targetId);
+  });
   const unsubscribeChanges = engine.subscribeTileChanges(() => {
     if (isChunkedBoardEngineEnabled()) publish(targetId);
   });
@@ -48,11 +59,13 @@ export function registerChunkStoreEngine(engine: ClientChunkStoreEngine, governo
   };
   registrations.set(targetId, registered);
   publish(targetId);
+  publishRegistration(targetId);
   return () => {
     if (registrations.get(targetId) !== registered) return;
     registrations.delete(targetId);
     registered.dispose();
     publish(targetId);
+    publishRegistration(targetId);
   };
 }
 
@@ -60,7 +73,10 @@ export function clearChunkStoreEngineRegistrations(): void {
   const targets = [...registrations.keys()];
   for (const registered of registrations.values()) registered.dispose();
   registrations.clear();
-  for (const target of targets) publish(target);
+  for (const target of targets) {
+    publish(target);
+    publishRegistration(target);
+  }
 }
 
 function registration(targetId: CanvasTargetId): Registration | undefined {
@@ -69,6 +85,15 @@ function registration(targetId: CanvasTargetId): Registration | undefined {
 
 export function getChunkStoreEngineForTarget(targetId: CanvasTargetId): ClientChunkStoreEngine | undefined {
   return registration(targetId)?.engine;
+}
+
+export function listChunkStoreEngines(): readonly ClientChunkStoreEngine[] {
+  return isChunkedBoardEngineEnabled() ? [...registrations.values()].map(({ engine }) => engine) : [];
+}
+
+export function subscribeChunkStoreRegistrations(listener: (targetId: CanvasTargetId, engine?: ClientChunkStoreEngine) => void): () => void {
+  registrationListeners.add(listener);
+  return () => { registrationListeners.delete(listener); };
 }
 
 export function getChunkTargetRevision(targetId: CanvasTargetId): number {

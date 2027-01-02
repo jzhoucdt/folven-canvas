@@ -1,3 +1,6 @@
+import { getChunkStoreEngineForTarget } from '../boardStore/chunkClientBridge';
+import type { ChunkFtsTermKey } from '../boardStore/chunkFtsIndex';
+import { isChunkedBoardEngineEnabled } from '../boardStore/featureFlags';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { BBox, CanvasTargetId, InkTranscription, MarkdownNote, Stroke } from '../types/ink';
 import { inkDb, type InkOSDB } from './inkDb';
@@ -31,11 +34,11 @@ function tokens(text: string): string[] {
   return [...new Set(normalize(text).match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}])+/gu) ?? [])];
 }
 
-function indexEntry(entry: FtsEntry): IndexedFtsEntry {
+export function indexFtsEntry(entry: FtsEntry): IndexedFtsEntry {
   return { ...entry, terms: tokens(`${entry.text}\n${entry.latex ?? ''}`) };
 }
 
-function shouldReplace(next: FtsEntry, previous?: FtsEntry): boolean {
+export function shouldReplaceFtsEntry(next: FtsEntry, previous?: FtsEntry): boolean {
   if (!previous) return true;
   if (next.source === 'handwriting' && previous.source === 'handwriting' &&
     next.transcriptionSource !== previous.transcriptionSource) {
@@ -48,7 +51,7 @@ export async function indexFtsEntries(entries: FtsEntry[], db = inkDb): Promise<
   if (!entries.length) return;
   await db.transaction('rw', db.ftsEntries, async () => {
     const previous = await db.ftsEntries.bulkGet(entries.map(({ id }) => id));
-    await db.ftsEntries.bulkPut(entries.filter((entry, index) => shouldReplace(entry, previous[index])).map(indexEntry));
+    await db.ftsEntries.bulkPut(entries.filter((entry, index) => shouldReplaceFtsEntry(entry, previous[index])).map(indexFtsEntry));
   });
 }
 
@@ -66,8 +69,8 @@ export async function replaceTargetFts(
     const removed = previousIds.filter((id) => !currentIds.has(String(id)));
     const changed = entries.flatMap((entry) => {
       const old = byId.get(entry.id);
-      if (!shouldReplace(entry, old)) return [];
-      const indexed = indexEntry(entry);
+      if (!shouldReplaceFtsEntry(entry, old)) return [];
+      const indexed = indexFtsEntry(entry);
       return !old || JSON.stringify(indexed) !== JSON.stringify(old) ? [indexed] : [];
     });
     await Promise.all([db.ftsEntries.bulkDelete(removed), db.ftsEntries.bulkPut(changed)]);
@@ -122,9 +125,57 @@ export function handwritingFtsEntries(targetId: CanvasTargetId, strokes: readonl
       continue;
     }
     const entry = transcriptionFtsEntry(targetId, transcription);
-    if (shouldReplace(entry, entries.get(entry.id))) entries.set(entry.id, entry);
+    if (shouldReplaceFtsEntry(entry, entries.get(entry.id))) entries.set(entry.id, entry);
   }
   return [...entries.values()];
+}
+
+async function resolveCluster(db: InkOSDB, targetId: CanvasTargetId, clusterId: string): Promise<IndexedFtsEntry | undefined> {
+  const records = await db.chunkFts.where('[targetId+clusterId]').equals([targetId, clusterId]).toArray();
+  const ids = new Set<string>();
+  for (const row of records) {
+    if (row.kind === 'membership') for (const id of row.strokeIds) ids.add(id);
+  }
+  let hash: string | undefined;
+  let best: IndexedFtsEntry | undefined;
+  for (const row of records) {
+    if (row.kind !== 'posting' || !shouldReplaceFtsEntry(row.entry, best)) continue;
+    const { strokeCount, strokeHash, strokeIds } = row.fingerprint;
+    if (typeof strokeCount === 'number' && typeof strokeHash === 'string') {
+      if (strokeCount !== ids.size) continue;
+      hash ??= hashStrokeIds([...ids]);
+      if (strokeHash !== hash) continue;
+    } else if (strokeIds?.some((id) => !ids.has(id))) continue;
+    best = row.entry;
+  }
+  return best;
+}
+
+/** Follow term postings and validate only the candidate clusters against persisted membership. */
+async function visitChunkFtsMatches(db: InkOSDB, prefix: string, docIds: ReadonlySet<string> | undefined,
+  visit: (entry: IndexedFtsEntry) => void): Promise<void> {
+  const cache = new Map<string, IndexedFtsEntry | undefined>();
+  const pageSize = 128;
+  let lower: [string] | ChunkFtsTermKey = [prefix];
+  const upper = [`${prefix}\uffff`];
+  await db.transaction('r', [db.chunkFts, db.chunkFtsTerms], async () => {
+    while (true) {
+      const page = await db.chunkFtsTerms.where('[term+targetId+chunkKey+entryKey]')
+        .between(lower, upper, false, false).limit(pageSize).toArray();
+      for (const { targetId, docId, clusterId } of page) {
+        if (docIds && !docIds.has(docId)) continue;
+        const key = JSON.stringify([targetId, clusterId]);
+        if (cache.has(key)) continue;
+        if (cache.size >= pageSize) cache.delete(cache.keys().next().value!);
+        const winner = await resolveCluster(db, targetId, clusterId);
+        cache.set(key, winner);
+        if (winner) visit(winner);
+      }
+      if (page.length < pageSize) break;
+      const { term, targetId, chunkKey, entryKey } = page[page.length - 1];
+      lower = [term, targetId, chunkKey, entryKey];
+    }
+  });
 }
 
 export async function searchFts(query: string, { db = inkDb, docIds, limit = 40, visible }: {
@@ -138,13 +189,21 @@ export async function searchFts(query: string, { db = inkDb, docIds, limit = 40,
   let order = 0;
   const compare = (a: { entry: IndexedFtsEntry; order: number }, b: { entry: IndexedFtsEntry; order: number }) =>
     score(b.entry) - score(a.entry) || b.entry.updatedAt - a.entry.updatedAt || a.order - b.order;
-  await db.ftsEntries.where('terms').startsWith(terms[0]).distinct().each((row) => {
+  const consider = (row: IndexedFtsEntry) => {
     const currentOrder = order++;
     if ((!docIds || docIds.has(row.docId)) && (!visible || visible(row)) && terms.every((term) => row.terms.some((word) => word.startsWith(term)))) {
+      if (top.some(({ entry }) => entry.id === row.id)) return;
       top.push({ entry: row, order: currentOrder });
       top.sort(compare);
       if (top.length > limit) top.pop();
     }
+  };
+  const chunked = isChunkedBoardEngineEnabled();
+  const chunkTargets = chunked ? new Set((await db.chunkFts.where('kind').equals('target').primaryKeys()).map(([targetId]) => targetId)) : undefined;
+  await db.ftsEntries.where('terms').startsWith(terms[0]).distinct().each((row) => {
+    if (row.source === 'handwriting' && chunkTargets && (chunkTargets.has(row.targetId) || getChunkStoreEngineForTarget(row.targetId))) return;
+    consider(row);
   });
+  if (chunked) await visitChunkFtsMatches(db, terms[0], docIds, consider);
   return top.map(({ entry: { terms: _terms, ...entry } }) => entry);
 }

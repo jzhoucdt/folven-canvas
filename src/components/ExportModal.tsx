@@ -1,5 +1,6 @@
 import { Download, FileImage, FileText, FileType2, Package, X, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { listChunkStoreEngines } from '../boardStore/chunkClientBridge';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { downloadExport, exportDocuments, type ExportOptions, type FocusedExportContext, type WorkspaceExportContext } from '../export/exportEngine';
 import { useI18n } from '../i18n';
@@ -7,6 +8,7 @@ import { listPdfPages } from '../pdf/pdfPageOrder';
 import type { InkDocument, InkSelection } from '../types/ink';
 import { useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
+import { documentIdForTarget } from '../sync/syncClient';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
@@ -71,6 +73,12 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
   const [scope, setScope] = useState<'current' | 'workspace'>('current');
   const workspaceScope = !focused && !selectedPages?.length || Boolean(workspace && scope === 'workspace');
   const [workspaceFormat, setWorkspaceFormat] = useState<'inkos' | 'annotated-pdf'>('inkos');
+  const backupRoots = new Set((focused ? [focused.rootDoc] : documents).map(({ id, parentWorkspaceId }) => parentWorkspaceId ?? id));
+  const hasChunkBackup = listChunkStoreEngines().some(({ targetId }) => {
+    const ownerId = documentIdForTarget(targetId);
+    const owner = useInkStore.getState().documents.find(({ id }) => id === ownerId);
+    return backupRoots.has(owner?.parentWorkspaceId ?? ownerId);
+  });
   const totalPages = source?.kind === 'pdf' ? listPdfPages(source.pageCount, source.virtualPages, source.hiddenPages).length
     : source?.kind === 'docx' ? source.pageCount : 0;
   const [options, setOptions] = useState<ExportOptions>({
@@ -115,8 +123,9 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
   const ext = workspaceScope ? (zip || workspaceFormat !== 'inkos' ? '.zip' : '.inkos') : zip || options.mode === 'markdown' ? '.zip'
     : options.mode === 'canvas' ? `.${options.format}`
       : options.mode === 'inkos' ? '.inkos' : '.pdf';
-  const summary = workspaceScope ? (workspaceFormat === 'inkos' ? '完整工作区备份' : '按分组导出全部资料和画布')
-    : options.mode === 'inkos' ? '包含源文件、全部图层与阅读状态'
+  const chunkArchive = hasChunkBackup && options.backupFormat === 'chunked';
+  const summary = workspaceScope ? (workspaceFormat === 'inkos' ? chunkArchive ? 'v1.1 分块归档（仅导出）' : '完整工作区备份' : '按分组导出全部资料和画布')
+    : options.mode === 'inkos' ? chunkArchive ? 'v1.1 分块归档（仅导出）' : '包含源文件、全部图层与阅读状态'
     : showPages ? ({ all: totalPages ? `全部 ${totalPages} 页` : '全部页面', current: '当前页', annotated: '仅有批注的页面',
       selected: `选中的 ${selectedPages?.length ?? 0} 页`, range: range?.error ?? `${range?.pages.length ?? 0} 页` }[options.pageScope]
       + (options.scratchpad ? ' · 附加草稿纸' : ''))
@@ -141,7 +150,8 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
         }
       };
       const file = workspaceScope ? await exportDocuments(focused ? [focused.rootDoc] : documents,
-        { ...options, onPdfDownload: setDownloadingPdf, onProgress: reportProgress, signal: controller.signal, mode: workspaceFormat },
+        { ...options, backupFormat: chunkArchive ? 'chunked' : undefined, onPdfDownload: setDownloadingPdf, onProgress: reportProgress,
+          signal: controller.signal, mode: workspaceFormat },
         { forceZip, folderName, workspaceZip: workspaceFormat !== 'inkos' })
         : await exportDocuments(documents, {
         ...options, onPdfDownload: setDownloadingPdf, onProgress: reportProgress, signal: controller.signal,
@@ -198,7 +208,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                 <button type="button" className="export-mode-card" aria-pressed={workspaceFormat === 'inkos'} onClick={() => setWorkspaceFormat('inkos')}>
                   <span className="export-mode-top"><Package size={17} /><span className="export-mode-ext">.inkos</span></span>
                   <span className="apple-row-title">工作区备份</span>
-                  <span className="apple-row-desc">保留源文件、画布、批注与空间链接，可完整导回</span>
+                  <span className="apple-row-desc">{chunkArchive ? '保留源文件、画布、批注与空间链接' : '保留源文件、画布、批注与空间链接，可完整导回'}</span>
                 </button>
                 <button type="button" className="export-mode-card" aria-pressed={workspaceFormat === 'annotated-pdf'}
                   onClick={() => setWorkspaceFormat('annotated-pdf')}>
@@ -311,6 +321,15 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                   )}
                 </div>
               </section>
+            )}
+            {hasChunkBackup && (workspaceScope ? workspaceFormat === 'inkos' : options.mode === 'inkos') && (
+              <div className="apple-inset-card">
+                <div className="apple-row">
+                  <span className="apple-row-title">v1.1 分块归档（仅导出）</span>
+                  <LiquidSwitch ariaLabel="v1.1 分块归档" disabled={busy} checked={options.backupFormat === 'chunked'}
+                    onChange={(value) => patch('backupFormat', value ? 'chunked' : undefined)} />
+                </div>
+              </div>
             )}
             {!workspaceScope && options.mode !== 'inkos' && options.mode !== 'markdown' && (
               <div className="apple-inset-card">
