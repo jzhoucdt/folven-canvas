@@ -428,6 +428,7 @@ pub fn run() {
             local_streamer::register_direct_stream,
             local_streamer::unregister_direct_stream,
             native_drag::start_native_selection_drag,
+            native_drag::cancel_native_selection_drag,
             native_drag::stage_native_selection_drag,
             native_drag::begin_pointer_drag_preview,
             native_drag::move_pointer_drag_preview,
