@@ -53,6 +53,7 @@ describe('writing interaction isolation', () => {
       const { container } = render(<Profiler id='App' onRender={commits}><App /></Profiler>);
       const surface = container.querySelector('.ink-canvas')!;
       const pen = container.querySelector(`[data-ink-pen-ui=${penBoxStyle}]`)!;
+      const hint = container.querySelector<HTMLElement>('[data-testid="canvas-quickstart-overlay"]')!;
       const changes = vi.fn();
       const unsubscribe = useInkStore.subscribe(changes);
       const removeListener = vi.spyOn(window, 'removeEventListener');
@@ -60,9 +61,11 @@ describe('writing interaction isolation', () => {
       try {
         fireEvent.pointerDown(surface, { pointerType: 'pen', buttons: 1 });
         expect(pen.classList.contains(writingClass)).toBe(true);
+        expect(hint.hidden).toBe(true);
         fireEvent.pointerMove(surface, { pointerType: 'pen', buttons: 1, clientX: 30 });
         fireEvent.pointerUp(surface, { pointerType: 'pen' });
         expect(pen.classList.contains(writingClass)).toBe(false);
+        expect(hint.hidden).toBe(false);
         expect(commits).not.toHaveBeenCalled();
         expect(changes).not.toHaveBeenCalled();
         expect(removeListener.mock.calls.map(([type]) => type)).not.toContain('pointermove');

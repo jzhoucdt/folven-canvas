@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type MouseEvent, type ReactNode } from 'react';
 import { liveQuery } from 'dexie';
-import { Files, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { AboutModal } from './components/AboutModal';
 import { createAndOpenBlockDocument } from './store/blockDocuments';
 import { CommandPalette } from './components/CommandPalette';
@@ -16,6 +16,7 @@ import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } f
 import { DocRefDestinationDialog } from './components/DocRefDestinationDialog';
 import { FloatingPenBox } from './components/FloatingPenBox';
 import type { HelpModalTab } from './components/helpCatalog';
+import { ImportActivityPill } from './components/ImportActivityPill';
 import { getLibraryFilterTitle, InkMark, LibraryView, type LibraryFilter } from './components/LibraryView';
 import { announceLiveMessage, LiveAnnouncer } from './components/LiveAnnouncer';
 import { MobileReaderCapture, useMobileReader } from './components/MobileReaderCapture';
@@ -54,6 +55,7 @@ import { useDesktopUpdater } from './runtime/useDesktopUpdater';
 import { useDocumentTitle } from './runtime/useDocumentTitle';
 import { parsePopoutParams } from './runtime/windowManager';
 import { useCollabStore } from './store/collabStore';
+import { beginImportActivity, reportImportResult, reportSkippedImport, resetImportActivity } from './store/importActivity';
 import { isPresentationLocked } from './canvas/collabViewport';
 import { findGroup, listAllGroups } from './store/dockLayout';
 import { addBoard, addSource, addResourceToWorkspace, closeDockTab, restoreWorkspacePackage, createStudyWorkspace, flushLibrary, focusOrOpenDockResource, initializeLibrary, openDockTarget, openTab,
@@ -63,7 +65,7 @@ import { stopThumbnailPackBackfill } from './store/thumbnailPackBackfill';
 import { hasActiveUploads, useTransferStore } from './store/transferStore';
 import { resolveBoardPaper, resolveScratchpadPaper, selectActiveLayers, subscribeMultiWindowPersistence, useInkStore } from './store/useInkStore';
 import { collectWorkspaceDocIds, dockTabForResource, getDockResources, isTopLevelWorkspace, resolveBoardCanvasTarget, resolveDockTabTargetId,
-  isDocumentResource, mediaFileKind, resolveStudyWorkspace, targetBelongsToWorkspace } from './store/workspaceModel';
+  isDocumentResource, resolveStudyWorkspace, targetBelongsToWorkspace } from './store/workspaceModel';
 import { resolveFocusedContext, useFocusedPages } from './store/focusedContext';
 import { resolvePenWheelTarget } from './components/orbitalOrientation';
 import { multiWindowSync } from './sync/multiWindowSync';
@@ -92,7 +94,8 @@ import type { CanvasTargetId, ExternalFileOrigin, InkDocument, InkSelection, Spa
 import type { FocusedExportContext, WorkspaceExportContext } from './export/exportEngine';
 import { LiquidPillButton, LiquidSurface } from './ui/glass';
 import { captureFolderDrop, extractFolderDrop, hashImportContent, type FolderDropExtraction } from './utils/folderDropImport';
-import { importWorkspaceFolders, type WorkspaceFolderImportProgress, type WorkspaceFolderImportSummary } from './utils/workspaceFolderImport';
+import { classifyDropFiles, detectImportFileKind, isWorkspaceBackupFile, isWorkspaceResourceFile } from './utils/importFileClassifier';
+import { importWorkspaceFolders, type WorkspaceFolderImportSummary } from './utils/workspaceFolderImport';
 import './workspace.css';
 import './styles/mobileTablet.css';
 import './components/collaborationTabs.css';
@@ -238,16 +241,15 @@ interface SourceImport {
   originalSourceSha256?: string;
 }
 
-type FolderImportStatus = { kind: 'scanning' } | { kind: 'importing'; progress: WorkspaceFolderImportProgress }
-  | { kind: 'done'; message: string; details?: string };
+type PrepareSource = (file: File, options?: { skipOriginalHash?: boolean; onConvertProgress?(percent: number): void }) => Promise<SourceImport | undefined>;
 
 function folderImportMessage({ imported, groupCount, skippedDuplicates, skippedNonDocuments, failures }: WorkspaceFolderImportSummary): string {
-  const skipped = [skippedNonDocuments ? `${skippedNonDocuments} 个不支持的文件` : '', skippedDuplicates ? `${skippedDuplicates} 份重复资料` : '']
-    .filter(Boolean).join('、');
-  const notes = [skipped ? `跳过 ${skipped}` : '', failures.length ? `${failures.length} 份导入失败` : ''].filter(Boolean).join('；');
-  const result = imported ? `已导入 ${imported} 份资料${groupCount ? `至 ${groupCount} 个文件夹` : ''}`
-    : skipped || failures.length ? '未导入新资料' : '文件夹中没有可导入的资料';
-  return notes ? `${result}（${notes}）` : result;
+  const details = [skippedNonDocuments ? translate('import.folderUnsupported', { count: skippedNonDocuments }) : '',
+    skippedDuplicates ? translate('import.folderDuplicates', { count: skippedDuplicates }) : '',
+    failures.length ? translate('import.folderFailures', { count: failures.length }) : ''];
+  const result = imported ? translate(groupCount ? 'import.folderImportedGrouped' : 'import.folderImported', { count: imported, folders: groupCount })
+    : translate('import.folderEmpty');
+  return [result, ...details].filter(Boolean).join(' · ');
 }
 
 function useOwnerRoom(workspaceId: string | undefined, ready: boolean, serverUrl: string, authToken: string, accountId?: string) {
@@ -289,12 +291,10 @@ function useOwnerRoom(workspaceId: string | undefined, ready: boolean, serverUrl
   }, [workspaceId, ready, serverUrl, authToken, accountId, lookup, shareId]);
 }
 
-function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, filter, navigateLibrary, onJoinCollab, onJoinLink,
+function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoinCollab, onJoinLink,
   collaborationTabs, switchLoginServer, setSwitchLoginServer, startupError, onRetryStartup }: {
   onImport(file: File, options?: { mode?: PdfImportMode; folderId?: string }): void;
-  prepareSource(file: File, quiet?: boolean): Promise<SourceImport | undefined>;
-  pptxToast: { kind: 'converting'; name: string; percent: number } | { kind: 'error'; message: string } | null;
-  onDismissPptxToast(): void;
+  prepareSource: PrepareSource;
   filter: LibraryFilter;
   navigateLibrary(next: LibraryFilter): void;
   onJoinCollab(): void;
@@ -360,9 +360,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   }, [libraryReady, settings.syncEnabled, settings.serverUrl, settings.syncMode]);
   const [stylusHudOpen, setStylusHudOpen] = useState(false);
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
-  const [pdfMode, setPdfMode] = useState(rememberedPdfMode);
   const [deleteQuickPdf, setDeleteQuickPdf] = useState(false);
-  const [folderImportStatus, setFolderImportStatus] = useState<FolderImportStatus | null>(null);
   const folderImportQueue = useRef<Promise<void>>(Promise.resolve());
   const [exportRequest, setExportRequest] = useState<ExportRequest | null>(null);
   const [cloudAuthOpen, setCloudAuthOpen] = useState(() => globalThis.location?.pathname === oidcCallbackPath);
@@ -1063,48 +1061,77 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   }
 
   const shelfFolderId = filter.kind === 'folder' ? filter.value : undefined;
-  const isPdf = (file: File) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
   function importShelfFiles(files: File[], prompt = false) {
-    const pdfs = files.filter(isPdf);
-    for (const file of files) if (!isPdf(file)) onImport(file, { folderId: shelfFolderId });
+    const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(files, 'shelf');
+    reportSkippedImport(rejected, acceptedFormatsLabel);
+    const pdfs: File[] = [];
+    for (const { file, kind } of accepted) {
+      if (kind === 'pdf') pdfs.push(file);
+      else onImport(file, { folderId: shelfFolderId });
+    }
     if (!pdfs.length) return;
     const mode = rememberedPdfMode();
     if (prompt || !mode) setPdfFiles(pdfs);
     else pdfs.forEach((file) => onImport(file, { mode, folderId: shelfFolderId }));
   }
-  function rememberPdfMode(mode?: PdfImportMode) {
-    if (savePdfMode(mode)) setPdfMode(mode);
-    else notify('无法保存 PDF 打开偏好');
-  }
-  const open = () => { void runtimeAdapter.pickPdfFile().then((file) => {
-    if (file) {
+  const open = () => {
+    const db = inkDb;
+    const generation = accountSessionGeneration();
+    void runtimeAdapter.pickPdfFile().then((file) => {
+      if (!file || db !== inkDb || generation !== accountSessionGeneration()) return;
       if (docId) onImport(file);
-      else importShelfFiles([file], true);
-    }
-  })
-    .catch(() => notify('无法打开文件选择器')); };
+      else importShelfFiles([file]);
+    }).catch(() => notify('无法打开文件选择器'));
+  };
   const attachFiles = useCallback(async (workspaceId: string, files: File[], groupId: string | null = null,
     origins?: ExternalFileOrigin[]) => {
+    const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(files, 'workspace-resource');
+    reportSkippedImport(rejected, acceptedFormatsLabel);
+    if (!accepted.length) return [];
+    const collab = useCollabStore.getState();
+    if (collab.mode === 'guest' && collab.workspaceId === workspaceId) {
+      reportImportResult({ kind: 'error', message: translate('import.guestDenied') });
+      return [];
+    }
+    const db = inkDb;
+    const generation = accountSessionGeneration();
+    const isCurrent = () => db === inkDb && generation === accountSessionGeneration();
+    const label = translate('import.file', { name: accepted[0].file.name });
+    const activity = beginImportActivity({ label, stage: 'reading', percent: 0 });
     const added: WorkspaceResource[] = [];
     const failures: string[] = [];
-    for (const [index, file] of files.entries()) {
-      try {
-        const kind = mediaFileKind(file);
-        const source = kind ? { kind, title: file.name, blob: file } as const : await prepareSource(file);
-        if (!source) throw new Error('仅支持 PDF、PPTX、PPT、DOCX、视频或图片');
-        added.push(await addResourceToWorkspace(workspaceId, { ...source, groupId: groupId ?? undefined,
-          ...(origins?.[index] && { externalOrigin: origins[index] }) }));
-      } catch (problem) {
-        failures.push(`${file.name} · ${problem instanceof Error ? problem.message : String(problem)}`);
+    try {
+      for (const [index, { file, kind }] of accepted.entries()) {
+        if (!isCurrent()) return [];
+        const label = accepted.length === 1 ? translate('import.file', { name: file.name })
+          : translate('import.batch', { name: file.name, current: index + 1, total: accepted.length });
+        const percent = (step: number) => 100 * (index + step) / accepted.length;
+        activity.update({ label, stage: 'reading', percent: percent(0) });
+        try {
+          const source = kind === 'video' || kind === 'image' ? { kind, title: file.name, blob: file }
+            : await prepareSource(file, { onConvertProgress: (value) => activity.update({ stage: 'converting', percent: percent(0.7 * value / 100) }) });
+          if (!isCurrent()) return [];
+          if (!source) continue;
+          activity.update({ stage: 'saving', percent: percent(0.7) });
+          const externalOrigin = origins?.[files.indexOf(file)];
+          added.push(await addResourceToWorkspace(workspaceId, { ...source, groupId: groupId ?? undefined, externalOrigin }));
+        } catch (problem) {
+          failures.push(translate('app.importFailed', { name: file.name, reason: problem instanceof Error ? problem.message : String(problem) }));
+        }
       }
+      if (!isCurrent()) return [];
+      const message = translate('import.resourcesAdded', { count: added.length });
+      if (failures.length) activity.finish({ kind: 'error', message: added.length ? `${message} · ${failures[0]}` : failures[0], details: failures.join('\n') });
+      else if (added.length) activity.finish({ kind: 'done', message });
+      return added;
+    } finally {
+      activity.finish();
     }
-    if (failures.length) notify(`${added.length ? `已添加 ${added.length} 份资料 · ` : ''}无法添加 ${failures.join('；')}`);
-    else if (added.length === 1) notify(`已添加资料 · ${added[0].label}`);
-    else if (added.length) notify(`已添加 ${added.length} 份资料`);
-    return added;
-  }, [notify, prepareSource]);
+  }, [prepareSource]);
 
   const attachToWorkspace = useCallback(async (workspaceId: string): Promise<WorkspaceResource | undefined> => {
+    const db = inkDb;
+    const generation = accountSessionGeneration();
     let file: File | null;
     try {
       file = await runtimeAdapter.pickPdfFile(true);
@@ -1112,7 +1139,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       notify('无法打开文件选择器');
       return undefined;
     }
-    return file ? (await attachFiles(workspaceId, [file]))[0] : undefined;
+    return file && db === inkDb && generation === accountSessionGeneration() ? (await attachFiles(workspaceId, [file]))[0] : undefined;
   }, [attachFiles, notify]);
   const attachFromShelf = useCallback(async (workspaceId: string, files: File[]) => { await attachFiles(workspaceId, files); }, [attachFiles]);
   const attachInitialFiles = useCallback(async (workspaceId: string, files: File[]) => {
@@ -1130,27 +1157,42 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     docId ? attachFiles(docId, files, groupId, origins) : Promise.resolve([]), [attachFiles, docId]);
   const importFolders = useCallback((workspaceId: string | undefined, extraction: Promise<FolderDropExtraction>,
     targetGroupId?: string | null, shelfFolderId?: string) => {
+    const db = inkDb;
+    const generation = accountSessionGeneration();
+    const isCurrent = () => db === inkDb && generation === accountSessionGeneration();
     const scanned = extraction.then((value) => ({ value }), (error: unknown) => ({ error }));
     const pending = folderImportQueue.current.then(async () => {
-      setFolderImportStatus({ kind: 'scanning' });
+      if (!isCurrent()) return;
+      const activity = beginImportActivity({ label: translate('import.folder'), stage: 'reading' });
       try {
         const result = await scanned;
+        if (!isCurrent()) return;
         if ('error' in result) throw result.error;
         const collab = useCollabStore.getState();
-        if (collab.mode === 'guest' && collab.workspaceId === workspaceId) throw new Error('访客无法导入本地资料');
+        if (collab.mode === 'guest' && collab.workspaceId === workspaceId) throw new Error(translate('import.guestDenied'));
         const batch = result.value;
-        if (!batch.items.some(({ file }) => !/\.inkos$/i.test(file.name))) {
-          const skipped = batch.skippedNonDocuments + batch.items.length;
-          setFolderImportStatus({ kind: 'done', message: skipped
-            ? `没有可导入的资料（跳过 ${skipped} 个不支持的文件）` : '文件夹中没有可导入的资料' });
+        const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(batch.items.filter(({ groupName }) => groupName === null)
+          .map(({ file }) => file), workspaceId ? 'workspace-resource' : 'workspace');
+        reportSkippedImport(rejected, acceptedFormatsLabel);
+        const backups = accepted.filter(({ file }) => isWorkspaceBackupFile(file));
+        for (const { file } of backups) onImport(file);
+        const items = batch.items.filter(({ file }) => isWorkspaceResourceFile(file));
+        if (!items.length) {
+          if (!backups.length) activity.finish({ kind: 'done', message: [translate('import.folderEmpty'),
+            batch.skippedNonDocuments ? translate('import.folderUnsupported', { count: batch.skippedNonDocuments }) : '',
+          ].filter(Boolean).join(' · ') });
           return;
         }
         const targetId = workspaceId ?? (await createStudyWorkspace(batch.folderNames.length === 1
-          ? batch.folderNames[0] : '导入文献', shelfFolderId)).id;
-        const summary = await importWorkspaceFolders(targetId, batch, {
-          prepareSource: (file) => prepareSource(file, true), targetGroupId,
-          onProgress: (progress) => setFolderImportStatus({ kind: 'importing', progress }),
+          ? batch.folderNames[0] : translate('import.folderWorkspaceTitle'), shelfFolderId)).id;
+        if (!isCurrent()) return;
+        const summary = await importWorkspaceFolders(targetId, { ...batch, items }, {
+          prepareSource: (file) => prepareSource(file, { skipOriginalHash: true }), targetGroupId,
+          onProgress: ({ completed, total }) => activity.update({
+            label: translate('import.folderProgress', { completed, total }), stage: 'saving', percent: 100 * completed / Math.max(1, total),
+          }),
         });
+        if (!isCurrent()) return;
         if (!workspaceId && summary.firstResource) {
           const state = useInkStore.getState();
           const current = state.documents.find(({ id }) => id === targetId);
@@ -1159,15 +1201,17 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
             await focusOrOpenDockResource(targetId, summary.firstResource.id).catch(() => notify('无法打开已导入的资料'));
           }
         }
-        setFolderImportStatus({ kind: 'done', message: folderImportMessage(summary),
+        activity.finish({ kind: summary.failures.length && !summary.imported ? 'error' : 'done', message: folderImportMessage(summary),
           details: summary.failures.map(({ fileName, message }) => `${fileName} · ${message}`).join('\n') || undefined });
       } catch (problem) {
-        setFolderImportStatus({ kind: 'done', message: `无法导入文件夹 · ${problem instanceof Error ? problem.message : String(problem)}` });
+        activity.finish({ kind: 'error', message: translate('import.folderFailed', { reason: problem instanceof Error ? problem.message : String(problem) }) });
+      } finally {
+        activity.finish();
       }
     });
     folderImportQueue.current = pending;
     return pending;
-  }, [notify, prepareSource]);
+  }, [notify, onImport, prepareSource]);
   const importFoldersInActiveWorkspace = useCallback((extraction: Promise<FolderDropExtraction>, targetGroupId?: string | null) =>
     importFolders(docId, extraction, targetGroupId), [docId, importFolders]);
   const importFoldersOnShelf = useCallback((extraction: Promise<FolderDropExtraction>) =>
@@ -1302,17 +1346,18 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       void (docId ? importFoldersInActiveWorkspace(extraction) : importFoldersOnShelf(extraction));
       return;
     }
-    const files = Array.from(event.dataTransfer.files).filter((file) =>
-      /\.(pdf|docx|inkos|pptx?)$/i.test(file.name) || isPdf(file) || (docId && mediaFileKind(file)));
+    const files = Array.from(event.dataTransfer.files);
     if (!docId) {
       importShelfFiles(files, event.shiftKey);
       return;
     }
-    const sources = files.filter((file) => !/\.inkos$/i.test(file.name));
+    const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(files, 'workspace');
+    reportSkippedImport(rejected, acceptedFormatsLabel);
+    const sources = accepted.map(({ file }) => file).filter(isWorkspaceResourceFile);
     if (sources.length) void attachToActiveWorkspace(sources).then(([first]) => {
       if (first) return focusOrOpenDockResource(docId, first.id);
     }).catch(() => notify('无法打开新资料'));
-    for (const file of files) if (/\.inkos$/i.test(file.name)) onImport(file);
+    for (const { file } of accepted) if (isWorkspaceBackupFile(file)) onImport(file);
   }
 
   function fitActive() {
@@ -1509,7 +1554,6 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       {libraryReady && !doc && <LibraryView filter={filter} onFilter={navigateLibrary} onOpen={open}
         isInitialCloudHydrating={isInitialCloudHydrating}
         onJoinCollab={onJoinCollab} onOpenSharedWorkspace={(workspaceId, serverUrl, token) => { void onJoinLink(token ? { kind: 'share', token, serverUrl } : { kind: 'workspace', workspaceId, serverUrl }); }}
-        onResetPdfMode={pdfMode ? () => rememberPdfMode() : undefined}
         onExport={(documents, folderName) => setExportRequest({ documents, forceZip: Boolean(folderName), folderName })} onSync={runManualSync}
         onExportAll={openBackupExport}
         onSettings={() => setModal('settings')} onAbout={() => openHelp('quickstart')} onCommand={() => setModal('command')}
@@ -1519,8 +1563,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
       {doc && <StudyWorkspaceView key={doc.id} doc={doc} documents={documents} onImport={importWorkspaceResource} onAttachFiles={attachToActiveWorkspace}
         onImportFolders={importFoldersInActiveWorkspace} enablePopout incomingNavigation={incomingNavigation}
         onClipSource={clipSource} registerFit={registerFit} onAuthExpired={showCloudAuth}
-        onExportPages={exportPages} onCanvasZoom={setCanvasZoom}
-        pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
+        onExportPages={exportPages} onCanvasZoom={setCanvasZoom} />}
       {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
       <StylusHud open={stylusHudOpen} />
       {(status || persistenceError) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status">
@@ -1529,42 +1572,9 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
     </main>
     {updater.available && updater.showBanner && !modal && !shouldShowCloudAuth && !exportRequest &&
       <VersionUpdateBanner updater={updater} onDismiss={updater.dismissBanner} />}
-    {(folderImportStatus || (!doc && pptxToast)) && <div className="ink-workspace-activity">
-      {folderImportStatus && <LiquidSurface tier="control" bucket="lg-refract-pill-lg" className="ink-folder-import-pill">
-        {folderImportStatus.kind === 'scanning' && <span className="ink-loading-dot is-pulsing" aria-hidden="true" />}
-        <span role="status" title={folderImportStatus.kind === 'done' ? folderImportStatus.details : undefined}>
-          {folderImportStatus.kind === 'scanning' ? '正在读取文件夹…' : folderImportStatus.kind === 'importing'
-            ? `正在导入文献 ${folderImportStatus.progress.completed} / ${folderImportStatus.progress.total}…` : folderImportStatus.message}
-        </span>
-        {folderImportStatus.kind === 'scanning' && <span className="ink-activity-progress-track" aria-hidden="true">
-          <span className="ink-launch-progress-fill" />
-        </span>}
-        {folderImportStatus.kind === 'importing' && <>
-          <progress aria-label="文献导入进度" value={folderImportStatus.progress.completed} max={folderImportStatus.progress.total} />
-          <span className="ink-activity-percent" aria-hidden="true">
-            {Math.round(100 * folderImportStatus.progress.completed / Math.max(1, folderImportStatus.progress.total))}%
-          </span>
-        </>}
-        {folderImportStatus.kind === 'done' && <LiquidPillButton iconOnly variant="subtle" size="sm" aria-label="关闭导入结果"
-          onClick={() => setFolderImportStatus(null)}>
-          <X size={14} strokeWidth={1.5} aria-hidden="true" />
-        </LiquidPillButton>}
-      </LiquidSurface>}
-      {!doc && pptxToast && <LiquidSurface tier="control" bucket="lg-refract-pill-lg" className="ink-folder-import-pill ink-pptx-shelf-pill">
-        {pptxToast.kind === 'converting' ? <>
-          <Files size={15} strokeWidth={1.5} aria-hidden="true" />
-          <span role="status">正在转换「{pptxToast.name}」…</span>
-          <progress value={pptxToast.percent} max={100} aria-label="转换进度" />
-          <span className="ink-activity-percent" aria-hidden="true">{pptxToast.percent}%</span>
-        </> : <span role="alert">{pptxToast.message}</span>}
-        <LiquidPillButton iconOnly variant="subtle" size="sm" aria-label="关闭转换提示" onClick={onDismissPptxToast}>
-          <X size={14} strokeWidth={1.5} aria-hidden="true" />
-        </LiquidPillButton>
-      </LiquidSurface>}
-    </div>}
     {pdfFiles.length > 0 && <PdfImportDialog files={pdfFiles} onClose={() => setPdfFiles([])}
       onChoose={(mode, remember) => {
-        if (remember) rememberPdfMode(mode);
+        if (remember && !savePdfMode(mode)) notify(t('pdfImport.preferenceSaveFailed'));
         pdfFiles.forEach((file) => onImport(file, { mode, folderId: shelfFolderId }));
         setPdfFiles([]);
       }} />}
@@ -1674,6 +1684,7 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
     const stopErrors = subscribeAuthenticatedSyncError((error, config) => { revokeAccountSession(error, config); });
     const unregisterSync = registerAccountDisconnector(async () => {
       stopThumbnailPackBackfill();
+      resetImportActivity();
       const { abortAccountWorkspaceSync } = await import('./sync/workspaceSync');
       await abortAccountWorkspaceSync();
     });
@@ -1824,71 +1835,127 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
       window.removeEventListener('pagehide', flush);
     };
   }, []);
-  const [importError, setImportError] = useState('');
   const [backupImport, setBackupImport] = useState<BackupImportRequest | null>(null);
-  const [pptxToast, setPptxToast] = useState<{ kind: 'converting'; name: string; percent: number } | { kind: 'error'; message: string } | null>(null);
-  const dismissPptxToast = useCallback(() => setPptxToast(null), []);
-  const prepareSource = useCallback(async (file: File, quiet = false): Promise<SourceImport | undefined> => {
-    if (/\.pptx?$/i.test(file.name)) {
-      const { convertPptxToPdf } = await import('./sync/pptxConverter');
+  const prepareSource = useCallback<PrepareSource>(async (file, { skipOriginalHash, onConvertProgress } = {}) => {
+    const kind = detectImportFileKind(file);
+    if (kind === 'pptx') {
+      const db = inkDb;
+      const generation = accountSessionGeneration();
       const { serverUrl, authToken } = useInkStore.getState().workspaceSettings;
-      if (!quiet) setPptxToast({ kind: 'converting', name: file.name, percent: 0 });
-      try {
-        const converted = await convertPptxToPdf(file, {
-          serverUrl: serverUrl.trim() || undefined,
-          authToken,
-          onProgress: quiet ? undefined : (percent) => setPptxToast({ kind: 'converting', name: file.name, percent }),
-        });
-        if (!converted.ok) throw new Error(converted.message);
-        return { kind: 'pdf', title: file.name, blob: converted.blob, sourceType: 'pptx',
-          originalSourceSha256: quiet ? undefined : await hashImportContent(file) };
-      } finally {
-        if (!quiet) setPptxToast(null);
-      }
+      onConvertProgress?.(0);
+      const { convertPptxToPdf } = await import('./sync/pptxConverter');
+      if (db !== inkDb || generation !== accountSessionGeneration()) throw new DOMException('Account session changed', 'AbortError');
+      const converted = await convertPptxToPdf(file, { serverUrl: serverUrl.trim() || undefined, authToken, onProgress: onConvertProgress });
+      if (!converted.ok) throw new Error(converted.message);
+      return { kind: 'pdf', title: file.name, blob: converted.blob, sourceType: 'pptx',
+        originalSourceSha256: skipOriginalHash ? undefined : await hashImportContent(file) };
     }
-    if (/\.docx$/i.test(file.name)) return { kind: 'docx', title: file.name, blob: file };
-    if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') return { kind: 'pdf', title: file.name, blob: file };
+    if (kind === 'docx' || kind === 'pdf') return { kind, title: file.name, blob: file };
   }, []);
+
+  const backupQueue = useRef<Promise<void>>(Promise.resolve());
   const importBackups = useCallback(async (request: BackupImportRequest, syncIntent?: BackupSyncIntent) => {
-    for (const file of request.files) {
+    const pending = backupQueue.current.then(async () => {
       if (!isCurrentBackupImport(request)) return;
+      const total = request.files.length;
+      const activity = beginImportActivity({ label: translate('import.backup', { name: request.files[0].name }), stage: 'reading' });
+      const failures: string[] = [];
+      let restored = 0;
       try {
         const { readInkOSPackage } = await import('./export/backupFormat');
-        const backup = await readInkOSPackage(file);
-        if (!isCurrentBackupImport(request)) return;
-        const imported = await restoreWorkspacePackage(backup, { syncIntent });
-        if (isCurrentBackupImport(request)) openTab(imported.id);
+        for (const [index, file] of request.files.entries()) {
+          if (!isCurrentBackupImport(request)) return;
+          const label = total === 1 ? translate('import.backup', { name: file.name })
+            : translate('import.backupBatch', { current: index + 1, total, name: file.name });
+          const progress = (step: number) => 100 * (index + step) / total;
+          try {
+            activity.update({ label, stage: 'reading', percent: progress(0) });
+            const backup = await readInkOSPackage(file, { onProgress: ({ stage, percent }) => {
+              if (!isCurrentBackupImport(request)) throw new DOMException('Account session changed', 'AbortError');
+              activity.update({ stage, percent: progress(0.8 * percent / 100) });
+            } });
+            if (!isCurrentBackupImport(request)) return;
+            activity.update({ stage: 'saving', percent: progress(0.8) });
+            const imported = await restoreWorkspacePackage(backup, { syncIntent });
+            if (!isCurrentBackupImport(request)) return;
+            restored++;
+            openTab(imported.id);
+          } catch (error) {
+            if (!isCurrentBackupImport(request)) return;
+            failures.push(translate('app.importFailed', { name: file.name, reason: error instanceof Error ? error.message : String(error) }));
+          }
+        }
+        if (failures.length) {
+          activity.finish({ kind: 'error', message: restored
+            ? translate('import.backupsPartial', { restored, failed: failures.length }) : failures[0], details: failures.join('\n') });
+        } else if (restored > 1) activity.finish({ kind: 'done', message: translate('import.backupsRestored', { count: restored }) });
       } catch (error) {
-        if (isCurrentBackupImport(request)) setImportError(translate('app.importFailed', { name: file.name, reason: error instanceof Error ? error.message : String(error) }));
+        if (isCurrentBackupImport(request)) activity.finish({ kind: 'error', message: translate('app.importFailed', {
+          name: request.files[0].name, reason: error instanceof Error ? error.message : String(error),
+        }) });
+      } finally {
+        activity.finish();
       }
-    }
+    });
+    backupQueue.current = pending;
+    await pending;
   }, []);
+
+  const queueBackup = useCallback((request: BackupImportRequest) => {
+    if (!isCurrentBackupImport(request)) return;
+    if (request.account) {
+      setBackupImport((previous) => previous && isCurrentBackupImport(previous)
+        ? { ...request, files: [...previous.files, ...request.files] } : request);
+    } else void importBackups(request);
+  }, [importBackups]);
+
   const importFile = useCallback((file: File, options?: { mode?: PdfImportMode; folderId?: string }) => {
-    setImportError('');
-    setPptxToast((toast) => toast?.kind === 'error' ? null : toast);
-    const generation = accountSessionGeneration();
-    if (/\.inkos$/i.test(file.name)) {
-      const request: BackupImportRequest = { files: [file], db: inkDb, generation,
-        account: inkDb === personalInkDb ? authenticatedAccountId(useInkStore.getState().workspaceSettings) : undefined };
-      if (request.account) {
-        setBackupImport((previous) => previous && isCurrentBackupImport(previous)
-          ? { ...request, files: [...previous.files, file] } : request);
-      } else void importBackups(request);
+    const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles([file], 'shelf');
+    if (!accepted.length) {
+      reportSkippedImport(rejected, acceptedFormatsLabel);
       return;
     }
+    const state = useInkStore.getState();
+    if (useCollabStore.getState().mode === 'guest') {
+      reportImportResult({ kind: 'error', message: translate('import.guestDenied') });
+      return;
+    }
+    const db = inkDb;
+    const generation = accountSessionGeneration();
+    const scope = { db, generation, files: [file], account: db === personalInkDb ? authenticatedAccountId(state.workspaceSettings) : undefined };
+    const isCurrent = () => isCurrentBackupImport(scope);
+    const kind = accepted[0].kind;
+    if (kind === 'inkos') { queueBackup(scope); return; }
+    const activity = beginImportActivity({ label: translate(kind === 'zip' ? 'import.backup' : 'import.file', { name: file.name }), stage: 'reading' });
     void (async () => {
-      const state = useInkStore.getState();
-      const activeDoc = state.documents.find(({ id }) => id === state.activeTabId);
-      const source = await prepareSource(file);
-      if (!source || generation !== accountSessionGeneration()) return;
-      if (!options && source.sourceType === 'pptx' && activeDoc && isTopLevelWorkspace(activeDoc)) await addResourceToWorkspace(activeDoc.id, source);
-      else await addSource(source.kind, source.title, source.blob, undefined, source.sourceType, source.originalSourceSha256, options);
-    })().catch((error: unknown) => {
-      const message = translate('app.importFailed', { name: file.name, reason: error instanceof Error ? error.message : String(error) });
-      if (/\.pptx?$/i.test(file.name) && !useInkStore.getState().activeTabId) setPptxToast({ kind: 'error', message });
-      else setImportError(message);
-    });
-  }, [importBackups, prepareSource]);
+      try {
+        if (kind === 'zip') {
+          const { extractInkOSPackagesFromZip } = await import('./export/backupFormat');
+          const files = await extractInkOSPackagesFromZip(file, { onProgress: ({ stage, percent }) => {
+            if (!isCurrent()) throw new DOMException('Account session changed', 'AbortError');
+            activity.update({ stage, percent });
+          } });
+          queueBackup({ ...scope, files });
+          return;
+        }
+        const activeDoc = state.documents.find(({ id }) => id === state.activeTabId);
+        const source = await prepareSource(file, { onConvertProgress: (percent) => activity.update({ stage: 'converting', percent: 0.6 * percent }) });
+        if (!source || !isCurrent()) return;
+        if (!options && source.sourceType === 'pptx' && activeDoc && isTopLevelWorkspace(activeDoc)) {
+          activity.update({ stage: 'saving', percent: 80 });
+          await addResourceToWorkspace(activeDoc.id, source);
+        } else await addSource(source.kind, source.title, source.blob, undefined, source.sourceType, source.originalSourceSha256, {
+          ...options, onProgress: ({ stage, percent }) => activity.update({ stage, percent: kind === 'pptx' ? 60 + 0.4 * percent : percent }),
+        });
+      } catch (error) {
+        if (isCurrent()) activity.finish({ kind: 'error', message: translate('app.importFailed', {
+          name: file.name, reason: error instanceof Error ? error.message : String(error),
+        }) });
+      } finally {
+        activity.finish();
+      }
+    })();
+  }, [queueBackup, prepareSource]);
   const activeBackupImport = backupImport && isCurrentBackupImport(backupImport) ? backupImport : null;
   const chooseBackupSync = (syncIntent: BackupSyncIntent) => {
     setBackupImport(null);
@@ -1921,7 +1988,7 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
           </Suspense>
         </SharedViewErrorBoundary>}
       </div>
-    </div> : <AppWorkspace onImport={importFile} prepareSource={prepareSource} pptxToast={pptxToast} onDismissPptxToast={dismissPptxToast}
+    </div> : <AppWorkspace onImport={importFile} prepareSource={prepareSource}
       filter={navigation.filter} navigateLibrary={navigation.navigateLibrary} onJoinCollab={() => setJoinOpen(true)}
       onJoinLink={navigation.join} collaborationTabs={collaborationTabs}
       switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer}
@@ -1939,10 +2006,6 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
     {navigation.issue && <LiquidSurface tier="control" className="ink-workspace-status" role="alert">
       <span>{navigation.issue}</span><LiquidPillButton size="sm" onClick={navigation.dismissIssue}>{t('app.close')}</LiquidPillButton>
     </LiquidSurface>}
-    {importError && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="alert">
-      <button type="button" onClick={() => setImportError('')}>
-        {importError}<X size={14} strokeWidth={1.5} aria-hidden="true" />
-      </button>
-    </LiquidSurface>}
+    <ImportActivityPill />
   </CanvasInteractionProvider>;
 }

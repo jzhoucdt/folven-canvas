@@ -5,6 +5,7 @@ import {
   ArrowUpRight, ChevronLeft, ChevronRight, Copy, Feather, Highlighter, Palette, Pen, Pencil, Sparkles, Trash2, type LucideIcon,
 } from 'lucide-react';
 import { isDarkPaper } from '../canvas/paperRenderer';
+import { useI18n } from '../i18n';
 import { applyPressureCurve } from '../engine/pressure';
 import { resolveBoardPaper, resolveScratchpadPaper, useInkStore } from '../store/useInkStore';
 import type { BrushKind, BrushPreset, EngineeringSubMode, EraserMode, InkTool, ShapeFillMode, ShapeToolKind } from '../types/ink';
@@ -44,7 +45,7 @@ export type WheelSlotItem =
 
 const wheelToolTitles: Record<string, string> = {
   eraser: '橡皮擦', 'select-lasso': '自由套索', 'select-rect': '矩形框选', clip: 'PDF 摘录',
-  pan: '抓手平移', note: 'Markdown 笔记', laser: '激光笔',
+  pan: '抓手平移', laser: '激光笔',
 };
 
 export function WheelSlotHeader({ item, index, slotCount, darkSurface, brushDetail = false, activeSlot = false, icon, title,
@@ -52,11 +53,12 @@ export function WheelSlotHeader({ item, index, slotCount, darkSurface, brushDeta
   item: WheelSlotItem; index: number; slotCount: number; darkSurface: boolean; brushDetail?: boolean; activeSlot?: boolean;
   icon?: React.ReactNode; title?: string; onRename(name: string): void; onMove(from: number, to: number): void; onDone(): void;
 }) {
+  const { t } = useI18n();
   const activePen = item.type === 'brush' && brushDetail && item.preset.kind !== 'eraser';
   const activeEraser = item.type === 'brush' && activeSlot && item.preset.kind === 'eraser';
   const brushName = item.type === 'brush' ? localizeBrushName(item.preset.name, item.preset.kind) : '';
   const resolvedTitle = title ?? (item.type === 'brush' ? brushName : item.type === 'tool'
-    ? wheelToolTitles[item.tool] ?? item.label ?? item.tool : '图形 / 遮挡胶带');
+    ? (item.tool === 'note' ? t('workspace.canvasNoteCard') : wheelToolTitles[item.tool] ?? item.label ?? item.tool) : '图形 / 遮挡胶带');
 
   return <div className="rpw-slot-header" data-dark-surface={darkSurface ? 'true' : undefined}>
     <div className="rpw-slot-header-identity">

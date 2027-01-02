@@ -290,11 +290,13 @@ describe('Wave 3B workspace UI', () => {
     await render(<LibraryView filter={{ kind: 'all' }} onFilter={noop} onOpen={noop}
       onExport={noop} onSync={noop} onCloudAuth={noop} />);
 
-    expect(mount.textContent).toContain('欢迎。你的数据存在本地');
+    const welcome = mount.querySelector('[data-welcome-state="local"]')!;
+    expect(welcome.getAttribute('aria-label')).toBe('欢迎');
+    expect(welcome.textContent).toContain('体验示例工作区');
     expect(mount.textContent).not.toContain('无限白板');
     expect(useInkStore.getState().documents).toEqual([]);
     expect(await inkDb.documents.count()).toBe(0);
-    await act(() => button('新建工作区').click());
+    await act(() => button('新建工作区', welcome).click());
     const initCard = document.querySelector('[role="dialog"]')!;
     expect(initCard).not.toBeNull();
     expect(await inkDb.documents.count()).toBe(0);
@@ -859,7 +861,7 @@ describe('Wave 3B workspace UI', () => {
     await act(() => vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true), { interval: 5 }));
     expect(mount.querySelectorAll('main')).toHaveLength(1);
     expect(document.title).toBe('全部文档 · 素幅 · Folven Canvas');
-    expect(mount.textContent).toContain('欢迎。你的数据存在本地');
+    expect(mount.querySelector('[data-welcome-state="local"]')).not.toBeNull();
     vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
     const waitForSummary = (message: string) => vi.waitFor(async () => {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
@@ -906,7 +908,7 @@ describe('Wave 3B workspace UI', () => {
     Object.defineProperty(note, 'webkitRelativePath', { value: '文件夹选择/说明.txt' });
     Object.defineProperty(folderInput, 'files', { value: [picked, note] });
     await act(() => folderInput.dispatchEvent(new Event('change', { bubbles: true })));
-    await waitForSummary('已导入 1 份资料至 1 个文件夹（跳过 1 个不支持的文件）');
+    await waitForSummary('已导入 1 份资料至 1 个文件夹 · 跳过 1 个不支持的文件');
     expect(mount.querySelector('.workspace-explorer [aria-label="文件夹选择"]')).not.toBeNull();
     expect(mount.querySelector('.workspace-explorer [aria-label="文件夹选择"] [aria-label="子目录"]')).not.toBeNull();
 
@@ -914,7 +916,7 @@ describe('Wave 3B workspace UI', () => {
     const card = mount.querySelector('.ink-library-workspace-card')!;
     const cardDrop = folderTransfer(['精读核心', first]);
     await act(() => card.dispatchEvent(dragEvent('drop', cardDrop.transfer)));
-    await waitForSummary('未导入新资料（跳过 1 份重复资料）');
+    await waitForSummary('未从文件夹导入新资料 · 跳过 1 份重复资料');
     expect(useInkStore.getState().documents.filter(({ parentWorkspaceId }) => !parentWorkspaceId)).toHaveLength(1);
     expect(useInkStore.getState().activeTabId).toBeNull();
     await act(() => button('关闭导入结果').click());

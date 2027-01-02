@@ -1,4 +1,4 @@
-import { ArrowUpRight, Columns2, Ellipsis, File, FilePlus2, FileText, Film, Globe, Image, NotebookPen, PenLine, Plus, Presentation, Rows2, X } from 'lucide-react';
+import { ArrowUpRight, Columns2, Ellipsis, File, FilePlus2, FileText, Film, Globe, Image, NotebookPen, PanelTopOpen, PenLine, Plus, Presentation, Rows2, X } from 'lucide-react';
 import {
   memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
   type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode,
@@ -16,6 +16,8 @@ import { isNativeSelectionDragActive, subscribeNativeSelectionDrag } from '../ca
 import type { WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
+import { classifyDropFiles, isWorkspaceBackupFile } from '../utils/importFileClassifier';
+import { reportSkippedImport } from '../store/importActivity';
 import type { ImportFolders } from './FolderImportPicker';
 import { getWorkspaceDropFiles, hasWorkspaceFileDrag, readWorkspaceResourceDrag } from './WorkspaceExplorer';
 
@@ -91,6 +93,7 @@ interface MenuProps {
 }
 
 function DockResourceMenu({ resources, anchor, editable, onOpen, onCreate, onCreateBlockDoc, onAttach, onClose }: MenuProps) {
+  const { t } = useI18n();
   const menu = useRef<HTMLDivElement>(null);
   const [newTitle, setNewTitle] = useState<string | null>(null);
   const [position, setPosition] = useState<CSSProperties>({});
@@ -144,7 +147,7 @@ function DockResourceMenu({ resources, anchor, editable, onOpen, onCreate, onCre
     items[index].focus();
   }
 
-  return createPortal(<div ref={menu} className="study-resource-popover" role="menu" aria-label="打开标签" style={position} onKeyDown={navigateMenu}>
+  return createPortal(<div ref={menu} className="study-resource-popover" role="menu" aria-label={t('workspace.openTab')} style={position} onKeyDown={navigateMenu}>
     {resources.map((resource) => <button key={resource.id} type="button" className="study-resource-item" role="menuitem"
       data-dock-resource-id={resource.id} title={resource.label} onClick={() => onOpen(resource.id)}>
       {resourceIcon(resource.kind, resource.sourceType)}
@@ -331,8 +334,8 @@ export const DockGroup = memo(function DockGroup({
     clearPreview();
     const drag = readDrag(event);
     if (!drag) return;
-    const files = !drag.tab && !drag.resourceId ? getWorkspaceDropFiles(event.dataTransfer) : [];
-    if (!drag.tab && !drag.resourceId && !files.length) return;
+    const files = drag.files ? Array.from(event.dataTransfer?.files ?? []) : [];
+    if (!drag.tab && !drag.resourceId && !files.some((file) => !isWorkspaceBackupFile(file))) return;
     event.preventDefault();
     event.stopPropagation();
     activeTabDrag = null;
@@ -345,8 +348,10 @@ export const DockGroup = memo(function DockGroup({
       const resourceId = drag.resourceId;
       run(() => dropDockResource(workspaceId, group.id, dropZone, resourceId, insertIndex));
     } else {
-      run(async () => {
-        const imported = files.length ? await onAttachFiles?.(files) : undefined;
+      const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(files, 'workspace-resource');
+      reportSkippedImport(rejected, acceptedFormatsLabel);
+      if (accepted.length) run(async () => {
+        const imported = await onAttachFiles?.(accepted.map(({ file }) => file));
         if (imported?.[0]) await dropDockResource(workspaceId, group.id, dropZone, imported[0].id, insertIndex);
       });
     }
@@ -409,8 +414,11 @@ export const DockGroup = memo(function DockGroup({
             const { left, bottom } = event.currentTarget.getBoundingClientRect();
             setTabMenu(tabMenu ? null : { tab: group.tabs[activeIndex], x: left, y: bottom });
           }}><Ellipsis size={16} strokeWidth={1.5} /></button>}
-        <button ref={addButton} type="button" className="study-pane-icon-btn" title="打开标签" aria-label="打开标签"
-          aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Plus size={16} strokeWidth={1.5} /></button>
+        <button ref={addButton} type="button" className="study-pane-icon-btn study-pane-tab-add-btn" title={t('workspace.openTab')}
+          aria-label={t('workspace.openTab')} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+          <PanelTopOpen size={14} strokeWidth={1.7} aria-hidden="true" />
+          <span className="study-pane-tab-add-label">{t('workspace.openTab')}</span>
+        </button>
         <button type="button" className="study-pane-icon-btn" title="向右拆分" aria-label="向右拆分"
           onClick={() => run(() => splitDockGroup(workspaceId, group.id, 'horizontal'))}><Columns2 size={15} strokeWidth={1.5} /></button>
         <button type="button" className="study-pane-icon-btn" title="向下拆分" aria-label="向下拆分"

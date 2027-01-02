@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, LoaderCircle, Minus, Plus, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, FilePlus2, FileText, LayoutGrid, Link2, LoaderCircle, Minus, PenTool, Plus, X } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands, useWritingState } from '../canvas/canvasInteraction';
@@ -24,7 +24,7 @@ import { guestDockLayoutDiffers, guestDockStorageKey, getGuestDockOverride, init
   resetGuestDockOverride, subscribeGuestDockOverride } from '../store/guestDockLayout';
 import { documentReferenceWorkspace, openDocumentReference, openResourceAnchor } from '../store/spatialLinkNavigation';
 import { BlockDocumentPane } from '../blocknote/blockWorkspace';
-import { createAndOpenBlockDocument } from '../store/blockDocuments';
+import { addBlockDocument, createAndOpenBlockDocument } from '../store/blockDocuments';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
 import { buildWorkspaceVideoPlaylist, resolveAdjacentVideo, type WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
@@ -179,11 +179,6 @@ interface ResourceBlob {
   error?: string;
 }
 
-type PptxToastState =
-  | { kind: 'converting'; name: string; percent: number }
-  | { kind: 'error'; message: string }
-  | null;
-
 const authExpiredMessage = '登录已过期，请重新登录';
 
 function mb(bytes: number): string {
@@ -270,14 +265,85 @@ interface PaneContentProps {
   onImportPageFrames?(docId: string, pages: readonly ImportPageSize[]): Promise<void>;
   onShowImportCanvas?(paneId: string): Promise<void>;
   onCanvasZoom?(zoom: number): void;
+  onPaneImport?(paneId: string, nextPane?: boolean): void;
+  onPaneCanvas?(paneId: string): void;
+  onPaneBlockNote?(paneId: string, nextPane?: boolean): void;
   resolveClipTarget(docId: string, pageId: number): CanvasTargetId;
   thumbnailConcurrency: number;
 }
 
-const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetId, paneId, isFocused, readOnly, paperOverride, artboard, onFocus, onClipSource, onCanvasZoom }: {
+function CanvasQuickStart({ targetId, workspaceId, paneId, onImport, onAddNote }: {
+  targetId: CanvasTargetId; workspaceId: string; paneId: string;
+  onImport?: PaneContentProps['onPaneImport']; onAddNote?: PaneContentProps['onPaneBlockNote'];
+}) {
+  const { t } = useI18n();
+  const { isWriting, subscribeWriting } = useCanvasSurfaceCommands();
+  const overlay = useRef<HTMLDivElement>(null);
+  const hydrating = useInkStore((state) => state.hydratingWorkspaceIds.includes(workspaceId));
+  const hasContent = useInkStore((state) => Boolean(state.strokesByTarget[targetId]?.length
+    || state.notesByTarget[targetId]?.length || state.clipsByTarget[targetId]?.length || state.docRefsByTarget[targetId]?.length
+    || state.pageFramesByTarget[targetId]?.length || state.imagesByTarget[targetId]?.length));
+  const [dismissed, setDismissed] = useState(false);
+  if (hasContent && !dismissed) setDismissed(true);
+  const visible = !dismissed && !hasContent && !hydrating;
+  useLayoutEffect(() => {
+    const element = overlay.current;
+    if (!visible || !element) return;
+    const sync = () => { element.hidden = isWriting(); };
+    sync();
+    return subscribeWriting(sync);
+  }, [isWriting, subscribeWriting, visible]);
+  if (!visible) return null;
+
+  return <div ref={overlay} className="study-canvas-quickstart" data-testid="canvas-quickstart-overlay" role="region" aria-label={t('workspace.quickStart.label')}>
+    <div className="study-canvas-quickstart-card">
+      <button type="button" className="study-canvas-quickstart-dismiss" aria-label={t('workspace.quickStart.dismiss')}
+        onClick={() => setDismissed(true)}>
+        <X size={14} strokeWidth={1.6} aria-hidden="true" />
+      </button>
+      <p className="study-canvas-quickstart-title">{t('workspace.quickStart.title')}</p>
+      <div className="study-canvas-quickstart-cues">
+        <span className="study-canvas-quickstart-cue">
+          <PenTool size={13} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.draw')}
+        </span>
+        {onImport && <button type="button" className="study-canvas-quickstart-btn" onClick={() => onImport(paneId, true)}>
+          <FilePlus2 size={13} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.importPdf')}
+        </button>}
+        {onAddNote && <button type="button" className="study-canvas-quickstart-btn" onClick={() => { onAddNote(paneId, true); setDismissed(true); }}>
+          <FileText size={13} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.addNote')}
+        </button>}
+      </div>
+    </div>
+  </div>;
+}
+
+function EmptyDockPane({ paneId, onImport, onAddCanvas, onAddNote }: {
+  paneId: string; onImport?: PaneContentProps['onPaneImport'];
+  onAddCanvas?: PaneContentProps['onPaneCanvas']; onAddNote?: PaneContentProps['onPaneBlockNote'];
+}) {
+  const { t } = useI18n();
+  return <div className="study-pane-content study-pane-status study-empty-pane" data-testid="empty-dock-pane">
+    <span>{t('workspace.quickStart.emptyPane')}</span>
+    {(onImport || onAddCanvas || onAddNote) && <div className="study-empty-pane-actions">
+      {onImport && <LiquidPillButton variant="prominent" size="sm" onClick={() => onImport(paneId)}>
+        <FilePlus2 size={14} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.importFile')}
+      </LiquidPillButton>}
+      {onAddCanvas && <LiquidPillButton variant="subtle" size="sm" onClick={() => onAddCanvas(paneId)}>
+        <Plus size={14} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.newCanvas')}
+      </LiquidPillButton>}
+      {onAddNote && <LiquidPillButton variant="subtle" size="sm" onClick={() => onAddNote(paneId)}>
+        <FileText size={14} strokeWidth={1.6} aria-hidden="true" />{t('workspace.quickStart.newNote')}
+      </LiquidPillButton>}
+    </div>}
+  </div>;
+}
+
+const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetId, paneId, isFocused, readOnly, paperOverride, artboard, onFocus, onClipSource, onCanvasZoom,
+  quickStart, onPaneImport, onPaneBlockNote }: {
   workspaceId: string; targetId: CanvasTargetId; paneId: string; isFocused: boolean; readOnly: boolean;
   paperOverride?: WorkspaceResource['paperOverride']; artboard?: WorkspaceResource['artboard']; onFocus(): void;
   onClipSource(docId: string, page: number): void; onCanvasZoom?(zoom: number): void;
+  quickStart: boolean; onPaneImport?: PaneContentProps['onPaneImport']; onPaneBlockNote?: PaneContentProps['onPaneBlockNote'];
 }) {
   const ownerId = documentIdForTarget(targetId);
   const owner = useInkStore((state) => state.documents.find(({ id }) => id === ownerId)
@@ -298,12 +364,14 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
       initialOrigin={camera}
       onCameraChange={!readOnly ? persistCamera : undefined}
       onZoomChange={isFocused ? onCanvasZoom : undefined} />
+    {quickStart && !scratch && <CanvasQuickStart targetId={targetId} paneId={paneId} workspaceId={workspaceId}
+      onImport={onPaneImport} onAddNote={onPaneBlockNote} />}
   </StudyPaneSurface>;
 });
 
 const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
   organizerOpen, onOrganizerToggle, onRetryBlob, onRelinkDocument, onClosePane, registerFit, onExportPages, onImportMedia, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
-  resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
+  resolveClipTarget, thumbnailConcurrency, onOpenPageNotes, onPaneImport, onPaneCanvas, onPaneBlockNote }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
   const { t: translate } = useI18n();
   const docId = doc?.id ?? resource?.docId ?? resource?.id ?? '';
@@ -352,7 +420,7 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   const showImportCanvas = useCallback(async () => { await onShowImportCanvas?.(paneId); }, [onShowImportCanvas, paneId]);
   const fit = isFocused && registerFit ? registerFit : noop;
   if (!resource) {
-    return <div className="study-pane-content study-pane-status">打开标签以使用此窗格</div>;
+    return <EmptyDockPane paneId={paneId} onImport={onPaneImport} onAddCanvas={onPaneCanvas} onAddNote={onPaneBlockNote} />;
   }
 
   if (resource.kind === 'blockdoc') {
@@ -421,7 +489,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   if (!targetId || (resource.kind === 'companion' && !targetId.startsWith('pdf-scratch-page:'))) return null;
   return <CanvasPaneContent key={targetId} workspaceId={workspaceId} targetId={targetId} paneId={paneId} isFocused={isFocused}
     readOnly={readOnly} paperOverride={resource.paperOverride} artboard={resource.artboard}
-    onFocus={onFocus} onClipSource={onClipSource} onCanvasZoom={onCanvasZoom} />;
+    onFocus={onFocus} onClipSource={onClipSource} onCanvasZoom={onCanvasZoom}
+    quickStart={!readOnly && !previewing && Boolean(onPaneCanvas)} onPaneImport={onPaneImport} onPaneBlockNote={onPaneBlockNote} />;
 }, (previous, next) => {
   const { doc: before, ...previousView } = previous;
   const { doc: after, ...nextView } = next;
@@ -454,8 +523,6 @@ interface StudyWorkspaceViewProps {
   allowedResourceIds?: ReadonlySet<string> | null;
   readOnly?: boolean;
   onCanvasZoom?(zoom: number): void;
-  pptxToast?: PptxToastState;
-  onDismissPptxToast?(): void;
   callbacks?: StudyWorkspaceCallbacks;
   /** Preloaded document source (from a loader outside the workspace) for a resource doc. */
   preloadedSource?: { id: string; name: string; bytes: Uint8Array; sha256?: string } | null;
@@ -636,7 +703,7 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
 });
 
 export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDoc, documents: allDocuments,
-  pptxToast, onDismissPptxToast, preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
+  preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
   registerFit, onAuthExpired, onExportPages, readOnly: readOnlyProp = false, onCanvasZoom, renderDockTabActions, popout,
   incomingNavigation, enablePopout = false, allowedResourceIds, shareScopeKey }: StudyWorkspaceViewProps) {
   const { t: translate } = useI18n();
@@ -1361,6 +1428,27 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     }).catch(() => notify('无法切换视频，请重试'));
   };
 
+  const canUsePaneActions = !browseOnly && !previewing && !restoring && !popout;
+  const placeStarterResource = useCallback((paneId: string, resource: WorkspaceResource | undefined, nextPane?: boolean) => {
+    if (!resource) return;
+    return nextPane ? openWorkspaceResourceInNextPane(doc.id, resource.id, paneId) : dropDockResource(doc.id, paneId, 'center', resource.id);
+  }, [doc.id]);
+
+  const importFromPane = useCallback((paneId: string, nextPane?: boolean) => {
+    void Promise.resolve(onImport?.()).then((resource) => placeStarterResource(paneId, resource || undefined, nextPane))
+      .catch(() => notify(translate('workspace.quickStart.importFailed')));
+  }, [notify, onImport, placeStarterResource, translate]);
+
+  const addCanvasToPane = useCallback((paneId: string) => {
+    void addNamedCanvasToWorkspace(doc.id, DEFAULT_GLOBAL_CANVAS_TITLE).then((resource) => placeStarterResource(paneId, resource))
+      .catch(() => notify(translate('workspace.quickStart.canvasFailed')));
+  }, [doc.id, notify, placeStarterResource, translate]);
+
+  const addNoteToPane = useCallback((paneId: string, nextPane?: boolean) => {
+    void addBlockDocument(doc.id).then((resource) => placeStarterResource(paneId, resource, nextPane))
+      .catch(() => notify(translate('workspace.quickStart.noteFailed')));
+  }, [doc.id, notify, placeStarterResource, translate]);
+
   const renderGroup = (group: DockTabGroupNode, isLowerPane = false) => {
     const active = group.tabs.find(({ id }) => id === group.activeTabId);
     const focused = config.activeGroupId === group.id;
@@ -1420,6 +1508,9 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onImportMedia={!browseOnly && !previewing ? onImport : undefined}
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
+      onPaneImport={canUsePaneActions && onImport ? importFromPane : undefined}
+      onPaneCanvas={canUsePaneActions ? addCanvasToPane : undefined}
+      onPaneBlockNote={canUsePaneActions ? addNoteToPane : undefined}
       organizerOpen={organizerOpen} onOrganizerToggle={actions.toggleOrganizer} />;
     if (config.mode === 'quick-pdf' && !popout) return <div className="study-quick-pdf">
       {content}
@@ -1594,15 +1685,6 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           <button type="button" onClick={goBack} title="返回上一个位置 (Alt+←)" aria-label={`返回 ${returnEntry.label}`}>
             <ArrowLeft size={13} strokeWidth={1.5} aria-hidden="true" /><span className="sr-only" aria-hidden="true">← </span><span>返回 · {returnEntry.label}</span>
           </button>
-        </LiquidSurface>}
-        {pptxToast && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-stage-pill study-pptx-toast">
-          {pptxToast.kind === 'converting' && <>
-            <span>正在转换「{pptxToast.name}」…</span>
-            <progress value={pptxToast.percent} max={100} aria-label="转换进度" />
-          </>}
-          {pptxToast.kind === 'error' && <span role="alert" style={{ color: 'var(--ink-text-secondary)' }}>{pptxToast.message}</span>}
-          {onDismissPptxToast && <button type="button" className="study-pptx-toast-dismiss" title="关闭" aria-label="关闭"
-            onClick={onDismissPptxToast}><X size={12} strokeWidth={1.5} /></button>}
         </LiquidSurface>}
       </div>
       {pendingHandoff && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="study-handoff-pill" role="status">

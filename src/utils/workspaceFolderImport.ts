@@ -1,8 +1,10 @@
+import { accountSessionGeneration, authenticatedAccountId } from '../db/accountSessionGuard';
+import { inkDb, personalInkDb } from '../db/inkDb';
 import { addResourceToWorkspace, createWorkspaceGroup, getWorkspaceSourceDigests } from '../store/library';
 import { useInkStore } from '../store/useInkStore';
 import type { WorkspaceResource } from '../types/ink';
 import { createContentDeduplicator, hashImportContent, runImportBatch, type FolderDropExtraction } from './folderDropImport';
-import { mediaFileKind } from './mediaFiles';
+import { detectImportFileKind, isWorkspaceResourceFile } from './importFileClassifier';
 
 interface PreparedSource {
   kind: 'pdf' | 'docx';
@@ -36,7 +38,16 @@ type ImportResult = { resource: WorkspaceResource; groupId: string | null } | { 
 
 export async function importWorkspaceFolders(workspaceId: string, extraction: FolderDropExtraction,
   { prepareSource, groupId = null, targetGroupId = groupId, onProgress }: WorkspaceFolderImportOptions): Promise<WorkspaceFolderImportSummary> {
-  const items = extraction.items.filter(({ file }) => !/\.inkos$/i.test(file.name));
+  const db = inkDb;
+  const generation = accountSessionGeneration();
+  const account = db === personalInkDb ? authenticatedAccountId(useInkStore.getState().workspaceSettings) : undefined;
+  const assertCurrent = () => {
+    if (db !== inkDb || generation !== accountSessionGeneration() ||
+      (db === personalInkDb && account !== authenticatedAccountId(useInkStore.getState().workspaceSettings))) {
+      throw new DOMException('Account session changed', 'AbortError');
+    }
+  };
+  const items = extraction.items.filter(({ file }) => isWorkspaceResourceFile(file));
   const summary: WorkspaceFolderImportSummary = {
     imported: 0,
     groupCount: 0,
@@ -66,6 +77,7 @@ export async function importWorkspaceFolders(workspaceId: string, extraction: Fo
       const key = JSON.stringify([parentId, name]);
       let id = folderGroups.get(key);
       if (id === undefined) {
+        assertCurrent();
         const group = await createWorkspaceGroup(workspaceId, name, { parentId, reuseExisting: true });
         if (!group) throw new Error('无法创建工作区文件夹');
         id = group.id;
@@ -81,10 +93,12 @@ export async function importWorkspaceFolders(workspaceId: string, extraction: Fo
       const originalSourceSha256 = await hashImportContent(file);
       const destinationGroup = destinations[index];
       return await importOnce(originalSourceSha256, async () => {
-        const kind = mediaFileKind(file);
-        const source = kind ? { kind, title: file.name, blob: file } as const : await prepareSource(file);
+        assertCurrent();
+        const kind = detectImportFileKind(file);
+        const source = kind === 'image' || kind === 'video' ? { kind, title: file.name, blob: file } as const : await prepareSource(file);
         if (!source) throw new Error('无法读取此资料');
         const sourceSha256 = source.blob === file ? originalSourceSha256 : await hashImportContent(source.blob);
+        assertCurrent();
         const resource = await addResourceToWorkspace(workspaceId, { ...source, groupId: destinationGroup }, {
           sourceSha256, originalSourceSha256,
         });

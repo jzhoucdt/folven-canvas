@@ -1,4 +1,5 @@
 import { version } from "../../package.json";
+import { importPickerAccept } from "../utils/importFileClassifier";
 import {
 	createTauriChannel,
 	invokeTauri,
@@ -178,18 +179,7 @@ function pickPdfFile(includeMedia = false): Promise<File | null> {
 	return new Promise((resolve) => {
 		const input = document.createElement("input");
 		input.type = "file";
-		input.accept = [
-			"application/pdf",
-			".pdf",
-			"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-			".docx",
-			".inkos",
-			".pptx",
-			".ppt",
-			"application/vnd.openxmlformats-officedocument.presentationml.presentation",
-			"application/vnd.ms-powerpoint",
-			...(includeMedia ? ["image/*", "video/*"] : []),
-		].join(",");
+		input.accept = importPickerAccept(includeMedia);
 		input.hidden = true;
 
 		function finish(file: File | null) {

@@ -1,6 +1,7 @@
 import { FilePlus2, GripVertical, Link2, PanelRightClose, Pin } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from 'react';
 import { InkCanvas } from '../canvas/InkCanvas';
+import { useI18n } from '../i18n';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { defaultReadingState } from '../store/libraryState';
 import { useCollabStore } from '../store/collabStore';
@@ -324,9 +325,9 @@ function ScratchpadCanvas({ targetId, collabFocused, paper, initialCamera, saved
 
 /** Edge tab shown when the scratchpad is collapsed. */
 export function ScratchpadExpandTab({ onOpen }: { onOpen(): void }) {
-  return <button type="button" onClick={onOpen} aria-label="展开伴生笔记区" title="展开伴生笔记区"
-    className="lg-control absolute! right-1 z-30 flex items-center rounded-full px-2 py-2.5 text-[12px] font-medium whitespace-nowrap text-[var(--ink-text-secondary)]! hover:bg-[var(--lg-control-hover)]! hover:text-[var(--ink-text-primary)]!"
-    style={{ top: 'min(20%, calc(50% - 76px))', writingMode: 'vertical-rl' }}>
-    笔记区
+  const { t } = useI18n();
+  return <button type="button" onClick={onOpen} aria-label={t('workspace.expandCompanionNotes')} title={t('workspace.expandCompanionNotes')}
+    className="scratchpad-expand-tab lg-control absolute! right-1 z-30 flex items-center rounded-full px-2 py-2.5 text-[12px] font-medium whitespace-nowrap text-[var(--ink-text-secondary)]! hover:bg-[var(--lg-control-hover)]! hover:text-[var(--ink-text-primary)]!">
+    {t('topbar.scratchpad')}
   </button>;
 }

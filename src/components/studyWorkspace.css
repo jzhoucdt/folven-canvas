@@ -313,6 +313,19 @@
   height: 25px;
 }
 
+.study-pane-tab-add-btn {
+  width: auto;
+  gap: 4px;
+  padding-inline: 8px;
+  background: var(--lg-well);
+  color: var(--ink-text-primary);
+  font-size: var(--ink-fs-xs, 11.5px);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.study-pane-tab-add-label { line-height: 1; }
+
 .study-dock-tab-close:hover,
 .study-pane-icon-btn:hover {
   background: var(--lg-well-hover);
@@ -351,6 +364,11 @@
   box-shadow: var(--lg-shadow-sm);
 }
 
+.scratchpad-expand-tab {
+  top: min(20%, calc(50% - 76px));
+  writing-mode: vertical-rl;
+}
+
 .study-pane-compact-pill {
   flex: none;
   width: max-content;
@@ -369,6 +387,8 @@
     flex-wrap: wrap;
     max-width: 64%;
   }
+  .study-pane-tab-add-btn { width: 25px; padding-inline: 0; }
+  .study-pane-tab-add-label { display: none; }
 }
 
 @container (max-width: 205px) {
@@ -805,41 +825,9 @@
 .study-stage-overlays > .tm-preview-banner.lg-control { border-radius: 18px; }
 .study-stage-overlays .tm-preview-actions { flex-wrap: wrap; }
 
-.study-stage-overlays > .study-pptx-toast.lg-control {
-  align-self: flex-end;
-  max-width: min(320px, 100%);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
 @keyframes study-toast-in {
   from { opacity: 0; translate: 0 -4px; }
 }
-
-.study-pptx-toast progress {
-  width: 80px;
-  height: 4px;
-  border-radius: 999px;
-  overflow: hidden;
-  accent-color: var(--accent);
-}
-
-.study-pptx-toast-dismiss {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  border: none;
-  background: transparent;
-  color: var(--ink-text-muted);
-  cursor: pointer;
-  flex: 0 0 auto;
-  transition: background-color 100ms ease, color 100ms ease;
-}
-
-.study-pptx-toast-dismiss:hover { background: var(--lg-well-hover); color: var(--ink-text-primary); }
 
 /* ── Remote handoff banner ─────────────────────────────────────────────── */
 
@@ -928,7 +916,6 @@ html.dark .study-pane > .companion-notes-header .scratchpad-page-pin.lg-control,
 html.dark .study-stage-overlays .spatial-link-toast-detail,
 html.dark .study-stage-overlays .spatial-guidance-cancel,
 html.dark .study-stage-overlays .tm-preview-btn,
-html.dark .study-pptx-toast-dismiss,
 html.dark .study-handoff-dismiss {
   color: rgba(245, 245, 247, 0.86);
 }
@@ -950,7 +937,6 @@ html.dark .study-pane > .companion-notes-header .scratchpad-page-pin.lg-control:
 html.dark .study-stage-overlays .spatial-guidance-cancel:is(:hover, :focus-visible),
 html.dark .study-stage-overlays .tm-preview-btn:is(:hover:not(:disabled), :focus-visible, [aria-pressed='true']),
 html.dark .spatial-nav-return-pill > button:is(:hover, :focus-visible),
-html.dark .study-pptx-toast-dismiss:is(:hover, :focus-visible),
 html.dark .study-handoff-dismiss:is(:hover, :focus-visible) {
   background: var(--lg-well-hover);
   color: #FFFFFF;
@@ -991,3 +977,60 @@ html.dark .study-handoff-dismiss:is(:hover, :focus-visible) {
   font-size: 16px;
   font-weight: 600;
 }
+
+.study-empty-pane { gap: 12px; }
+.study-empty-pane-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+.study-canvas-quickstart {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  pointer-events: none;
+}
+.study-canvas-quickstart[hidden] { display: none; }
+.study-canvas-quickstart-card {
+  position: relative;
+  width: fit-content;
+  max-width: min(420px, 100%);
+  padding: 16px;
+  border: 1px solid var(--ink-border);
+  border-radius: 12px;
+  background: var(--ink-surface);
+  text-align: center;
+  user-select: none;
+}
+.study-canvas-quickstart-title {
+  margin: 0 0 10px;
+  padding-inline: 18px;
+  color: var(--ink-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.study-canvas-quickstart-cues { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+.study-canvas-quickstart-cue, .study-canvas-quickstart-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.study-canvas-quickstart-cue { color: var(--ink-text-secondary); }
+.study-canvas-quickstart-btn { border: 1px solid var(--ink-border); color: var(--ink-text-primary); pointer-events: auto; }
+.study-canvas-quickstart-dismiss {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-end: 6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--ink-text-muted);
+  pointer-events: auto;
+}
+:is(.study-canvas-quickstart-btn, .study-canvas-quickstart-dismiss):hover { background: var(--ink-subtle); color: var(--ink-text-primary); }

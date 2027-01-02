@@ -1,6 +1,6 @@
 import {
   ChevronLeft, ChevronRight, CircleHelp, Columns2, Copy, Download, Expand,
-  FilePlus2, History, Layers, Maximize2, Minimize2, Minus, Monitor, MoreHorizontal,
+  FilePlus2, FolderPlus, History, Layers, Maximize2, Minimize2, Minus, Monitor, MoreHorizontal,
   PanelLeftClose, PanelLeftOpen, PanelsTopLeft, Plus, Redo2, ScanLine, Search, Settings, Share2, SlidersHorizontal, Trash2, Undo2, X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
@@ -310,7 +310,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
     <WorkspaceTabs />
     {collaborationTabs}
     <IconButton label={t('topbar.newWorkspace')} title={t('topbar.newWorkspace')} className="ws-new-workspace" onClick={() => void addBoard()}>
-      <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+      <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.6} />
     </IconButton>
   </>;
 

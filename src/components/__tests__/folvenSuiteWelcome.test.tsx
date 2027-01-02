@@ -15,7 +15,7 @@ vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
 }));
 
 const noop = () => undefined;
-const welcome = '欢迎。你的数据存在本地，第一天就是这样，之后也是。先建一个工作区，或者拖入一份 PDF 随手写点什么——随你。';
+const welcome = '欢迎。你的数据保存在这台设备上。先体验示例工作区，或导入你的资料开始。';
 const downloadUrl = 'https://github.com/jzhoucdt/folven-day';
 
 describe('Folven standalone shell', () => {
