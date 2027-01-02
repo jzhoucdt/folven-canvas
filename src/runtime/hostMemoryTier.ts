@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { invokeTauri, isTauriRuntime } from './tauriIpc';
 
 export type HostMemoryTier = 'compact' | 'standard' | 'high';
 export interface HostMemoryInfo {
@@ -71,9 +71,9 @@ export async function initializeHostMemoryTier(): Promise<void> {
   const override = testHostBytes();
   if (override !== undefined) {
     applyHostMemoryInfo({ totalBytes: override, availableBytes: override });
-  } else if (isTauri()) {
+  } else if (isTauriRuntime()) {
     try {
-      applyHostMemoryInfo(await invoke<HostMemoryInfo>('get_host_memory_info'));
+      applyHostMemoryInfo(await invokeTauri('get_host_memory_info'));
     } catch {
       // Keep the browser's initial estimate if the native query is unavailable.
     }

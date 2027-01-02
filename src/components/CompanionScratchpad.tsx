@@ -7,6 +7,7 @@ import { useCollabStore } from '../store/collabStore';
 import { resolveScratchpadPaper, useInkStore } from '../store/useInkStore';
 import type { CanvasTargetId, PaperConfig, PaperPattern, ReadingState, ScratchpadCamera } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { PaperSettingsPopover } from './PaperSettingsPopover';
 import { Popover } from './Popover';
 import { scratchpadTargetId } from './scratchpadAnchors';
@@ -247,10 +248,11 @@ export function CompanionScratchpad({ docId, documentTitle, pageId, pinnedPageId
         if (event.button !== 0) return;
         drag.current = event.pointerId;
         setDragging(true);
-        event.currentTarget.setPointerCapture(event.pointerId);
+        capturePointerSafely(event.currentTarget, event.pointerId);
       }}
       onPointerMove={resize}
       onPointerUp={() => { drag.current = null; setDragging(false); }}
+      onPointerCancel={() => { drag.current = null; setDragging(false); }}
       onLostPointerCapture={() => { drag.current = null; setDragging(false); }}>
       <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="scratchpad-divider-pill" aria-hidden="true">
         <GripVertical size={11} strokeWidth={1.5} />

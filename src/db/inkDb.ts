@@ -101,6 +101,7 @@ export class InkOSDB extends Dexie {
       // Dexie creates an empty table. Existing canvas entities need no data migration.
     });
     this.version(12).stores({ blob_chunks: '[sha256+chunkIndex], lastAccessedAt, cachedAt' });
+    this.version(13).stores({ syncVersions: 'key, documentId' });
     this.syncOps = this.table('syncOpsV2');
     registerSyncOpsDirtyTracking(this);
   }

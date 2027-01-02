@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { useInkStore } from '../store/useInkStore';
+import { scrollToInstant } from '../utils/domCompat';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
 import { isEditing } from './canvasInteraction';
 import { isPresentationLocked } from './collabViewport';
@@ -67,7 +69,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = false;
     element.style.scrollBehavior = '';
     delete element.dataset.panning;
-    try { element.releasePointerCapture?.(current.pointerId); } catch { /* Capture may already be lost. */ }
+    releasePointerSafely(element, current.pointerId);
     if (shouldCoast) {
       const { vx, vy } = velocityRef.current.velocity(performance.now());
       const coasted = motionRef.current?.coast(vx, vy, {
@@ -161,8 +163,8 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = true;
     element.style.scrollBehavior = 'auto';
     element.dataset.panning = 'true';
-    element.scrollTo?.({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
-    try { element.setPointerCapture?.(event.pointerId); } catch { /* Capture can fail if the pointer ended. */ }
+    scrollToInstant(element, scrollLeft, scrollTop);
+    capturePointerSafely(element, event.pointerId);
   }
 
   function move(event: PointerEvent<HTMLDivElement>) {

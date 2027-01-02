@@ -104,7 +104,7 @@ describe('Folven standalone shell', () => {
   });
 
   it('opens the configured protocol only after clicking the desktop entry', async () => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     const desktopProtocol = 'folven-day://open';
     suiteConfig.apps = [{ id: 'day', label: '行板', desktopProtocol }];
     const day = dayItem(await openSwitcher());
@@ -117,7 +117,7 @@ describe('Folven standalone shell', () => {
   });
 
   it('prefers a linked web app when a desktop protocol is also set', async () => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     suiteConfig.apps = [{ id: 'day', label: '行板', url: 'https://day.example.test', desktopProtocol: 'folven-day://open' }];
     const day = dayItem(await openSwitcher());
     expect(day.getAttribute('href')).toBe('https://day.example.test/?lang=system');

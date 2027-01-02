@@ -116,7 +116,7 @@ function LayoutPresetPopover({ doc }: { doc: InkDocument }) {
 function IconButton({ label, active = false, children, className = '', ...rest }: ComponentProps<'button'> & {
   label: string; active?: boolean; children: ReactNode;
 }) {
-  return <button type="button" aria-label={label} title={label} aria-pressed={active}
+  return <button type="button" aria-label={label} title={label}
     className={`ws-icon-button ${iconButtonClass(active)} ${className}`} {...rest}>{children}</button>;
 }
 
@@ -286,7 +286,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
     {focusedContext?.kind === 'companion' && focusedContext.ownerDoc &&
       <PaperSettingsPopover document={focusedContext.ownerDoc} target="scratchpad" showLabel={false} />}
     {marginDocument && <MarginControl document={marginDocument} />}
-    {paginated && <IconButton label={t('topbar.clip')} active={clipMode} className="ws-ctx-delta" onClick={() => store.setClipMode(!clipMode)}>
+    {paginated && <IconButton label={t('topbar.clip')} active={clipMode} aria-pressed={clipMode} className="ws-ctx-delta" onClick={() => store.setClipMode(!clipMode)}>
       <ScanLine className={icon} strokeWidth={1.5} />
     </IconButton>}
     {!onConvertQuickPdf && (paginated || scratchpad) && <button type="button" aria-label={t('topbar.scratchpad')} title={t('topbar.scratchpadTitle')} aria-pressed={scratchpad} disabled={!pageCount && !scratchpad}

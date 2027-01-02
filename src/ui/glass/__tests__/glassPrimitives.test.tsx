@@ -16,7 +16,6 @@ import {
   getGlassTelemetry,
   getOpticalTier,
   getRefractScales,
-  installKeyboardFocusGuard,
   mountRefractionFilters,
   pulseGlassMotion,
   recordInkFrame,
@@ -46,7 +45,6 @@ afterEach(() => {
   vi.useRealTimers();
   document.body.innerHTML = '';
   delete document.documentElement.dataset.inkLock;
-  document.documentElement.classList.remove('is-kbd-nav');
 });
 
 describe('Liquid Glass optical primitives', () => {
@@ -413,12 +411,15 @@ describe('Liquid Glass optical primitives', () => {
     vi.runOnlyPendingTimers();
   });
 
-  it('adds keyboard navigation focus state on Tab and removes it on pointer input', () => {
-    const removeGuard = installKeyboardFocusGuard();
-    fireEvent.keyDown(window, { key: 'Tab' });
-    expect(document.documentElement.classList.contains('is-kbd-nav')).toBe(true);
-    fireEvent.pointerDown(window);
-    expect(document.documentElement.classList.contains('is-kbd-nav')).toBe(false);
-    removeGuard();
+  it('keeps the transparent switch and slider inputs focusable', () => {
+    render(<>
+      <LiquidSwitch checked={false} ariaLabel="Enable" onChange={vi.fn()} />
+      <LiquidSlider value={50} min={0} max={100} ariaLabel="Opacity" onChange={vi.fn()} />
+    </>);
+
+    for (const control of [screen.getByRole('switch', { name: 'Enable' }), screen.getByRole('slider', { name: 'Opacity' })]) {
+      control.focus();
+      expect(document.activeElement).toBe(control);
+    }
   });
 });

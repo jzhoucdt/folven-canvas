@@ -28,7 +28,7 @@ function createMockMatchMedia(initialMatches: boolean) {
   let matches = initialMatches;
   const listeners = new Set<(event: MediaQueryListEvent) => void>();
   const mql = {
-    media: '(width < 40rem)',
+    media: '(max-width: 39.999rem)',
     get matches() { return matches; },
     addEventListener: vi.fn((type: string, cb: (event: MediaQueryListEvent) => void) => {
       if (type === 'change') listeners.add(cb);
@@ -40,13 +40,13 @@ function createMockMatchMedia(initialMatches: boolean) {
   const stub = vi.fn((query: string) => ({
     ...mql,
     media: query,
-    get matches() { return query === '(width < 40rem)' ? matches : false; },
+    get matches() { return query === '(max-width: 39.999rem)' ? matches : false; },
   }));
   vi.stubGlobal('matchMedia', stub);
   return {
     setMatches(next: boolean) {
       matches = next;
-      const event = { matches: next, media: '(width < 40rem)' } as MediaQueryListEvent;
+      const event = { matches: next, media: '(max-width: 39.999rem)' } as MediaQueryListEvent;
       for (const listener of listeners) listener(event);
     },
   };

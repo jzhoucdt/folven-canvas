@@ -15,7 +15,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "lint": "tsc --noEmit && biome lint src",
+    "lint": "tsc --noEmit && biome lint src && npm run check:pointer-capture && node scripts/check-focus-rings.mjs",
     "test": "vitest run",
     "perf:phase0:corpus": "node scripts/perf/phase0/corpus-generator.mjs",
     "perf:phase0:cdp": "node scripts/perf/phase0/cdp-benchmark.mjs",
@@ -25,6 +25,7 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "generate:icons": "node scripts/generate-icons.mjs",
+    "check:pointer-capture": "node scripts/check-pointer-capture-and-viewport.mjs",
     "check:cnipa": "folven-guard cnipa",
     "check:csp": "folven-guard csp dist"
   },

@@ -159,11 +159,11 @@ describe('Help keyboard shortcut', () => {
       expect(screen.queryByRole('dialog', { name: 'Help & Shortcuts' })).toBeNull();
 
       fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-      const search = screen.getByRole('textbox');
+      const search = screen.getByRole('combobox', { name: 'Search documents and content' });
       fireEvent.change(search, { target: { value: 'help' } });
-      expect(screen.getByText('Help & Shortcuts', { selector: '.ink-spotlight-option span' })).toBeDefined();
+      expect(screen.getByRole('option', { name: /Help & Shortcuts/ })).toBeDefined();
       fireEvent.change(search, { target: { value: '快捷键' } });
-      fireEvent.click(within(screen.getByRole('option', { name: /Help & Shortcuts/ })).getByRole('button'));
+      fireEvent.click(screen.getByRole('option', { name: /Help & Shortcuts/ }));
       expect(screen.getByRole('tabpanel', { name: 'Keyboard Shortcuts' })).toBeDefined();
     } finally {
       app.unmount();

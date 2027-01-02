@@ -37,8 +37,7 @@
 }
 
 .lib-folder-card:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--fv-focus-inner), inset 0 0.5px 0 var(--lg-rim-top), var(--lib-card-shadow);
 }
 
 html[data-optical-tier='satin'] .lib-folder-card {
@@ -169,11 +168,6 @@ html[data-optical-tier='satin'] .lib-folder-card {
   justify-content: flex-start !important;
 }
 
-.lib-folder-context-menu > button:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 1px;
-}
-
 .lib-cloud-state-badge {
   position: absolute;
   right: 8px;
@@ -272,7 +266,6 @@ html[data-optical-tier='satin'] .lib-folder-card {
 }
 .lib-folder-chevron { color: var(--ink-text-muted); }
 .lib-folder-chevron:hover { background: var(--lg-well-hover); color: var(--ink-text-primary); }
-.lib-folder-chevron:focus-visible { outline: 2px solid var(--ink-text-muted); outline-offset: 1px; }
 .lib-folder-chevron-spacer { pointer-events: none; }
 
 .lib-sidebar-sync-card {
@@ -296,7 +289,6 @@ html[data-optical-tier='satin'] .lib-folder-card {
 .lib-sidebar-sync-copy > :first-child { color: #0a0a0a; font-weight: 550; }
 .lib-sidebar-sync-secondary { font-size: 10px; color: #64748b; }
 .lib-sidebar-sync-attention { flex: none; width: 5px; height: 5px; margin-inline-start: auto; border-radius: 50%; background: #b58b47; }
-.lib-sidebar-sync-card:focus-visible { outline: 2px solid var(--ink-text-muted); outline-offset: 2px; }
 :is(html.dark, [data-theme='dark']) .lib-sidebar-sync-card { border-color: #2a2c33; background: #1b1c20; }
 :is(html.dark, [data-theme='dark']) .lib-sidebar-sync-card:hover { border-color: #41444d; background: #202126; }
 :is(html.dark, [data-theme='dark']) .lib-sidebar-sync-copy > :first-child { color: #f4f4f5; }
@@ -540,11 +532,6 @@ html[data-optical-tier='satin'] .lib-folder-card {
     border-color: var(--fv-ink-primary);
     background: var(--fv-ink-primary);
     color: var(--fv-bg-canvas);
-  }
-
-  :is(.lib-mobile-icon, .lib-mobile-create, .lib-mobile-global-search, .lib-mobile-more button, .lib-mobile-filters > button):focus-visible {
-    outline: 2px solid var(--fv-focus-ring);
-    outline-offset: 1px;
   }
 
   .lib-mobile-drawer-utilities {

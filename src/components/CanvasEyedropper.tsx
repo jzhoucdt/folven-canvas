@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
 import { createPortal } from 'react-dom';
 import { sampleInkColorAtClientPoint } from '../canvas/inkEyedropper';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { contrastTextColor, rgbToHex } from './colorWheelPalette';
 import './opticalColorPopover.css';
 
@@ -230,7 +231,7 @@ export function CanvasEyedropper({ active, onPick, onCancel }: CanvasEyedropperP
       if (pointer.current !== null || event.button !== 0) return;
       if (event.pointerType !== 'touch') return commit(event);
       pointer.current = event.pointerId;
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      capturePointerSafely(event.currentTarget, event.pointerId);
       preview(event);
     }}
     onPointerMove={preview}

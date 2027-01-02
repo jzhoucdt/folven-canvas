@@ -1,18 +1,12 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invokeTauri } from '../runtime/tauriIpc';
 import {
   ExternalDriveError, getBaiduDirectLink, getWebDavDirectLink, resolveIntegrationsConfig,
   type BaiduDirectLink, type IntegrationsConfig, type WebDavDirectLink,
 } from '../sync/externalDriveClient';
 import type { ExternalDriveSource } from '../types/ink';
 
-interface RegisteredDirectStream {
-  streamId: string;
-  localUrl: string;
-  expiresAt?: number;
-}
-
 function unregister(streamId: string) {
-  void invoke('unregister_direct_stream', { streamId }).catch(() => undefined);
+  void invokeTauri('unregister_direct_stream', { streamId }).catch(() => undefined);
 }
 
 export function createDesktopDirectStream(
@@ -50,7 +44,7 @@ export function createDesktopDirectStream(
     if (!link?.headers || !link.filename) throw linkError();
     const url = 'dlink' in link ? link.access_token_url || link.dlink : link.url;
     if (!url) throw linkError();
-    const registered = await invoke<RegisteredDirectStream>('register_direct_stream', {
+    const registered = await invokeTauri('register_direct_stream', {
       request: {
         docId,
         url,

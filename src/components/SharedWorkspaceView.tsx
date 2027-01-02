@@ -2,6 +2,7 @@ import { ArrowRight, BookOpen, ChevronLeft, ChevronRight, Copy, Eye, LoaderCircl
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { runtimeAdapter } from '../runtime/adapter';
 import { buildDesktopDeepLinkUrl } from '../runtime/deepLink';
+import { useDocumentTitle } from '../runtime/useDocumentTitle';
 import { createCameraMotionController, type CameraMotionController } from '../canvas/cameraMotion';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canvasInteraction';
 import { isPresentationLocked } from '../canvas/collabViewport';
@@ -146,6 +147,7 @@ function SharePermissionBadge({ permission }: { permission: SharePermission }) {
 }
 
 function ShareCard({ title, children, busy = false }: { title: string; children?: ReactNode; busy?: boolean }) {
+  useDocumentTitle(title);
   return <main className="shared-landing">
     <LiquidSurface as="section" tier="modal" bucket="lg-refract-card" className="shared-card" aria-label={title} aria-busy={busy}>
       <div className="shared-card-brand"><InkMark size={24} /> 素幅 <span className="shared-brand-context">协作空间</span></div>
@@ -251,6 +253,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   doc: InkDocument; documents: InkDocument[]; loading: boolean; allowedResourceIds?: ReadonlySet<string> | null;
   serverUrl: string; shareToken: string; shareSessionToken?: string; onOpenWorkspace?: (workspaceId: string) => void;
 }) {
+  useDocumentTitle(doc.title);
   const permission = useCollabStore((state) => state.permission);
   const allowForkExport = useCollabStore((state) => state.allowForkExport);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
@@ -366,7 +369,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
           </button>
         </div>
       </div>
-      {notice && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="shared-workspace-notice" role="status">
+      {notice && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="shared-workspace-notice" role={status && !operationNotice ? undefined : 'status'}>
         <span>{notice}</span>
         {operationNotice && <button type="button" className="ink-dialog-close-btn" aria-label="关闭提示" onClick={() => useCollabStore.setState({ operationNotice: null })}>
           <X size={14} strokeWidth={1.5} aria-hidden="true" />
