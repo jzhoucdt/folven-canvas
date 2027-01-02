@@ -110,3 +110,40 @@ def test_find_open_spaces_rejects_oversized_batch():
     index = spatial_index.CanvasIndex("board", 0, [])
     with pytest.raises(ValueError, match="between 1 and 32"):
         index.find_open_spaces("board", [{"width": 1, "height": 1}] * 33)
+
+
+def test_query_spatial_tool_dispatch_find_open_spaces(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from mcp.ink_mcp_server import dispatch
+    from server.app.db import Database
+    from server.app.main import create_app
+
+    db_path = tmp_path / "spatial_dispatch.sqlite3"
+    monkeypatch.setenv("INKOS_MCP_DB_PATH", str(db_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    db = Database(f"sqlite:///{db_path}")
+    app = create_app(db, require_auth=False, resolve_bearer=lambda token: token, blob_dir=tmp_path / "blobs")
+    with TestClient(app) as client:
+        token = client.post("/api/mcp/tokens", headers={"Authorization": "Bearer space-owner"},
+                            json={"scope": "read,write"}).json()["token"]
+    monkeypatch.setenv("INKOS_MCP_TOKEN", token)
+    try:
+        ws = dispatch("tools/call", {"name": "manage_workspace", "arguments": {"operation": "create", "title": "SpaceTest"}})
+        assert not ws.get("isError"), ws
+        ws_id = ws["structuredContent"]["workspaceId"]
+        board = f"board:{ws_id}"
+        res = dispatch("tools/call", {"name": "query_spatial", "arguments": {
+            "canvasTargetId": board,
+            "operation": "find_open_spaces",
+            "requests": [{"width": 80, "height": 40, "preferredSide": "right", "margin": 8} for _ in range(4)],
+            "excludeLayers": ["ai-ghost"],
+            "reserveRects": [{"x": 0, "y": 0, "width": 50, "height": 50}],
+        }})
+        assert not res.get("isError"), res
+        sc = res["structuredContent"]
+        assert sc["placedCount"] == 4 and sc["status"] == "ok"
+        for space in sc["spaces"]:
+            b = space["bbox"]
+            assert not (b["x1"] < 50 and b["x2"] > 0 and b["y1"] < 50 and b["y2"] > 0)
+    finally:
+        db.close()

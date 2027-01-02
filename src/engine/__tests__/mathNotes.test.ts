@@ -81,8 +81,15 @@ describe('exact Math Notes results', () => {
   });
 
   it.each([
+    ['∫₀⁶ x² dx =', '72'],
+    ['\\int_{0}^{6} x^{2} dx =', '72'],
+    ['2+3*4=', '14'],
     ['\\lambda = \\frac{6 \\times 10^{-6} \\times 0.3}{3}', '6e-7'],
+    ['v_0 = 2+3*4', '14'],
     ['v_0 = 2 + 3 \\times 4', '14'],
+    ['r = -sin(pi/2)', '-1'],
+    ['r = \\int_{0}^{6} x^{2} dx', '72'],
+    ['r = diff(x^2, x)', '2*x'],
     ['λ = (6 * 10^-6 * 0.3) / 3', '6e-7'],
     ['\\lambda = \\frac{d \\sin\\theta_3}{3} = \\frac{6 \\times 10^{-6} \\times 0.3}{3}', '6e-7'],
     ['\\lambda = \\frac{d \\sin\\theta_3}{3} = \\frac{6 \\times 10^{-6} \\times 0.3}{3} =', '6e-7'],
@@ -94,6 +101,32 @@ describe('exact Math Notes results', () => {
 
   it.each(['x + 2 = 5', '2*x = 10', 'x^2 - 4 = 0'])('does not reinterpret equation %s as a derivation', (input) => {
     expect(evaluateMathNote(input)).toBeNull();
+  });
+
+  it.each([
+    '\\xi_{2}=1', 'r=4', 'x_{4}=0', 'x=-3', 'r=(+4)', 'r=pi', 'r=z', 'r=[1, 2]',
+    '2=1, 2', '1 3^{2}=\\begin{matrix}1&0\\\\0&1\\end{matrix}', '2+3=[1, 2]', '2+3=unrecognized',
+    'y=4', 'y=-2.5', 'f(x)=4',
+    '\\lambda^{2}-8\\lambda+18-3a|\\lambda=2=0', 'r=4=(-3)', 'r=2=0=',
+    '1=1', '4=4', '0=0', '-3=-3', '1=', '-3=', '(-3)=', '+((3))=', '1e-3=', '= -((3))', '−3=',
+  ])('does not evaluate trivial or malformed math %s', (input) => {
+    expect(evaluateMathNote(input)).toBeNull();
+  });
+
+  it.each([
+    ['y = sin(x)', Math.sin(2)],
+    ['y = x^2', 4],
+    ['f(x) = 2x + 1', 5],
+  ])('samples %s as a function of x', (input, expectedAtTwo) => {
+    const plot = evaluateMathNote(input)?.plotPoints;
+    expect(plot).toHaveLength(201);
+    expect(plot?.find(({ x }) => x === 2)?.y).toBeCloseTo(expectedAtTwo);
+  });
+
+  it('evaluates a constant function expression without producing a plot', () => {
+    const result = evaluateMathNote('y=exp(0)+4');
+    expect(result?.resultText).toBe('5');
+    expect(result?.plotPoints).toBeUndefined();
   });
 });
 

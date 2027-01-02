@@ -1,5 +1,5 @@
+import './polyfills';
 import { createRoot } from 'react-dom/client';
-import 'katex/dist/katex.min.css';
 import './index.css';
 import { App } from './App';
 import { LiquidGlassDefs } from './ui/glass/LiquidGlassDefs';
@@ -7,6 +7,8 @@ import { GlassLabPage } from './ui/glass/GlassLabPage';
 import { RootErrorBoundary } from './components/ErrorBoundary';
 import { installPenClickFallback } from './lib/penClickFallback';
 import { installDesktopDiagnostics } from './runtime/desktopDiagnostics';
+import { initializeI18n } from './i18n';
+import { initializeHostMemoryTier } from './runtime/hostMemoryTier';
 
 declare global {
   interface Window {
@@ -14,6 +16,9 @@ declare global {
     __INKOS_SHOW_BOOT_ERROR__?: (error: unknown) => void;
   }
 }
+
+initializeI18n();
+void initializeHostMemoryTier();
 
 const root = document.getElementById('root');
 

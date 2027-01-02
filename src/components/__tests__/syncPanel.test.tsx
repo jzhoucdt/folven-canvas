@@ -20,12 +20,14 @@ function noop(): void { /* noop */ }
 describe('设备同步面板 SyncPanel', () => {
   let mount: HTMLDivElement;
   let root: Root;
+  const originalLanguage = document.documentElement.lang;
 
   async function render(children: ReactNode) {
     await act(() => root.render(children));
   }
 
   beforeEach(async () => {
+    document.documentElement.lang = 'zh-CN';
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('matchMedia', () => ({ matches: true }));
     resetDeviceSyncState();
@@ -36,6 +38,7 @@ describe('设备同步面板 SyncPanel', () => {
 
   afterEach(async () => {
     await act(() => root.unmount());
+    document.documentElement.lang = originalLanguage;
   });
 
   it('opens the logout confirmation for a signed-in user', async () => {
@@ -112,5 +115,30 @@ describe('设备同步面板 SyncPanel', () => {
     expect(pkg.devices).toHaveLength(1);
     expect(pkg.pendingOpTotal).toBe(1);
     expect(exported!.fileName).toMatch(/^inkos-sync-diagnostic-.*\.json$/);
+  });
+
+  it('distinguishes pending and offline devices from successful sync', async () => {
+    const local = await registerLocalDevice(undefined, 'Windows');
+    updateDeviceRecord(local.deviceId, { status: 'idle', lastSuccessAt: 1700000000000, pendingCount: 3 });
+    await render(<SyncPanel />);
+
+    const localRow = mount.querySelector('[data-device-local="true"]')!;
+    const badge = localRow.querySelector('[role="status"]');
+    expect(badge?.textContent).toBe('待同步');
+    expect(badge?.getAttribute('data-status')).toBe('pending');
+
+    await act(() => { updateDeviceRecord(local.deviceId, { pendingCount: 0 }); });
+    expect(badge?.textContent).toBe('已同步');
+
+    const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      await act(() => { window.dispatchEvent(new Event('offline')); });
+      expect(localRow.getAttribute('data-device-status')).toBe('offline');
+      expect(badge?.textContent).toBe('离线');
+      await act(() => { updateDeviceRecord(local.deviceId, { status: 'conflict' }); });
+      expect(badge?.textContent).toBe('冲突');
+    } finally {
+      onLine.mockRestore();
+    }
   });
 });

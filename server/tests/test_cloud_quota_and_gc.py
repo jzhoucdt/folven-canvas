@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
+import json
 import re
 import time
 from types import SimpleNamespace
@@ -663,6 +664,45 @@ def test_gc_marks_untracked_orphans_and_rescues_stale_markers(cloud):
     assert cloud.client.get(blob_url(owned), headers=ALICE).content == b"owned"
 
 
+def test_gc_preserves_workspace_blob_without_blob_owner(cloud):
+    data = b"workspace-only blob reference"
+    sha256 = upload(cloud, data)
+    key = blob_key(sha256)
+    workspace(cloud, "workspace-only", sourceSha256=sha256)
+    with cloud.db.transaction(write=True) as run:
+        run("DELETE FROM blob_owners WHERE sha256 = ?", (sha256,))
+    assert row(cloud.db, "SELECT 1 FROM workspace_blobs WHERE sha256 = ?", (sha256,)) is not None
+
+    now = int(time.time())
+    result = cloud.gc(now=now)
+    assert result["marked_unreferenced"] == 0
+    assert blob_row(cloud, sha256)["unreferenced_since"] is None
+
+    with cloud.db.transaction(write=True) as run:
+        run("UPDATE blobs SET unreferenced_since = ? WHERE sha256 = ?", (now, sha256))
+    after_grace = now + 2 * DAY
+    assert cloud.db.orphan_blob_candidates(after_grace, after_grace - DAY) == []
+    result = cloud.gc(now=after_grace)
+    assert result["rescued"] == 1
+    assert result["marked_unreferenced"] == 0
+    assert result["deleted_blobs"] == []
+    assert blob_row(cloud, sha256)["unreferenced_since"] is None
+    assert cloud.storage.get_bytes(key) == data
+
+    with cloud.db.transaction(write=True) as run:
+        run("DELETE FROM workspace_blobs WHERE sha256 = ?", (sha256,))
+    assert row(cloud.db, "SELECT 1 FROM blob_owners WHERE sha256 = ?", (sha256,)) is None
+    result = cloud.gc(now=after_grace)
+    assert result["marked_unreferenced"] == 1
+    assert result["deleted_blobs"] == []
+    assert blob_row(cloud, sha256)["unreferenced_since"] == after_grace
+    assert cloud.gc(now=after_grace + DAY - 1)["deleted_blobs"] == []
+    assert cloud.storage.get_bytes(key) == data
+    assert cloud.gc(now=after_grace + DAY + 1)["deleted_blobs"] == [sha256]
+    assert blob_row(cloud, sha256) is None
+    assert cloud.storage.get_bytes(key) is None
+
+
 def test_cross_user_dedup_survives_eviction_and_future_gc(cloud):
     shared = upload(cloud, b"shared")
     assert upload(cloud, b"shared", headers=BOB) == shared
@@ -873,6 +913,46 @@ def test_preferences_persist_merge_validate_and_stay_per_account(cloud):
     assert client.get(path, headers=BOB).json() == {}
     assert client.patch(path, headers=ALICE, json={"inkos_startup_behavior": "invalid"}).status_code == 422
     assert client.get(path, headers=ALICE).json() == {**initial, **patch}
+
+
+def test_language_preferences_keep_the_newest_revision(cloud):
+    client = cloud.client
+    path = "/api/preferences"
+    recent = {"language": "en-US", "language_updated_at": "2026-06-02T10:00:00Z"}
+    stale = {"language": "zh-CN", "language_updated_at": "2026-06-01T10:00:00Z"}
+    assert client.patch(path, headers=ALICE, json=recent).json() == recent
+    assert client.patch(path, headers=ALICE, json=stale).json() == recent
+    assert client.patch(path, headers=ALICE, json={"language": "system"}).status_code == 422
+    assert client.get(path, headers=ALICE).json() == recent
+    assert client.get(path, headers=BOB).json() == {}
+
+
+def test_folven_language_preferences_use_the_configured_identity_gateway(cloud):
+    client = cloud.client
+    path = "/api/preferences/language"
+    revision = {"language": "en-US", "language_updated_at": "2026-06-02T10:00:00Z"}
+    assert client.get(path, headers=ALICE).status_code == 404
+
+    def upstream(request):
+        assert str(request.url) == "https://identity.example.test/api/v1/preferences"
+        if request.headers["Authorization"] == BOB["Authorization"]:
+            return httpx.Response(401)
+        assert request.headers["Authorization"] == ALICE["Authorization"]
+        if request.method == "PATCH":
+            assert json.loads(request.content) == {"prefs_json": revision}
+        return httpx.Response(200, json={"prefs_json": {**revision, "theme": "dark"}})
+
+    gateway = httpx.AsyncClient(base_url="https://identity.example.test", transport=httpx.MockTransport(upstream))
+    cloud.app.state.lifeos_id_client = gateway
+    try:
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=BOB).status_code == 404
+        assert client.get(path, headers=ALICE).json() == revision
+        assert client.patch(path, headers=ALICE, json=revision).json() == revision
+        assert client.patch(path, headers=ALICE, json={"language": "system"}).status_code == 422
+        assert client.get("/api/preferences", headers=ALICE).json() == {}
+    finally:
+        client.portal.call(gateway.aclose)
 
 
 def test_internal_usage_deduplicates_owner_aliases_and_requires_token(cloud):

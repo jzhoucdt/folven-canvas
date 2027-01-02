@@ -8,6 +8,7 @@ import { accountCacheBlocked, filterAccountDocuments, filterAccountFolders, inva
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { readWorkspaceContent, workspaceContainsTarget, workspaceContentScope, type WorkspaceContentScope } from '../db/workspaceContent';
 import { enqueueLegacyStrokeIdsForCleanup } from '../db/legacyStrokeCleanup';
+import { compactPointArraysEqual, compactStroke, createStrokeInterner, estimateStrokeHeapBytes, toPlainStroke } from '../engine/compactStrokeStore';
 import { loadPersonalGlyphBank } from '../engine/personalGlyphBank';
 import { hasLegacyTranscriptionStrokeIds, sanitizeInkTranscription, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import {
@@ -17,10 +18,14 @@ import {
 import { clampMarginPx } from '../pdf/margin';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import { pageFrameBitmapKey, previewBitmapCache } from '../pdf/previewBitmapCache';
+import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { strokeGeometryCache } from '../canvas/strokeGeometryCache';
+import { releaseRasterStrokes } from '../workers/inkRasterClient';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { revertBatch } from '../sync/aclClient';
 import { coalesceSyncOperation, createSyncOperation, createSyncPatchOperation, documentIdForTarget, setActiveSyncAccountResolver, type SyncOperation } from '../sync/syncClient';
+import { readEntitySyncTimestamps, syncEntityKey } from '../sync/entitySyncTimestamps';
 import { isStrokeMetadataOnlyUpdate, strokeMetadataPatchValue } from '../sync/strokeMetadataPatch';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary, type LibraryState } from './libraryState';
@@ -33,6 +38,7 @@ import { clipLinkId, createClipSpatialLink, createDocRefSpatialLink, docRefLinkI
   type SpatialAnchorTransform } from './spatialLinks';
 import { spatialAnchorSelectionId } from '../canvas/selection';
 import { DOC_REF_SIZES, normalizeDocRefCard } from './docRefCards';
+import { nextEntityUpdatedAt } from './entityTimestamps';
 import { normalizePageFrame } from './pageFrames';
 import { invalidateAnchorPreviewCache } from './spatialLinkPreview';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
@@ -144,6 +150,7 @@ interface InkCollections {
 type InkCollection = keyof InkCollections;
 export type InkTargetChanges = Partial<Record<InkCollection, ReadonlySet<CanvasTargetId>>>;
 type InkEntity<K extends InkCollection> = InkCollections[K][CanvasTargetId][number];
+type VersionedEntity = InkEntity<InkCollection> | SpatialLink;
 type RemoteWorkspaceRows = {
   strokes: Stroke; notes: MarkdownNote; clips: PdfClipCard; images: CanvasImage;
   docRefs: DocRefCard; pageFrames: CanvasPageFrame; spatialLinks: SpatialLink;
@@ -157,6 +164,11 @@ type RemoteWorkspaceBatch = {
 interface Positioned<T> {
   entity: T;
   index: number;
+}
+
+export interface LocalTranscriptionUpdate {
+  strokes: readonly Stroke[];
+  transcription: InkTranscription;
 }
 
 type TargetEdit<K extends InkCollection = InkCollection> = {
@@ -175,11 +187,20 @@ type SpatialLinkEdit = {
   inserted: Positioned<SpatialLink>[];
 };
 type LayerSnapshot = Pick<InkDocument, 'layers' | 'layerMode' | 'activeLayerId'>;
+type LayerDeltaAdded = { layer: LayerMeta; index: number };
+type LayerDeltaRemoved = { layer: LayerMeta; index: number };
+type LayerDeltaPatched = { id: LayerId; before: LayerMeta; after: LayerMeta };
+type LayerDeltaReordered = { id: LayerId; fromIndex: number; toIndex: number };
 type LayerStateEdit = {
   collection: 'layers';
   docId: string | null;
-  before: LayerSnapshot;
-  after: LayerSnapshot;
+  added: LayerDeltaAdded[];
+  removed: LayerDeltaRemoved[];
+  patched: LayerDeltaPatched[];
+  reordered?: LayerDeltaReordered;
+  layerMode?: { before: InkDocument['layerMode']; after: InkDocument['layerMode'] };
+  activeLayerId?: { before: InkDocument['activeLayerId']; after: InkDocument['activeLayerId'] };
+  affectedLayerIds: LayerId[];
   coalesceKey?: string;
   timestamp?: number;
 };
@@ -220,6 +241,10 @@ function pdfPagesSnapshot(originalCount: number, pages: Partial<PdfPagesSnapshot
 }
 
 const inkCollections = ['strokesByTarget', 'notesByTarget', 'clipsByTarget', 'docRefsByTarget', 'pageFramesByTarget', 'imagesByTarget'] as const;
+const syncRowCollections = {
+  strokes: 'strokesByTarget', notes: 'notesByTarget', clips: 'clipsByTarget', docRefs: 'docRefsByTarget',
+  pageFrames: 'pageFramesByTarget', images: 'imagesByTarget', spatialLinks: 'spatialLinks',
+} as const;
 
 function editTarget(edit: TargetBatchEdit): CanvasTargetId | undefined {
   return 'targetId' in edit ? edit.targetId : undefined;
@@ -233,9 +258,9 @@ type PendingEntities = {
 };
 
 type NotePatch = Partial<Omit<MarkdownNote, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
-type ClipPatch = Partial<Omit<PdfClipCard, 'id' | 'targetId' | 'createdAt'>>;
+type ClipPatch = Partial<Omit<PdfClipCard, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
 type DocRefPatch = Partial<Omit<DocRefCard, 'id' | 'targetId' | 'docId' | 'createdAt' | 'updatedAt'>>;
-type PageFramePatch = Partial<Omit<CanvasPageFrame, 'id' | 'targetId' | 'createdAt'>>;
+type PageFramePatch = Partial<Omit<CanvasPageFrame, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
 
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -267,13 +292,7 @@ function sameEntity<T extends { id: string }>(a: T | undefined, b: T | undefined
       || left.cluster_id !== right.cluster_id || left.pointerType !== right.pointerType
       || left.pressureGamma !== right.pressureGamma || !sameValue(left.bbox, right.bbox)
       || !sameValue(left.brush, right.brush) || left.points.length !== right.points.length) return false;
-    for (let index = 0; index < left.points.length; index += 1) {
-      const x = left.points[index];
-      const y = right.points[index];
-      if (x.x !== y.x || x.y !== y.y || x.pressure !== y.pressure || x.tiltX !== y.tiltX
-        || x.tiltY !== y.tiltY || ('twist' in x ? x.twist : undefined) !== ('twist' in y ? y.twist : undefined)
-        || x.timestamp !== y.timestamp) return false;
-    }
+    if (!compactPointArraysEqual(left.points, right.points)) return false;
     const x = left.transcription;
     const y = right.transcription;
     if (x !== y && (!x || !y || x.clusterId !== y.clusterId || x.text !== y.text || x.latex !== y.latex
@@ -359,7 +378,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
 
   addSpatialLink(link: SpatialLink, options?: { recordHistory?: boolean }): void;
   addResourceCard(card: CanvasImage | MarkdownNote, link: SpatialLink): boolean;
-  updateSpatialLink(id: string, patch: Partial<Omit<SpatialLink, 'id' | 'workspaceId'>>): void;
+  updateSpatialLink(id: string, patch: Partial<Omit<SpatialLink, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>): void;
   deleteSpatialLink(id: string): void;
   updateSpatialAnchorOffset(linkId: string, side: 'from' | 'to', offset?: SpatialAnchor['badgeOffset']): void;
   renameSpatialLink(linkId: string, label: string): void;
@@ -381,7 +400,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   saveCurrentAsToolSet(name: string): ToolSet | undefined;
   renameToolSet(id: string, name: string): void;
   deleteToolSet(id: string): void;
-  setTimeMachineOpen(open: boolean): void;
+  setTimeMachineOpen(open: boolean, options?: { keepPreview?: boolean }): void;
   enterTimeMachinePreview(snapshot: WorkspaceSnapshotEntry): Promise<void>;
   toggleTimeMachineDiff(): void;
   exitTimeMachinePreview(): void;
@@ -456,18 +475,20 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setActivePressureGamma(pressureGamma: number): void;
   setShapeConfig(patch: Partial<ShapeToolConfig>): void;
   setLaserConfig(patch: Partial<LaserToolConfig>): void;
-  setWorkspaceSettings(patch: Partial<WorkspaceSettings>): void;
+  setWorkspaceSettings(patch: Partial<WorkspaceSettings>, options?: { persist?: boolean }): void;
   replaceRefreshedTokens(tokens: {
     authToken: string;
     refreshToken?: string;
     expectedAuthToken?: string;
     expectedAccountId?: string;
     expectedServerUrl?: string;
+    persist?: boolean;
   }): boolean;
 
   addStroke(stroke: Stroke, explicitLayerId?: LayerId): boolean;
   toggleShapeMaskReveal(targetId: CanvasTargetId, strokeId: string): void;
   saveLocalTranscription(strokes: readonly Stroke[], transcription: InkTranscription): boolean;
+  saveLocalTranscriptionsBatch(targetId: CanvasTargetId, updates: readonly LocalTranscriptionUpdate[]): boolean;
   eraseStrokeIds(targetId: CanvasTargetId, ids: Iterable<string>): void;
   replaceStrokeWithSlices(targetId: CanvasTargetId, strokeId: string, slices: Stroke[]): void;
   addNote(note: MarkdownNote, explicitLayerId?: LayerId): boolean;
@@ -487,7 +508,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   deleteClipCard(targetId: CanvasTargetId, clipId: string): void;
   addImage(image: CanvasImage): boolean;
   addImagesBatch(targetId: CanvasTargetId, images: readonly CanvasImage[]): boolean;
-  updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt'>>): void;
+  updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>): void;
   transformSelection(targetId: CanvasTargetId, selection: InkSelection, linkTransforms?: SpatialAnchorTransform[]): void;
   updateSelectedStrokesBrush(targetId: CanvasTargetId, strokeIds: Iterable<string>, patch: Partial<BrushPreset>): void;
   recolorStrokes(targetId: CanvasTargetId, ids: Iterable<string>, color: string): void;
@@ -514,6 +535,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   hydrateWorkspace(workspaceId: string, options?: { force?: boolean; protectWorkspaceIds?: readonly string[] }): Promise<void>;
   applyRemoteWorkspaceBatch(workspaceId: string, batch: RemoteWorkspaceBatch): void;
   applyRoomStrokes(workspaceId: string, targetId: CanvasTargetId, changes: ReadonlyMap<string, Stroke | null>): boolean;
+  pruneLayerHistory(changedLayersByDoc: ReadonlyMap<string, ReadonlySet<LayerId>>): void;
   finishRemoteWorkspaceBatches(workspaceId: string): void;
   beginRemoteWorkspaceBatches(workspaceId: string): void;
   hasUnflushedWorkspaceEdit(workspaceId: string, collection: RemoteWorkspaceBatch['collection'], id: string): boolean;
@@ -534,8 +556,78 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
 }
 
 export const CURRENT_SETTINGS_VERSION = 12;
-export const MAX_HYDRATED_WORKSPACES = 2;
+export const MAX_HYDRATED_WORKSPACES = 1;
+export const BACKGROUND_WORKSPACE_EVICT_GRACE_MS = 30_000;
 export { MAX_PDF_MARGIN_PX } from '../pdf/margin';
+
+let trackedStrokeHeapOwners = new WeakMap<object, number>();
+const trackedStrokeHeapEntries = new Map<CanvasTargetId, Map<string, { bytes: number; brush?: object; transcription?: object; transcriptionBytes: number }>>();
+let trackedStrokeHeapBytes = 0;
+let skipTrackedStrokeHeapUpdate = false;
+
+function resetTrackedStrokeHeap(): void {
+  trackedStrokeHeapOwners = new WeakMap();
+  trackedStrokeHeapEntries.clear();
+  trackedStrokeHeapBytes = 0;
+}
+
+function estimateTranscriptionBytes(transcription: Stroke['transcription']): number {
+  if (!transcription) return 0;
+  return 192 + transcription.text.length * 2 + (transcription.latex?.length ?? 0) * 2;
+}
+
+function addTrackedStrokeHeapEntry(targetId: CanvasTargetId, stroke: Stroke): void {
+  if (!stroke || typeof stroke.id !== 'string' || !Array.isArray(stroke.points)) return;
+  removeTrackedStrokeHeapEntry(targetId, stroke.id);
+  let entries = trackedStrokeHeapEntries.get(targetId);
+  if (!entries) trackedStrokeHeapEntries.set(targetId, entries = new Map());
+  const brush = stroke.brush && typeof stroke.brush === 'object' ? stroke.brush : undefined;
+  const transcription = stroke.transcription;
+  const transcriptionBytes = estimateTranscriptionBytes(transcription);
+  const ownedBytes = estimateStrokeHeapBytes(stroke, (reference) =>
+    reference !== brush && reference !== transcription && reference !== transcription?.bbox);
+  let delta = ownedBytes;
+  if (brush) {
+    const owners = trackedStrokeHeapOwners.get(brush) ?? 0;
+    if (owners === 0) delta += 96;
+    trackedStrokeHeapOwners.set(brush, owners + 1);
+  }
+  if (transcription) {
+    const owners = trackedStrokeHeapOwners.get(transcription) ?? 0;
+    if (owners === 0) delta += transcriptionBytes;
+    trackedStrokeHeapOwners.set(transcription, owners + 1);
+  }
+  trackedStrokeHeapBytes += delta;
+  entries.set(stroke.id, { bytes: ownedBytes, brush, transcription, transcriptionBytes });
+}
+
+function removeTrackedStrokeHeapEntry(targetId: CanvasTargetId, strokeId: string): void {
+  const entries = trackedStrokeHeapEntries.get(targetId);
+  const entry = entries?.get(strokeId);
+  if (!entry) return;
+  let delta = entry.bytes;
+  if (entry.brush) {
+    const owners = trackedStrokeHeapOwners.get(entry.brush) ?? 0;
+    if (owners <= 1) {
+      trackedStrokeHeapOwners.delete(entry.brush);
+      delta += 96;
+    } else {
+      trackedStrokeHeapOwners.set(entry.brush, owners - 1);
+    }
+  }
+  if (entry.transcription) {
+    const owners = trackedStrokeHeapOwners.get(entry.transcription) ?? 0;
+    if (owners <= 1) {
+      trackedStrokeHeapOwners.delete(entry.transcription);
+      delta += entry.transcriptionBytes;
+    } else {
+      trackedStrokeHeapOwners.set(entry.transcription, owners - 1);
+    }
+  }
+  trackedStrokeHeapBytes = Math.max(0, trackedStrokeHeapBytes - delta);
+  entries!.delete(strokeId);
+  if (entries!.size === 0) trackedStrokeHeapEntries.delete(targetId);
+}
 
 export const DEFAULT_WORKSPACE_SIDEBAR_WIDTH = 244;
 export const MIN_WORKSPACE_SIDEBAR_WIDTH = 190;
@@ -778,11 +870,259 @@ const settingsKey = 'settings';
 const persistenceDelayMs = 600;
 /** Keep interactive history bounded so long drawing sessions cannot retain unbounded entity graphs. */
 export const MAX_HISTORY_BATCHES = 200;
+/** Global ceiling on total undo/redo batches retained across all targets and workspaces. */
+export const MAX_GLOBAL_HISTORY_BATCHES = 400;
+/** Global weighted point-and-entity cost budget across all retained undo/redo stacks. */
+export const MAX_GLOBAL_HISTORY_COST = 40_000;
+/** Minimum recent batches preserved on the active target even when dense strokes exceed the cost budget. */
+export const MIN_ACTIVE_TARGET_HISTORY_BATCHES = 10;
+
+const IMAGE_HISTORY_COST = 200;
+const CLIP_HISTORY_COST = 200;
+const NOTE_HISTORY_COST = 25;
+const DOC_REF_HISTORY_COST = 15;
+const PAGE_FRAME_HISTORY_COST = 15;
+const METADATA_HISTORY_COST = 10;
+
 let historySeq = 0;
 const batchSeq = new WeakMap<TargetBatchEdit[], number>();
+const batchCostCache = new WeakMap<TargetBatchEdit[], number>();
+
+export function getHistoryBatchCost(batch: TargetBatchEdit[]): number {
+  const cached = batchCostCache.get(batch);
+  if (cached !== undefined) return cached;
+  let cost = 0;
+  for (const edit of batch) {
+    switch (edit.collection) {
+      case 'strokesByTarget':
+        for (const { entity } of edit.removed) cost += Math.max(1, entity.points.length);
+        for (const { entity } of edit.inserted) cost += Math.max(1, entity.points.length);
+        break;
+      case 'imagesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * IMAGE_HISTORY_COST;
+        break;
+      case 'clipsByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * CLIP_HISTORY_COST;
+        break;
+      case 'notesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * NOTE_HISTORY_COST;
+        break;
+      case 'docRefsByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * DOC_REF_HISTORY_COST;
+        break;
+      case 'pageFramesByTarget':
+        cost += (edit.removed.length + edit.inserted.length) * PAGE_FRAME_HISTORY_COST;
+        break;
+      case 'spatialLinks':
+        cost += (edit.removed.length + edit.inserted.length) * METADATA_HISTORY_COST;
+        break;
+      case 'layers':
+      case 'selection':
+      case 'workspace':
+      case 'pdfPages':
+        cost += METADATA_HISTORY_COST;
+        break;
+    }
+  }
+  const normalized = Math.max(1, cost);
+  batchCostCache.set(batch, normalized);
+  return normalized;
+}
 
 function boundedHistory<T>(history: readonly T[]): T[] {
   return history.length > MAX_HISTORY_BATCHES ? history.slice(-MAX_HISTORY_BATCHES) : [...history];
+}
+
+function withHistoryEntry<K extends string>(
+  history: Record<K, TargetBatchEdit[][]>,
+  key: K,
+  batches: TargetBatchEdit[][],
+): Record<K, TargetBatchEdit[][]> {
+  if (batches.length > 0) return { ...history, [key]: batches };
+  if (!(key in history)) return history;
+  const next = { ...history };
+  delete next[key];
+  return next;
+}
+
+function deleteHistoryKey<K extends string>(history: Record<K, TargetBatchEdit[][]>, key: K): void {
+  if (key in history) delete history[key];
+}
+
+function stackMaxSeq(stack: readonly TargetBatchEdit[][] | undefined): number {
+  if (!stack?.length) return 0;
+  let max = 0;
+  for (const batch of stack) {
+    const seq = batchSeq.get(batch) ?? 0;
+    if (seq > max) max = seq;
+  }
+  return max;
+}
+
+type HistoryMaps = {
+  undoByTarget: ByTarget<TargetBatchEdit[]>;
+  redoByTarget: ByTarget<TargetBatchEdit[]>;
+  workspaceUndoById: Record<string, TargetBatchEdit[][]>;
+  workspaceRedoById: Record<string, TargetBatchEdit[][]>;
+};
+
+function enforceGlobalHistoryBudget(
+  maps: HistoryMaps,
+  active: { targetId?: CanvasTargetId; workspaceId?: string },
+): HistoryMaps {
+  let undoByTarget = maps.undoByTarget;
+  let redoByTarget = maps.redoByTarget;
+  let workspaceUndoById = maps.workspaceUndoById;
+  let workspaceRedoById = maps.workspaceRedoById;
+
+  let clonedUndoTarget = false;
+  let clonedRedoTarget = false;
+  let clonedUndoWorkspace = false;
+  let clonedRedoWorkspace = false;
+
+  const ensureUndoTarget = () => {
+    if (!clonedUndoTarget) {
+      undoByTarget = { ...undoByTarget };
+      clonedUndoTarget = true;
+    }
+    return undoByTarget;
+  };
+  const ensureRedoTarget = () => {
+    if (!clonedRedoTarget) {
+      redoByTarget = { ...redoByTarget };
+      clonedRedoTarget = true;
+    }
+    return redoByTarget;
+  };
+  const ensureUndoWorkspace = () => {
+    if (!clonedUndoWorkspace) {
+      workspaceUndoById = { ...workspaceUndoById };
+      clonedUndoWorkspace = true;
+    }
+    return workspaceUndoById;
+  };
+  const ensureRedoWorkspace = () => {
+    if (!clonedRedoWorkspace) {
+      workspaceRedoById = { ...workspaceRedoById };
+      clonedRedoWorkspace = true;
+    }
+    return workspaceRedoById;
+  };
+
+  let totalBatches = 0;
+  let totalCost = 0;
+
+  const measureMap = <K extends string>(map: Record<K, TargetBatchEdit[][]>, ensure: () => Record<K, TargetBatchEdit[][]>) => {
+    for (const key of Object.keys(map) as K[]) {
+      const stack = map[key];
+      if (!stack || stack.length === 0) {
+        delete ensure()[key];
+        continue;
+      }
+      totalBatches += stack.length;
+      for (const batch of stack) totalCost += getHistoryBatchCost(batch);
+    }
+  };
+
+  measureMap(undoByTarget, ensureUndoTarget);
+  measureMap(redoByTarget, ensureRedoTarget);
+  measureMap(workspaceUndoById, ensureUndoWorkspace);
+  measureMap(workspaceRedoById, ensureRedoWorkspace);
+
+  const isOverBudget = () => totalBatches > MAX_GLOBAL_HISTORY_BATCHES || totalCost > MAX_GLOBAL_HISTORY_COST;
+  if (!isOverBudget()) {
+    return { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById };
+  }
+
+  const trimStack = <K extends string>(
+    map: Record<K, TargetBatchEdit[][]>,
+    ensure: () => Record<K, TargetBatchEdit[][]>,
+    key: K,
+    minRemaining: number,
+  ) => {
+    const stack = map[key];
+    if (!stack || stack.length <= minRemaining || !isOverBudget()) return;
+    let start = 0;
+    const maxDrop = stack.length - minRemaining;
+    while (start < maxDrop && isOverBudget()) {
+      totalBatches -= 1;
+      totalCost -= getHistoryBatchCost(stack[start]);
+      start += 1;
+    }
+    if (start === 0) return;
+    const targetMap = ensure();
+    if (start >= stack.length) delete targetMap[key];
+    else targetMap[key] = stack.slice(start);
+  };
+
+  const targetRecency = (target: CanvasTargetId) =>
+    Math.max(stackMaxSeq(undoByTarget[target]), stackMaxSeq(redoByTarget[target]));
+  const workspaceRecency = (workspaceId: string) =>
+    Math.max(stackMaxSeq(workspaceUndoById[workspaceId]), stackMaxSeq(workspaceRedoById[workspaceId]));
+
+  // Phase 1: Evict inactive redo stacks in LRU order before trimming undo stacks.
+  const inactiveRedoTargets = (Object.keys(redoByTarget) as CanvasTargetId[])
+    .filter((target) => target !== active.targetId)
+    .sort((a, b) => targetRecency(a) - targetRecency(b));
+  for (const target of inactiveRedoTargets) {
+    if (!isOverBudget()) break;
+    trimStack(redoByTarget, ensureRedoTarget, target, 0);
+  }
+
+  if (isOverBudget()) {
+    const inactiveRedoWorkspaces = Object.keys(workspaceRedoById)
+      .filter((id) => id !== active.workspaceId)
+      .sort((a, b) => workspaceRecency(a) - workspaceRecency(b));
+    for (const id of inactiveRedoWorkspaces) {
+      if (!isOverBudget()) break;
+      trimStack(workspaceRedoById, ensureRedoWorkspace, id, 0);
+    }
+  }
+
+  // Phase 2: Evict inactive undo stacks in LRU order.
+  if (isOverBudget()) {
+    const inactiveUndoTargets = (Object.keys(undoByTarget) as CanvasTargetId[])
+      .filter((target) => target !== active.targetId)
+      .sort((a, b) => targetRecency(a) - targetRecency(b));
+    for (const target of inactiveUndoTargets) {
+      if (!isOverBudget()) break;
+      trimStack(undoByTarget, ensureUndoTarget, target, 0);
+    }
+  }
+
+  if (isOverBudget()) {
+    const inactiveUndoWorkspaces = Object.keys(workspaceUndoById)
+      .filter((id) => id !== active.workspaceId)
+      .sort((a, b) => workspaceRecency(a) - workspaceRecency(b));
+    for (const id of inactiveUndoWorkspaces) {
+      if (!isOverBudget()) break;
+      trimStack(workspaceUndoById, ensureUndoWorkspace, id, 0);
+    }
+  }
+
+  // Phase 3: Trim active redo stacks while preserving a combined undo+redo floor on the active target/workspace.
+  if (isOverBudget() && active.targetId && redoByTarget[active.targetId]?.length) {
+    const activeUndoCount = undoByTarget[active.targetId]?.length ?? 0;
+    const minActiveRedo = Math.max(0, MIN_ACTIVE_TARGET_HISTORY_BATCHES - activeUndoCount);
+    trimStack(redoByTarget, ensureRedoTarget, active.targetId, minActiveRedo);
+  }
+
+  if (isOverBudget() && active.workspaceId && workspaceRedoById[active.workspaceId]?.length) {
+    const activeWorkspaceUndoCount = workspaceUndoById[active.workspaceId]?.length ?? 0;
+    const minActiveWorkspaceRedo = Math.max(0, MIN_ACTIVE_TARGET_HISTORY_BATCHES - activeWorkspaceUndoCount);
+    trimStack(workspaceRedoById, ensureRedoWorkspace, active.workspaceId, minActiveWorkspaceRedo);
+  }
+
+  // Phase 4: Trim active undo stacks down to the guaranteed floor.
+  if (isOverBudget() && active.targetId && undoByTarget[active.targetId]?.length) {
+    trimStack(undoByTarget, ensureUndoTarget, active.targetId, MIN_ACTIVE_TARGET_HISTORY_BATCHES);
+  }
+
+  if (isOverBudget() && active.workspaceId && workspaceUndoById[active.workspaceId]?.length) {
+    trimStack(workspaceUndoById, ensureUndoWorkspace, active.workspaceId, MIN_ACTIVE_TARGET_HISTORY_BATCHES);
+  }
+
+  return { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById };
 }
 
 function mapHistoryBatches(history: Record<string, TargetBatchEdit[][]>, map: (edit: TargetBatchEdit, key: string) => TargetBatchEdit) {
@@ -816,7 +1156,7 @@ export function selectCanRedo(state: InkStore, targetId?: CanvasTargetId, worksp
 }
 
 type IncrementalStrokeChange = {
-  previous: WeakRef<readonly Stroke[]>;
+  previous: symbol;
   removed: Stroke[];
   inserted: Stroke[];
 };
@@ -824,8 +1164,19 @@ type IncrementalStrokeChange = {
 type StrokeChanges = Pick<IncrementalStrokeChange, 'removed' | 'inserted'> & { changed: boolean; recorded: boolean };
 
 const incrementalStrokeChanges = new WeakMap<readonly Stroke[], IncrementalStrokeChange>();
-const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: WeakRef<readonly Stroke[]> }>();
+const strokeAppendRuns = new WeakMap<readonly Stroke[], { latest: symbol }>();
+const strokeArrayIdentities = new WeakMap<readonly Stroke[], symbol>();
 const strokeIdsBySource = new WeakMap<readonly Stroke[], Set<string>>();
+
+// Store an array's identity without keeping the array alive from another revision.
+function strokeArrayIdentity(source: readonly Stroke[]): symbol {
+  let identity = strokeArrayIdentities.get(source);
+  if (identity === undefined) {
+    identity = Symbol();
+    strokeArrayIdentities.set(source, identity);
+  }
+  return identity;
+}
 
 function strokeIdsForSource(source: readonly Stroke[]): Set<string> {
   let ids = strokeIdsBySource.get(source);
@@ -848,7 +1199,7 @@ export function getRecordedStrokeChanges(
   if (!previous) return undefined;
   if (previous === current) return { removed: [], inserted: [], changed: false, recorded: false };
   const recorded = incrementalStrokeChanges.get(current);
-  if (recorded?.previous.deref() === previous) return { ...recorded, changed: true, recorded: true };
+  if (recorded && recorded.previous === strokeArrayIdentities.get(previous)) return { ...recorded, changed: true, recorded: true };
   const run = strokeAppendRuns.get(previous);
   if (run && strokeAppendRuns.get(current) === run && current.length > previous.length) {
     return { removed: [], inserted: current.slice(previous.length), changed: true, recorded: true };
@@ -885,15 +1236,16 @@ function recordIncrementalStrokeChange(
     strokeIdsBySource.set(current, ids);
   }
   if (!previous || previous.length - removed.length + inserted.length !== current.length) return;
+  const previousIdentity = strokeArrayIdentity(previous);
   incrementalStrokeChanges.set(current, {
-    previous: new WeakRef(previous), removed: [...removed], inserted: [...inserted],
+    previous: previousIdentity, removed: [...removed], inserted: [...inserted],
   });
   if (removed.length || !inserted.length || !inserted.every((stroke, index) => current[previous.length + index] === stroke)) return;
   // Batched renders can skip array revisions. Continue the run only at its latest revision so a
   // new append after restoring an older array cannot be mistaken for an append to another branch.
-  const latest = new WeakRef(current);
+  const latest = strokeArrayIdentity(current);
   let run = strokeAppendRuns.get(previous);
-  if (run?.latest.deref() === previous) run.latest = latest;
+  if (run?.latest === previousIdentity) run.latest = latest;
   else {
     run = { latest };
     strokeAppendRuns.set(previous, run);
@@ -964,6 +1316,154 @@ function layerSnapshot(state: InkStore, docId: string | null): LayerSnapshot {
   const doc = state.documents.find(({ id }) => id === docId);
   const { layerMode, activeLayerId } = doc ?? state;
   return { layers: selectDocumentLayers(state, docId), layerMode, activeLayerId };
+}
+
+function diffLayerLists(beforeLayers: readonly LayerMeta[], afterLayers: readonly LayerMeta[]): Set<LayerId> {
+  const beforeMap = new Map(beforeLayers.map((layer) => [layer.id, layer]));
+  const afterMap = new Map(afterLayers.map((layer) => [layer.id, layer]));
+  const changed = new Set<LayerId>();
+  for (const [id, layer] of beforeMap) {
+    if (!afterMap.has(id) || !sameValue(layer, afterMap.get(id))) changed.add(id);
+  }
+  for (const id of afterMap.keys()) {
+    if (!beforeMap.has(id)) changed.add(id);
+  }
+  return changed;
+}
+
+function computeLayerDelta(docId: string | null, before: LayerSnapshot, after: LayerSnapshot, coalesceKey?: string): LayerStateEdit {
+  const beforeLayers = before.layers ?? [];
+  const afterLayers = after.layers ?? [];
+  const beforeById = new Map(beforeLayers.map((layer, index) => [layer.id, { layer, index }]));
+  const afterById = new Map(afterLayers.map((layer, index) => [layer.id, { layer, index }]));
+  const added: LayerDeltaAdded[] = [];
+  const removed: LayerDeltaRemoved[] = [];
+  const patched: LayerDeltaPatched[] = [];
+  for (let index = 0; index < afterLayers.length; index++) {
+    const layer = afterLayers[index];
+    const prev = beforeById.get(layer.id);
+    if (!prev) added.push({ layer, index });
+    else if (!sameValue(prev.layer, layer)) patched.push({ id: layer.id, before: prev.layer, after: layer });
+  }
+  for (let index = 0; index < beforeLayers.length; index++) {
+    const layer = beforeLayers[index];
+    if (!afterById.has(layer.id)) removed.push({ layer, index });
+  }
+  let reordered: LayerDeltaReordered | undefined;
+  if (!added.length && !removed.length && beforeLayers.length === afterLayers.length) {
+    let lo = 0;
+    while (lo < beforeLayers.length && beforeLayers[lo].id === afterLayers[lo].id) lo++;
+    let hi = beforeLayers.length - 1;
+    while (hi > lo && beforeLayers[hi].id === afterLayers[hi].id) hi--;
+    if (lo < hi) {
+      if (beforeLayers[lo].id === afterLayers[hi].id) {
+        reordered = { id: beforeLayers[lo].id, fromIndex: lo, toIndex: hi };
+      } else if (beforeLayers[hi].id === afterLayers[lo].id) {
+        reordered = { id: beforeLayers[hi].id, fromIndex: hi, toIndex: lo };
+      }
+    }
+  }
+  const affected = new Set<LayerId>();
+  for (const { layer } of added) affected.add(layer.id);
+  for (const { layer } of removed) affected.add(layer.id);
+  for (const { id } of patched) affected.add(id);
+  if (reordered) affected.add(reordered.id);
+  return {
+    collection: 'layers',
+    docId,
+    added,
+    removed,
+    patched,
+    ...(reordered ? { reordered } : {}),
+    ...(before.layerMode !== after.layerMode ? { layerMode: { before: before.layerMode, after: after.layerMode } } : {}),
+    ...(before.activeLayerId !== after.activeLayerId ? { activeLayerId: { before: before.activeLayerId, after: after.activeLayerId } } : {}),
+    affectedLayerIds: [...affected],
+    ...(coalesceKey ? { coalesceKey, timestamp: Date.now() } : {}),
+  };
+}
+
+function isEmptyLayerEdit(edit: LayerStateEdit): boolean {
+  return !edit.added.length && !edit.removed.length && !edit.patched.length && !edit.reordered &&
+    !edit.layerMode && !edit.activeLayerId;
+}
+
+function coalesceLayerEdit(last: LayerStateEdit, next: LayerStateEdit): LayerStateEdit {
+  const patchedById = new Map<LayerId, LayerDeltaPatched>(last.patched.map((entry) => [entry.id, entry]));
+  for (const entry of next.patched) {
+    const prev = patchedById.get(entry.id);
+    patchedById.set(entry.id, prev ? { id: entry.id, before: prev.before, after: entry.after } : entry);
+  }
+  const patched = [...patchedById.values()].filter((entry) => !sameValue(entry.before, entry.after));
+  const affected = new Set<LayerId>([...last.affectedLayerIds, ...next.affectedLayerIds]);
+  const layerMode = last.layerMode || next.layerMode
+    ? { before: (last.layerMode ?? next.layerMode)!.before, after: (next.layerMode ?? last.layerMode)!.after }
+    : undefined;
+  const activeLayerId = last.activeLayerId || next.activeLayerId
+    ? { before: (last.activeLayerId ?? next.activeLayerId)!.before, after: (next.activeLayerId ?? last.activeLayerId)!.after }
+    : undefined;
+  return {
+    ...next,
+    added: [...last.added, ...next.added],
+    removed: [...last.removed, ...next.removed],
+    patched,
+    reordered: next.reordered ?? last.reordered,
+    ...(layerMode && layerMode.before !== layerMode.after ? { layerMode } : {}),
+    ...(activeLayerId && activeLayerId.before !== activeLayerId.after ? { activeLayerId } : {}),
+    affectedLayerIds: [...affected],
+  };
+}
+
+function applyLayerDelta(current: LayerSnapshot, edit: LayerStateEdit, reverse: boolean): LayerSnapshot {
+  let layers = [...(current.layers ?? [])];
+  let layersChanged = false;
+  const toRemove = reverse ? edit.added : edit.removed;
+  const toInsert = reverse ? edit.removed : edit.added;
+  if (toRemove.length) {
+    const removeIds = new Set(toRemove.map(({ layer }) => layer.id));
+    layers = layers.filter(({ id }) => !removeIds.has(id));
+    layersChanged = true;
+  }
+  if (toInsert.length) {
+    const sorted = [...toInsert].sort((a, b) => a.index - b.index);
+    for (const { layer, index } of sorted) {
+      if (!layers.some(({ id }) => id === layer.id)) {
+        layers.splice(Math.min(Math.max(0, index), layers.length), 0, layer);
+        layersChanged = true;
+      }
+    }
+  }
+  if (edit.patched.length) {
+    const patchById = new Map(edit.patched.map((entry) => [entry.id, reverse ? entry.before : entry.after]));
+    layers = layers.map((layer) => patchById.get(layer.id) ?? layer);
+    layersChanged = true;
+  }
+  if (edit.reordered) {
+    const { id, fromIndex, toIndex } = edit.reordered;
+    const targetIndex = reverse ? fromIndex : toIndex;
+    const currentIndex = layers.findIndex((layer) => layer.id === id);
+    if (currentIndex >= 0) {
+      const [moved] = layers.splice(currentIndex, 1);
+      layers.splice(Math.min(Math.max(0, targetIndex), layers.length), 0, moved);
+      layersChanged = true;
+    }
+  }
+  const patch: LayerSnapshot = {};
+  if (layersChanged) patch.layers = layers;
+  if (edit.layerMode) patch.layerMode = reverse ? edit.layerMode.before : edit.layerMode.after;
+  if (edit.activeLayerId) {
+    const desired = reverse ? edit.activeLayerId.before : edit.activeLayerId.after;
+    patch.activeLayerId = desired === undefined || layers.some(({ id }) => id === desired)
+      ? desired : resolveManualLayer(layers)?.id;
+  } else if (current.activeLayerId && toRemove.some(({ layer }) => layer.id === current.activeLayerId)) {
+    patch.activeLayerId = resolveManualLayer(layers)?.id;
+  }
+  return patch;
+}
+
+function layerEditConflicts(edit: LayerStateEdit, changedLayersByDoc?: ReadonlyMap<string, ReadonlySet<LayerId>>): boolean {
+  if (!changedLayersByDoc?.size || !edit.docId || !edit.affectedLayerIds.length) return false;
+  const changed = changedLayersByDoc.get(edit.docId);
+  return Boolean(changed && edit.affectedLayerIds.some((id) => changed.has(id)));
 }
 
 function toolSnapshot({ activeTool, activeBrushPreset, activeWheelSlotIndex }: InkStore): ToolSnapshot {
@@ -1162,6 +1662,7 @@ interface WorkspaceCacheEntry {
   deleted?: boolean;
   remoteRows?: PendingEntities;
   remoteDocumentIds?: Set<string>;
+  layersByDoc?: Map<string, LayerMeta[]>;
 }
 
 interface WorkspaceCache {
@@ -1171,6 +1672,8 @@ interface WorkspaceCache {
 }
 
 export const useInkStore = create<InkStore>()((set, get, api) => {
+  const strokeInterner = createStrokeInterner();
+  const backgroundEvictionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let previewRequest = 0;
   let toolBeforeClip: (Pick<InkStore, 'activeTool' | 'activeBrushPreset'> & { slotId?: string }) | undefined;
   let pendingEntities = emptyPendingEntities();
@@ -1180,7 +1683,12 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   let pendingClipCreations = new Map<string, PdfClipCard>();
   let pendingLinkWorkspaces = new Set<string>();
   let pendingOps = new Map<string, SyncOperation>();
+  // Keep rebased timestamps and tombstones available to history entries without replacing live row objects.
+  const entityTimestampFloors = new WeakMap<VersionedEntity, number>();
   let pendingPreferences: Partial<InkPreferences> = {};
+  let pendingWorkspaceSettingsPatch: Partial<WorkspaceSettings> | undefined;
+  let pendingWorkspaceSettingsAuthWrite = false;
+  let workspaceSettingsAuthRevision = 0;
   let pendingSettingsMigration = false;
   let pendingToolWheel: WorkspaceToolWheel | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1198,6 +1706,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   const setStoreState = api.setState;
   api.setState = ((state: Parameters<typeof setStoreState>[0], replace?: boolean) => {
     if (replace && state === api.getInitialState()) {
+      resetTrackedStrokeHeap();
+      for (const evictionTimer of backgroundEvictionTimers.values()) clearTimeout(evictionTimer);
+      backgroundEvictionTimers.clear();
       workspaceCaches = new WeakMap();
       const sessions = [...eraseSessions];
       for (const [targetId] of sessions) discardEraseSession(targetId);
@@ -1205,7 +1716,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       setStoreState(state, true);
       for (const [targetId, session] of sessions) resetPublishedErasePreview(targetId, session);
     } else if (replace) {
-      setStoreState(state, true);
+      resetTrackedStrokeHeap();
+      skipTrackedStrokeHeapUpdate = true;
+      try { setStoreState(state, true); } finally { skipTrackedStrokeHeapUpdate = false; }
     } else {
       setStoreState((previous) => {
         const patch = typeof state === 'function' ? state(previous) : state;
@@ -1220,6 +1733,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }) as typeof setStoreState;
 
   function clearAccountWorkspaceMemory(): void {
+    for (const evictionTimer of backgroundEvictionTimers.values()) clearTimeout(evictionTimer);
+    backgroundEvictionTimers.clear();
     workspaceCaches.delete(inkDb);
     contentRevision++;
     previewRequest++;
@@ -1415,24 +1930,50 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }).catch(() => undefined);
   }
 
-  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>): void {
+  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>, workspaceSettingsAuthWrite?: boolean): void {
     const previous = staged ? { ...get(), ...staged } : get();
+    const { workspaceSettings: workspaceSettingsPatch, ...otherPreferences } = patch;
+    const writesAuthTokens = workspaceSettingsAuthWrite ?? (workspaceSettingsPatch !== undefined &&
+      ('authToken' in workspaceSettingsPatch || 'refreshToken' in workspaceSettingsPatch));
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    const normalizedPatch: Partial<InkPreferences> = workspaceSettingsPatch
+      ? { ...otherPreferences, workspaceSettings: { ...previous.workspaceSettings, ...workspaceSettingsPatch } as WorkspaceSettings }
+      : otherPreferences;
     const wheelChanged = 'wheelSlots' in patch || 'brushSlots' in patch || 'activeTool' in patch ||
       'activeBrushPreset' in patch || 'activeWheelSlotIndex' in patch;
-    pendingPreferences = { ...pendingPreferences, ...patch };
+    if (Object.keys(otherPreferences).length) pendingPreferences = { ...pendingPreferences, ...otherPreferences };
+    if (workspaceSettingsPatch) {
+      pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...workspaceSettingsPatch };
+      pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    }
     if (wheelChanged) {
-      const wheel = buildToolWheelFromStore({ ...previous, ...patch });
+      const wheel = buildToolWheelFromStore({ ...previous, ...normalizedPatch });
       if (wheel.activeTool === 'clip' && previous.activeTool !== 'clip') {
         const { activeTool, activeWheelSlotIndex, activeBrushPreset, wheelSlots } = previous;
         toolBeforeClip = { activeTool, activeBrushPreset, slotId: wheelSlots[activeWheelSlotIndex]?.slotId };
       } else if (wheel.activeTool !== 'clip') toolBeforeClip = undefined;
-      const fields = { ...patch, ...wheelStateFields(wheel) };
+      const fields = { ...normalizedPatch, ...wheelStateFields(wheel) };
       if (staged) Object.assign(staged, fields);
       else set(fields);
       persistToolWheel(wheel, staged);
-    } else if (staged) Object.assign(staged, patch);
-    else set(patch);
+    } else if (staged) Object.assign(staged, normalizedPatch);
+    else set(normalizedPatch);
     schedulePersistence();
+  }
+
+  function queueWorkspaceSettingsPatch(patch: Partial<WorkspaceSettings>, writesAuthTokens: boolean): void {
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...patch };
+    pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    schedulePersistence();
+  }
+
+  function clearPendingWorkspaceTokenWrite(): void {
+    workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsAuthWrite = false;
+    if (!pendingWorkspaceSettingsPatch) return;
+    const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = pendingWorkspaceSettingsPatch;
+    pendingWorkspaceSettingsPatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
   }
 
   function persistToolWheel(wheel = buildToolWheelFromStore(get()), staged?: Partial<InkStore>): void {
@@ -1514,11 +2055,29 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     savePreferences({ ...extra, wheelSlots: wheelSlots.map((candidate, index) => index === activeWheelSlotIndex ? slot : candidate) });
   }
 
-  function queueSpatialLink(link: SpatialLink, remove = false): void {
+  function timestampAfter(entity: VersionedEntity, key: string, now: number): number {
+    return Math.max(nextEntityUpdatedAt(entity, now), (entityTimestampFloors.get(entity) ?? -1) + 1,
+      (pendingOps.get(key)?.timestamp ?? -1) + 1);
+  }
+
+  function stampEntity<T extends VersionedEntity>(entity: T, previous: T | undefined, key: string, now: number): T {
+    const reinsertedAfter = Math.max(pendingOps.get(key)?.timestamp ?? -1, entityTimestampFloors.get(entity) ?? -1);
+    const timestamp = Math.max(entity.updatedAt ?? entity.createdAt,
+      previous ? timestampAfter(previous, key, now) : reinsertedAfter + 1);
+    return entity.updatedAt === timestamp ? entity : { ...entity, updatedAt: timestamp };
+  }
+
+  function queueSpatialLink(link: SpatialLink, remove = false, previous?: SpatialLink): SpatialLink {
+    const key = `spatialLinks:${link.id}`;
+    const now = Date.now();
+    const row = remove ? link : stampEntity(link, previous, key, now);
+    const timestamp = remove ? timestampAfter(previous ?? link, key, now) : row.updatedAt ?? row.createdAt;
     streamLocalEdits.get(link.workspaceId)?.add(`spatialLinks:${link.id}`);
     pendingLinkWorkspaces.add(link.workspaceId);
-    pendingEntities.spatialLinks.set(link.id, remove ? null : link);
-    pendingOps.set(`spatialLinks:${link.id}`, createSyncOperation('spatialLinks', link.workspaceId, link.id, remove ? undefined : link));
+    pendingEntities.spatialLinks.set(link.id, remove ? null : row);
+    pendingOps.set(key, createSyncOperation('spatialLinks', link.workspaceId, link.id, remove ? undefined : row, timestamp));
+    if (remove) entityTimestampFloors.set(link, timestamp);
+    return row;
   }
 
   function saveSpatialLink(link: SpatialLink, remove = false, recordHistory = true): void {
@@ -1578,18 +2137,22 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   function saveLayers(docId: string | null, patch: LayerSnapshot, staged?: Partial<InkStore>): void {
     if (docId && (staged?.documents ?? get().documents).some((doc) => doc.id === docId)) {
       saveDocumentPatch(docId, patch, staged);
+      if (patch.layers) {
+        for (const entry of workspaceCache().entries.values()) {
+          if (entry.layersByDoc?.has(docId)) entry.layersByDoc.set(docId, patch.layers);
+        }
+      }
     } else savePreferences({ ...patch, ...('layerMode' in patch && { layerMode: patch.layerMode ?? 'auto' }) }, staged);
   }
 
   function layerEdit(docId: string | null, patch: LayerSnapshot, coalesceKey?: string): LayerStateEdit {
     const before = layerSnapshot(get(), docId);
-    return { collection: 'layers', docId, before, after: { ...before, ...patch },
-      ...(coalesceKey && { coalesceKey, timestamp: Date.now() }) };
+    return computeLayerDelta(docId, before, { ...before, ...patch }, coalesceKey);
   }
 
   function commitLayers(docId: string | null, patch: LayerSnapshot, coalesceKey?: string): void {
     const edit = layerEdit(docId, patch, coalesceKey);
-    if (sameValue(edit.before, edit.after)) return;
+    if (isEmptyLayerEdit(edit)) return;
     const state = get();
     commitWorkspace(docId ? workspaceIdForDocument(state.documents, docId) : historyWorkspaceId(state), [edit]);
   }
@@ -1668,43 +2231,68 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     return next.length === current.length && next.every((item, index) => item === current[index]) ? {} : { recentColors: next };
   }
 
-  function applyEdit(state: InkCollections, targetId: CanvasTargetId, edit: TargetEdit, reverse: boolean): Partial<InkCollections> {
-    const [before, after] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+  function applyEdit(state: InkCollections, targetId: CanvasTargetId, input: TargetEdit, reverse: boolean,
+    now = Date.now()): Partial<InkCollections> {
+    const collection = input.collection.slice(0, -'ByTarget'.length) as Exclude<keyof RemoteWorkspaceRows, 'spatialLinks'>;
+    const [removals, insertions] = reverse ? [input.inserted, input.removed] : [input.removed, input.inserted];
+    const current = state[input.collection][targetId] ?? [];
+    let currentById: Map<string, InkEntity<InkCollection>> | undefined;
+    const before = removals.map(({ entity, index }) => {
+      const atIndex = current[index];
+      let row = atIndex;
+      if (row?.id !== entity.id) {
+        currentById ??= new Map(current.map((item) => [item.id, item]));
+        row = currentById.get(entity.id) ?? entity;
+      }
+      return { entity: input.collection === 'strokesByTarget' ? normalizeCommittedStroke(row as Stroke) : row, index };
+    });
+    const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
+    const after = insertions.map(({ entity, index }) => {
+      const row = stampEntity(entity, previousById.get(entity.id), `${collection}:${entity.id}`, now);
+      return { entity: input.collection === 'strokesByTarget' ? normalizeCommittedStroke(row as Stroke) : row, index };
+    });
+    const edit = { ...input, removed: before, inserted: after } as TargetEdit;
     pendingTargets.add(targetId);
-    const collection = edit.collection === 'strokesByTarget' ? 'strokes' :
-      edit.collection === 'notesByTarget' ? 'notes' : edit.collection === 'imagesByTarget' ? 'images' :
-      edit.collection === 'docRefsByTarget' ? 'docRefs' : edit.collection === 'pageFramesByTarget' ? 'pageFrames' : 'clips';
     const docId = documentIdForTarget(targetId);
     if (docId && inkDb.syncOps) {
       const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
       const localEdits = streamLocalEdits.get(owner);
       for (const { entity } of before) localEdits?.add(`${collection}:${entity.id}`);
       for (const { entity } of after) localEdits?.add(`${collection}:${entity.id}`);
-      const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
+      const insertedIds = new Set(after.map(({ entity }) => entity.id));
       const metadataOnlyIds = new Set(collection === 'strokes' ? after.flatMap(({ entity }) => {
         const previous = previousById.get(entity.id) as Stroke | undefined;
         return previous && isStrokeMetadataOnlyUpdate(previous, entity as Stroke) ? [entity.id] : [];
       }) : []);
-      for (const { entity } of before) {
-        if (metadataOnlyIds.has(entity.id)) continue;
-        const operation = createSyncOperation(collection, docId, entity.id);
+      for (const [position, { entity }] of before.entries()) {
+        if (insertedIds.has(entity.id)) continue;
         const key = `${collection}:${entity.id}`;
+        const operation = createSyncOperation(collection, docId, entity.id, undefined, timestampAfter(entity, key, now));
         pendingOps.set(key, coalesceSyncOperation(pendingOps.get(key), operation));
+        entityTimestampFloors.set(removals[position].entity, operation.timestamp);
       }
       for (const { entity } of after) {
         const value = collection === 'strokes' ? stripLegacyTranscriptionStrokeIds(entity as Stroke) : entity;
         const key = `${collection}:${entity.id}`;
+        const timestamp = entity.updatedAt ?? entity.createdAt;
         const operation = collection === 'strokes' && metadataOnlyIds.has(entity.id)
-          ? createSyncPatchOperation(collection, docId, entity.id, strokeMetadataPatchValue(entity as Stroke))
-          : createSyncOperation(collection, docId, entity.id, value);
+          ? createSyncPatchOperation(collection, docId, entity.id, strokeMetadataPatchValue(entity as Stroke), timestamp)
+          : createSyncOperation(collection, docId, entity.id, value, timestamp);
         pendingOps.set(key, coalesceSyncOperation(pendingOps.get(key), operation));
       }
     }
     if (edit.collection === 'strokesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
       const previous = state.strokesByTarget[targetId];
-      const next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
+      let next: Stroke[];
+      if (previous && removed.length > 0 && removed.length === inserted.length && removed.every(({ entity, index }, i) =>
+        previous[index] === entity && inserted[i].index === index && inserted[i].entity.id === entity.id)) {
+        next = previous.slice();
+        for (const { entity, index } of inserted) next[index] = entity;
+      } else {
+        next = applyChanges(previous, removed, inserted, previous && strokeIdsForSource(previous));
+      }
       recordIncrementalStrokeChange(previous, next, removed.map(({ entity }) => entity), inserted.map(({ entity }) => entity));
       return {
         strokesByTarget: {
@@ -1714,7 +2302,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       };
     }
     if (edit.collection === 'notesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.notesByTarget, removed, inserted);
       return {
         notesByTarget: {
@@ -1724,7 +2312,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       };
     }
     if (edit.collection === 'imagesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.imagesByTarget, removed, inserted);
       return { imagesByTarget: {
         ...state.imagesByTarget,
@@ -1732,7 +2320,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } };
     }
     if (edit.collection === 'docRefsByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.docRefsByTarget, removed, inserted);
       return { docRefsByTarget: {
         ...state.docRefsByTarget,
@@ -1740,14 +2328,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } };
     }
     if (edit.collection === 'pageFramesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.pageFramesByTarget, removed, inserted);
       return { pageFramesByTarget: {
         ...state.pageFramesByTarget,
         [targetId]: applyChanges(state.pageFramesByTarget[targetId], removed, inserted),
       } };
     }
-    const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+    const { removed, inserted } = edit;
     const removedIds = new Set(removed.map(({ entity }) => entity.id));
     const insertedIds = new Set(inserted.map(({ entity }) => entity.id));
     for (const id of removedIds) if (!insertedIds.has(id)) pendingClipCreations.delete(id);
@@ -1763,7 +2351,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     };
   }
 
-  function applyBatch(targetId: CanvasTargetId | undefined, batch: TargetBatchEdit[], reverse = false): Partial<InkStore> {
+  function normalizeCommittedStroke(stroke: Stroke): Stroke {
+    return compactStroke(stripLegacyTranscriptionStrokeIds(stroke), strokeInterner);
+  }
+
+  function applyBatch(targetId: CanvasTargetId | undefined, batch: TargetBatchEdit[], reverse = false, now = Date.now()): Partial<InkStore> {
     const { strokesByTarget, notesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget, imagesByTarget, spatialLinks } = get();
     const content: InkCollections = { strokesByTarget, notesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget, imagesByTarget };
     const staged: Partial<InkStore> = {};
@@ -1774,7 +2366,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     for (const edit of ordered) {
       if (edit.collection === 'spatialLinks') continue;
       if (edit.collection === 'layers') {
-        saveLayers(edit.docId, reverse ? edit.before : edit.after, staged);
+        const current = layerSnapshot({ ...get(), ...staged }, edit.docId);
+        const patch = applyLayerDelta(current, edit, reverse);
+        if (Object.keys(patch).length) saveLayers(edit.docId, patch, staged);
         continue;
       }
       if (edit.collection === 'pdfPages') {
@@ -1790,7 +2384,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (edit.collection === 'selection') continue;
       const editedTarget = edit.targetId ?? targetId;
       if (!editedTarget) continue;
-      Object.assign(content, applyEdit(content, editedTarget, edit, reverse));
+      Object.assign(content, applyEdit(content, editedTarget, edit, reverse, now));
       if (inkDb.syncOps) affectedDocs.add(documentIdForTarget(editedTarget));
       let changedIds = changedIdsByTarget.get(editedTarget);
       if (!changedIds) {
@@ -1805,18 +2399,20 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const documents = staged.documents ?? get().documents;
       const ownerDocId = documentIdForTarget(editedTarget);
       const workspaceId = documents.find(({ id }) => id === ownerDocId)?.parentWorkspaceId ?? ownerDocId;
+      const linksById = new Map(links.map((link) => [link.id, link]));
       if (edit.collection === 'docRefsByTarget') {
         for (const { entity: card } of reverse ? edit.removed : edit.inserted) {
-          if (links.some(({ id }) => id === docRefLinkId(card.id))) continue;
-          const link = createDocRefSpatialLink(workspaceId, card);
-          queueSpatialLink(link);
-          links = [...links, link];
+          if (linksById.has(docRefLinkId(card.id))) continue;
+          const link = queueSpatialLink(createDocRefSpatialLink(workspaceId, card));
+          linksById.set(link.id, link);
         }
+        if (linksById.size > links.length) links = [...linksById.values()];
         continue;
       }
       const previousClips = new Map((reverse ? edit.inserted : edit.removed).map(({ entity }) => [entity.id, entity]));
+      let replaced = false;
       for (const { entity: clip } of reverse ? edit.removed : edit.inserted) {
-        const existing = links.find(({ id }) => id === clipLinkId(clip.id));
+        const existing = linksById.get(clipLinkId(clip.id));
         const previous = previousClips.get(clip.id);
         if (existing && previous?.sourceDocId === clip.sourceDocId && previous.sourcePage === clip.sourcePage &&
           previous.sourceRect === clip.sourceRect && previous.sourceLabel === clip.sourceLabel) continue;
@@ -1830,9 +2426,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           next.from.badgeOffset = existing.from.badgeOffset;
           next.to.badgeOffset = existing.to.badgeOffset;
         }
-        queueSpatialLink(next);
-        links = existing ? links.map((entry) => entry === existing ? next : entry) : [...links, next];
+        const link = queueSpatialLink(next, false, existing);
+        linksById.set(link.id, link);
+        replaced = true;
       }
+      if (replaced) links = [...linksById.values()];
     }
     for (const [target, changedIds] of changedIdsByTarget) {
       invalidateAnchorPreviewCache(target);
@@ -1842,25 +2440,33 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const removed = new Set(result.deletedIds);
         for (const link of links) if (removed.has(link.id)) queueSpatialLink(link, true);
       }
-      for (const link of result.updated) queueSpatialLink(link);
-      if (result.deletedIds.length || result.updated.length) links = result.nextLinks;
+      if (result.updated.length) {
+        const previous = new Map(links.map((link) => [link.id, link]));
+        const updated = new Map(result.updated.map((link) => [link.id, queueSpatialLink(link, false, previous.get(link.id))]));
+        links = result.nextLinks.map((link) => updated.get(link.id) ?? link);
+      } else if (result.deletedIds.length) links = result.nextLinks;
     }
     for (const edit of ordered) {
       if (edit.collection !== 'spatialLinks') continue;
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
       const insertedIds = new Set(inserted.map(({ entity }) => entity.id));
       const affectedIds = new Set(removed.map(({ entity }) => entity.id));
-      for (const { entity } of removed) if (!insertedIds.has(entity.id)) queueSpatialLink(entity, true);
-      for (const { entity } of inserted) {
-        affectedIds.add(entity.id);
-        queueSpatialLink(entity);
+      for (const id of insertedIds) affectedIds.add(id);
+      const current = links.flatMap((entity, index) => affectedIds.has(entity.id) ? [{ entity, index }] : []);
+      const currentById = new Map(current.map(({ entity }) => [entity.id, entity]));
+      for (const { entity } of removed) {
+        if (insertedIds.has(entity.id)) continue;
+        queueSpatialLink(entity, true, currentById.get(entity.id));
       }
+      const stamped = inserted.map(({ entity, index }) => ({
+        entity: queueSpatialLink(entity, false, currentById.get(entity.id)), index,
+      }));
       for (const { entity } of [...removed, ...inserted]) {
         invalidateAnchorPreviewCache(entity.from.targetId);
         invalidateAnchorPreviewCache(entity.to.targetId);
       }
       // Reconciliation may have changed an anchor as its contents moved. The explicit edit owns its final region.
-      links = applyChanges(links, links.flatMap((entity, index) => affectedIds.has(entity.id) ? [{ entity, index }] : []), inserted);
+      links = applyChanges(links, current, stamped);
     }
     Object.assign(staged, content, { spatialLinks: links });
     const documents = staged.documents ?? get().documents;
@@ -1916,27 +2522,38 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function targetHistoryPatch(targetId: CanvasTargetId, batch: TargetBatchEdit[]): Partial<InkStore> {
     const state = get();
-    const { undoByTarget, redoByTarget, workspaceRedoById } = state;
-    const redo: ByTarget<TargetBatchEdit[]> = { ...redoByTarget, [targetId]: [] };
-    const workspaceRedo = { ...workspaceRedoById, [historyWorkspaceId(state, targetId)]: [] };
+    const { undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById } = state;
+    const activeWorkspaceId = historyWorkspaceId(state, targetId);
+    const redo: ByTarget<TargetBatchEdit[]> = { ...redoByTarget };
+    const workspaceRedo = { ...workspaceRedoById };
+    deleteHistoryKey(redo, targetId);
+    deleteHistoryKey(workspaceRedo, activeWorkspaceId);
     for (const edit of batch) {
       const target = editTarget(edit);
       if (target) {
-        redo[target] = [];
-        workspaceRedo[historyWorkspaceId(state, target)] = [];
+        deleteHistoryKey(redo, target);
+        deleteHistoryKey(workspaceRedo, historyWorkspaceId(state, target));
       }
     }
     batchSeq.set(batch, ++historySeq);
-    return {
+    return enforceGlobalHistoryBudget({
       undoByTarget: { ...undoByTarget, [targetId]: boundedHistory([...(undoByTarget[targetId] ?? []), batch]) },
       redoByTarget: redo,
+      workspaceUndoById,
       workspaceRedoById: workspaceRedo,
-    };
+    }, { targetId, workspaceId: activeWorkspaceId });
   }
 
   function commit(targetId: CanvasTargetId, ...edits: TargetBatchEdit[]): void {
     if (!canEditWorkspaceContent()) return;
-    const batch = edits.filter((edit) => !('removed' in edit) || edit.removed.length || edit.inserted.length);
+    const normalizedEdits = edits.map((edit) => edit.collection === 'strokesByTarget' ? {
+      ...edit,
+      removed: edit.removed.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
+      inserted: edit.inserted.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
+    } : edit);
+    const batch = normalizedEdits.filter((edit) => edit.collection === 'layers'
+      ? !isEmptyLayerEdit(edit)
+      : !('removed' in edit) || edit.removed.length || edit.inserted.length);
     if (!batch.length) return;
     const before = get().spatialLinks;
     const changes = applyBatch(targetId, batch);
@@ -1947,7 +2564,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   function workspaceHistoryPatch(workspaceId: string, batch: TargetBatchEdit[]): Partial<InkStore> {
-    const { documents, redoByTarget, workspaceUndoById, workspaceRedoById } = get();
+    const { documents, undoByTarget, redoByTarget, workspaceUndoById, workspaceRedoById } = get();
     const stack = workspaceUndoById[workspaceId] ?? [];
     const previous = stack.at(-1);
     const edit = batch.length === 1 ? batch[0] : undefined;
@@ -1956,17 +2573,20 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const coalesce = edit?.collection === 'layers' && last?.collection === 'layers' && edit.coalesceKey
       && edit.docId === last.docId && edit.coalesceKey === last.coalesceKey && batchSeq.get(previous!) === seq - 1
       && edit.timestamp! - last.timestamp! <= 800;
-    const entry = coalesce ? [{ ...edit, before: last.before }] : batch;
+    const entry = coalesce ? [coalesceLayerEdit(last, edit)] : batch;
     batchSeq.set(entry, seq);
     const redo = { ...redoByTarget };
     for (const target of Object.keys(redo) as CanvasTargetId[]) {
-      if (workspaceIdForTarget(documents, target) === workspaceId) redo[target] = [];
+      if (workspaceIdForTarget(documents, target) === workspaceId) delete redo[target];
     }
-    return {
-      workspaceUndoById: { ...workspaceUndoById, [workspaceId]: boundedHistory([...(coalesce ? stack.slice(0, -1) : stack), entry]) },
-      workspaceRedoById: { ...workspaceRedoById, [workspaceId]: [] },
+    const workspaceRedo = { ...workspaceRedoById };
+    deleteHistoryKey(workspaceRedo, workspaceId);
+    return enforceGlobalHistoryBudget({
+      undoByTarget,
       redoByTarget: redo,
-    };
+      workspaceUndoById: { ...workspaceUndoById, [workspaceId]: boundedHistory([...(coalesce ? stack.slice(0, -1) : stack), entry]) },
+      workspaceRedoById: workspaceRedo,
+    }, { workspaceId });
   }
 
   function commitWorkspace(workspaceId: string, batch: TargetBatchEdit[]): void {
@@ -2001,7 +2621,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const destination = useTarget ? destinationTarget : destinationWorkspace;
       const key = useTarget ? targetId! : workspaceId;
       const destinationHistory: Record<string, TargetBatchEdit[][]> = state[destination];
-      const remaining = { ...state[source], [key]: (useTarget ? targetStack : workspaceStack).slice(0, -1) };
+      const nextSourceStack = (useTarget ? targetStack : workspaceStack).slice(0, -1);
+      const remaining = withHistoryEntry(state[source] as Record<string, TargetBatchEdit[][]>, key, nextSourceStack);
       const edit = batch.length === 1 ? batch[0] : undefined;
       if (edit?.collection === 'selection' && sameSelection(state.selectionByTarget[edit.targetId] ?? [],
         editableSelectionIds(state, edit.targetId, reverse ? edit.beforeIds : edit.afterIds))) {
@@ -2010,10 +2631,17 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       // Replaying a batch interrupts an opacity drag while preserving the batch's original order.
       historySeq++;
-      set({
-        ...applyBatch(useTarget ? targetId : undefined, batch, reverse),
+      const nextMaps: HistoryMaps = {
+        undoByTarget: state.undoByTarget,
+        redoByTarget: state.redoByTarget,
+        workspaceUndoById: state.workspaceUndoById,
+        workspaceRedoById: state.workspaceRedoById,
         [source]: remaining,
         [destination]: { ...destinationHistory, [key]: boundedHistory([...(destinationHistory[key] ?? []), batch]) },
+      };
+      set({
+        ...applyBatch(useTarget ? targetId : undefined, batch, reverse),
+        ...enforceGlobalHistoryBudget(nextMaps, { targetId, workspaceId }),
       });
       schedulePersistence();
       recordEdits(useTarget ? targetId : undefined, batch);
@@ -2057,13 +2685,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function copySelectionToTarget(targetId: CanvasTargetId, selection: InkSelection): InkSelection {
     const now = Date.now();
-    const copy = <T extends { id: string; targetId: CanvasTargetId; createdAt: number }>(entity: T): T =>
-      ({ ...entity, id: crypto.randomUUID(), targetId, createdAt: now });
+    const copy = <T extends InkEntity<InkCollection>>(entity: T): T =>
+      ({ ...entity, id: crypto.randomUUID(), targetId, createdAt: now, updatedAt: now });
     return {
-      strokes: selection.strokes.map((stroke) => ({ ...copy(stroke), cluster_id: null, transcription: undefined, dirty: true, updatedAt: now })),
-      notes: selection.notes.map((note) => ({ ...copy(note), updatedAt: now })),
+      strokes: selection.strokes.map((stroke) => ({ ...copy(stroke), cluster_id: null, transcription: undefined, dirty: true })),
+      notes: selection.notes.map(copy),
       clips: selection.clips.map(copy),
-      docRefs: selection.docRefs?.map((card) => normalizeDocRefCard({ ...copy(card), updatedAt: now })),
+      docRefs: selection.docRefs?.map((card) => normalizeDocRefCard(copy(card))),
       pageFrames: selection.pageFrames.map(copy),
       images: selection.images.map(copy),
     };
@@ -2157,16 +2785,26 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           workspaceSettings: {
             ...defaultWorkspaceSettings,
             ...stored?.workspaceSettings,
-            ...pendingPreferences.workspaceSettings,
-            singleKeyShortcutsEnabled: pendingPreferences.workspaceSettings?.singleKeyShortcutsEnabled
+            ...(pendingWorkspaceSettingsAuthWrite
+              ? pendingWorkspaceSettingsPatch
+              : (() => {
+                const { authToken: _authToken, refreshToken: _refreshToken, ...workspaceSettings } =
+                  pendingWorkspaceSettingsPatch ?? {};
+                return workspaceSettings;
+              })()),
+            singleKeyShortcutsEnabled: pendingWorkspaceSettingsPatch?.singleKeyShortcutsEnabled
               ?? stored?.workspaceSettings?.singleKeyShortcutsEnabled
               ?? defaultWorkspaceSettings.singleKeyShortcutsEnabled,
           },
         };
+        if (pendingWorkspaceSettingsPatch && 'accountProfile' in pendingWorkspaceSettingsPatch &&
+            pendingWorkspaceSettingsPatch.accountProfile === undefined) {
+          delete preferences.workspaceSettings.accountProfile;
+        }
         const healedServerUrl = healTauriServerUrl(preferences.workspaceSettings.serverUrl, suiteConfig.cloud?.defaultServerUrl);
         if (healedServerUrl !== preferences.workspaceSettings.serverUrl) {
           preferences.workspaceSettings.serverUrl = healedServerUrl;
-          pendingPreferences = { ...pendingPreferences, workspaceSettings: preferences.workspaceSettings };
+          pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), serverUrl: healedServerUrl };
           schedulePersistence();
         }
         if (preferences.penBoxStyle !== 'wheel' && preferences.penBoxStyle !== 'capsule') preferences.penBoxStyle = defaultPreferences.penBoxStyle;
@@ -2272,9 +2910,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return { items, prefixLengths };
     }
     const pendingStrokes = new Map([...pendingEntities.strokesByTarget].map(([id, stroke]) =>
-      [id, stroke ? stripLegacyTranscriptionStrokeIds(stroke) : null]));
+      [id, stroke ? normalizeCommittedStroke(stroke) : null]));
     const remote = entry.remoteRows;
-    const strokes = reconcile(data.strokes.map(stripLegacyTranscriptionStrokeIds), state.strokesByTarget, pendingStrokes, remote?.strokesByTarget);
+    const strokes = reconcile(data.strokes.map(normalizeCommittedStroke), state.strokesByTarget, pendingStrokes, remote?.strokesByTarget);
     const notes = reconcile(data.notes, state.notesByTarget, pendingEntities.notesByTarget, remote?.notesByTarget);
     const clips = reconcile(data.clips, state.clipsByTarget, pendingEntities.clipsByTarget, remote?.clipsByTarget);
     const docRefs = reconcile(data.docRefs, state.docRefsByTarget, pendingEntities.docRefsByTarget, remote?.docRefsByTarget);
@@ -2289,6 +2927,18 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       clipsByTarget: clips.prefixLengths, docRefsByTarget: docRefs.prefixLengths, imagesByTarget: images.prefixLengths,
       pageFramesByTarget: pageFrames.prefixLengths,
     };
+    const changedLayersByDoc = new Map<string, Set<LayerId>>();
+    if (!firstLoad && entry.layersByDoc) {
+      for (const doc of state.documents) {
+        if (!data.scope.docIds.has(doc.id)) continue;
+        const prevLayers = entry.layersByDoc.get(doc.id);
+        if (!prevLayers) continue;
+        const nextLayers = doc.layers ?? [];
+        if (sameValue(prevLayers, nextLayers)) continue;
+        const changed = diffLayerLists(prevLayers, nextLayers);
+        if (changed.size) changedLayersByDoc.set(doc.id, changed);
+      }
+    }
     const unchanged = (target: CanvasTargetId) => (Object.keys(content) as InkCollection[])
       .every((key) => state[key][target] === content[key][target]);
     function validHistory(history: Record<string, TargetBatchEdit[][]>, targetScoped: boolean) {
@@ -2296,9 +2946,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       return Object.fromEntries(Object.entries(history)
         .filter(([target]) => !targetScoped || unchanged(target as CanvasTargetId))
         .map(([key, batches]) => [key, batches.filter((batch) => batch.every((edit) => {
+          if (edit.collection === 'layers') return !layerEditConflicts(edit, changedLayersByDoc);
           const target = editTarget(edit);
           return !target || unchanged(target);
-        }))]));
+        }))])
+        .filter(([, batches]) => (batches as TargetBatchEdit[][]).length > 0));
     }
     const workspaceLinks = mergePendingRows(data.spatialLinks, remote?.spatialLinks.size
       ? new Map([...remote.spatialLinks, ...pendingEntities.spatialLinks]) : pendingEntities.spatialLinks)
@@ -2309,6 +2961,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }
     entry.scope = data.scope;
     entry.targets = targets;
+    const nextLayersByDoc = new Map<string, LayerMeta[]>();
+    for (const doc of state.documents) {
+      if (data.scope.docIds.has(doc.id)) nextLayersByDoc.set(doc.id, doc.layers ?? []);
+    }
+    entry.layersByDoc = nextLayersByDoc;
     set({
       ...content,
       spatialLinks: [...state.spatialLinks.filter((link) => link.workspaceId !== workspaceId), ...workspaceLinks],
@@ -2361,6 +3018,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       await entry.inFlight;
     } else {
       await loadWorkspace(workspaceId, cache, entry, true);
+    }
+    for (const [backgroundId, evictionTimer] of backgroundEvictionTimers) {
+      clearTimeout(evictionTimer);
+      backgroundEvictionTimers.delete(backgroundId);
     }
     await enforceWorkspaceLimit(cache, workspaceId, options?.protectWorkspaceIds);
   }
@@ -2419,7 +3080,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     const puts = new Map<string, TargetRows>();
     for (let row of batch.puts ?? []) {
       if (!clean(row.id) || !belongs(row.targetId)) continue;
-      if (collection === 'strokes') row = stripLegacyTranscriptionStrokeIds(row as Stroke);
+      if (collection === 'strokes') row = normalizeCommittedStroke(row as Stroke);
       if (collection === 'pageFrames') row = normalizePageFrame(row as CanvasPageFrame);
       puts.set(row.id, row);
     }
@@ -2504,9 +3165,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       || (onlyIfOverLimit && state.hydratedWorkspaceIds.length <= MAX_HYDRATED_WORKSPACES))) return;
 
     const scope = workspaceContentScope(workspaceId, options?.documents ?? state.documents);
+    const evictedStrokes = Object.entries(state.strokesByTarget).flatMap(([targetId, strokes]) =>
+      strokes.filter((stroke) => (entry.targets?.has(targetId as CanvasTargetId) ||
+        (entry.scope && workspaceContainsTarget(entry.scope, targetId as CanvasTargetId)) ||
+        workspaceContainsTarget(scope, targetId as CanvasTargetId)) && !otherWorkspaceContainsTarget(cache, workspaceId, targetId as CanvasTargetId)));
     const belongs = (target: CanvasTargetId) => entry.targets?.has(target)
       || (entry.scope && workspaceContainsTarget(entry.scope, target)) || workspaceContainsTarget(scope, target);
-    if ([...pendingTargets].some(belongs) || pendingLinkWorkspaces.has(workspaceId)
+    if (workspaceHasPendingWrites(workspaceId, entry)
       || (!options?.deleted && [...eraseSessions.keys()].some(belongs))) return;
 
     const remove = (target: CanvasTargetId) => belongs(target) && !otherWorkspaceContainsTarget(cache, workspaceId, target);
@@ -2524,7 +3189,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           const target = editTarget(edit);
           return (!target || !remove(target)) && (edit.collection !== 'spatialLinks'
             || [...edit.inserted, ...edit.removed].every(({ entity }) => entity.workspaceId !== workspaceId));
-        }))]));
+        }))])
+        .filter(([, batches]) => (batches as TargetBatchEdit[][]).length > 0));
     }
     const removedSessions = new Map<CanvasTargetId, EraseSession>();
     for (const [target, session] of eraseSessions) {
@@ -2554,6 +3220,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       hydratingWorkspaceIds: state.hydratingWorkspaceIds.filter((id) => id !== workspaceId),
     });
     for (const [target, session] of removedSessions) resetPublishedErasePreview(target, session);
+    if (evictedStrokes.length) {
+      strokeGeometryCache.deleteStrokes(evictedStrokes);
+      releaseRasterStrokes(evictedStrokes, true);
+    }
+    backgroundEvictionTimers.delete(workspaceId);
     const evictedDocIds = new Set(scope.docIds);
     for (const docId of entry.scope?.docIds ?? []) evictedDocIds.add(docId);
     for (const docId of evictedDocIds) {
@@ -2562,6 +3233,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       previewBitmapCache.invalidate(pageFrameBitmapKey(docId));
     }
     invalidateAnchorPreviewCache();
+    canvasMemoryGovernor.enforceBudget();
   }
 
   async function enforceWorkspaceLimit(cache: WorkspaceCache, current?: string, protectedIds?: readonly string[]): Promise<void> {
@@ -2570,12 +3242,38 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const victim = get().hydratedWorkspaceIds.find((id) => {
         const entry = cache.entries.get(id);
         return id !== current && id !== cache.activeId && !protectedIds?.includes(id)
-          && !entry?.pins && !entry?.inFlight && !attempted.has(id);
+          && !entry?.pins && !entry?.inFlight && !backgroundEvictionTimers.has(id) && !attempted.has(id);
       });
       if (!victim) break;
       attempted.add(victim);
       await evictWorkspace(victim, undefined, true);
     }
+  }
+
+  function scheduleBackgroundWorkspaceEviction(cache: WorkspaceCache, workspaceId: string): void {
+    if (!get().hydratedWorkspaceIds.includes(workspaceId) || workspaceId === cache.activeId ||
+        backgroundEvictionTimers.has(workspaceId)) return;
+    const entry = cache.entries.get(workspaceId);
+    if (!entry || entry.pins || entry.inFlight || workspaceHasPendingWrites(workspaceId, entry) ||
+      [...eraseSessions.keys()].some((target) =>
+      entry.targets?.has(target) || (entry.scope && workspaceContainsTarget(entry.scope, target)))) return;
+    const evictionTimer = setTimeout(() => {
+      backgroundEvictionTimers.delete(workspaceId);
+      if (cache !== workspaceCache() || cache.activeId === workspaceId) return;
+      void evictWorkspace(workspaceId).catch((error: unknown) => set({ persistenceError: errorMessage(error) }));
+    }, BACKGROUND_WORKSPACE_EVICT_GRACE_MS);
+    backgroundEvictionTimers.set(workspaceId, evictionTimer);
+  }
+
+  function workspaceHasPendingWrites(workspaceId: string, entry: WorkspaceCacheEntry): boolean {
+    const belongs = (target: CanvasTargetId) => entry.targets?.has(target) ||
+      Boolean(entry.scope && workspaceContainsTarget(entry.scope, target));
+    if ([...pendingTargets].some(belongs) || pendingLinkWorkspaces.has(workspaceId) ||
+        [...pendingOps.values()].some((operation) => operation.documentId === workspaceId || entry.scope?.docIds.has(operation.documentId))) return true;
+    if (!writingEntities) return false;
+    return [writingEntities.strokesByTarget, writingEntities.notesByTarget, writingEntities.clipsByTarget,
+      writingEntities.docRefsByTarget, writingEntities.pageFramesByTarget, writingEntities.imagesByTarget]
+      .some((entities) => [...entities.values()].some((entity) => entity !== null && belongs(entity.targetId)));
   }
 
   function scheduleWorkspaceLimit(cache: WorkspaceCache): void {
@@ -2585,9 +3283,18 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   function setActiveWorkspaceId(workspaceId: string | null): void {
     const cache = workspaceCache();
     if (cache.activeId === workspaceId) return;
+    const previousWorkspaceId = cache.activeId;
     cache.activeId = workspaceId;
+    const currentTimer = workspaceId ? backgroundEvictionTimers.get(workspaceId) : undefined;
+    if (currentTimer !== undefined) {
+      clearTimeout(currentTimer);
+      backgroundEvictionTimers.delete(workspaceId!);
+    }
     if (workspaceId) workspaceEntry(cache, workspaceId).request++;
-    scheduleWorkspaceLimit(cache);
+    if (previousWorkspaceId && previousWorkspaceId !== workspaceId) {
+      scheduleBackgroundWorkspaceEviction(cache, previousWorkspaceId);
+    }
+    void enforceWorkspaceLimit(cache, workspaceId ?? undefined).catch((error: unknown) => set({ persistenceError: errorMessage(error) }));
   }
 
   function pinWorkspace(workspaceId: string): () => void {
@@ -2605,7 +3312,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   async function writeBatch(entities: PendingEntities, preferences: Partial<InkPreferences>, ops: Map<string, SyncOperation>,
-    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint): Promise<void> {
+    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint,
+    workspaceSettingsPatch?: Partial<WorkspaceSettings>, writeWorkspaceSettingsAuth = false,
+    authRevision = workspaceSettingsAuthRevision): Promise<void> {
     const db = inkDb;
     const imageMetadata = new Map<string, ReturnType<typeof extractInlineImageToBlob>>();
     async function storedImage<T extends { imageDataUrl: string }>(entity: T): Promise<T> {
@@ -2630,41 +3339,85 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           !operation.value || typeof operation.value !== 'object' || Array.isArray(operation.value)) return operation;
       return { ...operation, value: await storedImage(operation.value as { imageDataUrl: string }) };
     }));
-    const tables = [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks, db.toolSets, db.syncOps].filter(Boolean);
-    await db.transaction('rw', tables, async () => {
-      if (checkpoint && await isPopoutBatchCommitted(checkpoint)) return false;
+    const tables = [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks,
+      db.toolSets, db.syncOps, db.syncVersions].filter(Boolean);
+    const rebased = await db.transaction('rw', tables, async () => {
+      if (checkpoint && await isPopoutBatchCommitted(checkpoint)) return;
+      const entityOps = persistedOps.filter((op) => Object.hasOwn(syncRowCollections, op.collection));
+      const durableHeads = db.syncOps && db.syncVersions ? await readEntitySyncTimestamps(db, entityOps) : new Map<string, number>();
+      const timestamps = new Map<string, number>();
+      const overrides = new Map<VersionedEntity, number>();
+      const queuedOps = persistedOps.map((op) => {
+        const key = syncEntityKey(op);
+        const head = durableHeads.get(key);
+        if (head === undefined || op.timestamp > head) return op;
+        const timestamp = head + 1;
+        timestamps.set(key, timestamp);
+        const collection = syncRowCollections[op.collection as keyof typeof syncRowCollections];
+        const row = entities[collection].get(op.entityId);
+        if (row) overrides.set(row, timestamp);
+        if (op.action === 'delete') return { ...op, timestamp };
+        const value = op.action === 'patch' && collection === 'strokesByTarget' && row
+          ? strokeMetadataPatchValue({ ...row as Stroke, updatedAt: timestamp })
+          : { ...op.value as object, updatedAt: timestamp };
+        return { ...op, timestamp, value };
+      });
       const writes: PromiseLike<unknown>[] = [];
-      function writeEntities<T>(table: { bulkPut(rows: T[]): PromiseLike<unknown>; bulkDelete(keys: string[]): PromiseLike<unknown> }, changes: Map<string, T | null>): void {
+      function writeEntities<T extends { updatedAt?: number }>(
+        table: { bulkPut(rows: T[]): PromiseLike<unknown>; bulkDelete(keys: string[]): PromiseLike<unknown> },
+        changes: Map<string, T | null>, collection: string, prepare?: (row: T) => T,
+      ): void {
         const puts: T[] = [];
         const deletes: string[] = [];
         for (const [id, value] of changes) {
           if (value === null) deletes.push(id);
-          else puts.push(value);
+          else {
+            const timestamp = timestamps.get(`${collection}:${id}`);
+            const row = timestamp === undefined ? value : { ...value, updatedAt: timestamp };
+            puts.push(prepare ? prepare(row) : row);
+          }
         }
         if (puts.length > 0) writes.push(table.bulkPut(puts));
         if (deletes.length > 0) writes.push(table.bulkDelete(deletes));
       }
-      writeEntities(db.strokes, new Map([...entities.strokesByTarget].map(([targetId, stroke]) =>
-        [targetId, stroke ? stripLegacyTranscriptionStrokeIds(stroke) : null])));
-      writeEntities(db.notes, entities.notesByTarget);
-      writeEntities(db.clips, persistedEntities.clipsByTarget);
-      writeEntities(db.docRefs, entities.docRefsByTarget);
-      writeEntities(db.pageFrames, entities.pageFramesByTarget);
-      writeEntities(db.images, persistedEntities.imagesByTarget);
-      writeEntities(db.spatialLinks, entities.spatialLinks);
-      writeEntities(db.toolSets, entities.toolSets);
+      writeEntities(db.strokes, entities.strokesByTarget, 'strokes', (stroke) => toPlainStroke(stripLegacyTranscriptionStrokeIds(stroke)));
+      writeEntities(db.notes, entities.notesByTarget, 'notes');
+      writeEntities(db.clips, persistedEntities.clipsByTarget, 'clips');
+      writeEntities(db.docRefs, entities.docRefsByTarget, 'docRefs');
+      writeEntities(db.pageFrames, entities.pageFramesByTarget, 'pageFrames');
+      writeEntities(db.images, persistedEntities.imagesByTarget, 'images');
+      writeEntities(db.spatialLinks, entities.spatialLinks, 'spatialLinks');
+      writeEntities(db.toolSets, entities.toolSets, 'toolPresets');
       if (toolWheel) writes.push(db.kv.put({ key: LAST_ACTIVE_TOOL_WHEEL_KEY, value: toolWheel }));
-      if (migrateSettings || Object.keys(preferences).length > 0) {
+      if (migrateSettings || Object.keys(preferences).length > 0 || workspaceSettingsPatch) {
         const stored = await db.kv.get(settingsKey);
         const existing = migrateStoredPreferences(stored?.value as Partial<InkPreferences> | undefined);
-        const value = { settingsVersion: CURRENT_SETTINGS_VERSION, ...existing, ...preferences };
+        const existingWorkspaceSettings = existing?.workspaceSettings ?? defaultWorkspaceSettings;
+        const nextWorkspaceSettings = workspaceSettingsPatch
+          ? { ...existingWorkspaceSettings, ...workspaceSettingsPatch }
+          : existingWorkspaceSettings;
+        const canWriteAuthTokens = writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
+        if (workspaceSettingsPatch && !canWriteAuthTokens) {
+          nextWorkspaceSettings.authToken = existingWorkspaceSettings.authToken;
+          nextWorkspaceSettings.refreshToken = existingWorkspaceSettings.refreshToken;
+        }
+        if (workspaceSettingsPatch && 'accountProfile' in workspaceSettingsPatch && workspaceSettingsPatch.accountProfile === undefined) {
+          delete nextWorkspaceSettings.accountProfile;
+        }
+        const value = {
+          settingsVersion: CURRENT_SETTINGS_VERSION,
+          ...existing,
+          ...preferences,
+          ...(workspaceSettingsPatch && { workspaceSettings: nextWorkspaceSettings }),
+        };
         writes.push(db.kv.put({ key: settingsKey, value }));
       }
       if (checkpoint) writes.push(markPopoutBatchCommitted(checkpoint));
       await Promise.all(writes);
-      if (persistedOps.length && db.syncOps) await putCoalescedSyncOps(persistedOps, db.syncOps);
-      return true;
+      if (queuedOps.length && db.syncOps) await putCoalescedSyncOps(queuedOps, db.syncOps);
+      return overrides;
     });
+    if (rebased) for (const [row, timestamp] of rebased) entityTimestampFloors.set(row, timestamp);
   }
 
   function hasPendingInkWork(): boolean {
@@ -2678,6 +3431,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       pendingEntities.toolSets.size > 0 ||
       Boolean(pendingToolWheel) ||
       Object.keys(pendingPreferences).length > 0 ||
+      Boolean(pendingWorkspaceSettingsPatch) ||
       pendingSettingsMigration;
   }
 
@@ -2692,6 +3446,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const clips = pendingClipCreations;
         const linkWorkspaces = pendingLinkWorkspaces;
         const preferences = pendingPreferences;
+        const workspaceSettingsPatch = pendingWorkspaceSettingsPatch;
+        const writeWorkspaceSettingsAuth = pendingWorkspaceSettingsAuthWrite;
+        const authRevision = workspaceSettingsAuthRevision;
         const ops = pendingOps;
         const migrateSettings = pendingSettingsMigration;
         const toolWheel = pendingToolWheel;
@@ -2705,10 +3462,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         pendingClipCreations = new Map();
         pendingLinkWorkspaces = new Set();
         pendingPreferences = {};
+        pendingWorkspaceSettingsPatch = undefined;
+        pendingWorkspaceSettingsAuthWrite = false;
         pendingOps = new Map();
         pendingSettingsMigration = false;
         try {
-          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint));
+          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint,
+            workspaceSettingsPatch, writeWorkspaceSettingsAuth, authRevision));
           contentRevision++;
         } catch (error) {
           pendingEntities = {
@@ -2729,7 +3489,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
             if (clip) pendingClipCreations.set(id, clip);
             else pendingClipCreations.delete(id);
           }
+          let retryWorkspacePatch = workspaceSettingsPatch;
+          if (authRevision !== workspaceSettingsAuthRevision && retryWorkspacePatch) {
+            const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = retryWorkspacePatch;
+            retryWorkspacePatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
+          }
+          if (retryWorkspacePatch) {
+            pendingWorkspaceSettingsPatch = { ...retryWorkspacePatch, ...(pendingWorkspaceSettingsPatch ?? {}) };
+          }
           pendingPreferences = { ...preferences, ...pendingPreferences };
+          pendingWorkspaceSettingsAuthWrite ||= writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
           pendingOps = new Map([...ops, ...pendingOps]);
           pendingSettingsMigration ||= migrateSettings;
           pendingToolWheel ??= toolWheel;
@@ -2786,16 +3555,27 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     if (batches.length) writePopoutInkCheckpoint(popoutCheckpoint, batches);
   }
 
-  function unaffectedHistory(state: InkStore, changedEntityIds: Set<string>) {
+  function unaffectedHistory(
+    state: InkStore,
+    changedEntityIds: Set<string>,
+    changedLayersByDoc?: ReadonlyMap<string, ReadonlySet<LayerId>>,
+  ) {
     function validHistory(history: Record<string, TargetBatchEdit[][]>) {
       return Object.fromEntries(Object.entries(history).map(([target, batches]) => {
-        const unaffected = batches.filter((batch) => batch.every((edit) =>
-          !('inserted' in edit) || [...edit.inserted, ...edit.removed].every(({ entity }) => !changedEntityIds.has(entity.id))));
-        return [target, unaffected];
-      }));
+        const unaffected = batches.filter((batch) => batch.every((edit) => {
+          if (edit.collection === 'layers') return !layerEditConflicts(edit, changedLayersByDoc);
+          return !('inserted' in edit) || [...edit.inserted, ...edit.removed].every(({ entity }) => !changedEntityIds.has(entity.id));
+        }));
+        return [target, unaffected] as const;
+      }).filter(([, batches]) => batches.length > 0));
     }
     return { undoByTarget: validHistory(state.undoByTarget), redoByTarget: validHistory(state.redoByTarget),
       workspaceUndoById: validHistory(state.workspaceUndoById), workspaceRedoById: validHistory(state.workspaceRedoById) };
+  }
+
+  function pruneLayerHistory(changedLayersByDoc: ReadonlyMap<string, ReadonlySet<LayerId>>): void {
+    if (!changedLayersByDoc.size) return;
+    set((state) => unaffectedHistory(state, new Set(), changedLayersByDoc));
   }
 
   function applyRoomStrokes(workspaceId: string, targetId: CanvasTargetId, changes: ReadonlyMap<string, Stroke | null>): boolean {
@@ -2810,7 +3590,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
     const previous = state.strokesByTarget[targetId] ?? [];
     const removed: Stroke[] = [];
-    const inserted = [...changes.values()].filter((row): row is Stroke => row !== null).sort(compareTargetRows);
+    const inserted = [...changes.values()].filter((row): row is Stroke => row !== null)
+      .map(normalizeCommittedStroke).sort(compareTargetRows);
     const next: Stroke[] = [];
     let index = 0;
     for (const row of previous) {
@@ -3066,9 +3847,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (!canEditWorkspaceContent()) return null;
       const { linkingDraft } = get();
       if (!linkingDraft) return null;
+      const now = Date.now();
       const link: SpatialLink = {
         id: crypto.randomUUID(), workspaceId: linkingDraft.workspaceId, from: linkingDraft.source, to: target,
-        label: label ?? linkingDraft.suggestedLabel, kind: 'link', createdAt: Date.now(),
+        label: label ?? linkingDraft.suggestedLabel, kind: 'link', createdAt: now, updatedAt: now,
       };
       get().addSpatialLink(link);
       set({ linkingDraft: null });
@@ -3136,9 +3918,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       saveToolSet(toolSet, true);
     },
-    setTimeMachineOpen: (timeMachineOpen) => {
-      if (!timeMachineOpen) previewRequest++;
-      set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+    setTimeMachineOpen: (timeMachineOpen, options) => {
+      const clearPreview = !timeMachineOpen && !options?.keepPreview;
+      if (clearPreview) previewRequest++;
+      set({ timeMachineOpen, ...(clearPreview && { timeMachinePreview: null }) });
       if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
@@ -3200,21 +3983,35 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setWorkspaceMode: (workspaceMode) => savePreferences({ workspaceMode }),
     toggleWorkspaceSidebar: () => savePreferences({ workspaceSidebarOpen: !get().workspaceSidebarOpen }),
     setWorkspaceSidebarWidth: (width) => savePreferences({ workspaceSidebarWidth: clampWorkspaceSidebarWidth(width) }),
-    setWorkspaceSettings: (patch) => {
+    setWorkspaceSettings: (patch, options) => {
       const { workspaceSettings: previous, recentAiBatch } = get();
       const workspaceSettings = { ...previous, ...patch };
+      const identityChanged = workspaceSettings.serverUrl !== previous.serverUrl ||
+        workspaceSettings.authToken !== previous.authToken ||
+        workspaceSettings.accountId !== previous.accountId;
       if (inkDb === personalInkDb && !accountCacheBlocked() && previous.authToken &&
           (previous.authToken !== workspaceSettings.authToken || previous.serverUrl !== workspaceSettings.serverUrl)) invalidateAccountWork();
       if (inkDb === personalInkDb && previous.authToken && previous.accountId &&
           (!workspaceSettings.authToken || workspaceSettings.accountId !== previous.accountId)) clearAccountWorkspaceMemory();
-      if (workspaceSettings.serverUrl !== previous.serverUrl || workspaceSettings.authToken !== previous.authToken ||
-          workspaceSettings.accountId !== previous.accountId) {
+      if (identityChanged) {
         delete workspaceSettings.accountProfile;
         if (recentAiBatch) set({ recentAiBatch: null });
       }
-      savePreferences({ workspaceSettings });
+      const persistPatch: Partial<WorkspaceSettings> = identityChanged
+        ? { ...patch, accountProfile: undefined }
+        : { ...patch };
+      set({ workspaceSettings });
+      if (options?.persist === false) {
+        clearPendingWorkspaceTokenWrite();
+        const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = persistPatch;
+        if (Object.keys(nonTokenPatch).length) queueWorkspaceSettingsPatch(nonTokenPatch, false);
+        else if (hasPendingInkWork()) schedulePersistence();
+      } else {
+        queueWorkspaceSettingsPatch(persistPatch, 'authToken' in patch || 'refreshToken' in patch);
+      }
     },
-    replaceRefreshedTokens: ({ authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl }) => {
+    replaceRefreshedTokens: (tokens) => {
+      const { authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl, persist = true } = tokens;
       const nextAccess = authToken.trim();
       if (!nextAccess) return false;
       const previous = get().workspaceSettings;
@@ -3222,9 +4019,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (expectedAuthToken !== undefined && previous.authToken.trim() !== expectedAuthToken.trim()) return false;
       if (expectedAccountId !== undefined && previous.accountId !== expectedAccountId) return false;
       if (expectedServerUrl !== undefined && previous.serverUrl !== expectedServerUrl) return false;
-      const nextRefresh = refreshToken?.trim();
-      const workspaceSettings = { ...previous, authToken: nextAccess, ...(nextRefresh ? { refreshToken: nextRefresh } : {}) };
-      savePreferences({ workspaceSettings });
+      const tokenPatch: Partial<WorkspaceSettings> = {
+        authToken: nextAccess,
+        ...('refreshToken' in tokens ? { refreshToken: refreshToken?.trim() || undefined } : {}),
+      };
+      const workspaceSettings = { ...previous, ...tokenPatch };
+      set({ workspaceSettings });
+      if (persist) queueWorkspaceSettingsPatch(tokenPatch, true);
+      else clearPendingWorkspaceTokenWrite();
       return true;
     },
     setZenMode: (zenMode) => savePreferences({ zenMode }),
@@ -3620,21 +4422,59 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const index = strokes.findIndex(({ id }) => id === strokeId);
       const stroke = strokes[index];
       if (!stroke?.shape?.maskReveal) return;
-      const entity = { ...stroke, shape: { ...stroke.shape, revealed: !stroke.shape.revealed }, updatedAt: Date.now() };
+      const entity = { ...stroke, shape: { ...stroke.shape, revealed: !stroke.shape.revealed } };
       commit(targetId, { collection: 'strokesByTarget', removed: [{ entity: stroke, index }], inserted: [{ entity, index }] });
     },
     saveLocalTranscription: (strokes, transcription) => {
-      if (!canEditWorkspaceContent()) return false;
-      transcription = sanitizeInkTranscription(transcription);
       const targetId = strokes[0]?.targetId;
-      if (!targetId) return false;
-      const snapshot = new Set(strokes);
-      const removed = (get().strokesByTarget[targetId] ?? []).flatMap((entity, index) =>
-        snapshot.has(entity) ? [{ entity, index }] : []);
-      if (removed.length !== snapshot.size) return false;
-      const inserted = removed.map(({ entity, index }) => ({ entity: { ...entity, transcription,
-        cluster_id: transcription.clusterId, updatedAt: transcription.updatedAt }, index }));
-      set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }]));
+      return targetId ? get().saveLocalTranscriptionsBatch(targetId, [{ strokes, transcription }]) : false;
+    },
+    saveLocalTranscriptionsBatch: (targetId, updates) => {
+      if (!canEditWorkspaceContent()) return false;
+      const source = get().strokesByTarget[targetId];
+      if (!source?.length || !updates.length) return false;
+      const requested = new Set(updates.flatMap(({ strokes }) => [...strokes]));
+      const positions = new Map<Stroke, number>();
+      source.forEach((stroke, index) => {
+        if (requested.has(stroke)) positions.set(stroke, index);
+      });
+      const now = Date.now();
+      const accepted = new Map<number, InkTranscription>();
+      for (const { strokes, transcription } of updates) {
+        const indexes: number[] = [];
+        for (const stroke of strokes) {
+          const index = positions.get(stroke);
+          if (index === undefined || accepted.has(index)) break;
+          indexes.push(index);
+        }
+        // Reject a stale cluster as a unit while allowing unrelated clusters to be saved.
+        if (indexes.length !== strokes.length) continue;
+        const sanitized = sanitizeInkTranscription(transcription);
+        if (strokes.every(({ dirty, cluster_id, transcription: saved }) => dirty === false &&
+          cluster_id === sanitized.clusterId && saved?.clusterId === sanitized.clusterId &&
+          saved.text === sanitized.text && saved.latex === sanitized.latex && saved.source === sanitized.source &&
+          saved.strokeCount === sanitized.strokeCount && saved.strokeHash === sanitized.strokeHash &&
+          saved.geometryHash === sanitized.geometryHash && saved.bbox.minX === sanitized.bbox.minX &&
+          saved.bbox.minY === sanitized.bbox.minY && saved.bbox.maxX === sanitized.bbox.maxX &&
+          saved.bbox.maxY === sanitized.bbox.maxY)) continue;
+        let updatedAt = Math.max(now, sanitized.updatedAt);
+        for (const index of indexes) {
+          const stroke = source[index];
+          updatedAt = timestampAfter(stroke, `strokes:${stroke.id}`, updatedAt);
+        }
+        const next = updatedAt === sanitized.updatedAt ? sanitized : { ...sanitized, updatedAt };
+        for (const index of indexes) accepted.set(index, next);
+      }
+      if (!accepted.size) return false;
+      const removed: Positioned<Stroke>[] = [];
+      const inserted: Positioned<Stroke>[] = [];
+      for (const [index, transcription] of accepted) {
+        const entity = source[index];
+        removed.push({ entity, index });
+        inserted.push({ entity: { ...entity, transcription, cluster_id: transcription.clusterId, dirty: false,
+          updatedAt: transcription.updatedAt }, index });
+      }
+      set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }], false, now));
       schedulePersistence();
       return true;
     },
@@ -3664,7 +4504,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     addNote: (note, explicitId) => insertEntity('notesByTarget', note, note.layerId === 'ai-notes' ? 'ai-notes' : 'tool:text', explicitId),
     updateNote: (targetId, noteId, patch) => changeSingle(
       'notesByTarget', targetId, noteId,
-      (note) => note && { ...note, ...patch, updatedAt: Date.now() },
+      (note) => note && { ...note, ...patch },
     ),
     deleteNote: (targetId, noteId) => changeSingle('notesByTarget', targetId, noteId, () => undefined),
     addClipCard: (clip) => insertEntity('clipsByTarget', clip, 'tool:images'),
@@ -3714,7 +4554,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     updateDocRefCard: (targetId, id, patch) => changeSingle('docRefsByTarget', targetId, id, (card) => {
       if (!card) return undefined;
       const next = normalizeDocRefCard({ ...card, ...(patch.preset && DOC_REF_SIZES[patch.preset]), ...patch });
-      return sameValue(card, next) ? card : { ...next, updatedAt: Date.now() };
+      return sameValue(card, next) ? card : next;
     }),
     deleteDocRefCard: (targetId, id) => changeSingle('docRefsByTarget', targetId, id, () => undefined),
     addPageFrame: (frame) => insertEntity('pageFramesByTarget', normalizePageFrame(frame), 'tool:images', frame.layerId),
@@ -3804,7 +4644,6 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
       const { color, size, opacity } = patch;
       const shapePatch = { color, size, opacity };
-      const updatedAt = Date.now();
       const removed: Positioned<Stroke>[] = [];
       const inserted: Positioned<Stroke>[] = [];
       const state = get();
@@ -3819,7 +4658,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           shape.strokeColor === patched.shape.strokeColor && shape.fillColor === patched.shape.fillColor &&
           shape.strokeWidth === patched.shape.strokeWidth && shape.opacity === patched.shape.opacity)) return;
 
-        const next = { ...patched, dirty: true, updatedAt };
+        const next = { ...patched, dirty: true };
         next.layerId = resolveStrokeLayerId(stroke, selectDocumentLayers(state, documentIdForTarget(targetId)));
         removed.push({ entity: stroke, index });
         inserted.push({ entity: { ...next, bbox: strokeBounds(next) }, index });
@@ -3852,7 +4691,8 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         docRefs: source.docRefs?.filter((item) => layerWritable(sourceTargetId, item)),
         pageFrames: source.pageFrames.filter((item) => layerWritable(sourceTargetId, item)),
       });
-      const copied = copySelectionToTarget(destinationTargetId, structuredClone(selection));
+      const cloneableSelection = { ...selection, strokes: selection.strokes.map(toPlainStroke) };
+      const copied = copySelectionToTarget(destinationTargetId, structuredClone(cloneableSelection));
       const inserts = selectionBatch(destinationTargetId, copied, true)
         .map((edit) => ({ ...edit, targetId: destinationTargetId }));
       const placedIds = [...selection.strokes, ...selection.notes, ...selection.images, ...selection.clips,
@@ -4010,6 +4850,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     hydrateWorkspace,
     applyRemoteWorkspaceBatch,
     applyRoomStrokes,
+    pruneLayerHistory,
     finishRemoteWorkspaceBatches,
     beginRemoteWorkspaceBatches,
     hasUnflushedWorkspaceEdit,
@@ -4044,7 +4885,25 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   };
 });
 
+canvasMemoryGovernor.register({
+  id: 'ink-store-strokes',
+  tier: 3,
+  getBytes: () => trackedStrokeHeapBytes,
+  evict: () => 0,
+});
+
 useInkStore.subscribe((state, previous) => {
+  if (!skipTrackedStrokeHeapUpdate && state.strokesByTarget !== previous.strokesByTarget) {
+    const targets = new Set([...Object.keys(previous.strokesByTarget), ...Object.keys(state.strokesByTarget)] as CanvasTargetId[]);
+    for (const targetId of targets) {
+      const prevStrokes = previous.strokesByTarget[targetId];
+      const nextStrokes = state.strokesByTarget[targetId];
+      if (prevStrokes === nextStrokes) continue;
+      const changes = getIncrementalStrokeChanges(prevStrokes, nextStrokes ?? []);
+      for (const stroke of changes.removed) removeTrackedStrokeHeapEntry(targetId, stroke.id);
+      for (const stroke of changes.inserted) addTrackedStrokeHeapEntry(targetId, stroke);
+    }
+  }
   if (state.spatialLinks !== previous.spatialLinks) indexSpatialLinks(state.spatialLinks);
 });
 

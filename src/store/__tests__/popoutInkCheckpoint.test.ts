@@ -22,19 +22,34 @@ describe('Web popout ink checkpoint', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await inkDb.delete();
   });
 
   it('replays buffered strokes and their sync operations exactly once', async () => {
-    const op = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke);
+    const op = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke, 10);
     writePopoutInkCheckpoint(checkpoint, [{ revision: 1, ops: [op], targetIds: [targetId] }]);
     expect(await inkDb.strokes.get(stroke.id)).toBeUndefined();
     const recovered = await readPopoutInkCheckpoint(checkpoint.winId);
     expect(recovered.targets.get(targetId)).toBe('checkpoint-board');
-    expect(await inkDb.strokes.get(stroke.id)).toEqual(stroke);
-    expect(await inkDb.syncOps.get(op.opId)).toEqual(op);
+    expect(await inkDb.strokes.get(stroke.id)).toEqual({ ...stroke, updatedAt: 10 });
+    expect(await inkDb.syncOps.get(op.opId)).toEqual({ ...op, value: { ...op.value as object, updatedAt: 10 } });
     expect((await readPopoutInkCheckpoint(checkpoint.winId)).targets.size).toBe(0);
     expect(await inkDb.syncOps.count()).toBe(1);
+  });
+
+  it('keeps a newer acknowledged edit when recovering an obsolete checkpoint', async () => {
+    const outdated = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke, 10);
+    const newer = { ...stroke, updatedAt: 20 };
+    await inkDb.strokes.put(newer);
+    await inkDb.kv.put({ key: 'workspace-sync:checkpoint-endpoint', value: { seeded: true } });
+    await inkDb.syncVersions.put({ key: `checkpoint-endpoint:strokes:${stroke.id}`, opId: 'acked', timestamp: 20 });
+    writePopoutInkCheckpoint(checkpoint, [{ revision: 1, ops: [outdated], targetIds: [targetId] }]);
+
+    await readPopoutInkCheckpoint(checkpoint.winId);
+
+    expect(await inkDb.strokes.get(stroke.id)).toEqual(newer);
+    expect(await inkDb.syncOps.count()).toBe(0);
   });
 
   it('skips a committed revision and applies a newer deletion', async () => {
@@ -55,36 +70,26 @@ describe('Web popout ink checkpoint', () => {
   });
 
   it('returns committed targets even if post-commit localStorage cleanup throws', async () => {
-    const op = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke);
+    const op = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke, 10);
     writePopoutInkCheckpoint(checkpoint, [{ revision: 1, ops: [op], targetIds: [targetId] }]);
 
-    const originalGetItem = Storage.prototype.getItem;
-    let calls = 0;
-    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
-      calls += 1;
-      if (calls > 1) throw new DOMException('Blocked in private mode', 'SecurityError');
-      return originalGetItem.call(this, key);
-    });
-    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+    const removeItem = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
       throw new DOMException('Blocked in private mode', 'SecurityError');
     });
 
     const recovered = await readPopoutInkCheckpoint(checkpoint.winId);
+    expect(removeItem).toHaveBeenCalledOnce();
     expect(recovered.targets.get(targetId)).toBe('checkpoint-board');
-    expect(await inkDb.strokes.get(stroke.id)).toEqual(stroke);
-    expect(await inkDb.syncOps.get(op.opId)).toEqual(op);
-
-    getItemSpy.mockRestore();
-    removeItemSpy.mockRestore();
+    expect(await inkDb.strokes.get(stroke.id)).toEqual({ ...stroke, updatedAt: 10 });
+    expect(await inkDb.syncOps.get(op.opId)).toEqual({ ...op, value: { ...op.value as object, updatedAt: 10 } });
   });
 
   it('returns empty recovery result when initial localStorage.getItem throws', async () => {
-    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('Blocked in private mode', 'SecurityError');
     });
     const recovered = await readPopoutInkCheckpoint(checkpoint.winId);
     expect(recovered.targets.size).toBe(0);
     expect(recovered.workspaceIds.size).toBe(0);
-    getItemSpy.mockRestore();
   });
 });

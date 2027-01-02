@@ -1,23 +1,23 @@
 //! Desktop study panes are child webviews. Remote content never receives IPC
 //! privileges. Application webviews address their own panes, and selection
 //! drops can target the visible pane under the cursor.
+use crate::{net_policy, platform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     ipc::Channel,
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     LogicalPosition, LogicalSize, Manager, State, Webview, WebviewUrl,
 };
-use url::{Host, Url};
+use url::Url;
 
 const FULLSCREEN_LOCK: &str = r#"
 (() => {
@@ -56,50 +56,13 @@ const FULLSCREEN_LOCK: &str = r#"
 })();
 "#;
 
-fn private_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || [a, b, c] == [192, 0, 0]
-        || (a == 198 && (18..=19).contains(&b))
-}
-
-fn allowed(url: &Url) -> bool {
-    if !matches!(url.scheme(), "https" | "http")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return false;
-    }
-    match url.host() {
-        Some(Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
-            host.contains('.')
-                && !host.ends_with(".localhost")
-                && !host.ends_with(".local")
-                && !host.ends_with(".internal")
-                && !host.ends_with(".home.arpa")
-        }
-        Some(Host::Ipv4(ip)) => !private_ipv4(ip),
-        Some(Host::Ipv6(ip)) => {
-            (ip.segments()[0] & 0xe000) == 0x2000 && ip.segments()[..2] != [0x2001, 0xdb8]
-        }
-        None => false,
-    }
-}
-
 fn validate_url(raw: &str) -> Result<Url, String> {
-    if raw.contains('\\') || raw.chars().any(char::is_control) {
+    if net_policy::has_control_or_backslash(raw) {
         return Err("Invalid characters in web pane address".into());
     }
     Url::parse(raw)
         .ok()
-        .filter(allowed)
+        .filter(net_policy::is_public_http_url)
         .ok_or_else(|| "Expected a public HTTP(S) URL".into())
 }
 
@@ -111,7 +74,7 @@ fn redirect_popup(
     if closing.load(Ordering::SeqCst) {
         return NewWindowResponse::Deny;
     }
-    if allowed(&url) {
+    if net_policy::is_public_http_url(&url) {
         navigate(url);
     }
     NewWindowResponse::Deny
@@ -239,11 +202,19 @@ impl Anchor {
 struct Pane {
     label: String,
     bounds: Bounds,
+    #[cfg(windows)]
+    owner_hwnd: Option<usize>,
     profile_id: String,
     page: Arc<Mutex<PageState>>,
     closing: Arc<AtomicBool>,
     #[cfg(windows)]
     history_tokens: Arc<Mutex<Option<HistoryTokens>>>,
+}
+
+impl Pane {
+    fn is_drop_candidate(&self) -> bool {
+        !self.bounds.hidden() && !self.closing.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(windows)]
@@ -275,10 +246,138 @@ impl PageState {
 
 type PaneKey = (String, String);
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(100);
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_HEARTBEAT: Duration = Duration::from_millis(250);
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_MOVE_THRESHOLD_PX: f64 = 6.0;
+
+#[derive(Default)]
+struct DragHoverState {
+    generation: u64,
+    active: Option<ActiveDragHover>,
+}
+
+struct ActiveDragHover {
+    pane_label: String,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    last_local: (f64, f64),
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    last_dispatch: Instant,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum DragHoverTransition {
+    None,
+    Enter {
+        leave_prev: Option<String>,
+        pane: String,
+        local: (f64, f64),
+    },
+    Over {
+        pane: String,
+        local: (f64, f64),
+    },
+    Leave {
+        pane: String,
+    },
+}
+
+impl DragHoverState {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn begin(&mut self) -> (u64, Option<String>) {
+        let previous = self.clear();
+        (self.generation, previous)
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn update(
+        &mut self,
+        expected_generation: Option<u64>,
+        hit: Option<(String, (f64, f64))>,
+        now: Instant,
+    ) -> DragHoverTransition {
+        if expected_generation.is_some_and(|generation| generation != self.generation) {
+            return DragHoverTransition::None;
+        }
+
+        let Some((pane, local)) = hit else {
+            return self
+                .active
+                .take()
+                .map_or(DragHoverTransition::None, |prev| {
+                    DragHoverTransition::Leave {
+                        pane: prev.pane_label,
+                    }
+                });
+        };
+
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.pane_label == pane)
+        {
+            let elapsed = now.saturating_duration_since(active.last_dispatch);
+            let dx = local.0 - active.last_local.0;
+            let dy = local.1 - active.last_local.1;
+            let moved = dx * dx + dy * dy >= DRAG_HOVER_MOVE_THRESHOLD_PX.powi(2);
+            if elapsed >= DRAG_HOVER_HEARTBEAT || (moved && elapsed >= DRAG_HOVER_MOVE_THROTTLE) {
+                active.last_local = local;
+                active.last_dispatch = now;
+                return DragHoverTransition::Over { pane, local };
+            }
+            return DragHoverTransition::None;
+        }
+
+        let leave_prev = self.active.take().map(|active| active.pane_label);
+        self.active = Some(ActiveDragHover {
+            pane_label: pane.clone(),
+            last_local: local,
+            last_dispatch: now,
+        });
+        DragHoverTransition::Enter {
+            leave_prev,
+            pane,
+            local,
+        }
+    }
+
+    fn clear(&mut self) -> Option<String> {
+        self.generation = self.generation.wrapping_add(1);
+        self.active.take().map(|active| active.pane_label)
+    }
+
+    fn clear_if_pane(&mut self, pane_label: &str) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pane_label == pane_label)
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_matching(&mut self, panes: &[Pane]) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| panes.iter().any(|pane| pane.label == active.pane_label))
+        {
+            self.active = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WebPaneRegistry {
     panes: Mutex<HashMap<PaneKey, Pane>>,
     lifecycle: tokio::sync::Mutex<()>,
+    drag_hover: Mutex<DragHoverState>,
 }
 
 fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
@@ -313,6 +412,8 @@ impl WebPaneRegistry {
         let pane = Pane {
             label: format!("study-{}-{}", key.0, key.1),
             bounds,
+            #[cfg(windows)]
+            owner_hwnd: None,
             profile_id,
             page: Arc::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -332,7 +433,8 @@ impl WebPaneRegistry {
     }
 
     fn take_panes(&self, matches: impl Fn(&PaneKey, &Pane) -> bool) -> Vec<Pane> {
-        self.panes
+        let removed = self
+            .panes
             .lock()
             .unwrap()
             .extract_if(|key, pane| matches(key, pane))
@@ -340,17 +442,53 @@ impl WebPaneRegistry {
                 pane.closing.store(true, Ordering::SeqCst);
                 pane
             })
-            .collect()
+            .collect::<Vec<_>>();
+        self.drag_hover.lock().unwrap().clear_matching(&removed);
+        removed
     }
 
+    #[cfg(windows)]
+    fn has_drop_candidates(&self) -> bool {
+        self.panes
+            .lock()
+            .unwrap()
+            .values()
+            .any(Pane::is_drop_candidate)
+    }
+
+    #[cfg(windows)]
+    fn has_active_drag_hover(&self) -> bool {
+        self.drag_hover.lock().unwrap().active.is_some()
+    }
+
+    #[cfg(any(test, not(windows)))]
     fn drop_candidates(&self) -> Vec<(String, Pane)> {
         self.panes
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, pane)| !pane.bounds.hidden() && !pane.closing.load(Ordering::SeqCst))
+            .filter(|(_, pane)| pane.is_drop_candidate())
             .map(|((owner, _), pane)| (owner.clone(), pane.clone()))
             .collect()
+    }
+
+    #[cfg(windows)]
+    fn pane_at_windows_position(
+        &self,
+        root: usize,
+        cursor: (f64, f64),
+        origin: (f64, f64),
+        scale: f64,
+    ) -> Option<(String, String, (f64, f64))> {
+        // OLE calls this on its drag thread. This lock only guards in-memory data.
+        let panes = self.panes.lock().ok()?;
+        panes.iter().find_map(|((owner, _), pane)| {
+            if pane.owner_hwnd != Some(root) || !pane.is_drop_candidate() {
+                return None;
+            }
+            let local = pane_position(cursor, origin, pane.bounds, scale)?;
+            Some((owner.clone(), pane.label.clone(), local))
+        })
     }
 
     fn get(&self, key: &PaneKey) -> Result<Pane, String> {
@@ -375,8 +513,10 @@ impl WebPaneRegistry {
     }
 
     fn remove(&self, key: &PaneKey) {
-        if let Some(pane) = self.panes.lock().unwrap().remove(key) {
+        let pane = self.panes.lock().unwrap().remove(key);
+        if let Some(pane) = pane {
             pane.closing.store(true, Ordering::SeqCst);
+            self.drag_hover.lock().unwrap().clear_if_pane(&pane.label);
         }
     }
 
@@ -410,6 +550,104 @@ fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_drag_hover_script(
+    _is_enter: bool,
+    local_x: f64,
+    local_y: f64,
+    filename: &str,
+) -> Result<String, String> {
+    if !local_x.is_finite() || !local_y.is_finite() || local_x < 0.0 || local_y < 0.0 {
+        return Err("Invalid web pane drag hover coordinates".into());
+    }
+    let filename = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !matches!(name.trim(), "" | "." | ".."))
+        .unwrap_or("folven-selection.png");
+    let filename = serde_json::to_string(filename).map_err(message)?;
+    // The document state also handles navigation and repeated native enter updates.
+    Ok(format!(
+        r#"(() => {{
+  const KEY = Symbol.for('folven.dragHoverState');
+  const x = {local_x}, y = {local_y};
+  const filename = {filename};
+  function makeTransfer() {{
+    const dt = new DataTransfer();
+    const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], filename, {{ type: 'image/png' }});
+    dt.items.add(file);
+    try {{ dt.dropEffect = 'copy'; dt.effectAllowed = 'copyMove'; }} catch {{}}
+    return dt;
+  }}
+  const fallback = document.body || document.documentElement;
+  if (!fallback) return;
+  const hit = document.elementFromPoint(x, y);
+  const target = (hit && hit.isConnected ? hit : null) || fallback;
+  const state = window[KEY];
+  const prev = state?.target && state.target.isConnected ? state.target : null;
+  if (!state) {{
+    window[KEY] = {{ target, x, y }};
+    target.dispatchEvent(new DragEvent('dragenter', {{
+      bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+      relatedTarget: null, dataTransfer: makeTransfer()
+    }}));
+  }} else {{
+    if (prev !== target) {{
+      const leaveTarget = prev || fallback;
+      target.dispatchEvent(new DragEvent('dragenter', {{
+        bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+        relatedTarget: prev, dataTransfer: makeTransfer()
+      }}));
+      leaveTarget.dispatchEvent(new DragEvent('dragleave', {{
+        bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+        relatedTarget: target, dataTransfer: makeTransfer()
+      }}));
+    }}
+    window[KEY] = {{ target, x, y }};
+  }}
+  target.dispatchEvent(new DragEvent('dragover', {{
+    bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+    dataTransfer: makeTransfer()
+  }}));
+}})();"#
+    ))
+}
+
+fn build_drag_leave_script() -> String {
+    r#"(() => {
+  const KEY = Symbol.for('folven.dragHoverState');
+  const state = window[KEY];
+  if (!state) return;
+  window[KEY] = null;
+  const fallback = document.body || document.documentElement;
+  const target = (state.target && state.target.isConnected) ? state.target : fallback;
+  if (!target) return;
+  target.dispatchEvent(new DragEvent('dragleave', {
+    bubbles: true, cancelable: true, composed: true, clientX: -1, clientY: -1,
+    relatedTarget: null, dataTransfer: new DataTransfer()
+  }));
+})();"#
+        .to_owned()
+}
+
+fn eval_drag_leave(app: &tauri::AppHandle, pane: &str) {
+    if let Some(view) = app.get_webview(pane) {
+        let _ = view.eval(build_drag_leave_script());
+    }
+}
+
+fn dispatch_drag_leave(app: &tauri::AppHandle, pane: String) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || eval_drag_leave(&handle, &pane));
+}
+
+fn clear_drag_hover(registry: &WebPaneRegistry, app: &tauri::AppHandle, drop_target: Option<&str>) {
+    let previous = registry.drag_hover.lock().unwrap().clear();
+    if let Some(pane) = previous.filter(|pane| Some(pane.as_str()) != drop_target) {
+        dispatch_drag_leave(app, pane);
+    }
+}
+
 fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result<String, String> {
     if png_base64.is_empty()
         || !png_base64
@@ -427,7 +665,7 @@ fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result
     let x = local_x.to_string();
     let y = local_y.to_string();
     Ok(format!(
-        r#"(() => {{
+        r#"(async () => {{
   const base64 = {encoded};
   const x = {x}, y = {y};
   const binary = atob(base64);
@@ -453,23 +691,52 @@ fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result
     input.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return;
   }}
+  const rich = '[contenteditable="true"], [contenteditable=""], .ql-editor, [role="textbox"]:not(input):not(textarea)';
+  const editable = rich + ', textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])';
+  const visible = element => !!element?.getClientRects().length &&
+    (!element.checkVisibility || element.checkVisibility({{ visibilityProperty: true, opacityProperty: true }}));
+  const findVisible = selector => Array.from(document.querySelectorAll(selector)).find(visible);
+  const active = document.activeElement;
+  const activeEditor = active?.matches(editable) && visible(active) ? active : null;
+  const hitEditor = hit.closest?.(editable);
+  const richEditor = activeEditor?.matches(rich) ? activeEditor : findVisible(rich);
+  const geminiEditor = location.hostname === 'gemini.google.com'
+    ? findVisible('.ql-editor') || richEditor : null;
+  const dropZone = hit.closest?.('canvas, [data-dropzone]');
+  const pasteFirst = geminiEditor || (visible(hitEditor) ? hitEditor : null) || (!dropZone && richEditor);
+  const dispatchHandled = async (element, event) => {{
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]'), input => [input, input.files]);
+    let changed = false;
+    const observer = new MutationObserver(() => {{ changed = true; }});
+    observer.observe(document, {{ subtree: true, childList: true, characterData: true }});
+    try {{
+      element.dispatchEvent(event);
+      if (event.defaultPrevented) return true;
+      await Promise.resolve();
+      return changed || observer.takeRecords().length > 0 || inputs.some(([input, files]) => input.files !== files);
+    }} finally {{
+      observer.disconnect();
+    }}
+  }};
+  const paste = target => {{
+    target.focus({{ preventScroll: true }});
+    const pasteDt = makeTransfer();
+    const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
+    if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
+    return dispatchHandled(target, pasteEvent);
+  }};
+  // Gemini attaches via its composer even when its paste listener does not cancel the event.
+  if (pasteFirst && (await paste(pasteFirst) || pasteFirst === geminiEditor)) return;
   const dropDt = makeTransfer();
   hit.dispatchEvent(new DragEvent('dragenter', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
   hit.dispatchEvent(new DragEvent('dragover', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }}));
   const dropEvent = new DragEvent('drop', {{ bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dropDt }});
-  hit.dispatchEvent(dropEvent);
-  if (dropEvent.defaultPrevented) return;
-  const editable = element => element?.matches?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
-  const visible = element => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
-  let target = hit.closest?.('[contenteditable="true"], [contenteditable=""], textarea, input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"])');
-  if (!editable(target) && editable(document.activeElement)) target = document.activeElement;
-  if (!editable(target)) target = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')).find(visible) || null;
-  if (!target) return;
-  target.focus({{ preventScroll: true }});
-  const pasteDt = makeTransfer();
-  const pasteEvent = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: pasteDt }});
-  if (!pasteEvent.clipboardData) Object.defineProperty(pasteEvent, 'clipboardData', {{ value: pasteDt }});
-  target.dispatchEvent(pasteEvent);
+  const pasteFallback = !pasteFirst && (activeEditor || richEditor || findVisible('textarea'));
+  if (!pasteFallback) {{
+    hit.dispatchEvent(dropEvent);
+    return;
+  }}
+  if (!(await dispatchHandled(hit, dropEvent))) await paste(pasteFallback);
 }})()"#
     ))
 }
@@ -488,31 +755,24 @@ pub(crate) async fn drop_png_into_web_pane(
     }
     let _guard = registry.lifecycle.lock().await;
     let pane = registry.get_for_owner_and_label(webview.window().label(), &label)?;
-    if pane.bounds.hidden() || pane.closing.load(Ordering::SeqCst) {
+    if !pane.is_drop_candidate() {
         return Err("Web pane is not visible".into());
     }
     let view = child(&webview, &pane)?;
-    inject_staged_png(&view, &staged_id, (local_x, local_y)).await
+    clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
+    let _ = view.eval(build_drag_leave_script());
+    inject_staged_png(&view, &staged_id, (local_x, local_y))
 }
 
-async fn inject_staged_png(
+fn inject_staged_png(
     view: &Webview,
     staged_id: &str,
     (local_x, local_y): (f64, f64),
 ) -> Result<(), String> {
-    let (path, png_bytes) = crate::native_drag::get_staged_file(staged_id)
+    let (_, png_bytes) = crate::native_drag::get_staged_file(staged_id)
         .ok_or_else(|| "Staged selection is unavailable".to_owned())?;
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
     let script = build_drop_png_script(&encoded, local_x, local_y)?;
-    #[cfg(windows)]
-    {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            crate::native_drag::copy_png_and_file_to_clipboard(&path, &png_bytes)
-        })
-        .await;
-    }
-    #[cfg(not(windows))]
-    let _ = path;
     view.eval(&script).map_err(message)
 }
 
@@ -533,6 +793,197 @@ fn physical_to_pane_position(
     Some(((cursor_x - left) / scale, (cursor_y - top) / scale))
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_web_pane_at_point(
+    registry: &WebPaneRegistry,
+    point: windows::Win32::Foundation::POINT,
+) -> Option<(String, String, (f64, f64))> {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+            Gdi::ClientToScreen,
+        },
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{
+                GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+                WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_LAYERED,
+                WS_EX_TRANSPARENT,
+            },
+        },
+    };
+    let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
+    let hit = unsafe { WindowFromPoint(point) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let root = if root.0.is_null() { hit } else { root };
+    let ignored_hwnd = crate::native_drag::active_preview_hwnd();
+    let root = if ignored_hwnd != 0
+        && (hit.0 as usize == ignored_hwnd || root.0 as usize == ignored_hwnd)
+    {
+        // The first eligible window occludes everything below it, including panes.
+        std::iter::successors(
+            unsafe { GetWindow(root, GW_HWNDNEXT) }
+                .ok()
+                .filter(|w| !w.0.is_null()),
+            |&window| {
+                unsafe { GetWindow(window, GW_HWNDNEXT) }
+                    .ok()
+                    .filter(|w| !w.0.is_null())
+            },
+        )
+        .find(|&window| unsafe {
+            if window.0 as usize == ignored_hwnd
+                || !IsWindowVisible(window).as_bool()
+                || IsIconic(window).as_bool()
+            {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return false;
+            }
+            let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            if GetWindowLongW(window, GWL_EXSTYLE) as u32 & click_through == click_through {
+                return false;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(window, &mut rect).is_ok()
+                && rect.left <= point.x
+                && point.x < rect.right
+                && rect.top <= point.y
+                && point.y < rect.bottom
+        })?
+    } else {
+        root
+    };
+    let mut origin = POINT::default();
+    if root.0.is_null()
+        || !unsafe { IsWindowVisible(root) }.as_bool()
+        || unsafe { IsIconic(root) }.as_bool()
+        || !unsafe { ClientToScreen(root, &mut origin) }.as_bool()
+    {
+        return None;
+    }
+    let scale = f64::from(unsafe { GetDpiForWindow(root) }) / 96.0;
+    let cursor = (f64::from(point.x), f64::from(point.y));
+    let origin = (f64::from(origin.x), f64::from(origin.y));
+
+    registry.pane_at_windows_position(root.0 as usize, cursor, origin, scale)
+}
+
+#[cfg(windows)]
+pub(crate) fn begin_web_pane_drag_hover(app: &tauri::AppHandle) -> u64 {
+    let Some(registry) = app.try_state::<WebPaneRegistry>() else {
+        return 0;
+    };
+    let (generation, previous) = registry.drag_hover.lock().unwrap().begin();
+    if let Some(pane) = previous {
+        dispatch_drag_leave(app, pane);
+    }
+    generation
+}
+
+#[cfg(windows)]
+pub(crate) fn update_web_pane_drag_hover(
+    app: &tauri::AppHandle,
+    expected_generation: Option<u64>,
+    cursor_physical_x: i32,
+    cursor_physical_y: i32,
+    filename: &str,
+) {
+    let Some(registry) = app.try_state::<WebPaneRegistry>() else {
+        return;
+    };
+    if !registry.has_drop_candidates() && !registry.has_active_drag_hover() {
+        return;
+    }
+
+    let handle = app.clone();
+    let filename = filename.to_owned();
+    // WindowFromPoint can synchronously hit-test HWNDs on other threads.
+    let _ = app.run_on_main_thread(move || {
+        let registry = handle.state::<WebPaneRegistry>();
+        if expected_generation
+            .is_some_and(|generation| generation != registry.drag_hover.lock().unwrap().generation)
+        {
+            return;
+        }
+        let point = windows::Win32::Foundation::POINT {
+            x: cursor_physical_x,
+            y: cursor_physical_y,
+        };
+        let hit = windows_web_pane_at_point(&registry, point);
+        let transition = {
+            // Keep canonical lock order (panes -> drag_hover) and guard against concurrent close.
+            let panes = registry.panes.lock().unwrap();
+            let hit = hit.and_then(|(_, label, local)| {
+                panes
+                    .values()
+                    .any(|pane| pane.label == label && pane.is_drop_candidate())
+                    .then_some((label, local))
+            });
+            let mut hover = registry.drag_hover.lock().unwrap();
+            hover.update(expected_generation, hit, Instant::now())
+        };
+        let (is_enter, pane, (x, y)) = match transition {
+            DragHoverTransition::None => return,
+            DragHoverTransition::Enter {
+                leave_prev,
+                pane,
+                local,
+            } => {
+                if let Some(previous) = leave_prev {
+                    eval_drag_leave(&handle, &previous);
+                }
+                (true, pane, local)
+            }
+            DragHoverTransition::Over { pane, local } => (false, pane, local),
+            DragHoverTransition::Leave { pane } => {
+                eval_drag_leave(&handle, &pane);
+                return;
+            }
+        };
+        if let Some(view) = handle.get_webview(&pane) {
+            if let Ok(script) = build_drag_hover_script(is_enter, x, y, &filename) {
+                let _ = view.eval(script);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_web_pane_drag_hover(app: &tauri::AppHandle) {
+    if let Some(registry) = app.try_state::<WebPaneRegistry>() {
+        clear_drag_hover(&registry, app, None);
+    }
+}
+
+fn pane_position(
+    cursor: (f64, f64),
+    origin: (f64, f64),
+    bounds: Bounds,
+    scale: f64,
+) -> Option<(f64, f64)> {
+    let left = origin.0 + bounds.x * scale;
+    let top = origin.1 + bounds.y * scale;
+    let rect = (
+        left,
+        top,
+        left + bounds.width * scale,
+        top + bounds.height * scale,
+    );
+    physical_to_pane_position(cursor, rect, scale)
+}
+
 fn web_pane_at_cursor(
     webview: &Webview,
     registry: &WebPaneRegistry,
@@ -540,75 +991,45 @@ fn web_pane_at_cursor(
 ) -> Option<(tauri::Window, Webview, (f64, f64))> {
     let screen = screen.filter(|(x, y)| x.is_finite() && y.is_finite());
     #[cfg(windows)]
-    let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
-    #[cfg(windows)]
-    let (cursor, hit_root) = {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT},
-        };
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            let (x, y) = screen?;
-            point = POINT {
+    {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let _dpi = crate::native_drag::DpiAwarenessGuard::per_monitor_v2();
+        let point = if let Some((x, y)) = screen {
+            POINT {
                 x: x.round() as i32,
                 y: y.round() as i32,
-            };
-        }
-        // The frontend dismisses the drag preview before requesting a drop.
-        // A different root here means the pane is covered by another window.
-        let hit = unsafe { WindowFromPoint(point) };
-        let root = unsafe { GetAncestor(hit, GA_ROOT) };
-        let root = if root.0.is_null() { hit } else { root };
-        ((f64::from(point.x), f64::from(point.y)), root)
-    };
-    #[cfg(not(windows))]
-    let screen = screen?;
-
-    registry
-        .drop_candidates()
-        .into_iter()
-        .filter_map(|(owner_label, pane)| {
-            let owner = webview.app_handle().get_window(&owner_label)?;
-            if !owner.is_visible().ok()? || owner.is_minimized().ok()? {
-                return None;
             }
-            let scale = owner.scale_factor().ok()?;
-            #[cfg(windows)]
-            let origin = {
-                use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
-                let hwnd = owner.hwnd().ok()?;
-                if !hit_root.0.is_null() && hit_root != hwnd {
+        } else {
+            let mut point = POINT::default();
+            unsafe { GetCursorPos(&mut point) }.ok()?;
+            point
+        };
+        let (owner_label, pane_label, local) = windows_web_pane_at_point(registry, point)?;
+        let owner = webview.app_handle().get_window(&owner_label)?;
+        let view = webview.get_webview(&pane_label)?;
+        Some((owner, view, local))
+    }
+    #[cfg(not(windows))]
+    {
+        let screen = screen?;
+        registry
+            .drop_candidates()
+            .into_iter()
+            .filter_map(|(owner_label, pane)| {
+                let owner = webview.app_handle().get_window(&owner_label)?;
+                if !owner.is_visible().ok()? || owner.is_minimized().ok()? {
                     return None;
                 }
-                let mut point = POINT::default();
-                if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
-                    return None;
-                }
-                (f64::from(point.x), f64::from(point.y))
-            };
-            #[cfg(not(windows))]
-            let (cursor, origin) = {
+                let scale = owner.scale_factor().ok()?;
                 let position = owner.inner_position().ok()?;
-                (
-                    (screen.0 * scale, screen.1 * scale),
-                    (f64::from(position.x), f64::from(position.y)),
-                )
-            };
-            let bounds = pane.bounds;
-            let left = origin.0 + bounds.x * scale;
-            let top = origin.1 + bounds.y * scale;
-            let rect = (
-                left,
-                top,
-                left + bounds.width * scale,
-                top + bounds.height * scale,
-            );
-            let local = physical_to_pane_position(cursor, rect, scale)?;
-            let view = child(webview, &pane).ok()?;
-            Some((owner, view, local))
-        })
-        .max_by_key(|(owner, _, _)| owner.is_focused().unwrap_or(false))
+                let cursor = (screen.0 * scale, screen.1 * scale);
+                let origin = (f64::from(position.x), f64::from(position.y));
+                let local = pane_position(cursor, origin, pane.bounds, scale)?;
+                let view = child(webview, &pane).ok()?;
+                Some((owner, view, local))
+            })
+            .max_by_key(|(owner, _, _)| owner.is_focused().unwrap_or(false))
+    }
 }
 
 #[tauri::command]
@@ -631,7 +1052,9 @@ pub(crate) async fn drop_png_into_any_web_pane_at_cursor(
     if owner.label() != webview.window().label() {
         let _ = owner.set_focus();
     }
-    inject_staged_png(&view, &staged_id, local).await?;
+    clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
+    let _ = view.eval(build_drag_leave_script());
+    inject_staged_png(&view, &staged_id, local)?;
     Ok(true)
 }
 
@@ -664,6 +1087,8 @@ pub(crate) async fn web_pane_open(
         return Err("Web pane has no visible area".into());
     }
     let profile = profile_id(profile_scope.as_deref());
+    #[cfg(windows)]
+    let owner_hwnd = webview.window().hwnd().map_err(message)?.0 as usize;
     let data_dir = web_panes_root(&webview)?.join(&profile);
     std::fs::create_dir_all(&data_dir).map_err(message)?;
     let _guard = registry.lifecycle.lock().await;
@@ -675,7 +1100,9 @@ pub(crate) async fn web_pane_open(
     let builder = WebviewBuilder::new(pane.label.clone(), WebviewUrl::External(url))
         .disable_drag_drop_handler()
         .data_directory(data_dir)
-        .on_navigation(move |url| !navigation_closing.load(Ordering::SeqCst) && allowed(url))
+        .on_navigation(move |url| {
+            !navigation_closing.load(Ordering::SeqCst) && net_policy::is_public_http_url(url)
+        })
         .on_new_window(move |url, _| {
             redirect_popup(&popup_pane.closing, url, |destination| {
                 if let Ok(view) = child(&owner, &popup_pane) {
@@ -690,7 +1117,7 @@ pub(crate) async fn web_pane_open(
             }
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 #[cfg(not(windows))]
-                if allowed(payload.url()) {
+                if net_policy::is_public_http_url(payload.url()) {
                     let _ = on_navigation.send(NavigationState {
                         url: payload.url().to_string(),
                     });
@@ -710,6 +1137,10 @@ pub(crate) async fn web_pane_open(
             registry.remove(&key);
             message(error)
         })?;
+    #[cfg(windows)]
+    if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
+        entry.owner_hwnd = Some(owner_hwnd);
+    }
     #[cfg(windows)]
     if let Err(error) = history::watch(&view, &pane, on_navigation).await {
         let _ = teardown_pane(&view, &pane).await;
@@ -760,7 +1191,9 @@ pub(crate) async fn web_pane_open_external(
 ) -> Result<(), String> {
     let pane = registry.get(&pane_key(&webview, pane_id)?)?;
     let current = child(&webview, &pane)?.url().map_err(message)?;
-    tauri::async_runtime::spawn_blocking(move || open_current_url(&current, open_system_browser))
+    tauri::async_runtime::spawn_blocking(move || {
+        open_current_url(&current, platform::open_system_url)
+    })
         .await
         .map_err(message)?
 }
@@ -769,42 +1202,10 @@ fn open_current_url(
     current: &Url,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !allowed(current) {
+    if !net_policy::is_public_http_url(current) {
         return Err("Expected a public HTTP(S) URL".into());
     }
     open(current.as_str())
-}
-
-#[cfg(windows)]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    use windows::{
-        core::{w, HSTRING},
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    };
-
-    let address = HSTRING::from(url);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
-    if result.0 as isize <= 32 {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn open_system_browser(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "/usr/bin/open"
-    } else {
-        "xdg-open"
-    };
-    let status = std::process::Command::new(opener)
-        .arg(url)
-        .status()
-        .map_err(message)?;
-    if !status.success() {
-        return Err("Could not open the system browser".into());
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -821,17 +1222,66 @@ pub(crate) async fn web_pane_set_bounds(
     let view = child(&webview, &pane)?;
     if bounds.hidden() {
         view.hide().map_err(message)?;
+        parking::suspend_webview(&view);
     } else {
         view.set_position(bounds.position()).map_err(message)?;
         view.set_size(bounds.size()).map_err(message)?;
         if pane.bounds.hidden() {
             view.show().map_err(message)?;
+            parking::resume_webview(&view);
         }
     }
     if let Some(entry) = registry.panes.lock().unwrap().get_mut(&key) {
         entry.bounds = bounds;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod parking {
+    use super::*;
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+    };
+    use windows_core::Interface;
+
+    pub(super) fn suspend_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let handler = TrySuspendCompletedHandler::create(Box::new(|status, suspended| {
+                let _ = (status, suspended);
+                Ok(())
+            }));
+            let _ = core.TrySuspend(&handler);
+        });
+        let _ = result;
+    }
+
+    pub(super) fn resume_webview(view: &Webview) {
+        let result = view.with_webview(|webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let _ = core.Resume();
+        });
+        let _ = result;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod parking {
+    use super::Webview;
+
+    pub(super) fn suspend_webview(_view: &Webview) {}
+    pub(super) fn resume_webview(_view: &Webview) {}
 }
 
 #[tauri::command]
@@ -843,7 +1293,16 @@ pub(crate) async fn web_pane_close(
     let key = pane_key(&webview, pane_id)?;
     let _guard = registry.lifecycle.lock().await;
     if let Ok(pane) = registry.get(&key) {
+        pane.closing.store(true, Ordering::SeqCst);
+        let was_hovered = registry
+            .drag_hover
+            .lock()
+            .unwrap()
+            .clear_if_pane(&pane.label);
         if let Ok(view) = child(&webview, &pane) {
+            if was_hovered {
+                let _ = view.eval(build_drag_leave_script());
+            }
             teardown_pane(&view, &pane).await?;
         }
         registry.remove(&key);
@@ -1234,6 +1693,215 @@ mod tests {
     }
 
     #[test]
+    fn drag_hover_script_balances_bubbling_events_for_enter_and_move() {
+        let enter = build_drag_hover_script(true, 12.5, 31.25, "selection.png").unwrap();
+        let over = build_drag_hover_script(false, 12.5, 31.25, "selection.png").unwrap();
+        assert_eq!(enter, over);
+        assert!(enter.contains("Symbol.for('folven.dragHoverState')"));
+        assert!(enter.contains("const x = 12.5, y = 31.25;"));
+        assert!(enter.contains("new DataTransfer()"));
+        assert!(enter.contains(
+            "new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], filename, { type: 'image/png' })"
+        ));
+        assert!(enter.contains("dt.items.add(file)"));
+        assert!(enter.contains("dt.dropEffect = 'copy'; dt.effectAllowed = 'copyMove';"));
+        assert!(enter.contains("const fallback = document.body || document.documentElement;"));
+        assert!(enter.contains("const hit = document.elementFromPoint(x, y);"));
+        assert!(enter.contains("const target = (hit && hit.isConnected ? hit : null) || fallback;"));
+        assert!(enter.contains(
+            "const prev = state?.target && state.target.isConnected ? state.target : null;"
+        ));
+        assert_eq!(
+            enter
+                .matches("bubbles: true, cancelable: true, composed: true")
+                .count(),
+            4
+        );
+        assert_eq!(enter.matches("dataTransfer: makeTransfer()").count(), 4);
+
+        let (first_enter, already_hovering) = enter.split_once("  } else {").unwrap();
+        assert!(first_enter.contains("if (!state)"));
+        assert!(first_enter.contains("window[KEY] = { target, x, y };"));
+        assert_eq!(first_enter.matches("new DragEvent('dragenter'").count(), 1);
+        assert!(first_enter.contains("relatedTarget: null"));
+        assert!(!first_enter.contains("dragleave"));
+
+        let (target_change, final_over) = already_hovering
+            .split_once("\n    }\n    window[KEY]")
+            .unwrap();
+        assert!(target_change.contains("if (prev !== target)"));
+        assert!(target_change.contains("const leaveTarget = prev || fallback;"));
+        let enter_at = target_change
+            .find("target.dispatchEvent(new DragEvent('dragenter'")
+            .unwrap();
+        let leave_at = target_change
+            .find("leaveTarget.dispatchEvent(new DragEvent('dragleave'")
+            .unwrap();
+        assert!(enter_at < leave_at);
+        assert!(target_change[enter_at..leave_at].contains("relatedTarget: prev"));
+        assert!(target_change[leave_at..].contains("relatedTarget: target"));
+        assert!(final_over.contains("target.dispatchEvent(new DragEvent('dragover'"));
+        assert_eq!(enter.matches("new DragEvent('dragover'").count(), 1);
+    }
+
+    #[test]
+    fn drag_hover_script_validates_coordinates_and_encodes_a_basename() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(build_drag_hover_script(true, invalid, 0.0, "").is_err());
+            assert!(build_drag_hover_script(false, 0.0, invalid, "").is_err());
+        }
+        for filename in ["", " \t\n", "some/directory/", "another\\directory\\."] {
+            let script = build_drag_hover_script(true, 0.0, 0.0, filename).unwrap();
+            assert!(script.contains("const filename = \"folven-selection.png\";"));
+        }
+        let basename = "drag\"name\n.png";
+        for prefix in ["C:\\temp\\", "/tmp/"] {
+            let script =
+                build_drag_hover_script(true, 0.0, 0.0, &format!("{prefix}{basename}")).unwrap();
+            assert!(script.contains(r#"const filename = "drag\"name\n.png";"#));
+            assert!(!script.contains(prefix));
+        }
+    }
+
+    #[test]
+    fn drag_leave_script_clears_state_and_sends_one_viewport_exit() {
+        let script = build_drag_leave_script();
+        assert!(script.contains("Symbol.for('folven.dragHoverState')"));
+        assert!(script.contains("if (!state) return;\n  window[KEY] = null;"));
+        assert!(script.contains("const fallback = document.body || document.documentElement;"));
+        assert!(script.contains("state.target && state.target.isConnected"));
+        assert!(script.contains("if (!target) return;"));
+        assert_eq!(script.matches("new DragEvent('dragleave'").count(), 1);
+        assert!(script.contains("bubbles: true, cancelable: true, composed: true"));
+        assert!(script.contains("clientX: -1, clientY: -1"));
+        assert!(script.contains("relatedTarget: null, dataTransfer: new DataTransfer()"));
+    }
+
+    #[test]
+    fn drag_hover_throttles_moves_and_keeps_a_stationary_heartbeat() {
+        let mut state = DragHoverState::default();
+        let (generation, previous) = state.begin();
+        assert_eq!(previous, None);
+        let start = Instant::now();
+        let mut update = |pane: &str, local, ms| {
+            state.update(
+                Some(generation),
+                Some((pane.to_owned(), local)),
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(
+            update("A", (0.0, 0.0), 0),
+            DragHoverTransition::Enter {
+                leave_prev: None,
+                pane: "A".into(),
+                local: (0.0, 0.0),
+            }
+        );
+        assert_eq!(update("A", (0.0, 6.0), 99), DragHoverTransition::None);
+        assert_eq!(update("A", (0.0, 5.9), 100), DragHoverTransition::None);
+        assert_eq!(
+            update("A", (0.0, 6.0), 100),
+            DragHoverTransition::Over {
+                pane: "A".into(),
+                local: (0.0, 6.0),
+            }
+        );
+        assert_eq!(update("A", (0.0, 6.0), 349), DragHoverTransition::None);
+        assert_eq!(
+            update("A", (0.0, 6.0), 350),
+            DragHoverTransition::Over {
+                pane: "A".into(),
+                local: (0.0, 6.0),
+            }
+        );
+        assert_eq!(
+            update("B", (4.0, 8.0), 351),
+            DragHoverTransition::Enter {
+                leave_prev: Some("A".into()),
+                pane: "B".into(),
+                local: (4.0, 8.0),
+            }
+        );
+        let end = start + Duration::from_millis(352);
+        assert_eq!(
+            state.update(Some(generation), None, end),
+            DragHoverTransition::Leave { pane: "B".into() }
+        );
+        assert_eq!(
+            state.update(Some(generation), None, end),
+            DragHoverTransition::None
+        );
+    }
+
+    #[test]
+    fn drag_hover_begin_and_clear_invalidate_queued_updates() {
+        let mut state = DragHoverState::default();
+        let (generation, _) = state.begin();
+        let now = Instant::now();
+        let hit = Some(("A".to_owned(), (1.0, 2.0)));
+        assert!(matches!(
+            state.update(Some(generation), hit.clone(), now),
+            DragHoverTransition::Enter { .. }
+        ));
+        let (next_generation, previous) = state.begin();
+        assert_eq!(next_generation, generation.wrapping_add(1));
+        assert_eq!(previous.as_deref(), Some("A"));
+        assert_eq!(
+            state.update(Some(generation), hit.clone(), now),
+            DragHoverTransition::None
+        );
+        assert!(matches!(
+            state.update(None, hit.clone(), now),
+            DragHoverTransition::Enter { .. }
+        ));
+        assert_eq!(state.clear().as_deref(), Some("A"));
+        assert_eq!(state.generation, next_generation.wrapping_add(1));
+        assert_eq!(
+            state.update(Some(next_generation), hit, now),
+            DragHoverTransition::None
+        );
+        assert_eq!(state.clear(), None);
+    }
+
+    #[test]
+    fn closing_panes_clears_only_matching_hover_and_keeps_the_drag_generation() {
+        let registry = WebPaneRegistry::default();
+        let a = registry
+            .insert(("main".into(), "a".into()), bounds(), "local".into())
+            .unwrap();
+        let b = registry
+            .insert(("popout-b".into(), "b".into()), bounds(), "local".into())
+            .unwrap();
+        let now = Instant::now();
+        let (generation, _) = registry.drag_hover.lock().unwrap().begin();
+        let mut hover = registry.drag_hover.lock().unwrap();
+        hover.update(Some(generation), Some((a.label.clone(), (0.0, 0.0))), now);
+        assert!(!hover.clear_if_pane(&b.label));
+        assert!(hover.clear_if_pane(&a.label));
+        assert!(!hover.clear_if_pane(&a.label));
+        hover.update(Some(generation), Some((b.label.clone(), (0.0, 0.0))), now);
+        drop(hover);
+
+        registry.remove_window("main");
+        assert_eq!(
+            registry
+                .drag_hover
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .pane_label,
+            b.label
+        );
+        registry.remove_window("popout-b");
+        let hover = registry.drag_hover.lock().unwrap();
+        assert!(hover.active.is_none());
+        assert_eq!(hover.generation, generation);
+    }
+
+    #[test]
     fn accepts_public_pages_only() {
         for address in [
             "https://example.org/lesson?a=b#1",
@@ -1510,28 +2178,121 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn drop_script_dispatches_file_input_drop_and_guarded_paste_fallback() {
+    fn windows_drop_checks_the_hit_root_before_pane_bounds() {
+        let registry = WebPaneRegistry::default();
+        let main = ("main".to_owned(), "study".to_owned());
+        let popout = ("popout-b".to_owned(), "study".to_owned());
+        for (key, hwnd) in [(&main, 1), (&popout, 2)] {
+            registry
+                .insert(key.clone(), bounds(), profile_id(None))
+                .unwrap();
+            registry
+                .panes
+                .lock()
+                .unwrap()
+                .get_mut(key)
+                .unwrap()
+                .owner_hwnd = Some(hwnd);
+        }
+        let hit = |root| registry.pane_at_windows_position(root, (-1110., 105.), (-1200., 0.), 1.5);
+        assert_eq!(
+            hit(1),
+            Some((main.0.clone(), "study-main-study".into(), (20., 20.)))
+        );
+        assert_eq!(
+            hit(2),
+            Some((popout.0.clone(), "study-popout-b-study".into(), (20., 20.)))
+        );
+        assert_eq!(
+            hit(3),
+            None,
+            "an overlapping external root gets the native drop"
+        );
+        registry
+            .panes
+            .lock()
+            .unwrap()
+            .get_mut(&popout)
+            .unwrap()
+            .bounds
+            .width = 0.;
+        assert_eq!(
+            hit(2),
+            None,
+            "an overlapping Folven window can hide the pane underneath it"
+        );
+    }
+
+    #[test]
+    fn drop_script_delivers_direct_or_labeled_file_input_without_paste_or_drop() {
         let script = build_drop_png_script("aGVsbG8=", 12.5, 20.0).unwrap();
         assert!(script.contains("new File([bytes], 'folven-selection.png'"));
-        assert!(script.contains("input[type=\"file\"]"));
-        assert!(script.contains("input.files = makeTransfer().files"));
-        assert!(script.contains("dispatchEvent(new Event('input'"));
-        assert!(script.contains("dispatchEvent(new Event('change'"));
+        assert!(script.contains("const x = 12.5, y = 20"));
+        assert!(script.contains("element?.matches?.('input[type=\"file\"]')"));
+        assert!(script.contains("label.control?.matches?.('input[type=\"file\"]')"));
+        assert!(script.contains("label.querySelector('input[type=\"file\"]')"));
+        let input_branch = script
+            .split_once("if (input) {")
+            .unwrap()
+            .1
+            .split_once("const rich =")
+            .unwrap()
+            .0;
+        let assign = input_branch
+            .find("input.files = makeTransfer().files")
+            .unwrap();
+        let input = input_branch
+            .find("dispatchEvent(new Event('input'")
+            .unwrap();
+        let change = input_branch
+            .find("dispatchEvent(new Event('change'")
+            .unwrap();
+        let end = input_branch.find("return;").unwrap();
+        assert!(assign < input && input < change && change < end);
+    }
+
+    #[test]
+    fn drop_script_prefers_visible_composer_paste_with_an_exclusive_gemini_route() {
+        let script = build_drop_png_script("aGVsbG8=", 0.0, 0.0).unwrap();
+        assert!(script.contains("location.hostname === 'gemini.google.com'"));
+        assert!(script.contains("findVisible('.ql-editor') || richEditor"));
+        assert!(script.contains("target.focus({ preventScroll: true })"));
+        assert!(script.contains("new ClipboardEvent('paste'"));
+        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
+        let paste = script
+            .find("if (pasteFirst && (await paste(pasteFirst) || pasteFirst === geminiEditor)) return;")
+            .unwrap();
+        assert!(paste < script.find("'dragenter'").unwrap());
+    }
+
+    #[test]
+    fn drop_script_preserves_dropzones_and_falls_back_to_paste_only_once() {
+        let script = build_drop_png_script("aGVsbG8=", 0.0, 0.0).unwrap();
+        assert!(script.contains("hit.closest?.('canvas, [data-dropzone]')"));
+        assert!(script.contains("(!dropZone && richEditor)"));
         let enter = script.find("'dragenter'").unwrap();
         let over = script.find("'dragover'").unwrap();
         let drop = script.find("'drop'").unwrap();
-        assert!(enter < over && over < drop);
-        assert!(script.contains("if (dropEvent.defaultPrevented) return;"));
-        assert!(script.contains("new ClipboardEvent('paste'"));
-        assert!(script.contains("Object.defineProperty(pasteEvent, 'clipboardData'"));
-        assert!(script.contains("const x = 12.5, y = 20"));
+        let fallback = script
+            .find("const pasteFallback = !pasteFirst && (activeEditor || richEditor || findVisible('textarea'));")
+            .unwrap();
+        assert!(enter < over && over < drop && drop < fallback);
+        assert!(script
+            .contains("if (!(await dispatchHandled(hit, dropEvent))) await paste(pasteFallback);"));
+        assert!(script.contains("if (event.defaultPrevented) return true;"));
+        assert!(script.contains("observer.takeRecords().length > 0"));
+        assert!(script.contains("input.files !== files"));
     }
 
     #[test]
     fn drop_script_rejects_invalid_base64_and_coordinates() {
+        assert!(build_drop_png_script("", 0.0, 0.0).is_err());
         assert!(build_drop_png_script("abc;alert(1)", 0.0, 0.0).is_err());
+        assert!(build_drop_png_script("=YWJj", 0.0, 0.0).is_err());
         assert!(build_drop_png_script("YWJj", f64::NAN, 0.0).is_err());
+        assert!(build_drop_png_script("YWJj", 0.0, f64::INFINITY).is_err());
         assert!(build_drop_png_script("YWJj", 0.0, -1.0).is_err());
     }
 

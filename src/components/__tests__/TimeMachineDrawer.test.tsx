@@ -4,6 +4,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { t } from '../../i18n';
+import { useCollabStore } from '../../store/collabStore';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { SnapshotKind, WorkspaceSnapshot } from '../../types/ink';
@@ -28,6 +30,7 @@ function snapshot(id: string, label: string, kind: SnapshotKind, createdAt: numb
 describe('Time Machine drawer', () => {
   let mount: HTMLDivElement;
   let root: Root;
+  const addedDialogMethods: ('showModal' | 'close')[] = [];
   const onRestore = vi.fn();
   const onClose = vi.fn();
   const backups = Array.from({ length: 5 }, (_, i) => snapshot(`backup-${i}`, `版本 ${i}`, i === 4 ? 'safety' : 'auto', i));
@@ -36,8 +39,19 @@ describe('Time Machine drawer', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     await inkDb.open();
     useInkStore.setState(useInkStore.getInitialState(), true);
+    useCollabStore.setState(useCollabStore.getInitialState(), true);
     onRestore.mockClear();
     onClose.mockClear();
+    addedDialogMethods.length = 0;
+    for (const method of ['showModal', 'close'] as const) {
+      if (!(method in HTMLDialogElement.prototype)) {
+        addedDialogMethods.push(method);
+        Object.defineProperty(HTMLDialogElement.prototype, method, {
+          configurable: true,
+          value(this: HTMLDialogElement) { this.open = method === 'showModal'; },
+        });
+      }
+    }
     mount = document.body.appendChild(document.createElement('div'));
     root = createRoot(mount);
   });
@@ -46,6 +60,9 @@ describe('Time Machine drawer', () => {
     await act(() => root.unmount());
     await inkDb.delete();
     mount.remove();
+    for (const method of addedDialogMethods) {
+      delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>)[method];
+    }
     vi.unstubAllGlobals();
   });
 
@@ -74,6 +91,23 @@ describe('Time Machine drawer', () => {
     return Array.from(mount.querySelectorAll('.tm-auto-row .tm-snapshot-label'), (label) => label.textContent);
   }
 
+  it('opens the history drawer as a labelled native modal and restores focus on unmount', async () => {
+    const trigger = document.body.appendChild(document.createElement('button'));
+    trigger.focus();
+    await render([backups[0]]);
+    const dialog = mount.querySelector<HTMLDialogElement>('dialog.tm-drawer');
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(document.getElementById(dialog!.getAttribute('aria-labelledby')!)?.textContent).toBe('版本时光机');
+    const cancel = new Event('cancel', { cancelable: true });
+    dialog!.dispatchEvent(cancel);
+    expect(cancel.defaultPrevented).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+    await act(() => root.render(null));
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
   it('shows restore progress and cancellation beside the disabled restore action, then reports the rollback', async () => {
     const milestone = snapshot('restore-progress', '恢复测试', 'manual', 1);
     const onCancelRestore = vi.fn();
@@ -85,13 +119,36 @@ describe('Time Machine drawer', () => {
 
     await renderStatus({ kind: 'running', cancelling: false, progress: { collection: 'strokes', processed: 100, total: 480 } });
     expect(mount.querySelector('[role="status"]')?.textContent).toContain('笔迹 100/480');
-    expect(button('恢复整个工作区到 恢复测试').disabled).toBe(true);
+    expect(button(t('timeMachine.restoreSnapshot', { label: milestone.label })).disabled).toBe(true);
     await act(() => button('取消恢复').click());
     expect(onCancelRestore).toHaveBeenCalledOnce();
 
     await renderStatus({ kind: 'cancelled', message: '已取消恢复 · 已回滚到恢复前状态' });
     expect(mount.querySelector('[role="status"]')?.textContent).toContain('已回滚到恢复前状态');
-    expect(button('恢复整个工作区到 恢复测试').disabled).toBe(false);
+    expect(button(t('timeMachine.restoreSnapshot', { label: milestone.label })).disabled).toBe(false);
+  });
+
+  it('shows cloud retention only while an authenticated owner sync is active', async () => {
+    await render([]);
+    const badge = () => mount.querySelector('.tm-permanent-pill')?.textContent;
+    expect(badge()).toBe(t('timeMachine.localOnly'));
+
+    await act(() => {
+      useInkStore.setState((state) => ({
+        workspaceSettings: { ...state.workspaceSettings, syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: ' ' },
+      }));
+    });
+    expect(badge()).toBe(t('timeMachine.localOnly'));
+
+    await act(() => {
+      useInkStore.setState((state) => ({
+        workspaceSettings: { ...state.workspaceSettings, syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: 'token' },
+      }));
+    });
+    expect(badge()).toBe(t('timeMachine.cloudPermanent'));
+
+    await act(() => useCollabStore.setState({ mode: 'guest' }));
+    expect(badge()).toBe(t('timeMachine.localOnly'));
   });
 
   it('pins named milestones above the latest three backups and lets the user expand or collapse them', async () => {
@@ -100,7 +157,7 @@ describe('Time Machine drawer', () => {
 
     const sections = Array.from(mount.querySelectorAll('.tm-timeline > section'));
     expect(sections[0].textContent).toContain('命名里程碑');
-    expect(sections[0].textContent).toContain('云端硬盘永久保留');
+    expect(sections[0].textContent).toContain(t('timeMachine.localOnly'));
     expect(sections[0].textContent).toContain('完成推导');
     expect(sections[0].textContent).toContain('+2 笔迹');
     expect(sections[0].querySelector('.tm-count-badge')?.textContent).toBe('1');
@@ -119,8 +176,15 @@ describe('Time Machine drawer', () => {
     await act(() => autoHeading().click());
     expect(visibleBackups()).toHaveLength(5);
 
-    await act(() => button('恢复整个工作区到 完成推导').click());
-    expect(onRestore).toHaveBeenCalledExactlyOnceWith(milestone.id);
+    await act(() => button(t('timeMachine.restoreSnapshot', { label: milestone.label })).click());
+    expect(onRestore).not.toHaveBeenCalled();
+    await act(() => button(t('timeMachine.restoreWorkspace')).click());
+    expect(onRestore).toHaveBeenCalledExactlyOnceWith(milestone.id, 'workspace');
+
+    onRestore.mockClear();
+    await act(() => button(t('timeMachine.restoreSnapshot', { label: '版本 4' })).click());
+    await act(() => button(t('timeMachine.restorePage')).click());
+    expect(onRestore).toHaveBeenCalledExactlyOnceWith('backup-4', 'page');
   });
 
   it('expands all backups without milestones and previews and deletes a safety backup', async () => {
@@ -136,12 +200,40 @@ describe('Time Machine drawer', () => {
     });
     expect(button('预览 版本 4').getAttribute('aria-pressed')).toBe('true');
 
+    await act(() => button(t('timeMachine.deleteSnapshot', { label: '版本 4' })).click());
+    expect(useInkStore.getState().workspaceSnapshots).toHaveLength(5);
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    await act(() => button(t('timeMachine.cancelDelete', { label: '版本 4' })).click());
+    expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeDefined();
+    await act(() => button(t('timeMachine.deleteSnapshot', { label: '版本 4' })).click());
     await act(async () => {
-      button('删除 版本 4').click();
+      button(t('timeMachine.confirmDelete', { label: '版本 4' })).click();
       await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(4));
     });
     expect(await inkDb.workspaceSnapshots.get('backup-4')).toBeUndefined();
     expect(useInkStore.getState().timeMachinePreview).toBeNull();
     expect(autoHeading().textContent).toContain('自动备份 · 4 / 40');
+  });
+
+  it('requires Dialog confirmation before deleting a named milestone', async () => {
+    const milestone = snapshot('milestone-delete', '定稿版本', 'manual', 10);
+    await render([milestone]);
+    const deleteLabel = t('timeMachine.deleteSnapshot', { label: milestone.label });
+    await act(() => button(deleteLabel).click());
+    const dialog = mount.querySelector<HTMLDialogElement>('dialog');
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.textContent).toContain(milestone.label);
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
+
+    await act(() => button(t('app.cancel')).click());
+    expect(mount.querySelector('dialog.ink-compact-dialog')).toBeNull();
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeDefined();
+
+    await act(() => button(deleteLabel).click());
+    await act(async () => {
+      button(t('timeMachine.deletePermanently')).click();
+      await vi.waitFor(() => expect(useInkStore.getState().workspaceSnapshots).toHaveLength(0));
+    });
+    expect(await inkDb.workspaceSnapshots.get(milestone.id)).toBeUndefined();
   });
 });

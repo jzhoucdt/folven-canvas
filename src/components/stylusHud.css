@@ -1,2 +1,12 @@
 /* LiquidSurface supplies the refractive shell while diagnostic values stay readable. */
 .ink-stylus-hud dd { overflow-wrap: anywhere; }
+.ink-stylus-hud.lg-surface {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.98);
+  transition: opacity var(--dur-med) var(--ease-out), transform var(--dur-med) var(--ease-snappy);
+}
+.ink-stylus-hud.lg-surface[data-presence="entered"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+.ink-stylus-hud.lg-surface[data-presence="exiting"] { opacity: 0; transform: translate3d(0, -3px, 0) scale(0.98); transition-duration: var(--dur-fast); transition-timing-function: var(--ease-out); pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ink-stylus-hud.lg-surface { transition: none; transform: none; }
+}

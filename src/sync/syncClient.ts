@@ -1,24 +1,36 @@
+import type { LanguagePreference } from '../i18n/types';
 import type {
   CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, RemoteSessionState,
   SnapshotKind, SnapshotSummary, SpatialLink, Stroke, ToolSet, WorkspaceSnapshotPayload,
 } from '../types/ink';
 import { randomUuid } from '../utils/randomUuid';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import { sha256Bytes } from '../utils/folderDropImport';
 import { stripSyncOperationLegacyPayload } from './legacySyncPayload';
 import { decodeStrokeFromWire, encodeStrokeForWire } from './strokeCompactCodec';
 import { getAbortReason, REQUEST_TIMEOUT_MS, UPLOAD_TIMEOUT_MESSAGE, withRequestTimeout } from './requestTimeout';
 import { emitCloudQuotaNotice, type CloudQuotaDetails } from './cloudQuotaNotice';
 import { normalizeSyncUrl } from './syncConfig';
-import { assertApiResponseOrigin, isHtmlPayload, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { assertApiResponseOrigin, isHtmlPayload, isNetworkResilienceError, parseApiJsonResponse, validateAuthConfigResponse, validateCursorWindowResponse, validateSyncOpsPullResponse, validateSyncOpsPushResponse } from './networkGuard';
+import { SyncAbortError, SyncHttpError, SyncStallError } from './syncErrors';
 export { normalizeSyncUrl } from './syncConfig';
+export { SyncAbortError, SyncHttpError, SyncStallError };
 
 export const SYNC_IDLE_TIMEOUT_MS = 45_000;
 /** 快照上传是整包 JSON（大文档可达数十 MB 原始体积），15s 默认超时必然误杀。 */
 export const SNAPSHOT_UPLOAD_TIMEOUT_MS = 240_000;
 /** 快照请求体超过该长度才值得 gzip；小包压了反而多一次 CPU。 */
 export const SNAPSHOT_GZIP_MIN_BYTES = 64 * 1024;
+/** 同步操作推送超过 4 KB 时尝试 gzip 压缩。 */
+export const SYNC_OPS_GZIP_MIN_BYTES = 4 * 1024;
 /** 会话状态只是小字段，但也不能被 15s 默认超时卡住整次同步。 */
 export const SESSION_STATE_TIMEOUT_MS = 30_000;
+
+const syncOpsGzipUnsupported = new Set<string>();
+
+export function resetSyncOpsGzipSupportForTest(): void {
+  syncOpsGzipUnsupported.clear();
+}
 
 export interface ShareAuthHeaders {
   'X-InkOS-Share-Token': string;
@@ -47,32 +59,6 @@ export interface SyncProgress {
   pageOps?: number;
   cursor?: number;
   reused?: boolean;
-}
-
-export class SyncStallError extends Error {
-  readonly code = 'sync_stalled';
-  constructor(readonly stage: SyncStage, readonly elapsedMs: number, readonly requestId: string) {
-    super(`同步请求停滞（${Math.round(elapsedMs / 1000)} 秒无响应）`);
-    this.name = 'SyncStallError';
-  }
-}
-
-export class SyncAbortError extends Error {
-  readonly code = 'sync_aborted';
-  constructor(readonly stage: SyncStage, readonly requestId?: string) {
-    super('同步已取消');
-    this.name = 'SyncAbortError';
-  }
-}
-
-export class SyncHttpError extends Error {
-  constructor(readonly status: number, readonly detail?: string, readonly validationIssues?: unknown[],
-    readonly conflict?: { code: string; opId?: string; collection?: string }, readonly clientRequestId?: string,
-    readonly window?: SyncCursorWindow, readonly code?: string, readonly actionUrl?: string,
-    readonly actionLabel?: string, readonly retryAfterMs?: number) {
-    super(`同步请求失败 ${status}${detail ? ` (${detail})` : ''}`);
-    this.name = 'SyncHttpError';
-  }
 }
 
 type AuthenticatedSyncErrorListener = (error: SyncHttpError, config: SyncConfig) => void;
@@ -110,6 +96,8 @@ export function isCloudQuotaError(error: unknown): error is CloudQuotaError {
 export interface AccountPreferences {
   inkos_startup_behavior?: 'restore_last' | 'always_bookshelf';
   inkos_default_sync_mode?: 'cloud' | 'local';
+  language?: LanguagePreference;
+  language_updated_at?: string;
 }
 
 export interface StorageWorkspaceItem {
@@ -214,7 +202,7 @@ export interface BlobUploadRequest {
   contentType?: string;
 }
 
-export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail';
+export type BlobDownloadPurpose = 'pdf_range' | 'export' | 'thumbnail' | 'view';
 
 interface BlobDownloadUrl {
   direct: boolean;
@@ -490,17 +478,26 @@ export interface DiskSnapshotMetadata {
   storageBacked?: boolean;
 }
 
-export interface DiskSnapshot extends DiskSnapshotMetadata {
-  payload: WorkspaceSnapshotPayload;
+export interface DiskSnapshot<Payload = WorkspaceSnapshotPayload> extends DiskSnapshotMetadata {
+  payload: Payload;
 }
 
 export type DiskSnapshotInput = Pick<DiskSnapshot, 'id' | 'workspaceId' | 'label' | 'createdAt' | 'summary' | 'payload'> & {
   kind: 'manual' | 'safety';
 };
 
-function diskSnapshotsPath(workspaceId?: string, snapshotId?: string): string {
+function diskSnapshotsPath(
+  workspaceId?: string,
+  snapshotId?: string,
+  options?: { docId?: string; includePayload?: boolean },
+): string {
   const path = snapshotId === undefined ? '/api/snapshots' : `/api/snapshots/${encodeURIComponent(snapshotId)}`;
-  return workspaceId === undefined ? path : `${path}?${new URLSearchParams({ workspaceId })}`;
+  const params = new URLSearchParams();
+  if (workspaceId !== undefined) params.set('workspaceId', workspaceId);
+  if (options?.docId !== undefined) params.set('docId', options.docId);
+  if (options?.includePayload !== undefined) params.set('includePayload', String(options.includePayload));
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 let lastOperationOrder = 0;
@@ -515,7 +512,7 @@ export function createSyncOperation(
   lastOperationOrder = Math.max(lastOperationOrder + 1, Date.now());
   const opId = `${String(lastOperationOrder).padStart(16, '0')}-${randomUuid()}`;
   const wireValue = collection === 'strokes' && value && typeof value === 'object' && 'points' in value
-    ? encodeStrokeForWire(value as Stroke)
+    ? encodeStrokeForWire(toPlainStroke(value as Stroke))
     : value;
   return value === undefined
     ? { opId, documentId, collection, entityId, timestamp, action: 'delete' }
@@ -529,17 +526,32 @@ export function createSyncPatchOperation(
   return stripSyncOperationLegacyPayload({ ...operation, opId: randomUuid(), action: 'patch', value });
 }
 
-/** Coalesces adjacent writes without allowing an OCR patch to erase an unsent stroke put. */
+/** Coalesces adjacent writes without allowing an OCR patch to erase an unsent stroke put or resurrect a delete. */
 export function coalesceSyncOperation(previous: SyncOperation | undefined, next: SyncOperation): SyncOperation {
   if (!previous || previous.collection !== next.collection || previous.entityId !== next.entityId ||
-      previous.documentId !== next.documentId || next.action === 'delete' || previous.action === 'delete') return next;
-  if (previous.action === 'put' && next.action === 'patch' && isOperationRecord(previous.value) && isOperationRecord(next.value)) {
-    return { ...next, action: 'put', value: { ...previous.value, ...next.value } };
+      previous.documentId !== next.documentId || next.action === 'delete') return next;
+  if (previous.action === 'delete') return next.action === 'patch' ? previous : next;
+  if (previous.action === 'put' && next.action === 'patch' && isOperationRecord(previous.value)) {
+    return {
+      ...next,
+      action: 'put',
+      value: isOperationRecord(next.value) ? { ...previous.value, ...next.value } : { ...previous.value },
+    };
   }
   if (previous.action === 'patch' && next.action === 'patch' && isOperationRecord(previous.value) && isOperationRecord(next.value)) {
     return { ...next, value: { ...previous.value, ...next.value } };
   }
   return next;
+}
+
+/** Folds two operations for the same entity in chronological (timestamp, opId) order regardless of arrival order. */
+export function foldSyncOperation(previous: SyncOperation | undefined, candidate: SyncOperation): SyncOperation {
+  if (!previous) return candidate;
+  const candidateIsNewer = candidate.timestamp > previous.timestamp ||
+    (candidate.timestamp === previous.timestamp && candidate.opId > previous.opId);
+  return candidateIsNewer
+    ? coalesceSyncOperation(previous, candidate)
+    : coalesceSyncOperation(candidate, previous);
 }
 
 function isOperationRecord(value: unknown): value is Record<string, unknown> {
@@ -583,15 +595,18 @@ function phoneAuthPath(basePath: string, suffix: string): string {
  * 快照上传体：优先 gzip（CompressionStream），环境不支持时回退明文 JSON。
  * headers 里带 Content-Encoding: gzip，服务端据此解压；未压缩请求服务端仍兼容。
  */
-export async function encodeSnapshotBody(
-  value: unknown,
+async function encodeJsonBody(
+  text: string,
+  minBytes: number,
+  strictGreater = false,
 ): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
-  const text = JSON.stringify(value);
   const headers = new Headers({ 'Content-Type': 'application/json' });
+  const rawBytes = strictGreater ? new TextEncoder().encode(text).byteLength : text.length;
+  const shouldCompress = strictGreater ? rawBytes > minBytes : rawBytes >= minBytes;
   const CompressionStreamCtor = (globalThis as {
     CompressionStream?: new (format: string) => TransformStream<Uint8Array, Uint8Array>;
   }).CompressionStream;
-  if (typeof CompressionStreamCtor === 'function' && text.length >= SNAPSHOT_GZIP_MIN_BYTES) {
+  if (typeof CompressionStreamCtor === 'function' && shouldCompress) {
     try {
       const stream = new Blob([text]).stream().pipeThrough(new CompressionStreamCtor('gzip'));
       const blob = await new Response(stream).blob();
@@ -601,7 +616,19 @@ export async function encodeSnapshotBody(
       headers.delete('Content-Encoding');
     }
   }
-  return { body: text, headers, compressed: false, bytes: text.length };
+  return { body: text, headers, compressed: false, bytes: rawBytes };
+}
+
+export async function encodeSnapshotBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(JSON.stringify(value), SNAPSHOT_GZIP_MIN_BYTES);
+}
+
+export async function encodeSyncOpsBody(
+  value: unknown,
+): Promise<{ body: BodyInit; headers: Headers; compressed: boolean; bytes: number }> {
+  return encodeJsonBody(JSON.stringify(value), SYNC_OPS_GZIP_MIN_BYTES, true);
 }
 
 let authenticatedRequests = new AbortController();
@@ -620,10 +647,20 @@ export function isObservedSyncRequest(headers?: HeadersInit): boolean {
   return headers instanceof Headers && syncRequestHeaders.has(headers);
 }
 let activeSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string }) | undefined;
+let guestSyncAccount: (() => { serverUrl: string; authToken: string; accountId?: string } | undefined) | undefined;
 
 export function setActiveSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string }): () => void {
   activeSyncAccount = resolve;
   return () => { if (activeSyncAccount === resolve) activeSyncAccount = undefined; };
+}
+
+export function setGuestSyncAccountResolver(resolve: () => { serverUrl: string; authToken: string; accountId?: string } | undefined): () => void {
+  guestSyncAccount = resolve;
+  return () => { if (guestSyncAccount === resolve) guestSyncAccount = undefined; };
+}
+
+export function getGuestSyncAccount(): { serverUrl: string; authToken: string; accountId?: string } | undefined {
+  return guestSyncAccount?.();
 }
 
 export function abortAuthenticatedSyncRequests(): void {
@@ -679,7 +716,20 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     return token;
   }
 
-  async function request(path: string, init?: RequestInit, sharedBlob = false): Promise<Response> {
+  function sharedRequestToken() {
+    if (!trusted || !shareHeaders) return undefined;
+    if (config.authToken?.trim() && config.trustedServerUrl && isSameTrustedOrigin(base, config.trustedServerUrl)) {
+      return config.authToken.trim();
+    }
+    const current = guestSyncAccount?.() ?? activeSyncAccount?.();
+    const currentToken = current?.authToken?.trim();
+    if (currentToken && isSameTrustedOrigin(base, current?.serverUrl.trim() || globalThis.location?.origin || 'http://localhost')) {
+      return currentToken;
+    }
+    return undefined;
+  }
+
+  async function request(path: string, init?: RequestInit, sharedBlob = false, plainSyncOpsBody?: string): Promise<Response> {
     const signal = sessionSignal(init?.signal);
     signal?.throwIfAborted();
     const headers = new Headers(init?.headers);
@@ -693,6 +743,8 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       headers.set('X-InkOS-Share-Token', shareHeaders['X-InkOS-Share-Token']);
       const session = shareHeaders['X-InkOS-Share-Session'];
       if (session) headers.set('X-InkOS-Share-Session', session);
+      sentToken = sharedRequestToken();
+      if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
     } else {
       sentToken = requestToken();
       if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`);
@@ -700,10 +752,18 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     syncRequestHeaders.add(headers);
     const response = await fetch(`${base}${path}`, {
       ...init, signal, headers, credentials: trusted && !shareHeaders ? init?.credentials ?? 'omit' : 'omit',
-      redirect: 'error', cache: 'no-store',
+      redirect: 'error', cache: init?.cache ?? 'no-store',
       ...(sharedBlob ? { referrerPolicy: 'no-referrer' } : {}),
     });
     signal?.throwIfAborted();
+    if (plainSyncOpsBody !== undefined && (response.status === 400 || response.status === 415) &&
+        !response.redirected && isSameTrustedOrigin(response.url || base, base)) {
+      syncOpsGzipUnsupported.add(base);
+      void response.body?.cancel().catch(() => undefined);
+      const retryHeaders = new Headers(headers);
+      retryHeaders.delete('Content-Encoding');
+      return request(path, { ...init, headers: retryHeaders, body: plainSyncOpsBody }, sharedBlob);
+    }
     if (!response.ok) {
       const errorText = await response.clone().text().catch(() => '');
       if ([407, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(response.status) || isHtmlPayload(errorText, response.headers.get('content-type'))) {
@@ -712,7 +772,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       const body: unknown = await response.clone().json().catch(() => undefined);
       const error = responseError(response.status, body, headers.get('X-Client-Request-Id') ?? undefined, notifyQuota,
         response.headers.get('X-InkOS-Error-Code') ?? undefined, response.headers.get('Retry-After'));
-      if (headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
+      if (!shareHeaders && headers.has('Authorization') && !response.redirected && !isTransientAuthResponse(response) && isSameTrustedOrigin(response.url || base, base)) {
         reportAuthenticatedError(error, sentToken);
       }
       throw error;
@@ -722,12 +782,17 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function requestBlob(sha256: string, init?: RequestInit): Promise<Response> {
     const hash = encodeURIComponent(sha256);
-    const edgePath = `/api/blobs/${hash}`;
-    if (!sharePath) return request(edgePath, init);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const query = method === 'GET' ? '?redirect=false' : '';
+    const edgePath = `/api/blobs/${hash}${query}`;
+    const blobInit: RequestInit | undefined = method === 'GET'
+      ? { ...init, cache: init?.cache ?? 'default' }
+      : init;
+    if (!sharePath) return request(edgePath, blobInit);
     let edgeResponse: Response | undefined;
     if (!fallbackBlobs.has(sha256)) {
       try {
-        const response = await request(edgePath, init, true);
+        const response = await request(edgePath, blobInit, true);
         const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
         const ranges = response.headers.get('Accept-Ranges')?.trim().toLowerCase() === 'bytes';
         const placeholder = type === 'text/html' || (type === 'application/json' && !ranges && !response.headers.has('ETag'));
@@ -744,7 +809,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       }
     }
     try {
-      const response = await request(`${sharePath}/${hash}`, init, true);
+      const response = await request(`${sharePath}/${hash}${query}`, blobInit, true);
       void edgeResponse?.body?.cancel().catch(() => undefined);
       fallbackBlobs.add(sha256);
       return response;
@@ -757,7 +822,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function json<Result>(
     path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs: number | null = REQUEST_TIMEOUT_MS,
-    stage: SyncStage = 'pull',
+    stage: SyncStage = 'pull', gzipSyncOps = false,
   ): Promise<Result> {
     if (timeoutMs !== null) return withRequestTimeout(signal, async (requestSignal) => {
       const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
@@ -788,10 +853,14 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     };
     const fetchJson = async (): Promise<Result> => {
       reset();
-      const headers = new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const plainBody = body === undefined ? undefined : JSON.stringify(body);
+      const encoded = plainBody !== undefined && gzipSyncOps && !syncOpsGzipUnsupported.has(base)
+        ? await encodeJsonBody(plainBody, SYNC_OPS_GZIP_MIN_BYTES, true) : undefined;
+      const headers = encoded?.headers ?? new Headers(body === undefined ? undefined : { 'Content-Type': 'application/json' });
+      const encodedBody = encoded?.body ?? plainBody;
       if (path.startsWith('/api/sync/')) headers.set('X-Client-Request-Id', requestId);
       const response = await request(path, { method, signal: controller.signal, headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        ...(encodedBody === undefined ? {} : { body: encodedBody }) }, false, encoded?.compressed ? plainBody : undefined);
       reset();
       assertApiResponseOrigin(response, `${base}${path}`);
       const reader = response.body?.getReader();
@@ -846,26 +915,37 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     }
   }
 
-  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+  async function requestBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
     const path = `/api/blobs/${encodeURIComponent(sha256)}/url?ttl=1800&purpose=${purpose}`;
     try {
       return await withRequestTimeout(signal, async (requestSignal) => {
         const response = await request(path, { method: 'GET', signal: requestSignal }, true);
-        const plan: BlobDownloadUrl = await parseApiJsonResponse<BlobDownloadUrl>(response, `${base}${path}`);
-        return plan.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : null;
+        return (await parseApiJsonResponse<BlobDownloadUrl | null>(response, `${base}${path}`)) ?? undefined;
       });
     } catch (error) {
       signal?.throwIfAborted();
-      if (!shareHeaders && error instanceof SyncHttpError && [401, 403].includes(error.status)) throw error;
-      return null;
+      if (error instanceof SyncHttpError && ((purpose === 'export' && error.code === 'FORK_EXPORT_DISABLED')
+        || (!shareHeaders && [401, 403].includes(error.status)))) throw error;
+      const status = error instanceof SyncHttpError || isNetworkResilienceError(error) ? error.status : undefined;
+      return status === 404 || status === 405 || status === 501 ? null : undefined;
     }
+  }
+
+  function usableBlobUrl(plan: BlobDownloadUrl | null | undefined) {
+    return plan?.direct && plan.url && plan.expires_at * 1000 > Date.now() ? plan : undefined;
+  }
+
+  async function getBlobUrl(sha256: string, purpose: BlobDownloadPurpose, signal?: AbortSignal) {
+    return usableBlobUrl(await requestBlobUrl(sha256, purpose, signal)) ?? null;
   }
 
   async function fetchSigned(url: string, init: RequestInit): Promise<Response> {
     const signal = sessionSignal(init.signal);
     signal?.throwIfAborted();
+    const method = (init.method ?? 'GET').toUpperCase();
+    const cache: RequestCache = init.cache ?? (method === 'GET' ? 'default' : 'no-store');
     const response = await fetch(url, {
-      ...init, signal, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      ...init, signal, credentials: 'omit', redirect: 'error', cache, referrerPolicy: 'no-referrer',
     });
     signal?.throwIfAborted();
     if (!response.ok) {
@@ -902,13 +982,13 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   function createBlobRangeReader(sha256: string, purpose: BlobDownloadPurpose = 'pdf_range', expectedLength?: number) {
     let current: BlobDownloadUrl | null | undefined;
-    let renewing: Promise<BlobDownloadUrl | null> | undefined;
+    let renewing: Promise<typeof current> | undefined;
 
     function resolveUrl() {
       if (current === null || (current && Date.now() < current.expires_at * 1000 - 300_000)) return current;
       // A page change can abort one reader while another is waiting for the same renewal.
-      renewing ??= getBlobUrl(sha256, purpose).then((plan) => {
-        current = plan?.supports_range ? plan : null;
+      renewing ??= requestBlobUrl(sha256, purpose).then((plan) => {
+        current = plan === null || (plan && (plan.direct === false || !plan.supports_range)) ? null : usableBlobUrl(plan);
         return current;
       }).finally(() => { renewing = undefined; });
       return renewing;
@@ -928,20 +1008,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       signal?.throwIfAborted();
       if (signed && (expectedLength === undefined || signed.size === expectedLength)) {
         try {
-          const response = await fetchSigned(signed.url, {
-            headers: { Range: `bytes=${begin}-${end - 1}` }, signal, priority,
-          });
-          if (response.status !== 206) {
-            void response.body?.cancel().catch(() => undefined);
-            throw new Error('文件下载失败');
-          }
-          return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          return await withRequestTimeout(signal, async (requestSignal) => {
+            const response = await fetchSigned(signed.url, {
+              headers: { Range: `bytes=${begin}-${end - 1}` }, signal: requestSignal, priority,
+            });
+            if (response.status !== 206) {
+              void response.body?.cancel().catch(() => undefined);
+              throw new Error('文件下载失败');
+            }
+            return checkedBytes(await readRange(response, begin, end - 1), end - begin);
+          }, 20_000);
         } catch {
           signal?.throwIfAborted();
           if (current === signed) current = undefined;
         }
       }
-      return checkedBytes(await getBlobRange(sha256, begin, end - 1, signal, priority), end - begin);
+      const result = await withRequestTimeout(signal, (requestSignal) =>
+        getBlobRange(sha256, begin, end - 1, requestSignal, priority), 20_000);
+      return checkedBytes(result, end - begin);
     };
   }
 
@@ -1031,7 +1115,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
 
   async function downloadBlob(
     sha256: string, onProgress?: (progress: BlobDownloadProgress) => void,
-    { purpose = 'export', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
+    { purpose = 'view', ...options }: { signal?: AbortSignal; priority?: RequestPriority; purpose?: BlobDownloadPurpose } = {},
   ): Promise<Blob> {
     const signed = await getBlobUrl(sha256, purpose, options.signal);
     if (signed) {
@@ -1078,19 +1162,24 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
   }
 
   return {
-    getPreferences: async (): Promise<AccountPreferences> => {
-      try { return await json<AccountPreferences>('/api/preferences'); }
+    folvenIdLanguage: {
+      getPreferences: (signal: AbortSignal) => json<unknown>('/api/preferences/language', 'GET', undefined, signal),
+      patchPreferences: (patch: AccountPreferences, signal: AbortSignal) =>
+        json<unknown>('/api/preferences/language', 'PATCH', patch, signal),
+    },
+    getPreferences: async (signal?: AbortSignal): Promise<AccountPreferences> => {
+      try { return await json<AccountPreferences>('/api/preferences', 'GET', undefined, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me');
+        const me = await json<{ preferences?: AccountPreferences }>('/api/id/me', 'GET', undefined, signal);
         return me.preferences ?? {};
       }
     },
-    patchPreferences: async (patch: AccountPreferences): Promise<unknown> => {
-      try { return await json('/api/preferences', 'PATCH', patch); }
+    patchPreferences: async (patch: AccountPreferences, signal?: AbortSignal): Promise<unknown> => {
+      try { return await json('/api/preferences', 'PATCH', patch, signal); }
       catch (error) {
         if (!(error instanceof SyncHttpError) || error.status !== 404) throw error;
-        return json('/api/id/me', 'PATCH', { preferences: patch });
+        return json('/api/id/me', 'PATCH', { preferences: patch }, signal);
       }
     },
     getStorageSummary: () => json<StorageSummary>('/api/storage/summary'),
@@ -1186,7 +1275,7 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
     }),
     pushOperations: (operations: SyncOperation[], sessionState?: RemoteSessionState, signal?: AbortSignal) =>
-      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push').then((value) =>
+      json<unknown>('/api/sync/ops', 'POST', { operations, sessionState }, signal, null, 'push', true).then((value) =>
         validateSyncOpsPushResponse<{ cursors: number[]; sessionState?: RemoteSessionState }>(value)),
     pullOperations: (since: number, signal?: AbortSignal, until?: number, workspaceId?: string) => {
       const params = new URLSearchParams({ since: String(since), limit: '1000' });
@@ -1335,9 +1424,11 @@ export function createSyncClient(config: SyncConfig, { notifyQuota = true, repor
     },
     listSnapshots: <State>(documentId: string) =>
       json<{ snapshots: Array<SyncSnapshot<State>> }>(`/api/documents/${encodeURIComponent(documentId)}/snapshots`),
-    listDiskSnapshots: (workspaceId?: string) => json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId)),
+    listDiskSnapshots: (workspaceId?: string, options?: { docId?: string; includePayload?: boolean }) =>
+      json<{ snapshots: DiskSnapshotMetadata[] }>(diskSnapshotsPath(workspaceId, undefined, options)),
     createDiskSnapshot: (snapshot: DiskSnapshotInput) => json<DiskSnapshotMetadata>('/api/snapshots', 'POST', snapshot),
-    getDiskSnapshot: (snapshotId: string, workspaceId?: string) => json<DiskSnapshot>(diskSnapshotsPath(workspaceId, snapshotId)),
+    getDiskSnapshot: <Payload = WorkspaceSnapshotPayload>(snapshotId: string, workspaceId?: string, options?: { docId?: string }) =>
+      json<DiskSnapshot<Payload>>(diskSnapshotsPath(workspaceId, snapshotId, options)),
     deleteDiskSnapshot: (snapshotId: string, workspaceId?: string) =>
       json<{ deleted: true; id: string }>(diskSnapshotsPath(workspaceId, snapshotId), 'DELETE'),
   };

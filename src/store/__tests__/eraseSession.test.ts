@@ -101,7 +101,8 @@ describe('live stroke erase sessions', () => {
     expect(readStrokes()).toEqual(fragments);
     expect(state().undoByTarget[target]).toHaveLength(1);
     undo(target);
-    expect(readStrokes()).toEqual([original]);
+    expect(readStrokes()).toEqual([{ ...original, updatedAt: expect.any(Number) }]);
+    expect(readStrokes()[0].updatedAt).toBeGreaterThan(original.updatedAt);
   });
 
   it('shows each new cut immediately and undoes and redoes the entire swipe in one step', async () => {
@@ -179,16 +180,29 @@ describe('live stroke erase sessions', () => {
     expect(await inkDb.strokes.get(left.id)).toEqual(left);
 
     undo(target);
-    expect(readStrokes()).toEqual(initial);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    const restored = readStrokes();
+    expect(restored).toEqual([
+      { ...first, updatedAt: expect.any(Number) }, missed, locked, { ...second, updatedAt: expect.any(Number) }, hidden,
+    ]);
+    expect(restored[0].updatedAt).toBeGreaterThan(first.updatedAt);
+    expect(restored[3].updatedAt).toBeGreaterThan(second.updatedAt);
+    expect(state().undoByTarget[target]).toBeUndefined();
     await flushPersistence();
-    expect(await inkDb.strokes.get(first.id)).toEqual(first);
-    expect(await inkDb.strokes.get(second.id)).toEqual(second);
+    expect(await inkDb.strokes.get(first.id)).toEqual(restored[0]);
+    expect(await inkDb.strokes.get(second.id)).toEqual(restored[3]);
     expect(await inkDb.strokes.get(left.id)).toBeUndefined();
 
     redo(target);
-    expect(readStrokes()).toEqual(final);
-    expect(state().redoByTarget[target]).toHaveLength(0);
+    const replayed = readStrokes();
+    expect(replayed).toHaveLength(final.length);
+    for (const [index, stroke] of final.entries()) {
+      if (initial.includes(stroke)) expect(replayed[index]).toBe(stroke);
+      else {
+        expect(replayed[index]).toEqual({ ...stroke, updatedAt: expect.any(Number) });
+        expect(replayed[index].updatedAt).toBeGreaterThan(stroke.updatedAt);
+      }
+    }
+    expect(state().redoByTarget[target]).toBeUndefined();
     expect(state().strokesByTarget[otherPage][0]).toBe(onOtherPage);
     expect(state().imagesByTarget[target][0]).toBe(image);
     expect(state().clipsByTarget[target][0]).toBe(clip);
@@ -213,7 +227,7 @@ describe('live stroke erase sessions', () => {
     applyLiveErase(target, [{ x: 50, y: 100 }], 6, 'partial');
     commitEraseSession(target);
     expect(readStrokes()).toEqual([original]);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    expect(state().undoByTarget[target]).toBeUndefined();
     expect(state().redoByTarget[target]).toHaveLength(1);
 
     beginEraseSession(target);
@@ -223,11 +237,12 @@ describe('live stroke erase sessions', () => {
     cancelEraseSession(target);
     expect(readLiveStrokes()[0]).toBe(original);
     expect(readStrokes()[0]).toBe(original);
-    expect(state().undoByTarget[target]).toHaveLength(0);
+    expect(state().undoByTarget[target]).toBeUndefined();
     expect(state().redoByTarget[target]).toHaveLength(1);
 
     redo(target);
-    expect(readStrokes()).toEqual([original, added]);
+    expect(readStrokes()).toEqual([original, { ...added, updatedAt: expect.any(Number) }]);
+    expect(readStrokes()[1].updatedAt).toBeGreaterThan(added.updatedAt);
   });
 
   it('publishes only each move’s hit delta across frames and coalesces moves within a frame', () => {
@@ -307,7 +322,8 @@ describe('live stroke erase sessions', () => {
     ]);
     expect(state().undoByTarget[target]).toHaveLength(1);
     undo(target);
-    expect(readStrokes()).toEqual([remoteFirst, remoteAddition, second]);
+    expect(readStrokes()).toEqual([remoteFirst, remoteAddition, { ...second, updatedAt: expect.any(Number) }]);
+    expect(readStrokes()[2].updatedAt).toBeGreaterThan(second.updatedAt);
     unsubscribe();
   });
 

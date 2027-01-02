@@ -42,13 +42,34 @@ describe('presentation conversion', () => {
     const result = await convertPptxToPdf(file, { serverUrl: `${serverUrl}/gateway/`, authToken: ' token ', onProgress: progress });
 
     const filename = encodeURIComponent(file.name);
-    expect(fetch).toHaveBeenCalledWith(`${serverUrl}/gateway/api/convert/pptx?filename=${filename}`, expect.objectContaining({
+    expect(fetch).toHaveBeenCalledWith(`${serverUrl}/gateway/api/convert/pptx?filename=${filename}&presign=1`, expect.objectContaining({
       method: 'POST', body: file, headers: new Headers({ 'X-Filename': filename, 'Authorization': 'Bearer token',
         'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }),
     }));
     expect(result).toMatchObject({ ok: true, converter: 'upstream' });
     if (result.ok) expect(await result.blob.text()).toBe('%PDF-1.7');
     expect(progress.mock.calls).toEqual([[0], [100]]);
+  });
+
+  it('fetches the signed PDF without forwarding conversion request headers', async () => {
+    const file = new File(['slides'], 'Deck.pptx');
+    const progress = vi.fn();
+    const signedUrl = 'https://cdn.example.test/converted/abc.pdf?signature=abc';
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ direct: true, url: signedUrl, converter: 'powerpoint' }))
+      .mockResolvedValueOnce(new Response('%PDF-1.7-remote', { headers: { 'Content-Type': 'application/pdf' } }));
+    vi.stubGlobal('fetch', fetch);
+
+    const result = await convertPptxToPdf(file, { serverUrl, authToken: 'secret-token', onProgress: progress });
+    expect(result).toMatchObject({ ok: true, converter: 'powerpoint' });
+    if (result.ok) expect(await result.blob.text()).toBe('%PDF-1.7-remote');
+    expect(progress.mock.calls).toEqual([[0], [100]]);
+    expect(fetch).toHaveBeenNthCalledWith(1, `${serverUrl}/api/convert/pptx?filename=Deck.pptx&presign=1`,
+      expect.objectContaining({ method: 'POST', redirect: 'error' }));
+    expect(fetch).toHaveBeenNthCalledWith(2, signedUrl, {
+      method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it.each([[501, 'NOT_IMPLEMENTED'], [413, 'ERROR'], [422, 'ERROR'], [200, 'ERROR']] as const)(
@@ -60,7 +81,7 @@ describe('presentation conversion', () => {
       vi.stubGlobal('fetch', fetch);
       const file = new File(['slides'], 'slides.PPT');
       await expect(convertPptxToPdf(file, {})).resolves.toMatchObject({ ok: false, code });
-      expect(fetch).toHaveBeenCalledWith(`${serverUrl}/api/convert/pptx?filename=slides.PPT`, expect.objectContaining({
+      expect(fetch).toHaveBeenCalledWith(`${serverUrl}/api/convert/pptx?filename=slides.PPT&presign=1`, expect.objectContaining({
         headers: new Headers({ 'Content-Type': 'application/vnd.ms-powerpoint', 'X-Filename': 'slides.PPT' }),
       }));
     },
@@ -299,11 +320,12 @@ describe('Wave 3B sync integration', () => {
       const since = Number(request.searchParams.get('since'));
       return Response.json({ operations: entries.filter(({ cursor }) => cursor > since), cursor: entries.length, hasMore: false });
     }));
-    append(createSyncOperation('spatialLinks', 'study', link.id, link), createSyncOperation('toolPresets', preset.id, preset.id, preset),
+    const linkOp = createSyncOperation('spatialLinks', 'study', link.id, link, 20);
+    append(linkOp, createSyncOperation('toolPresets', preset.id, preset.id, preset),
       createSyncOperation('workspaceSnapshots', 'study', snapshot.id, snapshot),
       createSyncOperation('workspaces', session.id, session.id, session, session.updatedAt));
     await syncWorkspace({ serverUrl });
-    expect(await inkDb.spatialLinks.get(link.id)).toEqual(link);
+    expect(await inkDb.spatialLinks.get(link.id)).toEqual({ ...link, updatedAt: linkOp.timestamp });
     expect(await inkDb.toolSets.get(preset.id)).toEqual(preset);
     expect(await inkDb.workspaceSnapshots.get(snapshot.id)).toBeUndefined();
     expect((await inkDb.kv.get(REMOTE_SESSION_KV_KEY))?.value).toEqual(session);

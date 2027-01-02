@@ -1,4 +1,5 @@
-import { decimatePointsForZoom } from '../engine/lod';
+import RBush from 'rbush';
+import { decimatePointsForZoom, resolveGeometryVariant, type GeometryVariant } from '../engine/lod';
 import {
   appendSmoothedPoints,
   applyPressureCurve,
@@ -11,16 +12,17 @@ import {
   rulerSmoothingThreshold,
   smoothPoints,
 } from '../engine/pressure';
-import { predictStrokeEnd, shouldUseInkEngineV2, StrokeModelerV2, V2_BRUSH_PROFILES } from '../engine/v2';
-import { buildDynamicsProfile } from '../engine/v2/dynamicsProfile';
+import { shouldUseInkEngineV2, StrokeModelerV2, V2_BRUSH_PROFILES } from '../engine/v2';
+import { buildDynamicsProfile, type DynamicsCheckpoint } from '../engine/v2/dynamicsProfile';
 import { buildEllipticalNibOutline } from '../engine/v2/ellipticalNibOutline';
-import type { V2OutlineSample } from '../engine/v2/types';
+import { predictStrokeEndTail } from '../engine/v2/strokeModeler';
+import type { V2BuildOptions, V2OutlineSample } from '../engine/v2/types';
 import type { BBox, Stroke, StrokePoint } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
 import { combineBounds } from './dirtyRects';
 import { strokeBounds, type Camera } from './geometry';
 import { adaptStrokeColorForSurface, drawStroke, tracePencilGrain } from './strokeRenderer';
-import { overlayDamage, pixelBounds } from './tileCache';
+import { overlayDamage, pixelBounds, worldBounds } from './tileCache';
 
 const contexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
 
@@ -117,23 +119,23 @@ interface PrefixCache {
   ctx: OffscreenContext;
 }
 
+interface FrozenCapsule extends BBox {
+  order: number;
+  ring: number[][];
+}
+
 interface V2PrefixCache {
-  strokeId: string;
+  variant: GeometryVariant;
+  pointerType: Stroke['pointerType'];
+  pressureGamma: number;
+  bakedCapsules: number;
+  dynamics?: DynamicsCheckpoint;
+  // Keep the endpoint of the last baked capsule and any frozen samples awaiting baking.
+  frozenSamples: V2OutlineSample[];
+  bounds?: BBox;
+  rings: RBush<FrozenCapsule>;
   width: number;
   height: number;
-  screenScale: number;
-  offsetX: number;
-  offsetY: number;
-  opacity: number;
-  darkPaper: boolean;
-  brushKind: Stroke['brush']['kind'];
-  brushColor: string;
-  brushSize: number;
-  brushOpacity: number;
-  brushSmoothing: number;
-  bakedCapsules: number;
-  canvas: OffscreenBuffer;
-  ctx: OffscreenContext;
 }
 
 interface LiveFrame {
@@ -158,7 +160,19 @@ function clear(context: CanvasRenderingContext2D, area: BBox) {
   context.clearRect(area.minX, area.minY, area.maxX - area.minX, area.maxY - area.minY);
 }
 
-function expandBoundsWithOutline(bounds: BBox, { outline, outlineSubpaths }: PreparedStrokeGeometry): BBox {
+function expandBoundsWithOutline(bounds: BBox, { outline, outlineFlat, outlineSubpaths, outlineSubpathsFlat }: PreparedStrokeGeometry): BBox {
+  if (outlineSubpathsFlat || outlineFlat) {
+    for (const ring of outlineSubpathsFlat ?? (outlineFlat ? [outlineFlat] : [])) {
+      for (let i = 0; i < ring.length; i += 2) {
+        const x = ring[i], y = ring[i + 1];
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+    }
+    return bounds;
+  }
   for (const ring of outlineSubpaths ?? (outline ? [outline] : [])) {
     for (const [x, y] of ring) {
       bounds.minX = Math.min(bounds.minX, x);
@@ -209,18 +223,6 @@ function capsuleBounds(rings: readonly number[][][] | undefined): BBox | undefin
   return Number.isFinite(bounds.minX) ? bounds : undefined;
 }
 
-function findFrozenCapsuleEnd(samples: readonly { x: number; y: number }[], frozenCount: number, dirtyTailArc: number): number {
-  let end = samples.length - 1;
-  let arc = 0;
-  let count = 0;
-  while (end > 0 && (arc < dirtyTailArc || count < 8)) {
-    arc += Math.hypot(samples[end].x - samples[end - 1].x, samples[end].y - samples[end - 1].y);
-    end--;
-    count++;
-  }
-  return Math.min(end, frozenCount, samples.length - 1);
-}
-
 function canBakeStroke(stroke: Stroke, geometryZoom: number): boolean {
   const { brush } = stroke;
   return !stroke.shape && !stroke.snappedShape && !stroke.rulerSnap &&
@@ -265,16 +267,19 @@ export class LiveInkLayer {
   private prefixCache?: PrefixCache;
   private v2PrefixCache?: V2PrefixCache;
   private scratch?: { canvas: OffscreenBuffer; ctx: OffscreenContext };
-  private v2Modeler?: { strokeId: string; pointCount: number; smoothing: number; modeler: StrokeModelerV2 };
+  private v2Modeler?: {
+    strokeId: string;
+    pointCount: number;
+    firstPoint?: StrokePoint;
+    lastPoint?: StrokePoint;
+    brushKind: Stroke['brush']['kind'];
+    size: number;
+    smoothing: number;
+    modeler: StrokeModelerV2;
+  };
 
   getV2BakedCapsuleCount(): number {
     return this.v2PrefixCache?.bakedCapsules ?? 0;
-  }
-
-  private releaseV2Prefix(): void {
-    if (!this.v2PrefixCache) return;
-    releaseOffscreenBuffer(this.v2PrefixCache.canvas);
-    this.v2PrefixCache = undefined;
   }
 
   private releasePrefix(): void {
@@ -292,7 +297,7 @@ export class LiveInkLayer {
   private releaseBuffers(): void {
     this.releasePrefix();
     this.releaseScratch();
-    this.releaseV2Prefix();
+    this.v2PrefixCache = undefined;
   }
 
   private ensureScratch(width: number, height: number): { canvas: OffscreenBuffer; ctx: OffscreenContext } | undefined {
@@ -471,11 +476,11 @@ export class LiveInkLayer {
     const sameView = !!before && (before.geometry.outlineMode === 'polyline') === useV2 &&
       before.stroke.id === real.id && before.screenScale === transform.screenScale &&
       before.offsetX === transform.offsetX && before.offsetY === transform.offsetY && before.opacity === opacity &&
-      before.darkPaper === darkPaper;
+      before.darkPaper === darkPaper && before.stroke.brush.kind === real.brush.kind &&
+      before.stroke.brush.color === real.brush.color && before.stroke.brush.size === real.brush.size &&
+      before.stroke.brush.opacity === real.brush.opacity && before.stroke.brush.smoothing === real.brush.smoothing &&
+      before.stroke.pointerType === real.pointerType && before.stroke.pressureGamma === real.pressureGamma;
 
-    // V2 keeps the painted prefix on the live canvas and clips the next fill to the
-    // dirty tail and any changed capsules. Opaque strokes can safely split these
-    // fills because each new capsule is fully opaque over any overlap.
     if (useV2 || final || real.shape || real.snappedShape || !real.points.length) {
       this.releasePrefix();
       this.releaseScratch();
@@ -485,142 +490,120 @@ export class LiveInkLayer {
       const stroke = tail.length ? { ...real, points: real.points.concat(tail) } : real;
       // Prediction stays visible in the live frame's contact payload while V2
       // computes its outline from confirmed pointer samples only.
-      let modelSamples: import('../engine/v2/types').V2BuildOptions['modelSamples'];
+      let modelSamples: V2BuildOptions['modelSamples'];
+      let liveGeometry: PreparedStrokeGeometry | undefined;
+      const { brush, points } = real;
       if (useV2 && (real.brush.kind === 'fountain' || real.brush.kind === 'gel' || real.brush.kind === 'ballpoint')) {
+        const profile = V2_BRUSH_PROFILES[real.brush.kind];
         const current = this.v2Modeler;
-        if (!current || current.strokeId !== real.id || current.smoothing !== real.brush.smoothing || current.pointCount > real.points.length) {
+        if (!current || current.strokeId !== real.id || current.smoothing !== brush.smoothing ||
+          current.size !== brush.size || current.brushKind !== brush.kind || current.pointCount > points.length ||
+          (current.pointCount > 0 && (points[0] !== current.firstPoint || points[current.pointCount - 1] !== current.lastPoint))) {
+          this.v2PrefixCache = undefined;
           this.v2Modeler = {
-            strokeId: real.id,
-            pointCount: 0,
-            smoothing: real.brush.smoothing,
-            modeler: new StrokeModelerV2(real.brush, V2_BRUSH_PROFILES[real.brush.kind]),
+            strokeId: real.id, pointCount: 0, brushKind: brush.kind, size: brush.size, smoothing: brush.smoothing,
+            modeler: new StrokeModelerV2(brush, profile),
           };
         }
         const active = this.v2Modeler!;
-        if (active.pointCount < real.points.length) {
-          active.modeler.feedBatch(real.points.slice(active.pointCount));
-        }
-        active.pointCount = real.points.length;
-        modelSamples = () => final ? active.modeler.finish() : active.modeler.getPreviewSamples();
-
-        const prefixEligible = !final && !real.shape && !real.snappedShape &&
-          !isTranslucentStroke(real, opacity) && canvas.width > 0 && canvas.height > 0 &&
-          real.brush.smoothing < 0.75;
-        if (!prefixEligible) this.releaseV2Prefix();
-        if (prefixEligible) {
-          const modeled = active.modeler.getPreviewSamples();
-          const profile = V2_BRUSH_PROFILES[real.brush.kind];
-          const dynamics = buildDynamicsProfile(modeled, real.brush, profile, real.pressureGamma ?? 1,
-            { pointerType: real.pointerType });
-          const displaySamples = predictStrokeEnd(dynamics.samples, real.brush.smoothing) as V2OutlineSample[];
-          const dirtyTailArc = Math.max(real.brush.size * 5.5 + 16, 40);
-          const frozenCapEnd = Math.min(dynamics.samples.length - 1,
-            findFrozenCapsuleEnd(modeled, active.modeler.getFrozenCount(), dirtyTailArc));
-          const canBakePrefix = dynamics.dotWeight === 0 && frozenCapEnd >= 24;
-          if (!canBakePrefix) this.releaseV2Prefix();
-          if (canBakePrefix) {
-            const cache = this.v2PrefixCache;
-            const cacheMatches = cache && cache.strokeId === real.id && cache.width === canvas.width &&
-              cache.height === canvas.height && cache.screenScale === transform.screenScale &&
-              cache.offsetX === transform.offsetX && cache.offsetY === transform.offsetY &&
-              cache.opacity === opacity && cache.darkPaper === darkPaper &&
-              cache.brushKind === real.brush.kind && cache.brushColor === real.brush.color &&
-              cache.brushSize === real.brush.size && cache.brushOpacity === real.brush.opacity &&
-              cache.brushSmoothing === real.brush.smoothing;
-            if (cache && !cacheMatches) this.releaseV2Prefix();
-
-            let bakedBounds: BBox | undefined;
-            let currentCache = this.v2PrefixCache;
-            if (!currentCache) {
-              const buffer = createOffscreenBuffer(canvas.width, canvas.height);
-              if (buffer) {
-                currentCache = {
-                  strokeId: real.id, width: canvas.width, height: canvas.height,
-                  screenScale: transform.screenScale, offsetX: transform.offsetX, offsetY: transform.offsetY,
-                  opacity, darkPaper, brushKind: real.brush.kind, brushColor: real.brush.color,
-                  brushSize: real.brush.size, brushOpacity: real.brush.opacity,
-                  brushSmoothing: real.brush.smoothing, bakedCapsules: 0,
-                  canvas: buffer.canvas, ctx: buffer.ctx,
-                };
-                this.v2PrefixCache = currentCache;
-                const prefixOutline = buildEllipticalNibOutline(dynamics.samples, profile, real.brush.size,
-                  dynamics.flickStrength, 0, frozenCapEnd);
-                if (prefixOutline.outlineSubpaths?.length) {
-                  currentCache.ctx.save();
-                  currentCache.ctx.setTransform(transform.screenScale, 0, 0, transform.screenScale,
-                    transform.offsetX, transform.offsetY);
-                  drawStroke(currentCache.ctx, real, darkPaper, false,
-                    { outlineSubpaths: prefixOutline.outlineSubpaths, outlineMode: 'polyline' }, 1, false, true);
-                  currentCache.ctx.restore();
-                  currentCache.bakedCapsules = frozenCapEnd;
-                  bakedBounds = capsuleBounds(prefixOutline.outlineSubpaths);
-                }
-              }
-            } else if (frozenCapEnd - currentCache.bakedCapsules >= 12) {
-              const chunk = buildEllipticalNibOutline(dynamics.samples, profile, real.brush.size,
-                dynamics.flickStrength, Math.max(0, currentCache.bakedCapsules - 1), frozenCapEnd);
-              if (chunk.outlineSubpaths?.length) {
-                currentCache.ctx.save();
-                currentCache.ctx.setTransform(transform.screenScale, 0, 0, transform.screenScale,
-                  transform.offsetX, transform.offsetY);
-                drawStroke(currentCache.ctx, real, darkPaper, false,
-                  { outlineSubpaths: chunk.outlineSubpaths, outlineMode: 'polyline' }, 1, false, true);
-                currentCache.ctx.restore();
-                currentCache.bakedCapsules = frozenCapEnd;
-                bakedBounds = capsuleBounds(chunk.outlineSubpaths);
-              }
-            }
-
-            currentCache = this.v2PrefixCache;
-            if (currentCache && currentCache.bakedCapsules > 0) {
-              const tailStart = Math.max(0, currentCache.bakedCapsules - 1);
-              const tailOutline = buildEllipticalNibOutline(displaySamples, profile, real.brush.size,
-                dynamics.flickStrength, tailStart);
-              const tailGeometry: PreparedStrokeGeometry = {
-                outlineSubpaths: tailOutline.outlineSubpaths ?? [],
-                outlineMode: 'polyline',
-              };
-              const bounds = strokeBounds(stroke);
-              const pixels = pixelBounds(transform, bounds);
-              const tailBounds = capsuleBounds(tailOutline.outlineSubpaths) ?? v2DirtyTailBounds(stroke);
-              const next: LiveFrame = {
-                ...transform, stroke, geometry: tailGeometry, bounds, tailBounds,
-                pixels, darkPaper, opacity, predicted: !!tail.length,
-                snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap,
-                baked: true, tailStart,
-              };
-              this.previous = next;
-              canvas.style.mixBlendMode = '';
-              const damage = before && sameView
-                ? combineBounds(pixelBounds(transform, before.tailBounds), pixelBounds(transform, tailBounds))
-                : pixels;
-              const withNewCapsules = bakedBounds
-                ? combineBounds(damage, pixelBounds(transform, bakedBounds)) : damage;
-              context.save();
-              context.resetTransform();
-              context.beginPath();
-              context.rect(withNewCapsules.minX, withNewCapsules.minY,
-                withNewCapsules.maxX - withNewCapsules.minX, withNewCapsules.maxY - withNewCapsules.minY);
-              context.clip();
-              clear(context, withNewCapsules);
-              context.drawImage(currentCache.canvas, 0, 0);
-              context.setTransform(transform.screenScale, 0, 0, transform.screenScale,
-                transform.offsetX, transform.offsetY);
-              if (tailOutline.outlineSubpaths?.length) {
-                drawStroke(context, stroke, darkPaper, false, tailGeometry, 1, false, true);
-              }
-              context.restore();
-              return true;
-            }
+        if (active.pointCount < points.length) active.modeler.feedBatch(points.slice(active.pointCount));
+        active.pointCount = points.length;
+        active.firstPoint = points[0];
+        active.lastPoint = points.at(-1);
+        // Capsule i is safe to bake when both its endpoints are frozen.
+        const frozenCount = active.modeler.getFrozenCount();
+        const frozenCapEnd = frozenCount - 1;
+        const prefixEligible = !final && frozenCapEnd >= BAKE_CHUNK_POINTS &&
+          !isTranslucentStroke(real, opacity) && canvas.width > 0 && canvas.height > 0 && brush.smoothing < .75;
+        if (!final && points.length) {
+          const variant = resolveGeometryVariant(geometryZoom);
+          const pressureGamma = real.pressureGamma ?? 1;
+          let cache = this.v2PrefixCache;
+          const reuse = cache?.variant === variant && cache.pointerType === real.pointerType &&
+            cache.pressureGamma === pressureGamma && (cache.dynamics?.count ?? 0) <= frozenCount &&
+            (prefixEligible || cache.bakedCapsules === 0);
+          if (!cache || !reuse) {
+            cache = { variant, pointerType: real.pointerType, pressureGamma, bakedCapsules: 0, frozenSamples: [],
+              rings: new RBush<FrozenCapsule>(), width: canvas.width, height: canvas.height };
+            this.v2PrefixCache = cache;
           }
+          const committed = active.modeler.getCommittedSamples();
+          const continuation = { checkpoint: cache.dynamics, frozenCount };
+          const modeledTail = committed.slice(cache.dynamics?.count ?? 0).concat(predictStrokeEndTail(committed, brush));
+          const { samples: tailSamples } = buildDynamicsProfile(modeledTail, brush, profile, pressureGamma,
+            { pointerType: real.pointerType }, continuation);
+          cache.dynamics = continuation.checkpoint;
+          if (!prefixEligible) {
+            // Full-outline paint still uses the same frozen radii, including for translucent ink.
+            const samples = cache.frozenSamples;
+            for (const sample of tailSamples) samples.push(sample);
+            liveGeometry = buildEllipticalNibOutline(samples, profile, { variant });
+            samples.length = frozenCount;
+          } else {
+            const sampleOffset = cache.bakedCapsules;
+            const samples = cache.frozenSamples.concat(tailSamples);
+            let bakedBounds: BBox | undefined;
+            if (!reuse || frozenCapEnd - cache.bakedCapsules >= BAKE_CHUNK_POINTS / 2) {
+              const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, profile, {
+                variant, sampleOffset, startCapsuleIndex: cache.bakedCapsules, endCapsuleIndex: frozenCapEnd,
+              });
+              const additions = outlineSubpaths.map((ring, index) => ({
+                ...capsuleBounds([ring])!, ring, order: cache.bakedCapsules + index,
+              }));
+              cache.rings.load(additions);
+              bakedBounds = capsuleBounds(outlineSubpaths);
+              if (bakedBounds) cache.bounds = cache.bounds ? combineBounds(cache.bounds, bakedBounds) : bakedBounds;
+              cache.bakedCapsules = frozenCapEnd;
+            }
+            const tailStart = cache.bakedCapsules;
+            cache.frozenSamples = samples.slice(tailStart - sampleOffset, frozenCount - sampleOffset);
+            const tailGeometry = buildEllipticalNibOutline(samples, profile, { variant, sampleOffset, startCapsuleIndex: tailStart });
+            const tailBounds = capsuleBounds(tailGeometry.outlineSubpaths) ?? v2DirtyTailBounds(stroke);
+            const bounds = cache.bounds ? combineBounds(cache.bounds, tailBounds) : tailBounds;
+            const pixels = pixelBounds(transform, bounds);
+            const reusePixels = reuse && sameView && before.baked && cache.width === canvas.width && cache.height === canvas.height;
+            const next: LiveFrame = {
+              ...transform, stroke, geometry: tailGeometry, bounds, tailBounds, pixels, darkPaper, opacity,
+              predicted: !!tail.length, snappedShape: stroke.snappedShape, rulerSnap: stroke.rulerSnap, baked: true, tailStart,
+            };
+            this.previous = next;
+            if (reusePixels && !bakedBounds && !overlayDamage(before, next)) return true;
+
+            cache.width = canvas.width;
+            cache.height = canvas.height;
+            let damage = reusePixels ? pixelBounds(transform, combineBounds(before.tailBounds, tailBounds)) : pixels;
+            if (reusePixels && bakedBounds) damage = combineBounds(damage, pixelBounds(transform, bakedBounds));
+            if (!reusePixels && before) damage = combineBounds(damage, before.pixels);
+
+            // The live canvas retains baked pixels outside damage. Refill the dirty region
+            // with one winding fill so intersecting frozen and active edges share coverage.
+            const rings = cache.rings.search(worldBounds(transform, damage)).sort((a, b) => a.order - b.order).map(({ ring }) => ring);
+            const geometry: PreparedStrokeGeometry = {
+              outlineMode: 'polyline', outlineSubpaths: rings.concat(tailGeometry.outlineSubpaths ?? []),
+            };
+            context.save();
+            context.resetTransform();
+            context.beginPath();
+            context.rect(damage.minX, damage.minY, damage.maxX - damage.minX, damage.maxY - damage.minY);
+            context.clip();
+            clear(context, damage);
+            context.setTransform(transform.screenScale, 0, 0, transform.screenScale, transform.offsetX, transform.offsetY);
+            drawStroke(context, stroke, darkPaper, false, geometry, opacity);
+            context.restore();
+            canvas.style.mixBlendMode = '';
+            return true;
+          }
+        } else {
+          this.v2PrefixCache = undefined;
+          modelSamples = final ? active.modeler.finish() : active.modeler.getPreviewSamples();
         }
       } else {
         this.v2Modeler = undefined;
-        this.releaseV2Prefix();
+        this.v2PrefixCache = undefined;
       }
-      const geometry = prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
+      const geometry = liveGeometry ?? prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
         { isFinal: final, previewLegacyWithV2, modelSamples });
-      if (final) this.releaseV2Prefix();
+      if (final) this.v2PrefixCache = undefined;
       if (final) this.v2Modeler = undefined;
       const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
       const pixels = pixelBounds(transform, bounds);

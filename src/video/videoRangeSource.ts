@@ -13,6 +13,7 @@ import { createDesktopDirectStream } from './desktopDirectStream';
 
 const KEEP_ALIVE_MS = 8_000;
 const BAIDU_STATUS_MAX_AGE_MS = 30_000;
+const MIN_STALE_EXPIRY_RETRY_MS = 15_000;
 
 interface StreamUrl {
   url: string;
@@ -50,6 +51,7 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
   const subscribers = new Set<{
     onUrl(url: string): void;
     onRenewalError?: (error: unknown) => void;
+    paused: boolean;
   }>();
   let stream: StreamUrl | undefined;
   let pending: Promise<void> | undefined;
@@ -65,8 +67,12 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
     globalThis.removeEventListener?.('online', onOnline);
   }
 
+  function hasActivePlayback() {
+    return [...subscribers].some((subscriber) => !subscriber.paused);
+  }
+
   function renewIfDue() {
-    if (subscribers.size && renewalAt !== undefined && Date.now() >= renewalAt) void renew();
+    if (hasActivePlayback() && renewalAt !== undefined && Date.now() >= renewalAt) void renew(true);
   }
 
   function onVisibilityChange() {
@@ -77,8 +83,8 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
 
   function scheduleRenewal() {
     clearTimeout(renewalTimer);
-    if (!subscribers.size || renewalAt === undefined) return;
-    renewalTimer = setTimeout(renew, Math.max(100, renewalAt - Date.now()));
+    if (!hasActivePlayback() || renewalAt === undefined) return;
+    renewalTimer = setTimeout(() => { void renew(true); }, Math.max(100, renewalAt - Date.now()));
   }
 
   function begin(open: StreamResolver['open']) {
@@ -88,12 +94,16 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
     }).then((next) => {
       signal.throwIfAborted();
       if (blocked) throw blocked;
+      const previousExpiresAt = stream?.expiresAt;
       stream = next;
       renewalFailureCount = 0;
       const now = Date.now();
       const ttl = (next.expiresAt ?? now) - now;
+      const renewalWindow = Math.min(external ? Infinity : 300_000, ttl / 5);
+      const delay = ttl - renewalWindow;
+      const staleExpiry = previousExpiresAt !== undefined && next.expiresAt !== undefined && next.expiresAt <= previousExpiresAt;
       renewalAt = next.renew && next.expiresAt !== undefined
-        ? now + Math.max(100, ttl - Math.min(external ? Infinity : 300_000, ttl / 5)) : undefined;
+        ? now + Math.max(100, staleExpiry || delay <= 0 ? MIN_STALE_EXPIRY_RETRY_MS : delay) : undefined;
       scheduleRenewal();
       for (const subscriber of subscribers) subscriber.onUrl(next.url);
     });
@@ -112,10 +122,10 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
     for (const subscriber of subscribers) subscriber.onRenewalError?.(error);
   }
 
-  async function renew() {
+  async function renew(force = false) {
     if (!stream?.renew || pending) return;
     try {
-      await begin(stream.renew);
+      await begin(force ? (stream.forceRenew ?? stream.renew) : stream.renew);
     } catch (error) {
       if (signal.aborted || blocked) return;
       if (isDesktopRequired(error)) {
@@ -149,7 +159,9 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
     attach(onUrl: (url: string) => void, onRenewalError: ((error: unknown) => void) | undefined, keepAlive: boolean) {
       clearTimeout(disposeTimer);
       let lastUrl: string | undefined;
-      const subscriber = { onRenewalError, onUrl(url: string) {
+      // Sources historically renew as soon as attached. VideoWorkspace immediately marks
+      // its initial paused element below, while direct callers remain active by default.
+      const subscriber = { onRenewalError, paused: false, onUrl(url: string) {
         if (url === lastUrl) return;
         lastUrl = url;
         onUrl(url);
@@ -172,6 +184,11 @@ function createStreamEntry(makeResolver: ResolverFactory, external: boolean, rem
       return {
         ready,
         get expiresAt() { return stream?.expiresAt; },
+        setPaused(paused: boolean) {
+          subscriber.paused = paused;
+          if (paused && !hasActivePlayback()) clearTimeout(renewalTimer);
+          else scheduleRenewal();
+        },
         async forceRenew() {
           if (blocked) throw blocked;
           if (forcedRenewal) return forcedRenewal;
@@ -269,7 +286,7 @@ export function createVideoRangeSource(
       }
 
       async function resolve(): Promise<StreamUrl | undefined> {
-        const plan = await client.getBlobUrl(sha256, 'export', signal);
+        const plan = await client.getBlobUrl(sha256, 'view', signal);
         signal.throwIfAborted();
         if (!plan?.supports_range) return;
         const url = new URL(plan.url);

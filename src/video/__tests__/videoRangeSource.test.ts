@@ -60,7 +60,7 @@ describe('video playback sources', () => {
     const source = createVideoRangeSource(sha256, sync, onUrl);
     await source.ready;
     const firstExpiry = source.expiresAt!;
-    expect(server.mock.calls[0][0]).toBe(sync.serverUrl + '/api/blobs/' + sha256 + '/url?ttl=1800&purpose=export');
+    expect(server.mock.calls[0][0]).toBe(sync.serverUrl + '/api/blobs/' + sha256 + '/url?ttl=1800&purpose=view');
     expect(server.mock.calls[0][1].headers.get('Authorization')).toBe('Bearer owner');
     expect(onUrl).toHaveBeenCalledWith(url + '?first');
     await vi.advanceTimersByTimeAsync(80_000);
@@ -73,6 +73,39 @@ describe('video playback sources', () => {
     await vi.advanceTimersByTimeAsync(180_000);
     expect(server).toHaveBeenCalledTimes(3);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not renew while paused, then re-arms renewal when playback resumes', async () => {
+    const server = vi.fn().mockImplementation(() => signed('?same'));
+    vi.stubGlobal('fetch', server);
+    const source = createVideoRangeSource(sha256, sync, vi.fn());
+    await source.ready;
+    source.setPaused(true);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(server).toHaveBeenCalledTimes(1);
+    source.setPaused(false);
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(server).toHaveBeenCalledTimes(2);
+    source.dispose();
+  });
+
+  it('enforces a 15 second floor when a proactive renewal returns a stale expiry', async () => {
+    const expiresAt = Date.now() / 1000 + 100;
+    const server = vi.fn().mockImplementation(() => Response.json({
+      direct: true, url: url + '?same', size: 2048, supports_range: true, expires_at: expiresAt,
+    }));
+    vi.stubGlobal('fetch', server);
+    const onUrl = vi.fn();
+    const source = createVideoRangeSource(sha256, sync, onUrl);
+    await source.ready;
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(server).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(server).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(server).toHaveBeenCalledTimes(3);
+    expect(onUrl).toHaveBeenCalledExactlyOnceWith(url + '?same');
+    source.dispose();
   });
 
   it('restores the workspace MIME type on generic backup blobs without changing the bytes', async () => {

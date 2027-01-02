@@ -80,6 +80,39 @@ afterEach(() => {
 });
 
 describe('InkCanvas offscreen and unmount memory release', () => {
+  it('waits for a nonzero viewport before mounting notes, clip cards and images', () => {
+    const previous = useInkStore.getState();
+    const board = newDocument('board', 'Viewport culling', 'offscreen-memory');
+    const position = { targetId, x: 40, y: 40, width: 80, height: 80, createdAt: 1 } as const;
+    const asset = { ...position, imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=' };
+    useInkStore.setState({
+      ...useInkStore.getInitialState(), documents: [board], activeTabId: board.id,
+      notesByTarget: { [targetId]: [{ ...position, id: 'note', content: 'viewport note', collapsed: false, updatedAt: 1 }] },
+      clipsByTarget: { [targetId]: [{ ...asset, id: 'clip', sourceDocId: 'pdf', sourcePage: 1,
+        sourceRect: { minX: 0, minY: 0, maxX: 80, maxY: 80 } }] },
+      imagesByTarget: { [targetId]: [{ ...asset, id: 'image', x: 160 }] },
+    });
+    setupDomEnv(0, 0);
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    const root = createRoot(mount);
+    try {
+      act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => {}}>
+        <InkCanvas targetId={targetId} initialOrigin={{ x: 0, y: 0 }} zoom={1} />
+      </CanvasInteractionProvider>));
+      expect(mount.querySelector('.ink-note')).toBeNull();
+      expect(mount.querySelectorAll('.ink-object-world img')).toHaveLength(0);
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
+      act(() => window.dispatchEvent(new Event('resize')));
+      expect(mount.querySelector('.ink-note')).not.toBeNull();
+      expect(mount.querySelectorAll('.ink-object-world img')).toHaveLength(2);
+    } finally {
+      act(() => root.unmount());
+      useInkStore.setState(previous, true);
+    }
+  });
+
   it('reuses bucketed low-zoom geometry and keeps at most two variants per stroke', () => {
     const stroke = makeStroke('stroke-geometry-cache');
     const first = cachedPreparedGeometry(stroke, 0.31, false);
@@ -130,8 +163,8 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       expect(canvases.length).toBe(staticCount + 3); // paper, static(s), live, active
       for (const canvas of canvases) {
         const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
-        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
-        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
+        expect(canvas.width).toBe(idleOverlay ? 1 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 1 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
 
@@ -150,12 +183,18 @@ describe('InkCanvas offscreen and unmount memory release', () => {
       renderCanvas(false);
       for (const canvas of [...mount.querySelectorAll('canvas')]) {
         const idleOverlay = canvas.classList.contains('ink-live-canvas') || canvas.classList.contains('ink-active-canvas');
-        expect(canvas.width).toBe(idleOverlay ? 0 : 1200);
-        expect(canvas.height).toBe(idleOverlay ? 0 : 700);
+        expect(canvas.width).toBe(idleOverlay ? 1 : 1200);
+        expect(canvas.height).toBe(idleOverlay ? 1 : 700);
       }
       expect(getTileCacheStats().bytes).toBeGreaterThan(0);
       expect(renderPaperSpy).toHaveBeenCalled();
       expect(drawStrokeSpy.mock.calls.some(([, s]) => s.id === ink.id)).toBe(true);
+      const surface = mount.querySelector<HTMLElement>('.ink-canvas')!;
+      act(() => surface.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, pointerType: 'pen', pointerId: 1, clientX: 40, clientY: 50, pressure: 0.6, buttons: 1,
+      })));
+      expect(mount.querySelector<HTMLCanvasElement>('.ink-live-canvas')?.width).toBe(1200);
+      expect(mount.querySelector<HTMLCanvasElement>('.ink-active-canvas')?.width).toBe(1200);
     } finally {
       act(() => root.unmount());
     }
@@ -199,8 +238,8 @@ describe('InkCanvas offscreen and unmount memory release', () => {
     for (const canvas of allCanvases) {
       expect(canvas).toBeTruthy();
       const idleOverlay = canvas === liveEl || canvas === activeEl;
-      expect(canvas.width).toBe(idleOverlay ? 0 : 1000);
-      expect(canvas.height).toBe(idleOverlay ? 0 : 600);
+      expect(canvas.width).toBe(idleOverlay ? 1 : 1000);
+      expect(canvas.height).toBe(idleOverlay ? 1 : 600);
     }
 
     act(() => root.unmount());

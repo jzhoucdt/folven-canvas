@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
@@ -28,13 +29,23 @@ from starlette.middleware.errors import ServerErrorMiddleware
 
 from .blob_transfer import SHA256_RE
 from .collab_canvas import CanvasPrivacy, CanvasRuleError, canvas_authorship, canvas_privacy
-from .config import trusted_proxy_networks
+from .config import (
+    MAX_ROOM_MAX_PARTICIPANTS,
+    MIN_ROOM_MAX_PARTICIPANTS,
+    room_max_participants,
+    trusted_proxy_networks,
+    ws_coalesce_interval_ms,
+    ws_egress_bytes_per_sec,
+    ws_peer_ephemeral_rate_limit,
+)
 from .db import SHARE_ANNOTATIONS, Database, SnapshotConflict, owner_digest, wire_operation
+from .realtime_broker import InMemoryRealtimeBroker, ROOM_CHANNEL, RealtimeBroker, RoomClientIdInUse
 from .room_strokes import decode_room_stroke, encode_room_stroke, legacy_room_stroke
 from .services.acl_service import PermissionDeniedError, UserIdentity
 from .services.collab_policy import (
     can_fork_export, link_access, public_anon_share_allowed, public_anon_share_disabled_detail, share_role,
 )
+from .services.privacy_service import explicit_private_owner, is_private_layer
 
 
 SHARE_TOKEN_HEADER = "X-InkOS-Share-Token"
@@ -46,9 +57,14 @@ _LOGGER = logging.getLogger(__name__)
 _PALETTE = ("#527d9a", "#b47171", "#64866e", "#9279a3", "#ac8153", "#538d8b", "#9d755e", "#7880ae")
 _BLOB_FIELDS = frozenset({"sha256", "sourceSha256", "blobSha256", "imageSha256", "imageBlobHash"})
 _SESSION_TTL = 24 * 60 * 60
+_SOCKET_IDLE_TIMEOUT_SECONDS = 60.0
+_SOCKET_CLOSE_TIMEOUT_SECONDS = 5.0
+_SHARE_BLOB_CACHE_SIZE = 256
+_SHARE_BLOB_CACHE_TTL = 60
 _MAX_FRAME_BYTES = 65_536
-_MAX_PARTICIPANTS = 32
 _MAX_PENDING_MESSAGES = 512
+_ROOM_PRESENCE_INTERVAL = 30
+_ROOM_PRESENCE_TTL = 90
 _MAX_CATCHUP_OPS = _MAX_PENDING_MESSAGES // 2
 _MAX_ADVERTISED_BLOBS = 256
 _P2P_SIGNALS = ("p2p_have", "p2p_want", "p2p_offer", "p2p_answer", "p2p_ice")
@@ -92,6 +108,16 @@ def share_signed_url_ttl_seconds() -> int:
         return 120
 
 
+def should_redirect_blob(request: Request, redirect: bool | None) -> bool:
+    if redirect is not None:
+        return redirect
+    # Authentication headers can trigger a CORS preflight when fetch follows a storage redirect.
+    return not (
+        request.headers.get("sec-fetch-mode", "").lower() == "cors"
+        and any(header in request.headers for header in ("Authorization", SHARE_TOKEN_HEADER, SHARE_SESSION_HEADER))
+    )
+
+
 def _public_anon_share_disabled():
     return HTTPException(403, public_anon_share_disabled_detail())
 
@@ -120,6 +146,12 @@ class PatchShare(ShareSettings):
 
 class UnlockShare(BaseModel):
     password: Password
+
+
+class SubmitShareOp(BaseModel):
+    op: dict[str, Any]
+    clientId: str | None = Field(default=None, max_length=128)
+    nickname: str | None = Field(default=None, max_length=64)
 
 
 def _now() -> int:
@@ -378,6 +410,13 @@ class WorkspaceScope:
         return target in self.resource_targets
 
 
+@dataclass(frozen=True, slots=True)
+class _ShareBlobScope:
+    hashes: frozenset[str]
+    authors: dict[str, frozenset[str]]
+    annotations_loaded: bool
+
+
 def resolve_workspace_scope(document_rows: list[dict], workspace_id: str) -> WorkspaceScope:
     documents = {
         doc["id"]: doc for doc in document_rows
@@ -602,6 +641,7 @@ class Position(BaseModel):
     y: FiniteFloat
     tool: Id
     active: bool | None = None
+    visible: bool | None = None
     page: int | None = None
     ts: FiniteFloat
 
@@ -673,6 +713,7 @@ class _Participant:
     available_blobs: set[str] = field(default_factory=set)
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=_MAX_PENDING_MESSAGES))
     closing: bool = False
+    close_reason: str | None = None
     compact_strokes: bool = False
     viewport: dict | None = None
     following_client_id: str | None = None
@@ -680,6 +721,27 @@ class _Participant:
     author_name: str | None = None
     via_token: bool = True
     avatar_url: str | None = None
+    ephemeral_tokens: float | None = None
+    ephemeral_last_ts: float = field(default_factory=time.monotonic)
+    ephemeral_rate_limit: int = field(default_factory=ws_peer_ephemeral_rate_limit)
+    dropped_ephemeral_frames: int = 0
+
+    def allow_ephemeral(self, kind: str, phase: str | None = None) -> bool:
+        if kind == "stroke-live" and phase in {"end", "cancel"}:
+            return True
+        rate = max(1, self.ephemeral_rate_limit)
+        now = time.monotonic()
+        capacity = float(max(10, rate // 2))
+        if self.ephemeral_tokens is None:
+            self.ephemeral_tokens = capacity
+        else:
+            self.ephemeral_tokens = min(capacity, self.ephemeral_tokens + max(0.0, now - self.ephemeral_last_ts) * rate)
+        self.ephemeral_last_ts = now
+        if self.ephemeral_tokens < 1:
+            self.dropped_ephemeral_frames += 1
+            return False
+        self.ephemeral_tokens -= 1
+        return True
 
     def identity(self) -> dict:
         identity = {"clientId": self.client_id, "nickname": self.nickname, "color": self.color}
@@ -693,19 +755,35 @@ class _Participant:
             "availableBlobs": sorted(self.available_blobs & blob_hashes),
         }
 
-    def _prepare_frame(self, message: dict | _EncodedFrame) -> _EncodedFrame:
+    def snapshot(self, worker_id: str) -> dict[str, Any]:
+        return {
+            **self.identity(),
+            "role": self.role,
+            "workerId": worker_id,
+            "activeTargetId": self.active_target_id,
+            "page": self.page,
+            "availableBlobs": sorted(self.available_blobs),
+            "viewport": self.viewport,
+            "followingClientId": self.following_client_id,
+        }
+
+    def _prepare_frame(self, message: dict | str | _EncodedFrame) -> _EncodedFrame:
         if isinstance(message, _EncodedFrame):
             return message
+        if isinstance(message, str):
+            return _EncodedFrame(message, len(message.encode("utf-8")), {})
         if not self.compact_strokes and _is_compact_stroke_op(message):
             message = {**message, "op": legacy_room_stroke(message["op"])}
         return _encode_frame(message)
 
-    def send(self, message: dict | _EncodedFrame) -> None:
+    def send(self, message: dict | str | _EncodedFrame) -> bool:
         if not self.closing:
             if self.queue.full():
-                self.close(4429)
+                self.close(4429, reason="slow_consumer")
             else:
                 self.queue.put_nowait((self._prepare_frame(message), None))
+                return True
+        return False
 
     async def send_async(self, message: dict | _EncodedFrame, *, timeout: float = 10.0) -> None:
         if not self.closing:
@@ -713,11 +791,12 @@ class _Participant:
             try:
                 await asyncio.wait_for(self.queue.put((frame, None)), timeout=timeout)
             except TimeoutError:
-                self.close(4429)
+                self.close(4429, reason="slow_consumer")
 
-    def close(self, code: int, message: dict | _EncodedFrame | None = None) -> None:
+    def close(self, code: int, message: dict | _EncodedFrame | None = None, *, reason: str | None = None) -> None:
         if not self.closing:
             self.closing = True
+            self.close_reason = reason
             self.available_blobs.clear()
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -759,6 +838,37 @@ class _OpFrameCache:
 
 
 @dataclass(slots=True)
+class _RemotePeer:
+    client_id: str
+    nickname: str
+    color: str
+    role: str
+    worker_id: str
+    active_target_id: str | None = None
+    page: int | None = None
+    available_blobs: set[str] = field(default_factory=set)
+    viewport: dict | None = None
+    following_client_id: str | None = None
+    avatar_url: str | None = None
+    last_seen: float = field(default_factory=time.monotonic, compare=False)
+
+    def details(self, blob_hashes: set[str] | None) -> dict:
+        blobs = sorted(self.available_blobs & blob_hashes) if blob_hashes is not None else sorted(self.available_blobs)
+        details = {
+            "clientId": self.client_id,
+            "nickname": self.nickname,
+            "color": self.color,
+            "role": self.role,
+            "activeTargetId": self.active_target_id,
+            "page": self.page,
+            "availableBlobs": blobs,
+        }
+        if self.avatar_url:
+            details["avatarUrl"] = self.avatar_url
+        return details
+
+
+@dataclass(slots=True)
 class _Room:
     share: dict
     scope: WorkspaceScope
@@ -769,20 +879,137 @@ class _Room:
     private_strokes: dict[str, str] = field(default_factory=dict)
     presentation_mode: bool = False
     presenter_client_id: str | None = None
+    hub: "ShareRoomHub | None" = None
+    egress_budget_bytes_per_sec: int = field(default_factory=ws_egress_bytes_per_sec)
+    coalesce_interval_ms: int = field(default_factory=ws_coalesce_interval_ms)
+    egress_tokens: float | None = None
+    egress_last_ts: float = field(default_factory=time.monotonic)
+    pending_ephemeral: dict[tuple[str, str], tuple[dict, str | None, _EncodedFrame | None]] = field(default_factory=dict)
+    coalesce_task: asyncio.Task | None = None
+    shed_ephemeral_frames: dict[str, int] = field(default_factory=dict)
+    emitted_egress_bytes: int = 0
+
+    def _refill_egress(self) -> None:
+        now = time.monotonic()
+        capacity = float(max(1, self.egress_budget_bytes_per_sec))
+        if self.egress_tokens is None:
+            self.egress_tokens = capacity
+        else:
+            self.egress_tokens = min(capacity, self.egress_tokens + max(0, now - self.egress_last_ts) * self.egress_budget_bytes_per_sec)
+        self.egress_last_ts = now
+
+    def enqueue_ephemeral(
+        self, peer: _Participant, message: dict, viewer: str | None = None, frame: _EncodedFrame | None = None,
+    ) -> None:
+        kind = message.get("type", "")
+        phase = message.get("phase", "")
+        key = (peer.client_id, kind if kind in {"cursor", "viewport"} else f"{kind}:{message.get('strokeId', message.get('trailId', ''))}:{phase}")
+        previous = self.pending_ephemeral.get(key)
+        if previous and kind in {"stroke-live", "laser"} and previous[0].get("targetId") == message.get("targetId"):
+            combined = {**message, "points": [*previous[0].get("points", []), *message.get("points", [])]}
+            if _fits_frame(combined):
+                message = combined
+                frame = _encode_frame(message)
+        self.pending_ephemeral[key] = (message, viewer, frame)
+        if self.coalesce_task is None or self.coalesce_task.done():
+            try:
+                self.coalesce_task = asyncio.get_running_loop().create_task(self._flush_ephemeral_later())
+            except RuntimeError:
+                pass
+
+    async def _flush_ephemeral_later(self) -> None:
+        await asyncio.sleep(self.coalesce_interval_ms / 1000)
+        self.flush_ephemeral()
+
+    def flush_ephemeral(self, *, now: float | None = None) -> int:
+        if now is not None:
+            elapsed = max(0.0, now - self.egress_last_ts)
+            capacity = float(max(1, self.egress_budget_bytes_per_sec))
+            self.egress_tokens = capacity if self.egress_tokens is None else min(capacity, self.egress_tokens + elapsed * self.egress_budget_bytes_per_sec)
+            self.egress_last_ts = now
+        else:
+            self._refill_egress()
+        pending, self.pending_ephemeral = self.pending_ephemeral, {}
+        ordered = sorted(pending.items(), key=lambda item: {"stroke-live": 0, "laser": 1, "viewport": 2, "cursor": 3}.get(item[1][0].get("type"), 4))
+        flushed = 0
+        for (sender_id, _), (message, viewer, cached_frame) in ordered:
+            sender = self.peers.get(sender_id)
+            if sender is None or sender.closing:
+                continue
+            frame = cached_frame if cached_frame is not None else _encode_frame(message)
+            count = sum(1 for peer in self.peers.values() if peer is not sender and not peer.closing and (viewer is None or peer.user_id == viewer))
+            wire_bytes = frame.byte_length * count
+            if wire_bytes > (self.egress_tokens or 0):
+                kind = str(message.get("type", "unknown"))
+                self.shed_ephemeral_frames[kind] = self.shed_ephemeral_frames.get(kind, 0) + 1
+                continue
+            self.broadcast(frame, except_peer=sender, viewer=viewer, relay=True, ephemeral=True)
+            self.egress_tokens = (self.egress_tokens or 0) - wire_bytes
+            self.emitted_egress_bytes += wire_bytes
+            flushed += wire_bytes
+        return flushed
+
+    def stop_coalescing(self) -> None:
+        if self.coalesce_task is not None:
+            self.coalesce_task.cancel()
+            self.coalesce_task = None
+        self.pending_ephemeral.clear()
+
+    def _remote_peers(self) -> dict[str, _RemotePeer]:
+        if self.hub is None:
+            return {}
+        return self.hub.remote_peers(self.share["id"])
 
     def participants(self, blob_hashes: set[str] | None = None) -> list[dict]:
         scope = self.scope.blob_hashes if blob_hashes is None else blob_hashes
-        return [peer.details(scope) for peer in self.peers.values() if not peer.closing]
+        local = [peer.details(scope) for peer in self.peers.values() if not peer.closing]
+        remote_map = self._remote_peers()
+        if not remote_map:
+            return local
+        local_ids = {peer["clientId"] for peer in local}
+        remote = [peer.details(scope) for client_id, peer in remote_map.items() if client_id not in local_ids]
+        return local + remote
 
     def broadcast(
-        self, message: dict | _EncodedFrame, *, except_peer: _Participant | None = None, viewer: str | None = None,
-    ) -> None:
+        self,
+        message: dict | _EncodedFrame,
+        *,
+        except_peer: _Participant | None = None,
+        except_client_id: str | None = None,
+        viewer: str | None = None,
+        relay: bool = True,
+        ephemeral: bool = False,
+        now: float | None = None,
+    ) -> int:
+        excluded = except_peer.client_id if except_peer is not None else except_client_id
         cache: dict[bool, _EncodedFrame] | None = None if isinstance(message, _EncodedFrame) else {}
+        sent_bytes = 0
         for peer in self.peers.values():
-            if peer is except_peer or peer.closing or (viewer is not None and peer.user_id != viewer):
+            if (
+                peer is except_peer
+                or peer.closing
+                or (excluded is not None and peer.client_id == excluded)
+                or (viewer is not None and peer.user_id != viewer)
+            ):
                 continue
             frame = message if cache is None else _frame_for_codec(message, peer.compact_strokes, cache)
-            peer.send(frame)
+            if peer.send(frame):
+                sent_bytes += frame.byte_length
+        if sent_bytes and not ephemeral:
+            if now is not None:
+                elapsed = max(0.0, now - self.egress_last_ts)
+                capacity = float(max(1, self.egress_budget_bytes_per_sec))
+                self.egress_tokens = capacity if self.egress_tokens is None else min(capacity, self.egress_tokens + elapsed * self.egress_budget_bytes_per_sec)
+                self.egress_last_ts = now
+            else:
+                self._refill_egress()
+            self.egress_tokens = max(-float(self.egress_budget_bytes_per_sec), (self.egress_tokens or 0) - sent_bytes)
+        if relay and self.hub is not None:
+            payload = message.message if isinstance(message, _EncodedFrame) else message
+            self.hub.publish_room_broadcast(
+                self.share["id"], payload, except_client_id=excluded, viewer=viewer,
+            )
+        return sent_bytes
 
     def request_viewport(self, requester: _Participant, target_id: str | None) -> None:
         for target in self.peers.values():
@@ -793,47 +1020,406 @@ class _Room:
             target.send({
                 "type": "viewport_request", "clientId": requester.client_id, "targetClientId": target.client_id,
             })
+        if self.hub is not None:
+            self.hub.publish_viewport_request(self.share["id"], requester.client_id, target_id)
 
     def set_following(self, peer: _Participant, target_id: str | None) -> None:
+        remote_map = self._remote_peers()
         target = self.peers.get(target_id) if target_id else None
-        if target is peer or target is None or target.closing:
+        remote_target = remote_map.get(target_id) if (target_id and target is None) else None
+        if target is peer or (target is None and remote_target is None) or (target is not None and target.closing):
             target_id = None
         else:
+            if self.presenter_client_id == peer.client_id:
+                self.stop_presentation()
             # The room serializes requests. Break the older edge before publishing a new cycle.
-            while target.following_client_id:
-                if target.following_client_id == peer.client_id:
-                    self.set_following(target, None)
+            visited: set[str] = set()
+            current = target if target is not None else remote_target
+            while current is not None and current.following_client_id:
+                next_id = current.following_client_id
+                if next_id == peer.client_id:
+                    if isinstance(current, _Participant):
+                        self.set_following(current, None)
                     break
-                target = self.peers[target.following_client_id]
+                if next_id in visited:
+                    break
+                visited.add(next_id)
+                current = self.peers.get(next_id) or remote_map.get(next_id)
         peer.following_client_id = target_id
+        if self.hub is not None and peer.client_id in self.peers and not peer.closing:
+            self.hub.publish_peer_upsert(self.share["id"], peer)
         self.broadcast({"type": "follow_state", "clientId": peer.client_id, "followingClientId": target_id})
+
+    def stop_presentation(self) -> None:
+        self.presentation_mode = False
+        self.presenter_client_id = None
+        if self.hub is not None:
+            self.hub._room_presenters.pop(self.share["id"], None)
+        self.broadcast({"type": "presentation_state", "active": False, "presenterClientId": None})
 
     def presence(self) -> None:
         participants = self.participants()
         frame = _encode_frame({"type": "presence", "participants": participants})
         if frame.fits:
-            self.broadcast(frame)
+            self.broadcast(frame, relay=False)
             return
         # A full room can exceed one frame when several peers advertise large inventories.
-        self.broadcast({"type": "presence", "participants": _presence_without_blobs(participants)})
-        for participant in participants:
-            if participant["availableBlobs"]:
-                self.broadcast({
-                    "type": "p2p_have", "fromPeerId": participant["clientId"],
-                    "blobHashes": participant["availableBlobs"],
-                })
+        stripped = _presence_without_blobs(participants)
+        self.broadcast(_fit_participants({"type": "presence", "participants": stripped}), relay=False)
+        advertised = [participant for participant in participants if participant["availableBlobs"]]
+        for participant in advertised[:_MAX_PENDING_MESSAGES // 2]:
+            self.broadcast({
+                "type": "p2p_have", "fromPeerId": participant["clientId"],
+                "blobHashes": participant["availableBlobs"],
+            }, relay=False)
 
 
 def _presence_without_blobs(participants: list[dict]) -> list[dict]:
     return [{**participant, "availableBlobs": []} for participant in participants]
 
 
-class ShareRoomHub:
-    """Manage WebSocket membership and bounded outbound queues on the app event loop."""
+def _fit_participants(message: dict) -> _EncodedFrame:
+    frame = _encode_frame(message)
+    if frame.fits:
+        return frame
+    participants = message["participants"]
+    low, high = 0, len(participants)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _encode_frame({**message, "participants": participants[:middle]}).fits:
+            low = middle
+        else:
+            high = middle - 1
+    return _encode_frame({**message, "participants": participants[:low]})
 
-    def __init__(self):
+
+class ShareRoomHub:
+    """Manage WebSocket membership and bounded outbound queues with optional multi-worker pub/sub."""
+
+    def __init__(
+        self,
+        *,
+        max_participants: int | None = None,
+        broker: RealtimeBroker | None = None,
+    ):
+        if max_participants is None:
+            self.max_participants = room_max_participants()
+        else:
+            if not (MIN_ROOM_MAX_PARTICIPANTS <= max_participants <= MAX_ROOM_MAX_PARTICIPANTS):
+                raise ValueError(
+                    f"max_participants must be between {MIN_ROOM_MAX_PARTICIPANTS} and {MAX_ROOM_MAX_PARTICIPANTS}"
+                )
+            self.max_participants = max_participants
+        self.broker: RealtimeBroker = broker if broker is not None else InMemoryRealtimeBroker()
         self.rooms: dict[str, _Room] = {}
+        self._remote_peers: dict[str, dict[str, _RemotePeer]] = {}
+        self._room_presenters: dict[str, str] = {}
         self.on_commit = None
+        self.service: ShareService | None = None
+        self._presence_task: asyncio.Task | None = None
+        self._room_slots: dict[str, dict[str, _Participant]] = {}
+        if self.broker.is_shared:
+            self.broker.subscribe(ROOM_CHANNEL, self._handle_broker_event)
+
+    async def start(self) -> None:
+        if self.broker.is_shared:
+            await self.broker.publish(ROOM_CHANNEL, {"kind": "room_presence_request"})
+            self._presence_task = asyncio.create_task(self._refresh_presence())
+
+    async def _refresh_presence(self) -> None:
+        while True:
+            await asyncio.sleep(_ROOM_PRESENCE_INTERVAL)
+            self._publish_local_presence()
+            deadline = time.monotonic() - _ROOM_PRESENCE_TTL
+            for share_id, peers in tuple(self._remote_peers.items()):
+                for peer in tuple(peers.values()):
+                    if peer.last_seen < deadline:
+                        self._remove_remote_peer(share_id, peer.client_id, peer.worker_id)
+
+    def _publish_local_presence(self) -> None:
+        for share_id, room in self.rooms.items():
+            for peer in room.peers.values():
+                if not peer.closing:
+                    self.publish_peer_upsert(share_id, peer, presenter=room.presenter_client_id == peer.client_id)
+
+    async def reserve_slot(self, share_id: str, requested_id: str = "") -> tuple[str, str]:
+        client_id = requested_id if _CLIENT_ID_RE.fullmatch(requested_id) else "c_" + secrets.token_urlsafe(12)
+        while True:
+            slot = f"{client_id}:{secrets.token_urlsafe(18)}"
+            try:
+                admitted = await self.broker.reserve_room_slot(share_id, slot, self.max_participants)
+            except RoomClientIdInUse:
+                client_id = "c_" + secrets.token_urlsafe(12)
+                continue
+            except Exception as exc:
+                _LOGGER.warning("Realtime room admission failed: %s", type(exc).__name__)
+                raise HTTPException(503, "Realtime broker unavailable") from exc
+            if not admitted:
+                raise HTTPException(429, "Room is full")
+            return slot, client_id
+
+    def track_slot(self, share_id: str, slot: str, peer: _Participant) -> None:
+        self._room_slots.setdefault(share_id, {})[slot] = peer
+
+    async def release_slot(self, share_id: str, slot: str) -> None:
+        slots = self._room_slots.get(share_id)
+        if slots is not None:
+            slots.pop(slot, None)
+            if not slots:
+                self._room_slots.pop(share_id, None)
+        try:
+            await self.broker.release_room_slot(share_id, slot)
+        except Exception as exc:
+            _LOGGER.warning("Realtime room slot release failed: %s", type(exc).__name__)
+
+    def remote_peers(self, share_id: str) -> dict[str, _RemotePeer]:
+        return self._remote_peers.get(share_id, {})
+
+    def publish_peer_upsert(self, share_id: str, peer: _Participant, *, presenter: bool = False) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "peer_upsert",
+                "shareId": share_id,
+                "peer": peer.snapshot(self.broker.worker_id),
+                "presenter": presenter,
+            })
+
+    def publish_peer_leave(self, share_id: str, client_id: str) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "peer_leave",
+                "shareId": share_id,
+                "clientId": client_id,
+                "workerId": self.broker.worker_id,
+            })
+
+    def publish_room_broadcast(
+        self, share_id: str, message: dict, *, except_client_id: str | None = None, viewer: str | None = None,
+    ) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "room_broadcast",
+                "shareId": share_id,
+                "message": message,
+                "exceptClientId": except_client_id,
+                "viewer": viewer,
+            })
+
+    def publish_room_direct(self, share_id: str, to_peer_id: str, message: dict) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "room_direct",
+                "shareId": share_id,
+                "toPeerId": to_peer_id,
+                "message": message,
+            })
+
+    def publish_room_op(self, share_id: str, client_id: str, op: dict, cursor: int) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "room_op",
+                "shareId": share_id,
+                "clientId": client_id,
+                "op": op,
+                "cursor": cursor,
+            })
+
+    def publish_viewport_request(self, share_id: str, requester_id: str, target_id: str | None) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "room_viewport_request",
+                "shareId": share_id,
+                "requesterClientId": requester_id,
+                "targetClientId": target_id,
+            })
+
+    def publish_service_event(self, kind: str, **fields: Any) -> None:
+        if self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {"kind": kind, **fields})
+
+    async def shutdown(self) -> None:
+        if self._presence_task is not None:
+            self._presence_task.cancel()
+            await asyncio.gather(self._presence_task, return_exceptions=True)
+            self._presence_task = None
+        self.publish_service_event("worker_leave", workerId=self.broker.worker_id)
+        self._remote_peers.clear()
+        self._room_presenters.clear()
+
+    def _remove_remote_peer(self, share_id: str, client_id: str, worker_id: str) -> None:
+        peers = self._remote_peers.get(share_id)
+        if not peers or client_id not in peers or peers[client_id].worker_id != worker_id:
+            return
+        del peers[client_id]
+        if not peers:
+            del self._remote_peers[share_id]
+        if self._room_presenters.get(share_id) == client_id:
+            self._room_presenters.pop(share_id, None)
+        room = self.rooms.get(share_id)
+        if room is not None:
+            if room.presenter_client_id == client_id:
+                room.presentation_mode = False
+                room.presenter_client_id = None
+                room.broadcast({"type": "presentation_state", "active": False, "presenterClientId": None}, relay=False)
+            for follower in room.peers.values():
+                if follower.following_client_id == client_id:
+                    room.set_following(follower, None)
+            room.presence()
+
+    async def _handle_broker_event(self, event: dict[str, Any]) -> None:
+        kind = event.get("kind")
+        if kind == "room_presence_request":
+            self._publish_local_presence()
+            return
+        if kind == "room_slot_lost":
+            peer = self._room_slots.get(event["shareId"], {}).get(event["slot"])
+            if peer is not None:
+                peer.close(1013)
+            return
+        if kind == "peer_upsert":
+            share_id = event.get("shareId")
+            raw = event.get("peer")
+            if not isinstance(share_id, str) or not isinstance(raw, dict):
+                return
+            client_id = raw.get("clientId")
+            worker_id = raw.get("workerId")
+            if not isinstance(client_id, str) or not isinstance(worker_id, str):
+                return
+            remote = _RemotePeer(
+                client_id=client_id,
+                nickname=raw.get("nickname") if isinstance(raw.get("nickname"), str) else "",
+                color=raw.get("color") if isinstance(raw.get("color"), str) else _PALETTE[0],
+                role=raw.get("role") if isinstance(raw.get("role"), str) else "guest",
+                worker_id=worker_id,
+                active_target_id=raw.get("activeTargetId") if isinstance(raw.get("activeTargetId"), str) else None,
+                page=raw.get("page") if isinstance(raw.get("page"), int) else None,
+                available_blobs={
+                    digest for digest in raw.get("availableBlobs", ()) if isinstance(digest, str)
+                },
+                viewport=raw.get("viewport") if isinstance(raw.get("viewport"), dict) else None,
+                following_client_id=raw.get("followingClientId")
+                if isinstance(raw.get("followingClientId"), str) else None,
+                avatar_url=_sanitize_avatar_url(raw.get("avatarUrl")),
+            )
+            peers = self._remote_peers.setdefault(share_id, {})
+            old = peers.get(client_id)
+            peers[client_id] = remote
+            room = self.rooms.get(share_id)
+            if event.get("presenter"):
+                self._room_presenters[share_id] = client_id
+                if room is not None and room.presenter_client_id != client_id:
+                    room.presentation_mode = True
+                    room.presenter_client_id = client_id
+                    room.broadcast({
+                        "type": "presentation_state", "active": True, "presenterClientId": client_id,
+                        "presenterName": remote.nickname, "presenterColor": remote.color,
+                        "presenterAvatarUrl": remote.avatar_url,
+                    }, relay=False)
+            if room is not None and room.peers and (old is None or old.details(None) != remote.details(None)):
+                room.presence()
+        elif kind == "peer_leave":
+            share_id, client_id, worker_id = (event.get(key) for key in ("shareId", "clientId", "workerId"))
+            if isinstance(share_id, str) and isinstance(client_id, str) and isinstance(worker_id, str):
+                self._remove_remote_peer(share_id, client_id, worker_id)
+        elif kind == "worker_leave":
+            worker_id = event.get("workerId")
+            if isinstance(worker_id, str):
+                for share_id, peers in tuple(self._remote_peers.items()):
+                    for peer in tuple(peers.values()):
+                        self._remove_remote_peer(share_id, peer.client_id, worker_id)
+        elif kind == "room_broadcast":
+            share_id = event.get("shareId")
+            message = event.get("message")
+            if not isinstance(share_id, str) or not isinstance(message, dict):
+                return
+            room = self.rooms.get(share_id)
+            if message.get("type") == "presentation_state":
+                active = bool(message.get("active"))
+                presenter_id = message.get("presenterClientId")
+                if active and isinstance(presenter_id, str):
+                    self._room_presenters[share_id] = presenter_id
+                    if room is not None:
+                        room.presentation_mode = True
+                        room.presenter_client_id = presenter_id
+                else:
+                    self._room_presenters.pop(share_id, None)
+                    if room is not None:
+                        room.presentation_mode = False
+                        room.presenter_client_id = None
+            if room is not None and room.peers:
+                except_id = event.get("exceptClientId")
+                viewer = event.get("viewer")
+                room.broadcast(
+                    message,
+                    except_client_id=except_id if isinstance(except_id, str) else None,
+                    viewer=viewer if isinstance(viewer, str) else None,
+                    relay=False,
+                )
+        elif kind == "room_direct":
+            share_id = event.get("shareId")
+            to_peer_id = event.get("toPeerId")
+            message = event.get("message")
+            if not isinstance(share_id, str) or not isinstance(to_peer_id, str) or not isinstance(message, dict):
+                return
+            room = self.rooms.get(share_id)
+            if room is not None:
+                target = room.peers.get(to_peer_id)
+                if target is not None and not target.closing:
+                    target.send(message)
+        elif kind == "room_op":
+            share_id = event.get("shareId")
+            client_id = event.get("clientId")
+            op = event.get("op")
+            cursor = event.get("cursor")
+            if (not isinstance(share_id, str) or not isinstance(client_id, str)
+                    or not isinstance(op, dict) or not isinstance(cursor, int)):
+                return
+            room = self.rooms.get(share_id)
+            if room is None or not room.peers:
+                return
+            if self.service is not None:
+                await self.service.receive_room_op(room, client_id, op, cursor)
+            else:
+                _fanout_room_op(room, client_id, op, cursor)
+        elif kind == "room_viewport_request":
+            share_id = event.get("shareId")
+            requester_id = event.get("requesterClientId")
+            target_id = event.get("targetClientId")
+            if not isinstance(share_id, str) or not isinstance(requester_id, str):
+                return
+            room = self.rooms.get(share_id)
+            if room is None:
+                return
+            for target in room.peers.values():
+                if target.closing or target.client_id == requester_id:
+                    continue
+                if isinstance(target_id, str) and target_id != target.client_id:
+                    continue
+                if target.viewport:
+                    self.publish_room_direct(share_id, requester_id, target.viewport)
+                target.send({
+                    "type": "viewport_request", "clientId": requester_id, "targetClientId": target.client_id,
+                })
+        elif kind == "room_configure" and self.service is not None:
+            share_id = event.get("shareId")
+            if isinstance(share_id, str):
+                async with self.service._room_changes(share_id):
+                    if share_id in self.rooms:
+                        share = await run_in_threadpool(self.service.db.get_share_by_id, share_id)
+                        if share is not None:
+                            self.configure(share, relay=False)
+        elif kind == "room_close":
+            share_id = event.get("shareId")
+            reason = event.get("reason")
+            code = event.get("code", 4410)
+            if isinstance(share_id, str) and isinstance(reason, str) and isinstance(code, int):
+                if self.service is None:
+                    self.close(share_id, reason, code=code, relay=False)
+                else:
+                    async with self.service._room_changes(share_id):
+                        self.close(share_id, reason, code=code, relay=False)
+        elif self.service is not None:
+            await self.service.receive_broker_event(event)
 
     def broadcast_batch(self, owner, operations):
         if self.on_commit:
@@ -841,37 +1427,75 @@ class ShareRoomHub:
 
     def participants(self, share_id: str, blob_hashes: set[str] | None = None) -> list[dict]:
         room = self.rooms.get(share_id)
-        return room.participants(blob_hashes) if room else []
+        if room is not None:
+            return room.participants(blob_hashes)
+        remote_map = self._remote_peers.get(share_id)
+        if remote_map:
+            return [peer.details(blob_hashes) for peer in remote_map.values()]
+        return []
+
+    def broadcast(
+        self, room: _Room, message: dict | str | _EncodedFrame, *, except_peer: _Participant | None = None,
+        viewer: str | None = None,
+    ) -> int:
+        return room.broadcast(message, except_peer=except_peer, viewer=viewer)
 
     def join(
         self, websocket: WebSocket, share: dict, scope: WorkspaceScope, role: str, session_expires_at: int | None,
         *, latest_cursor: int, catch_up_truncated: bool = False, account=None, author_name=None,
         avatar_url: str | None = None, via_token=True,
+        reserved_client_id: str | None = None,
     ) -> tuple[_Room, _Participant]:
         room = self.rooms.get(share["id"])
-        if room is None:
-            room = self.rooms[share["id"]] = _Room(share, scope, scope.cursor)
-        if len(room.peers) >= _MAX_PARTICIPANTS:
+        requested_id = websocket.query_params.get("clientId", "")
+        existing = room.peers.get(requested_id) if room is not None and reserved_client_id is None else None
+        replace = (
+            existing is not None and account is not None and existing.user_id == account
+            and existing.role == role and existing.via_token == via_token
+        )
+        if room is not None and not replace and len(room.peers) >= self.max_participants:
             raise HTTPException(429, "Room is full")
+        if room is None:
+            room = self.rooms[share["id"]] = _Room(share, scope, scope.cursor, hub=self)
+            presenter_id = self._room_presenters.get(share["id"])
+            if presenter_id is not None:
+                room.presentation_mode = True
+                room.presenter_client_id = presenter_id
         room.share, room.scope = share, scope
-        client_id = websocket.query_params.get("clientId", "")
-        if not _CLIENT_ID_RE.fullmatch(client_id) or client_id in room.peers:
-            client_id = "c_" + secrets.token_urlsafe(12)
+        remote_map = self._remote_peers.get(share["id"], {})
+        client_id = reserved_client_id
+        if client_id is None:
+            client_id = requested_id
+            if replace and existing is not None:
+                existing.close(4000)
+                for key in tuple(room.pending_ephemeral):
+                    if key[0] == client_id:
+                        room.pending_ephemeral.pop(key)
+            elif not _CLIENT_ID_RE.fullmatch(client_id) or client_id in room.peers or client_id in remote_map:
+                client_id = "c_" + secrets.token_urlsafe(12)
         nickname = websocket.query_params.get("nickname", "").strip()[:80] or role.capitalize()
         color = websocket.query_params.get("color", "")
         if not _COLOR_RE.fullmatch(color):
-            used = {peer.color for peer in room.peers.values()}
-            color = next((color for color in _PALETTE if color not in used), _PALETTE[len(room.peers) % len(_PALETTE)])
+            used = {peer.color for peer in room.peers.values()} | {peer.color for peer in remote_map.values()}
+            total = len(room.peers) + len(remote_map)
+            color = next((color for color in _PALETTE if color not in used), _PALETTE[total % len(_PALETTE)])
         peer = room.peers[client_id] = _Participant(client_id, nickname, color, role, session_expires_at)
         peer.user_id, peer.author_name, peer.avatar_url, peer.via_token = account, author_name, avatar_url, via_token
         peer.compact_strokes = websocket.query_params.get("strokeCodec") == "d1"
         online = [other for other in room.peers.values() if not other.closing]
+        viewports = {p.client_id: p.viewport for p in online if p.viewport}
+        follow_states = {p.client_id: p.following_client_id for p in online if p.following_client_id}
+        for remote in remote_map.values():
+            if remote.viewport and remote.client_id not in viewports:
+                viewports[remote.client_id] = remote.viewport
+            if remote.following_client_id and remote.client_id not in follow_states:
+                follow_states[remote.client_id] = remote.following_client_id
         message = {
             "type": "welcome", **peer.identity(), "role": role, "shareId": share["id"],
             "workspaceId": share["workspace_id"], "cursor": latest_cursor,
             **_viewer_config(share, role), "participants": room.participants(),
-            "viewports": {p.client_id: p.viewport for p in online if p.viewport},
-            "followStates": {p.client_id: p.following_client_id for p in online if p.following_client_id},
+            "viewports": viewports,
+            "followStates": follow_states,
             "presentationMode": room.presentation_mode,
             "presenterClientId": room.presenter_client_id,
         }
@@ -888,12 +1512,19 @@ class ShareRoomHub:
             overflow = list(message["viewports"].values())
             message["viewports"] = {}
             frame = _encode_frame(message)
+        if not frame.fits:
+            overflow = overflow[:_MAX_PENDING_MESSAGES // 2]
+            message["followStates"] = {}
+            message["participants"].sort(key=lambda participant: participant["clientId"] != peer.client_id)
+            frame = _fit_participants(message)
+            message = frame.message
         with_scope = {**message, "blobHashes": sorted(scope.blob_hashes)}
         with_scope_frame = _encode_frame(with_scope)
         if with_scope_frame.fits:
             frame = with_scope_frame
         peer.send(frame)
         room.presence()
+        self.publish_peer_upsert(share["id"], peer)
         for viewport in overflow:
             peer.send(viewport)
         return room, peer
@@ -901,13 +1532,25 @@ class ShareRoomHub:
     def leave(self, room: _Room, peer: _Participant) -> None:
         peer.available_blobs.clear()
         peer.viewport = None
+        if room.peers.get(peer.client_id) is not peer:
+            return
+        for key in tuple(room.pending_ephemeral):
+            if key[0] == peer.client_id:
+                room.pending_ephemeral.pop(key, None)
         room.peers.pop(peer.client_id, None)
         if self.rooms.get(room.share["id"]) is room:
-            if room.peers:
-                if room.presenter_client_id == peer.client_id:
-                    room.presentation_mode = False
-                    room.presenter_client_id = None
+            if room.presenter_client_id == peer.client_id:
+                room.presentation_mode = False
+                room.presenter_client_id = None
+                self._room_presenters.pop(room.share["id"], None)
+                if room.peers:
                     room.broadcast({"type": "presentation_state", "active": False, "presenterClientId": None})
+                else:
+                    self.publish_room_broadcast(
+                        room.share["id"],
+                        {"type": "presentation_state", "active": False, "presenterClientId": None},
+                    )
+            if room.peers:
                 if peer.following_client_id:
                     room.set_following(peer, None)
                 for follower in room.peers.values():
@@ -915,9 +1558,11 @@ class ShareRoomHub:
                         room.set_following(follower, None)
                 room.presence()
             else:
+                room.stop_coalescing()
                 del self.rooms[room.share["id"]]
+        self.publish_peer_leave(room.share["id"], peer.client_id)
 
-    def configure(self, share: dict) -> None:
+    def configure(self, share: dict, *, relay: bool = True) -> None:
         room = self.rooms.get(share["id"])
         if room is not None:
             old = room.share
@@ -930,13 +1575,43 @@ class ShareRoomHub:
                     peer.close(4401, frame)
                 else:
                     peer.send(frame)
+        if relay and self.broker.is_shared:
+            self.publish_service_event("room_configure", shareId=share["id"])
 
-    def close(self, share_id: str, reason: str, *, code: int = 4410) -> None:
+    def close(self, share_id: str, reason: str, *, code: int = 4410, relay: bool = True) -> None:
+        self._remote_peers.pop(share_id, None)
+        self._room_presenters.pop(share_id, None)
         room = self.rooms.pop(share_id, None)
         if room is not None:
+            room.stop_coalescing()
             frame = _encode_frame({"type": "room-closed", "reason": reason}) if code == 4410 and room.peers else None
             for peer in room.peers.values():
                 peer.close(code, frame)
+        if relay and self.broker.is_shared:
+            self.broker.publish_soon(ROOM_CHANNEL, {
+                "kind": "room_close", "shareId": share_id, "reason": reason, "code": code,
+            })
+
+
+def _send_op_frame(peer: _Participant, frame: _EncodedFrame | None, cursor: int) -> None:
+    if frame is None or peer.closing:
+        return
+    if frame.fits:
+        peer.send(frame)
+    else:
+        peer.send({"type": "resync-required", "cursor": cursor, "reason": "frame-too-large"})
+
+
+def _fanout_room_op(room: _Room, client_id: str, op: dict, cursor: int) -> bool:
+    if cursor <= room.cursor:
+        return False
+    room.cursor = cursor
+    privacy = room.scope.privacy if room.scope is not None else CanvasPrivacy()
+    frames = _OpFrameCache(op, privacy, client_id=client_id, cursor=cursor)
+    for target in tuple(room.peers.values()):
+        if target.client_id != client_id and not target.closing:
+            _send_op_frame(target, frames.frame_for(target), cursor)
+    return True
 
 
 def _credentials_changed(old: dict, new: dict) -> bool:
@@ -959,14 +1634,70 @@ class ShareService:
         self.event_loop = None
         if isinstance(self.hub, ShareRoomHub):
             self.hub.on_commit = self.notify_commit
+            self.hub.service = self
         self._failed_auth = SlidingWindow()
         self._failed_token_auth = SlidingWindow()
         self._ocr_requests = SlidingWindow()
         self._session_key = secrets.token_bytes(32)
+        self._blob_scope_lock = Lock()
+        self._blob_scopes: OrderedDict[tuple, tuple[float, _ShareBlobScope]] = OrderedDict()
+        self._blob_scope_loads: dict[tuple, Future[None]] = {}
         self._room_locks: dict[str, _RoomLock] = {}
         self._http_generation = 0
         self._catch_up_tasks: dict[str, asyncio.Task] = {}
         self._catch_up_dirty: set[str] = set()
+
+    def set_session_key(self, key: bytes) -> None:
+        self._session_key = key
+
+    def _publish(self, kind: str, **fields: Any) -> None:
+        if isinstance(self.hub, ShareRoomHub):
+            self.hub.publish_service_event(kind, **fields)
+
+    async def receive_broker_event(self, event: dict[str, Any]) -> None:
+        kind = event.get("kind")
+        if kind == "room_http_commit":
+            owner, documents = event.get("owner"), event.get("documents")
+            if isinstance(owner, str) and isinstance(documents, list):
+                self._schedule_catch_up_http(owner, {doc for doc in documents if isinstance(doc, str)},
+                                             event.get("structural") is True)
+        elif kind == "workspace_disconnect_member":
+            workspace_id, account = event.get("workspaceId"), event.get("account")
+            if isinstance(workspace_id, str) and isinstance(account, str):
+                await self.disconnect_member(workspace_id, account, relay=False)
+        elif kind == "workspace_refresh_member_role":
+            workspace_id, account = event.get("workspaceId"), event.get("account")
+            if isinstance(workspace_id, str) and isinstance(account, str):
+                await self.refresh_member_role(workspace_id, account, relay=False)
+        elif kind in {"workspace_configure", "workspace_close"}:
+            owner, workspace_id = event.get("owner"), event.get("workspaceId")
+            if not isinstance(owner, str) or not isinstance(workspace_id, str):
+                return
+            if kind == "workspace_configure" and isinstance(event.get("shareId"), str):
+                await self.configure_workspace_share(
+                    {"owner": owner, "workspace_id": workspace_id, "id": event["shareId"]}, relay=False,
+                )
+            elif kind == "workspace_close":
+                await self.close_workspace_rooms(owner, workspace_id, relay=False)
+
+    async def receive_room_op(self, room: _Room, client_id: str, op: dict, cursor: int) -> None:
+        share_id = room.share["id"]
+        async with self._room_changes(share_id):
+            if self.hub.rooms.get(share_id) is not room or not room.peers or cursor <= room.cursor:
+                return
+            if cursor > room.cursor + 1:
+                await self._catch_up_room(room, until=cursor - 1)
+            await self._refresh_op_scope(room, op)
+            _fanout_room_op(room, client_id, op, cursor)
+
+    async def _refresh_op_scope(self, room: _Room, op: dict) -> None:
+        if op["collection"] == "documents" or explicit_private_owner(op) is not None:
+            try:
+                room.scope = await run_in_threadpool(self.scope, room.share)
+                self._room_privacy(room, room.scope.privacy)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
 
     @asynccontextmanager
     async def _room_changes(self, share_id: str) -> AsyncIterator[None]:
@@ -1046,6 +1777,18 @@ class ShareService:
         room.private_strokes = {entity_id: owner for (collection, entity_id), owner in privacy.private_entities.items()
                                 if collection == "strokes"}
 
+    _send_op_frame = staticmethod(_send_op_frame)
+
+    def _broadcast_room_op(
+        self, room: _Room, op: dict[str, Any], *, client_id: str, cursor: int, except_peer: _Participant | None = None,
+    ) -> None:
+        privacy = room.scope.privacy if room.scope is not None else CanvasPrivacy()
+        frames = _OpFrameCache(op, privacy, client_id=client_id, cursor=cursor)
+        for target in tuple(room.peers.values()):
+            if target is except_peer or target.closing:
+                continue
+            self._send_op_frame(target, frames.frame_for(target), cursor)
+
     async def _catch_up_room(self, room: _Room, until: int | None = None) -> None:
         while True:
             try:
@@ -1060,13 +1803,12 @@ class ShareService:
             privacy = scope.privacy if scope is not None else CanvasPrivacy()
             self._room_privacy(room, privacy)
             for op in operations:
+                op_cursor = op.get("cursor", cursor)
                 frames = _OpFrameCache(op, privacy, client_id="http")
                 for peer in tuple(room.peers.values()):
                     if peer.closing:
                         continue
-                    frame = frames.frame_for(peer)
-                    if frame is not None:
-                        peer.send(frame)
+                    self._send_op_frame(peer, frames.frame_for(peer), op_cursor)
             room.cursor = cursor
             if not has_more:
                 return
@@ -1081,9 +1823,8 @@ class ShareService:
             for op in operations:
                 if peer.closing:
                     return
-                frame = _OpFrameCache(op, privacy, client_id="http").frame_for(peer)
-                if frame is not None:
-                    peer.send(frame)
+                op_cursor = op.get("cursor", cursor)
+                self._send_op_frame(peer, _OpFrameCache(op, privacy, client_id="http").frame_for(peer), op_cursor)
             if not has_more or cursor == since:
                 return
             since = cursor
@@ -1132,13 +1873,11 @@ class ShareService:
             if loop is not None and loop.is_running() and share_id not in self._catch_up_tasks:
                 self._schedule_room_catch_up(share_id, loop)
 
-    def _schedule_catch_up_http(self, owner, operations) -> None:
+    def _schedule_catch_up_http(self, owner, document_ids: set[str], structural: bool) -> None:
         loop = self.event_loop
         if loop is None or not loop.is_running():
             return
         self._http_generation += 1
-        document_ids = {doc_id for op in operations if (doc_id := op.get("documentId"))}
-        structural = any(op.get("collection") == "documents" for op in operations)
         for room in tuple(self.hub.rooms.values()):
             if not room.peers:
                 continue
@@ -1169,30 +1908,75 @@ class ShareService:
             caller = asyncio.get_running_loop()
         except RuntimeError:
             caller = None
+        documents = {doc_id for op in operations if (doc_id := op.get("documentId"))}
+        structural = any(op.get("collection") == "documents" for op in operations)
+        self._publish("room_http_commit", owner=owner, documents=sorted(documents), structural=structural)
         if caller is loop:
-            self._schedule_catch_up_http(owner, operations)
+            self._schedule_catch_up_http(owner, documents, structural)
         else:
             try:
-                loop.call_soon_threadsafe(self._schedule_catch_up_http, owner, operations)
+                loop.call_soon_threadsafe(self._schedule_catch_up_http, owner, documents, structural)
             except RuntimeError:
                 return
 
-    async def disconnect_member(self, workspace_id, account):
+    async def disconnect_member(self, workspace_id, account, *, relay=True):
         for share_id, room in tuple(getattr(self.hub, "rooms", {}).items()):
             if room.share["workspace_id"] == workspace_id:
                 async with self._room_changes(share_id):
                     for peer in room.peers.values():
                         if peer.user_id == account:
                             peer.close(4403, {"type": "room-closed", "reason": "member_removed"})
+        if relay:
+            self._publish("workspace_disconnect_member", workspaceId=workspace_id, account=account)
 
-    async def configure_workspace_share(self, share):
+    async def refresh_member_role(self, workspace_id, account, *, relay=True):
+        if not account:
+            return
+        for share_id, room in tuple(getattr(self.hub, "rooms", {}).items()):
+            if room.share["workspace_id"] != workspace_id:
+                continue
+            async with self._room_changes(share_id):
+                room = self.hub.rooms.get(share_id)
+                if room is None:
+                    continue
+                peers = [peer for peer in room.peers.values() if peer.user_id == account and not peer.closing]
+                if not peers:
+                    continue
+                current = await run_in_threadpool(self.db.current_workspace_share, room.share["owner"], workspace_id)
+                if current is not None and current["id"] == share_id:
+                    room.share = current
+                share = room.share
+                role = await run_in_threadpool(self._role, share, account)
+                if not _active(share) and role != "owner":
+                    closed_frame = _encode_frame({"type": "room-closed", "reason": "link_closed"})
+                    for peer in peers:
+                        peer.close(4404, closed_frame)
+                elif role is None:
+                    closed_frame = _encode_frame({"type": "room-closed", "reason": "member_removed"})
+                    for peer in peers:
+                        peer.close(4403, closed_frame)
+                else:
+                    config_frame = _encode_frame({"type": "room-config", **_viewer_config(share, role)})
+                    for peer in peers:
+                        peer.role = role
+                        if isinstance(self.hub, ShareRoomHub):
+                            self.hub.publish_peer_upsert(share_id, peer)
+                        peer.send(config_frame)
+        if relay:
+            self._publish("workspace_refresh_member_role", workspaceId=workspace_id, account=account)
+
+    async def configure_workspace_share(self, share, *, relay=True):
         if not hasattr(self.hub, "rooms"):
             return
         current = await run_in_threadpool(self.db.current_workspace_share, share["owner"], share["workspace_id"])
         if current is None or current["id"] != share["id"]:
             return
         share = current
-        await self.close_workspace_rooms(share["owner"], share["workspace_id"], except_share_id=share["id"])
+        if relay:
+            self._publish("workspace_configure", owner=share["owner"], workspaceId=share["workspace_id"],
+                          shareId=share["id"])
+        await self.close_workspace_rooms(share["owner"], share["workspace_id"], except_share_id=share["id"],
+                                         relay=False)
         async with self._room_changes(share["id"]):
             room = self.hub.rooms.get(share["id"])
             if room is None:
@@ -1215,6 +1999,8 @@ class ShareService:
                     peer.close(4401)
                 else:
                     peer.role = role
+                    if isinstance(self.hub, ShareRoomHub):
+                        self.hub.publish_peer_upsert(share["id"], peer)
                     config_frame = config_frames.get(role)
                     if config_frame is None:
                         config_frame = config_frames[role] = _encode_frame(
@@ -1222,7 +2008,9 @@ class ShareService:
                         )
                     peer.send(config_frame)
 
-    async def close_workspace_rooms(self, owner, workspace_id, *, except_share_id=None):
+    async def close_workspace_rooms(self, owner, workspace_id, *, except_share_id=None, relay=True):
+        if relay:
+            self._publish("workspace_close", owner=owner, workspaceId=workspace_id)
         for share_id, room in tuple(getattr(self.hub, "rooms", {}).items()):
             if share_id != except_share_id and room.share["owner"] == owner and room.share["workspace_id"] == workspace_id:
                 async with self._room_changes(share_id):
@@ -1230,7 +2018,10 @@ class ShareService:
                         current = await run_in_threadpool(self.db.current_workspace_share, owner, workspace_id)
                         if current is None or current["id"] != except_share_id:
                             return
-                    self.hub.close(share_id, "revoked")
+                    if isinstance(self.hub, ShareRoomHub):
+                        self.hub.close(share_id, "revoked", relay=False)
+                    else:
+                        self.hub.close(share_id, "revoked")
 
     def _mcp_changes(self, since):
         with self.db.transaction() as run:
@@ -1269,6 +2060,7 @@ class ShareService:
 
         document_ids = {doc_id for op in operations if (doc_id := op.get("documentId"))}
         structural = any(op["collection"] == "documents" for op in operations)
+        self._publish("room_http_commit", owner=owner, documents=sorted(document_ids), structural=structural)
         await asyncio.gather(*(
             catch_up(room) for room in self.hub.rooms.values()
             if room.peers and ((structural and room.share["owner"] == owner)
@@ -1288,11 +2080,11 @@ class ShareService:
             summary["expiresInHours"] = hours
         return summary
 
-    def lookup_token(self, connection: Request | WebSocket, token: str) -> dict:
+    def lookup_token(self, connection: Request | WebSocket, token: str, *, run=None) -> dict:
         client_ip = _client_ip(connection)
         self._failed_auth.check(client_ip)
         digest = _token_hash(token) if _TOKEN_RE.fullmatch(token) else ""
-        share = self.db.get_share_by_token_hash(digest) if digest else None
+        share = self.db.get_share_by_token_hash(digest, run=run) if digest else None
         if not _active(share) or not hmac.compare_digest(digest, share["token_hash"]):
             self._failed_auth.check(client_ip, record=True)
             raise HTTPException(404, "Share not found")
@@ -1359,20 +2151,23 @@ class ShareService:
         return {"sessionToken": f"{until}.{self._signature(share, until)}", "expiresAt": until}
 
     def authorize_share(self, request: Request, *, token: str | None = None) -> dict:
+        account = request.app.state.resolve_explicit_owner(request)
+        return self._authorize_share(request, token, account)
+
+    def _authorize_share(self, request, token, account, *, run=None):
         if token is None:
             request.state.share_authenticated = True
             token = request.headers.get(SHARE_TOKEN_HEADER, "")
-        account = request.app.state.resolve_explicit_owner(request)
-        share = self.authorize_fork_link(request, token, account)
+        share = self.authorize_fork_link(request, token, account, run=run)
         request.state.share_viewer = account
         request.state.share_policy = share
         return share
 
-    def authorize_fork_link(self, request, token, account, *, password=None, session=None):
-        share = self.lookup_token(request, token)
+    def authorize_fork_link(self, request, token, account, *, password=None, session=None, run=None):
+        share = self.lookup_token(request, token, run=run)
         if account is None and link_access(share) == "public_view" and not public_anon_share_allowed():
             raise _public_anon_share_disabled()
-        self._require_role(share, account)
+        self._require_role(share, account, run=run)
         session = session or request.headers.get(SHARE_SESSION_HEADER)
         if not self.unlocked(share, session, account):
             if password is None:
@@ -1386,33 +2181,89 @@ class ShareService:
                 raise HTTPException(401, "Incorrect share password")
         return share
 
-    def share_blob_owner(self, share: dict, sha256: str, *, viewer=None):
-        owner = share["owner"]
-        with self.db.transaction(consistent_read=True) as run:
-            documents = self.db.read_workspace_documents(run, owner, share["workspace_id"], postgres=self.db.postgres)
-            privacy = canvas_privacy(self.db, run, owner, share["workspace_id"], documents=documents)
+    def _share_blob_scope(self, run, share, viewer, requested_hash):
+        owner, workspace_id = share["owner"], share["workspace_id"]
+        governed = share.get("link_access") is not None
+        policy = tuple(share.get(field) for field in (
+            "updated_at", "permission", "link_access", "allow_fork_export", "protect_owner_layer",
+            "allow_math_ocr", "token_hash", "password_hash", "expires_at", "revoked_at",
+        ))
+        key = (share["id"], owner, workspace_id, viewer, governed, policy,
+               self.db.share_blob_version(run, owner, workspace_id))
+        with self._blob_scope_lock:
+            if entry := self._blob_scopes.pop(key, None):
+                expires_at, cached = entry
+                if expires_at > time.monotonic():
+                    if cached.annotations_loaded or requested_hash in cached.hashes:
+                        self._blob_scopes[key] = entry
+                        return cached
+            if pending := self._blob_scope_loads.get(key):
+                return pending
+            pending = self._blob_scope_loads[key] = Future()
+
+        try:
+            documents = self.db.read_workspace_documents(run, owner, workspace_id, postgres=self.db.postgres)
+            privacy = canvas_privacy(self.db, run, owner, workspace_id, documents=documents)
             documents = privacy.filter_snapshot({"documents": documents}, viewer)["documents"]
-            scope = resolve_workspace_scope(documents, share["workspace_id"])
-            if sha256 not in scope.blob_hashes:
-                load_workspace_annotations(self.db, run, owner, scope, blobs_only=True, viewer=viewer, privacy=privacy,
-                                           governed=share.get("link_access") is not None)
-            if sha256 not in scope.blob_hashes:
-                return None
-            authors = scope.blob_authors.get(sha256)
-            if not authors:
-                return owner
-            candidates, args = self.db._ids({owner, *authors})
-            row = run(f"""SELECT owner FROM blob_owners WHERE sha256 = ? AND owner IN ({candidates})
-                          ORDER BY CASE WHEN owner = ? THEN 0 ELSE 1 END, owner LIMIT 1""",
-                      (sha256, args, owner)).fetchone()
-            return row["owner"] if row else None
+            scope = resolve_workspace_scope(documents, workspace_id)
+            source_hashes = scope.blob_hashes.copy()
+            if requested_hash in source_hashes:
+                cached = _ShareBlobScope(frozenset(source_hashes), {}, False)
+                with self._blob_scope_lock:
+                    self._blob_scopes[key] = (time.monotonic() + _SHARE_BLOB_CACHE_TTL, cached)
+                    while len(self._blob_scopes) > _SHARE_BLOB_CACHE_SIZE:
+                        self._blob_scopes.popitem(last=False)
+                    del self._blob_scope_loads[key]
+                    pending.set_result(None)
+                return cached
+            load_workspace_annotations(self.db, run, owner, scope, blobs_only=True, viewer=viewer, privacy=privacy,
+                                       governed=governed)
+            # Document sources have always been served only from the workspace owner.
+            cached = _ShareBlobScope(frozenset(scope.blob_hashes), {
+                digest: frozenset(authors) for digest, authors in scope.blob_authors.items() if digest not in source_hashes
+            }, True)
+        except BaseException as error:
+            with self._blob_scope_lock:
+                del self._blob_scope_loads[key]
+                pending.set_exception(error)
+            raise
+        with self._blob_scope_lock:
+            self._blob_scopes[key] = (time.monotonic() + _SHARE_BLOB_CACHE_TTL, cached)
+            while len(self._blob_scopes) > _SHARE_BLOB_CACHE_SIZE:
+                self._blob_scopes.popitem(last=False)
+            del self._blob_scope_loads[key]
+            pending.set_result(None)
+        return cached
+
+    def _resolve_share_blob(self, sha256, viewer, read_share):
+        while True:
+            with self.db.transaction(consistent_read=True) as run:
+                share = read_share(run)
+                if not _active(share):
+                    return None
+                scope = self._share_blob_scope(run, share, viewer, sha256)
+                if not isinstance(scope, Future):
+                    if sha256 not in scope.hashes:
+                        return None
+                    owner = share["owner"]
+                    candidates, args = self.db._ids({owner, *scope.authors.get(sha256, ())})
+                    row = run(f"""SELECT owner FROM blob_owners WHERE sha256 = ? AND owner IN ({candidates})
+                                  ORDER BY CASE WHEN owner = ? THEN 0 ELSE 1 END, owner LIMIT 1""",
+                              (sha256, args, owner)).fetchone()
+                    return row["owner"] if row else None
+            # Release the read transaction before waiting and reauthorize in a
+            # fresh snapshot, since writes may commit while the scope loads.
+            scope.result()
+
+    def share_blob_owner(self, share: dict, sha256: str, *, viewer=None):
+        return self._resolve_share_blob(sha256, viewer, lambda run: self.db.get_share_by_id(share["id"], run=run))
 
     def authorize_share_blob(self, request: Request, sha256: str, *, token: str | None = None) -> dict:
-        share = self.authorize_share(request, token=token)
-        blob_owner = self.share_blob_owner(share, sha256, viewer=request.state.share_viewer)
+        viewer = request.app.state.resolve_explicit_owner(request)
+        blob_owner = self._resolve_share_blob(sha256, viewer, lambda run: self._authorize_share(request, token, viewer, run=run))
         if not blob_owner:
             raise HTTPException(404, "Blob not found")
-        return {**share, "blob_owner": blob_owner}
+        return {**request.state.share_policy, "blob_owner": blob_owner}
 
     def authorize_share_ocr(self, request: Request) -> dict:
         share = self.authorize_share(request)
@@ -1446,41 +2297,108 @@ class ShareService:
             if message is not None:
                 frame = message if isinstance(message, _EncodedFrame) else peer._prepare_frame(message)
                 if not frame.fits:
-                    await websocket.close(1009)
+                    await asyncio.wait_for(websocket.close(1009), timeout=_SOCKET_CLOSE_TIMEOUT_SECONDS)
                     return
                 await asyncio.wait_for(websocket.send_text(frame.text), timeout=10)
             if code is not None:
-                await websocket.close(code)
+                close = websocket.close(code) if peer.close_reason is None else websocket.close(code, reason=peer.close_reason)
+                await asyncio.wait_for(close, timeout=_SOCKET_CLOSE_TIMEOUT_SECONDS)
                 return
 
-    def _persist(self, room: _Room, peer: _Participant, op: dict) -> int:
+    def _persist_share_op(
+        self,
+        room_share: dict,
+        *,
+        user_id: str | None,
+        client_id: str,
+        author_name: str,
+        op: dict,
+        check_credentials: bool = True,
+    ) -> int:
         def validate(run, share):
-            if not _active(share) or not hmac.compare_digest(share["token_hash"], room.share["token_hash"]):
+            if not _active(share) or not hmac.compare_digest(share["token_hash"], room_share["token_hash"]):
                 raise HTTPException(404, "Share no longer active")
-            role = self._require_role(share, peer.user_id, run=run)
-            if role != "owner" and _credentials_changed(room.share, share):
+            role = self._require_role(share, user_id, run=run)
+            if check_credentials and role != "owner" and _credentials_changed(room_share, share):
                 raise HTTPException(401, "Share credentials changed")
             if role not in {"owner", "admin", "editor"} and not (role == "guest" and share["permission"] == "edit"):
                 raise HTTPException(403, "This share is read-only")
-            if peer.user_id is None and (op.get("value") or {}).get("layers"):
-                if any(isinstance(layer, dict) and layer.get("visibility") == "private" for layer in op["value"]["layers"]):
+            if user_id is None and (op.get("value") or {}).get("layers"):
+                if any(is_private_layer(layer) for layer in op["value"]["layers"]):
                     raise HTTPException(403, "Sign in to create private canvas layers")
             owner = share["owner"]
             scope = resolve_workspace_scope(self.db.read_workspace_documents(run, owner), share["workspace_id"])
-            actor = peer.user_id if share.get("link_access") is not None else None
+            actor = user_id if share.get("link_access") is not None else None
             if not validate_share_operation(self.db, run, owner, scope, op, actor=actor):
                 raise HTTPException(403, "Operation is outside the shared workspace")
 
         publications = []
-        user = peer.user_id or f"guest:{peer.client_id}"
+        user = user_id or f"guest:{client_id}"
         cursor = self.sync_service.apply_batch(
-            [op], UserIdentity(user, via="room", author_name=peer.author_name or peer.nickname), validate=validate,
-            share_id=room.share["id"], room_share=room.share, publish=False, pending_publications=publications,
+            [op], UserIdentity(user, via="room", author_name=author_name), validate=validate,
+            share_id=room_share["id"], room_share=room_share, publish=False, pending_publications=publications,
         )[0]
         operations, _ = publications[0]
         stored = next(item for item in operations if item["opId"] == op["opId"])
         op.update(stored)
         return cursor
+
+    def _persist(self, room: _Room, peer: _Participant, op: dict) -> int:
+        return self._persist_share_op(
+            room.share,
+            user_id=peer.user_id,
+            client_id=peer.client_id,
+            author_name=peer.author_name or peer.nickname,
+            op=op,
+            check_credentials=True,
+        )
+
+    async def submit_share_operation(
+        self,
+        request: Request,
+        token: str,
+        body: SubmitShareOp,
+        operation_model,
+    ) -> dict[str, Any]:
+        share = await run_in_threadpool(self.authorize_share, request, token=token)
+        viewer = request.state.share_viewer
+        try:
+            op = wire_operation(operation_model.model_validate(body.op).model_dump(exclude_unset=True))
+        except ValidationError as exc:
+            raise HTTPException(422, "Invalid sync operation") from exc
+        try:
+            op = decode_room_stroke(op)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid stroke points") from exc
+        client_id = (
+            body.clientId
+            if isinstance(body.clientId, str) and _CLIENT_ID_RE.fullmatch(body.clientId)
+            else f"http-{secrets.token_urlsafe(12)}"
+        )
+        nickname = body.nickname.strip()[:32] if isinstance(body.nickname, str) else ""
+        async with self._room_changes(share["id"]):
+            try:
+                cursor = await run_in_threadpool(
+                    self._persist_share_op,
+                    share,
+                    user_id=viewer,
+                    client_id=client_id,
+                    author_name=nickname or (viewer or ""),
+                    op=op,
+                    check_credentials=False,
+                )
+            except ValueError as exc:
+                raise HTTPException(409, "Operation ID already has a different payload") from exc
+            room = self.hub.rooms.get(share["id"])
+            if room is not None:
+                if cursor > room.cursor + 1:
+                    await self._catch_up_room(room, until=cursor - 1)
+                await self._refresh_op_scope(room, op)
+                if _fanout_room_op(room, client_id, op, cursor) and isinstance(self.hub, ShareRoomHub):
+                    self.hub.publish_room_op(room.share["id"], client_id, op, cursor)
+            elif isinstance(self.hub, ShareRoomHub):
+                self.hub.publish_room_op(share["id"], client_id, op, cursor)
+        return {"ok": True, "opId": op["opId"], "cursor": cursor}
 
     async def _operation(self, room: _Room, peer: _Participant, message: dict, operation_model) -> None:
         raw = message.get("op")
@@ -1504,24 +2422,10 @@ class ShareService:
                 # first without replaying this WebSocket operation to its author.
                 if cursor > room.cursor + 1:
                     await self._catch_up_room(room, until=cursor - 1)
-                if op["collection"] == "documents" or "privateOwnerUserId" in op:
-                    try:
-                        room.scope = await run_in_threadpool(self.scope, room.share)
-                        self._room_privacy(room, room.scope.privacy)
-                    except HTTPException as exc:
-                        if exc.status_code != 404:
-                            raise
+                await self._refresh_op_scope(room, op)
                 peer.send({"type": "op-ack", "opId": op["opId"], "cursor": cursor})
-                if cursor > room.cursor:
-                    room.cursor = cursor
-                    privacy = room.scope.privacy if room.scope is not None else CanvasPrivacy()
-                    frames = _OpFrameCache(op, privacy, client_id=peer.client_id, cursor=cursor)
-                    for target in room.peers.values():
-                        if target is peer or target.closing:
-                            continue
-                        frame = frames.frame_for(target)
-                        if frame is not None and frame.fits:
-                            target.send(frame)
+                if _fanout_room_op(room, peer.client_id, op, cursor) and isinstance(self.hub, ShareRoomHub):
+                    self.hub.publish_room_op(room.share["id"], peer.client_id, op, cursor)
         except ValidationError:
             self._socket_error(peer, "invalid-op", "Invalid sync operation", op_id)
         except CanvasRuleError as exc:
@@ -1554,6 +2458,12 @@ class ShareService:
             return
         if isinstance(parsed, PresentationState):
             if parsed.active:
+                if _viewer_config(room.share, peer.role)["permission"] != "edit" and peer.role != "owner":
+                    self._socket_error(peer, "forbidden", "This share is read-only")
+                    return
+                if room.presentation_mode and room.presenter_client_id and room.presenter_client_id != peer.client_id and peer.role != "owner":
+                    self._socket_error(peer, "forbidden", "Another participant is already presenting")
+                    return
                 room.presentation_mode = True
                 room.presenter_client_id = peer.client_id
                 if peer.following_client_id:
@@ -1572,9 +2482,7 @@ class ShareService:
                 if peer.client_id != room.presenter_client_id and peer.role != "owner":
                     self._socket_error(peer, "forbidden", "Only the presenter or owner can stop presentation")
                     return
-                room.presentation_mode = False
-                room.presenter_client_id = None
-                room.broadcast({"type": "presentation_state", "active": False, "presenterClientId": None})
+                room.stop_presentation()
             return
         if isinstance(parsed, Spotlight):
             event = {
@@ -1616,6 +2524,8 @@ class ShareService:
             elif peer.viewport:
                 peer.viewport = {**peer.viewport, **peer.identity()}
             room.presence()
+            if isinstance(self.hub, ShareRoomHub):
+                self.hub.publish_peer_upsert(room.share["id"], peer)
         else:
             broadcast = {**parsed.model_dump(exclude_none=True), **peer.identity()}
             frame = _encode_frame(broadcast)
@@ -1624,6 +2534,8 @@ class ShareService:
                 return
             if isinstance(parsed, ViewportUpdate):
                 peer.viewport = broadcast
+                if isinstance(self.hub, ShareRoomHub):
+                    self.hub.publish_peer_upsert(room.share["id"], peer)
             viewer = None
             if isinstance(parsed, StrokeLive):
                 viewer = room.private_layers.get(parsed.layerId, room.private_strokes.get(parsed.strokeId))
@@ -1632,7 +2544,7 @@ class ShareService:
                     return
                 if viewer is None and parsed.layerId is None and peer.user_id in room.private_layers.values():
                     viewer = peer.user_id
-            room.broadcast(frame, except_peer=peer, viewer=viewer)
+            room.enqueue_ephemeral(peer, broadcast, viewer=viewer, frame=frame)
 
     async def _p2p(self, room: _Room, peer: _Participant, message: dict) -> None:
         kind = message["type"]
@@ -1664,6 +2576,8 @@ class ShareService:
 
             if kind == "p2p_have":
                 peer.available_blobs = set(hashes)
+                if isinstance(self.hub, ShareRoomHub):
+                    self.hub.publish_peer_upsert(room.share["id"], peer)
                 room.broadcast({
                     "type": kind, "fromPeerId": peer.client_id, "blobHashes": sorted(hashes),
                 }, except_peer=peer)
@@ -1676,6 +2590,10 @@ class ShareService:
                     request["requestId"] = message["requestId"]
                 peers = [candidate.client_id for candidate in room.peers.values()
                          if candidate is not peer and not candidate.closing and blob_hash in candidate.available_blobs]
+                if isinstance(self.hub, ShareRoomHub):
+                    for remote in self.hub.remote_peers(room.share["id"]).values():
+                        if remote.client_id not in room.peers and blob_hash in remote.available_blobs:
+                            peers.append(remote.client_id)
                 reply_frame = _encode_frame({"type": "p2p_peers", **request, "peerIds": peers})
                 broadcast_frame = _encode_frame({"type": kind, **request, "fromPeerId": peer.client_id})
                 if not reply_frame.fits or not broadcast_frame.fits:
@@ -1686,7 +2604,12 @@ class ShareService:
             else:
                 to_id = message.get("toPeerId")
                 target = room.peers.get(to_id) if isinstance(to_id, str) else None
-                if target is None or target is peer or target.closing:
+                remote_target = (
+                    self.hub.remote_peers(room.share["id"]).get(to_id)
+                    if isinstance(to_id, str) and target is None and isinstance(self.hub, ShareRoomHub)
+                    else None
+                )
+                if (target is None and remote_target is None) or target is peer or (target is not None and target.closing):
                     self._socket_error(peer, "peer_not_found", "Peer is not connected to this room")
                     return
                 transfer_id = message.get("transferId")
@@ -1701,11 +2624,18 @@ class ShareService:
                 if not relay_frame.fits:
                     self._socket_error(peer, "invalid-message", "Message exceeds the room frame size limit")
                     return
-                target.send(relay_frame)
+                if target is not None:
+                    target.send(relay_frame)
+                else:
+                    self.hub.publish_room_direct(room.share["id"], to_id, relay_frame.message)
 
     async def _read_socket(self, websocket: WebSocket, room: _Room, peer: _Participant, operation_model) -> None:
         while not peer.closing:
-            packet = await websocket.receive()
+            try:
+                packet = await asyncio.wait_for(websocket.receive(), timeout=_SOCKET_IDLE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                peer.close(4000)
+                return
             if peer.closing or packet["type"] == "websocket.disconnect":
                 return
             if not _active(room.share):
@@ -1743,6 +2673,9 @@ class ShareService:
             elif kind in _P2P_SIGNALS:
                 await self._p2p(room, peer, message)
             else:
+                if kind in {"cursor", "stroke-live", "laser", "viewport"}:
+                    if not peer.allow_ephemeral(kind, message.get("phase")):
+                        continue
                 self._ephemeral(room, peer, message)
 
     async def connect(
@@ -1751,6 +2684,7 @@ class ShareService:
         headers = [(key.lower().encode("ascii"), value.encode("ascii")) for key, value in _PRIVACY_HEADERS.items()]
         await websocket.accept(headers=headers if token is not None else None)
         room = peer = reader = writer = None
+        room_slot = None
         try:
             account = await run_in_threadpool(resolve_ws_owner, websocket)
             if isawaitable(account):
@@ -1813,11 +2747,17 @@ class ShareService:
                     avatar_url = await run_in_threadpool(self._member_avatar, account)
                 if avatar_url is None:
                     avatar_url = _sanitize_avatar_url(websocket.query_params.get("avatarUrl"))
+                admission = {}
+                if isinstance(self.hub, ShareRoomHub) and self.hub.broker.is_shared:
+                    room_slot, client_id = await self.hub.reserve_slot(share_id, websocket.query_params.get("clientId", ""))
+                    admission["reserved_client_id"] = client_id
                 room, peer = self.hub.join(
                     websocket, share, scope, role, session_expires_at, latest_cursor=latest_cursor,
                     catch_up_truncated=truncated, account=account, author_name=author_name, avatar_url=avatar_url,
-                    via_token=token is not None,
+                    via_token=token is not None, **admission,
                 )
+                if room_slot is not None:
+                    self.hub.track_slot(share_id, room_slot, peer)
                 self._room_privacy(room, scope.privacy)
                 writer = asyncio.create_task(self._write_socket(websocket, room, peer))
                 if share.get("link_access") is not None:
@@ -1841,7 +2781,13 @@ class ShareService:
             if peer.closing and writer not in done:
                 await writer
         except HTTPException as exc:
-            await websocket.close({401: 4401, 403: 4403, 404: 4404, 429: 4429}.get(exc.status_code, 4404))
+            code = {401: 4401, 403: 4403, 404: 4404, 429: 4429, 503: 1013}.get(exc.status_code, 4404)
+            close = websocket.close(code, reason="room_full") if exc.status_code == 429 and exc.detail == "Room is full" \
+                else websocket.close(code)
+            try:
+                await asyncio.wait_for(close, timeout=_SOCKET_CLOSE_TIMEOUT_SECONDS)
+            except (WebSocketDisconnect, TimeoutError, OSError):
+                pass
         except (WebSocketDisconnect, TimeoutError, OSError):
             pass
         finally:
@@ -1851,6 +2797,8 @@ class ShareService:
             for task in tasks:
                 task.cancel()
             with CancelScope(shield=True):
+                if room_slot is not None:
+                    await self.hub.release_slot(share_id, room_slot)
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     def _member_name(self, account):
@@ -1869,10 +2817,10 @@ def register_share_routes(
     app: FastAPI, db: Database, owner, *, resolve_ws_owner, blob_response: Callable, operation_model,
     hub=None, sync_service=None,
 ) -> ShareService:
-    from .share_bundle import ShareBundleStore, build_share_chunk_response, negotiate_share_encoding
+    from .share_bundle import SHARE_CHUNK_VARY, ShareBundleStore, build_share_chunk_response, negotiate_share_encoding
 
     service = app.state.share_service = ShareService(db, hub, sync_service)
-    bundles = ShareBundleStore(service)
+    bundles = app.state.share_bundle_store = ShareBundleStore(service, getattr(app.state, "media_storage", None))
 
     # Wrap the send callable so even handled errors and streaming responses carry the headers.
     class SharePrivacyMiddleware:
@@ -1888,7 +2836,7 @@ def register_share_routes(
             path = request.url.path
             public = path.startswith(("/api/share/", "/s/"))
             with_share_header = SHARE_TOKEN_HEADER in request.headers and (
-                path.startswith(("/api/blobs/", "/api/compute/"))
+                path.startswith(("/api/blobs/", "/api/thumbnails/", "/api/compute/"))
                 or path in {"/api/ocr", "/api/math/eval", "/api/internal/edge-auth"}
             )
             if not (public or with_share_header):
@@ -1903,7 +2851,14 @@ def register_share_routes(
                     response.raw_headers = list(message.get("headers", ()))
                     cache_control = response.headers.get("Cache-Control")
                     service.apply_share_privacy_headers(response)
-                    if getattr(request.state, "share_bundle_immutable", False) and cache_control:
+                    preserve_cache = (
+                        getattr(request.state, "share_bundle_immutable", False)
+                        or (
+                            getattr(request.state, "share_blob_immutable", False)
+                            and message.get("status") in (200, 206, 304)
+                        )
+                    )
+                    if preserve_cache and cache_control:
                         response.headers["Cache-Control"] = cache_control
                     message = {**message, "headers": response.raw_headers}
                 await send(message)
@@ -2006,12 +2961,16 @@ def register_share_routes(
             "title": scope.workspace.get("title", "") if unlocked or share.get("link_access") is None else "",
             "requiresPassword": share["password_hash"] is not None,
             "unlocked": unlocked,
-            "activeCount": len(participants), "participants": participants,
+            "activeCount": len(participants), "maxParticipants": service.hub.max_participants, "participants": participants,
         }
 
     @app.post("/api/share/{token}/unlock", dependencies=public_access)
     def unlock_share(token: str, request: Request, body: UnlockShare):
         return service.unlock(request, token, body.password)
+
+    @app.post("/api/share/{token}/ops", dependencies=public_access)
+    async def submit_share_op(token: str, request: Request, body: SubmitShareOp):
+        return await service.submit_share_operation(request, token, body, operation_model)
 
     @app.get("/api/share/{token}/bootstrap", dependencies=public_access)
     async def share_bootstrap(token: str, request: Request):
@@ -2047,10 +3006,24 @@ def register_share_routes(
     @app.get("/api/share/{token}/bundle/chunk/{sha256}", dependencies=public_access)
     def share_bundle_chunk(
         token: str, sha256: str, request: Request, encoding: Literal["identity", "gzip", "zstd"] | None = None,
+        presign: bool = False,
     ):
         share = service.authorize_share(request, token=token)
         viewer = request.state.share_viewer
         selected = negotiate_share_encoding(",".join(request.headers.getlist("accept-encoding")), encoding)
+        if presign and request.method == "GET" and "range" not in request.headers:
+            signed = bundles.presign_chunk(share, sha256, selected, viewer, ttl=share_signed_url_ttl_seconds())
+            if signed is not None:
+                return JSONResponse(
+                    {
+                        "direct": True,
+                        "url": signed.url,
+                        "expires_at": signed.expires_at,
+                        "supports_range": signed.supports_range,
+                        "encoding": selected,
+                    },
+                    headers={"Vary": SHARE_CHUNK_VARY, "Cache-Control": "private, no-store"},
+                )
         compressed_gzip = selected == "gzip"
         data = (bundles.chunk_gzip(share, sha256, viewer) if compressed_gzip
                 else bundles.chunk(share, sha256, viewer))
@@ -2061,9 +3034,9 @@ def register_share_routes(
 
     @app.head("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
     @app.get("/api/share/{token}/blobs/{sha256}", dependencies=public_access)
-    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool = False):
+    def share_blob(token: str, sha256: Sha256, request: Request, redirect: bool | None = None):
         share = service.authorize_share_blob(request, sha256, token=token)
-        if redirect and request.method == "GET":
+        if request.method == "GET" and should_redirect_blob(request, redirect):
             transfer = getattr(blob_response, "__self__", None)
             download = getattr(transfer, "download", None)
             if download is not None:
@@ -2075,7 +3048,10 @@ def register_share_routes(
                         signed["url"], status_code=302,
                         headers={"ETag": f'"{sha256}"', "Accept-Ranges": "bytes", "Cache-Control": "private, no-store"},
                     )
-        return blob_response(sha256, request, share["blob_owner"], head_only=request.method == "HEAD")
+        response = blob_response(sha256, request, share["blob_owner"], head_only=request.method == "HEAD")
+        if response.status_code in (200, 206, 304):
+            request.state.share_blob_immutable = True
+        return response
 
     @app.websocket("/api/share/{token}/ws")
     async def public_ws(websocket: WebSocket, token: str):

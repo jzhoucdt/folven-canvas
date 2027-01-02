@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { Pipette, X } from 'lucide-react';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { usePopoverFocus } from '../ui/glass/usePopoverFocus';
+import { useRovingTabindex } from '../ui/glass/useRovingTabindex';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import {
   PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, PRISM_STOPS, buildInkLensGradient, contrastTextColor, normalizeHex,
@@ -9,9 +11,11 @@ import {
 } from './colorWheelPalette';
 import { PANEL_GAP, topSafeEdge, useDarkPenSurface } from './penBoxShared';
 import { useRadialWheelInput } from './usePenBoxController';
+import { usePresence } from './usePresence';
 import './opticalColorPopover.css';
 
 export interface OpticalColorPopoverProps {
+  open?: boolean;
   color: string;
   recentColors: readonly string[];
   isEditingSelection?: boolean;
@@ -50,10 +54,12 @@ function track(channel: Channel, { h, s, l }: Hsl) {
 const percent = (angle: number) => `${(angle - PRISM_ANGLE_MIN) / span * 100}%`;
 const spectrum = `linear-gradient(to right in srgb, ${PRISM_STOPS.map(({ angle, hex }) => `${hex} ${percent(angle)}`).join(', ')})`;
 
-function usePlacement(anchor: OpticalColorPopoverProps['anchorRect'], side: OpticalColorPopoverProps['preferredSide']) {
+function usePlacement(anchor: OpticalColorPopoverProps['anchorRect'], side: OpticalColorPopoverProps['preferredSide'], active: boolean) {
   const panel = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    const element = panel.current!;
+    if (!active) return;
+    const element = panel.current;
+    if (!element) return;
     const place = () => {
       const safe = topSafeEdge();
       element.style.maxHeight = `${window.innerHeight - safe - PANEL_GAP}px`;
@@ -84,16 +90,17 @@ function usePlacement(anchor: OpticalColorPopoverProps['anchorRect'], side: Opti
       observer?.disconnect();
       window.removeEventListener('resize', place);
     };
-  }, [anchor, side]);
+  }, [anchor, side, active]);
   useRadialWheelInput(panel, (input) => {
     if (panel.current) panel.current.scrollTop += normalizeWheelDelta(input.deltaY, input.deltaMode);
   });
   return panel;
 }
 
-export function OpticalColorPopover({ color, recentColors, isEditingSelection, anchorRect, preferredSide,
+export function OpticalColorPopover({ open = true, color, recentColors, isEditingSelection, anchorRect, preferredSide,
   onSelectColor, onPreviewColor, onClose }: OpticalColorPopoverProps) {
-  const panel = usePlacement(anchorRect, preferredSide);
+  const panel = usePlacement(anchorRect, preferredSide, open);
+  const { mounted, phase } = usePresence(open, panel);
   const darkTone = useDarkPenSurface();
   const [picking, setPicking] = useState(false);
   const current = normalizeHex(color) ?? '#000000';
@@ -117,25 +124,34 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
     callbacks.current.onPreviewColor?.(null);
   }
 
-  useEffect(() => {
-    if (picking) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
+  usePopoverFocus(panel, {
+    open: open && mounted && phase !== 'exiting',
+    escapeDisabled: picking,
+    onEscape: () => {
       cancelDrag();
       setText(null);
       callbacks.current.onClose();
-    };
-    window.addEventListener('keydown', escape, true);
+    },
+  });
+
+  const tabRoving = useRovingTabindex({
+    count: tabs.length,
+    activeIndex: tabs.indexOf(mode),
+    orientation: 'horizontal',
+    onActivate: (index) => {
+      cancelDrag();
+      setMode(tabs[index]);
+    },
+  });
+
+  useEffect(() => {
     window.addEventListener('blur', cancelDrag);
     return () => {
-      window.removeEventListener('keydown', escape, true);
       window.removeEventListener('blur', cancelDrag);
       if (drag.current) callbacks.current.onPreviewColor?.(null);
       drag.current = null;
     };
-  }, [picking]);
+  }, []);
 
   function commit(next: typeof ink) {
     cancelDrag();
@@ -207,9 +223,12 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
       onClick={() => commit(quick ? inkState(hex) : inkState(hex, ink.base, ink.angle))} />;
   }
 
+  if (!mounted) return null;
+  const exiting = phase === 'exiting';
   return <>
-    <LiquidSurface ref={panel} tier="surface" bucket="lg-refract-card" darkTone={darkTone} className="optical-color-popover"
-      data-ink-pen-ui="color-popover" data-wheel-zone="color-wheel" role="dialog" aria-label="调色板" inert={picking}>
+    <LiquidSurface ref={panel} tabIndex={-1} tier="surface" bucket="lg-refract-card" darkTone={darkTone} className="optical-color-popover"
+      data-ink-pen-ui="color-popover" data-wheel-zone="color-wheel" data-presence={phase} role="dialog" aria-label="调色板"
+      aria-hidden={exiting ? true : undefined} inert={picking || exiting}>
       <div className="ocp-header">
         <span className="ocp-sample" style={{ background: ink.selected }} />
         <div className="ocp-readout">
@@ -229,8 +248,10 @@ export function OpticalColorPopover({ color, recentColors, isEditingSelection, a
         <button type="button" aria-label="画布吸管取色" title="画布吸管取色" onClick={() => { cancelDrag(); setPicking(true); }}><Pipette size={17} /></button>
         <button type="button" aria-label="关闭颜色面板" onClick={onClose}><X size={16} /></button>
       </div>
-      <div className="ocp-tabs" role="tablist" aria-label="取色模式">
-        {tabs.map((tab) => <button type="button" key={tab} role="tab" aria-selected={mode === tab}
+      <div className="ocp-tabs" role="tablist" aria-label="取色模式" aria-orientation="horizontal">
+        {tabs.map((tab, index) => <button type="button" key={tab} ref={tabRoving.setItemRef(index)} role="tab"
+          tabIndex={tabRoving.getTabIndex(index)} aria-selected={mode === tab}
+          onKeyDown={(event) => tabRoving.onKeyDown(event, index)}
           onClick={() => { cancelDrag(); setMode(tab); }}>{tab}</button>)}
       </div>
       <div role="tabpanel" aria-label={mode} className="ocp-panel">

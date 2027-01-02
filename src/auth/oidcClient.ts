@@ -1,4 +1,5 @@
 import { normalizeSyncUrl, SyncHttpError, type AuthSession } from '../sync/syncClient';
+import { t } from '../i18n';
 
 export interface OidcConfig {
   enabled: boolean;
@@ -24,7 +25,7 @@ interface OidcCallback {
 }
 
 const pkceKey = 'inkos.oidc.pkce';
-const storageUnavailableMessage = '无法访问浏览器会话存储，请启用 Cookie/存储权限或关闭无痕模式后重试统一身份登录';
+const storageUnavailableMessage = () => t('auth.oidc.sessionStorageUnavailable');
 export const oidcCallbackPath = '/auth/oidc/callback';
 
 export function resolveOidcRedirectUri(platform: 'web' | 'tauri'): string {
@@ -60,7 +61,7 @@ export async function startOidcAuthorize(serverUrl: string, redirectUri: string,
     try {
       window.sessionStorage.setItem(pkceKey, JSON.stringify({ state, codeVerifier, serverUrl: normalizeSyncUrl(serverUrl) }));
     } catch {
-      throw new Error(storageUnavailableMessage);
+      throw new Error(storageUnavailableMessage());
     }
   }
   return result;
@@ -78,18 +79,18 @@ export function consumeOidcRedirect(url: URL, platform: 'web' | 'tauri'): { serv
   try {
     stored = window.sessionStorage.getItem(pkceKey);
   } catch {
-    throw new Error(storageUnavailableMessage);
+    throw new Error(storageUnavailableMessage());
   }
   const invalid = new Error('统一身份登录已失效，请重新登录');
   if (url.href.split(/[?#]/)[0] !== redirectUri || !stored || !state) throw invalid;
-  let pending;
-  try { pending = JSON.parse(stored); } catch { throw invalid; }
+  let pending: Record<string, unknown>;
+  try { pending = JSON.parse(stored) as Record<string, unknown>; } catch { throw invalid; }
   if (pending?.state !== state || typeof pending.codeVerifier !== 'string' || !pending.codeVerifier ||
       typeof pending.serverUrl !== 'string') throw invalid;
   try {
     window.sessionStorage.removeItem(pkceKey);
   } catch {
-    // Best-effort cleanup after PKCE state has been verified.
+    // PKCE state has been verified, so storage cleanup is best-effort.
   }
   if (url.searchParams.has('error')) throw new Error('统一身份登录未完成，请重试');
   const code = url.searchParams.get('code');

@@ -1,9 +1,13 @@
+import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 
 export const MAX_PDF_RASTER_PIXELS = 8_000_000;
 export const MAX_PDF_RASTER_EDGE = 8192;
 export const MAX_PDF_RASTER_IN_FLIGHT = 2;
 export const MAX_PDF_POOL_PIXELS = 48_000_000;
+const RGBA_BYTES_PER_PIXEL = 4;
+const GPU_BYTES_PER_PIXEL = RGBA_BYTES_PER_PIXEL * GPU_CANVAS_MEMORY_MULTIPLIER;
 
 export enum PdfRasterPriority {
   CachedPreview = -1,
@@ -43,12 +47,32 @@ export class PdfRasterPool {
   private readonly retained = new Map<PdfRasterSurface, { pixels: number; dispose: DisposeRaster }>();
   private pumpScheduled = false;
   private unsubscribeFreeze?: () => void;
+  private pixelLimit: number;
+  private replacementLimit: number;
 
   constructor(
     readonly maxInFlight: number,
-    readonly maxPixels: number,
-    readonly replacementPixels: number,
-  ) {}
+    maxPixels: number,
+    replacementPixels: number,
+    private readonly scheduleIdleTrim?: () => void,
+  ) {
+    this.pixelLimit = maxPixels;
+    this.replacementLimit = replacementPixels;
+  }
+
+  get maxPixels(): number { return this.pixelLimit; }
+  get replacementPixels(): number { return this.replacementLimit; }
+
+  setMaxPixels(maxPixels: number, replacementPixels = this.replacementLimit): void {
+    const shrank = maxPixels < this.pixelLimit;
+    this.pixelLimit = maxPixels;
+    this.replacementLimit = replacementPixels;
+    if (shrank) {
+      const { inFlightPixels } = this.usage;
+      this.evictToBytes(Math.max(0, maxPixels - Math.max(this.replacementPixels, inFlightPixels)) * RGBA_BYTES_PER_PIXEL);
+    }
+    this.wake();
+  }
 
   get usage() {
     let retainedPixels = 0;
@@ -65,7 +89,9 @@ export class PdfRasterPool {
   }
 
   setPriority(surface: PdfRasterSurface, priority: PdfRasterPriority) {
+    const becameEvictable = surface.priority >= PdfRasterPriority.Visible && priority < PdfRasterPriority.Visible;
     surface.priority = priority;
+    if (becameEvictable && this.retained.has(surface)) this.scheduleIdleTrim?.();
     this.wake();
   }
 
@@ -82,6 +108,9 @@ export class PdfRasterPool {
       this.retained.delete(from);
     }
     this.retained.set(to, { pixels: raster.pixels, dispose });
+    if (from.priority >= PdfRasterPriority.Visible && to.priority < PdfRasterPriority.Visible) {
+      this.scheduleIdleTrim?.();
+    }
     this.wake();
     return true;
   }
@@ -110,9 +139,11 @@ export class PdfRasterPool {
       const retain = (dispose: DisposeRaster) => {
         signal.throwIfAborted();
         if (!surface || !job.pixels || !this.active.has(job)) throw new Error('No active PDF raster to retain');
+        const grew = job.pixels > (this.retained.get(surface)?.pixels ?? 0);
         this.drop(surface, false);
         this.retained.set(surface, { pixels: job.pixels, dispose });
         job.pixels = 0;
+        if (grew) this.scheduleIdleTrim?.();
       };
       const cancelQueued = () => {
         const index = this.queue.indexOf(job);
@@ -126,6 +157,35 @@ export class PdfRasterPool {
       this.wake();
     });
     return { promise };
+  }
+
+  evictToBytes(targetBytes: number, deadlineMs = Number.POSITIVE_INFINITY): number {
+    const retainedBytes = this.usage.retainedPixels * RGBA_BYTES_PER_PIXEL;
+    if (retainedBytes <= targetBytes) return 0;
+
+    const activeSurfaces = new Set<PdfRasterSurface>();
+    for (const running of this.active) {
+      if (running.surface) activeSurfaces.add(running.surface);
+    }
+
+    const candidates: PdfRasterSurface[] = [];
+    for (const surface of this.retained.keys()) {
+      if (activeSurfaces.has(surface) || surface.priority >= PdfRasterPriority.Visible) continue;
+      candidates.push(surface);
+    }
+    candidates.sort((a, b) => a.priority - b.priority);
+
+    let freedBytes = 0;
+    for (const surface of candidates) {
+      if (retainedBytes - freedBytes <= targetBytes) break;
+      if (performance.now() >= deadlineMs) break;
+      const raster = this.retained.get(surface);
+      if (!raster || surface.priority >= PdfRasterPriority.Visible) continue;
+      this.drop(surface, true);
+      freedBytes += raster.pixels * RGBA_BYTES_PER_PIXEL;
+    }
+    if (freedBytes > 0) this.wake();
+    return freedBytes;
   }
 
   private drop(surface: PdfRasterSurface, evicted: boolean) {
@@ -209,13 +269,44 @@ export class PdfRasterPool {
   }
 }
 
-export const pdfRasterPool = new PdfRasterPool(MAX_PDF_RASTER_IN_FLIGHT, MAX_PDF_POOL_PIXELS, MAX_PDF_RASTER_PIXELS);
+export const pdfRasterPool = new PdfRasterPool(
+  MAX_PDF_RASTER_IN_FLIGHT,
+  getHostMemoryBudgets().pdfPixels,
+  getHostMemoryBudgets().pdfPagePixels,
+  () => {
+    if (pdfRasterPool.usage.retainedPixels > getHostMemoryBudgets().idlePdfPixels) canvasMemoryGovernor.scheduleIdleTrim();
+  },
+);
+subscribeHostMemoryTier((tier) => {
+  const { pdfPixels, pdfPagePixels } = getHostMemoryBudgets(tier);
+  pdfRasterPool.setMaxPixels(pdfPixels, pdfPagePixels);
+  canvasMemoryGovernor.scheduleIdleTrim();
+});
 
-export function pdfRasterSize(width: number, height: number, dpr: number) {
+function evictPdfRastersToBytes(targetBytes: number, deadlineMs: number): number {
+  return pdfRasterPool.evictToBytes(targetBytes / GPU_CANVAS_MEMORY_MULTIPLIER, deadlineMs)
+    * GPU_CANVAS_MEMORY_MULTIPLIER;
+}
+
+canvasMemoryGovernor.register({
+  id: 'pdf-raster-pool',
+  tier: 2,
+  getBytes: () => pdfRasterPool.usage.totalPixels * GPU_BYTES_PER_PIXEL,
+  idleTrim: {
+    get targetBytes() { return getHostMemoryBudgets().idlePdfPixels * GPU_BYTES_PER_PIXEL; },
+    evictToBytes: evictPdfRastersToBytes,
+  },
+  evict: (targetReductionBytes, _pressure, deadlineMs) => {
+    const retainedBytes = pdfRasterPool.usage.retainedPixels * GPU_BYTES_PER_PIXEL;
+    return evictPdfRastersToBytes(Math.max(0, retainedBytes - targetReductionBytes), deadlineMs);
+  },
+});
+
+export function pdfRasterSize(width: number, height: number, dpr: number, pixelLimit = MAX_PDF_RASTER_PIXELS) {
   const density = Math.min(Math.max(1, dpr || 1), MAX_PDF_RASTER_EDGE / Math.max(width, height, 1),
-    Math.sqrt(MAX_PDF_RASTER_PIXELS / Math.max(1, width * height)));
+    Math.sqrt(pixelLimit / Math.max(1, width * height)));
   const extent = (length: number, scale: number) => Math.min(MAX_PDF_RASTER_EDGE, Math.max(1, Math.ceil(length * scale)));
-  const fits = (scale: number) => extent(width, scale) * extent(height, scale) <= MAX_PDF_RASTER_PIXELS;
+  const fits = (scale: number) => extent(width, scale) * extent(height, scale) <= pixelLimit;
   let scale = density;
   if (!fits(scale)) {
     // Test the rounded dimensions while preserving a single uniform render scale.

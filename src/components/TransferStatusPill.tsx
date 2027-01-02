@@ -3,8 +3,9 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import { useCollabStore } from '../store/collabStore';
 import { formatTransferBytes, formatTransferSpeed, transferDisplayName, useTransferStore, type PdfOpenError, type TransferItem } from '../store/transferStore';
 import { useInkStore } from '../store/useInkStore';
+import { formatCanvasError } from '../sync/formatCanvasError';
 import { formatSyncStage, type SyncProgressState } from '../sync/syncProgress';
-import { useSyncDisplay } from '../sync/syncDisplay';
+import { useSyncDisplay, type ManualSyncResult } from '../sync/syncDisplay';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { SyncPanel } from './SyncPanel';
@@ -17,7 +18,7 @@ interface TransferStatusPillProps {
   syncStatus?: string;
   syncDiagnostic?: string[];
   syncProgress?: SyncProgressState;
-  onSync?(): void;
+  onSync?(): void | string | ManualSyncResult | Promise<void | string | ManualSyncResult>;
   onCancelSync?(): void;
 }
 
@@ -37,15 +38,48 @@ function channelLabel(item: TransferItem): string {
 function readableTransferError(error?: string): string {
   if (error && /failed to fetch/i.test(error)) return '网络连接中断，请检查网络后重试';
   if (error && classifyNetworkError(error)) return formatNetworkError(error);
-  if (error && /failed to fetch|network(?: error| failure)?|load failed|offline/i.test(error)) {
+  if (error && /network(?: error| failure)?|load failed|offline/i.test(error)) {
     return '网络连接中断，请检查网络后重试';
   }
-  return error || '传输失败';
+  return formatCanvasError(error, '传输失败');
 }
 
 const roomSourceVisibleMs = 5000;
 const transferRingRadius = 14.25;
 const transferRingLength = 2 * Math.PI * transferRingRadius;
+
+function windowHasFocus() {
+  return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+}
+
+function SyncingTransferRing() {
+  const [paused, setPaused] = useState(() =>
+    typeof document === 'undefined' || document.visibilityState !== 'visible' || !windowHasFocus());
+  useEffect(() => {
+    let focused = windowHasFocus();
+    const update = () => setPaused(!focused || document.visibilityState !== 'visible');
+    const focus = () => { focused = true; update(); };
+    const blur = () => { focused = false; update(); };
+    window.addEventListener('focus', focus);
+    window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', update);
+    update();
+    return () => {
+      window.removeEventListener('focus', focus);
+      window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, []);
+
+  return <span className="transfer-pill-ring-layer" aria-hidden="true">
+    <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none"
+      style={{ animationPlayState: paused ? 'paused' : 'running' }}>
+      <circle className="transfer-pill-ring-value" cx="16" cy="16" r={transferRingRadius} stroke="currentColor"
+        strokeWidth="1.5" strokeLinecap="round" transform="rotate(-90 16 16)"
+        strokeDasharray={`15 ${transferRingLength - 15}`} />
+    </svg>
+  </span>;
+}
 
 function subscribeToNetwork(onChange: () => void) {
   window.addEventListener('online', onChange);
@@ -102,14 +136,16 @@ function progressText(item: TransferItem, percent: number) {
   return item.totalBytes > 0 ? `${percent}% · ${bytes}` : bytes;
 }
 
-function SyncButton({ onSync }: { onSync?: () => void }) {
+function SyncButton({ onSync, busy, onClick }: { onSync?: TransferStatusPillProps['onSync']; busy?: boolean; onClick(): void }) {
   return <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
-    disabled={!onSync} onClick={onSync}>
-    <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />立即同步
+    disabled={!onSync} onClick={onClick}>
+    <RefreshCw className={busy ? 'transfer-sync-spin' : undefined} size={12} strokeWidth={1.5} aria-hidden="true" />立即同步
   </LiquidPillButton>;
 }
 
 function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?: PdfOpenError | null }) {
+  const [pendingAction, setPendingAction] = useState<'local-only' | 'retry'>();
+  const [actionError, setActionError] = useState<{ item: TransferItem; message: string }>();
   const percent = transferPercent(item);
   const unreadable = pdfOpenError && item.direction === 'download' && item.status === 'done'
     && (item.documentId === pdfOpenError.documentId || (item.sha256 && item.sha256 === pdfOpenError.sha256));
@@ -119,6 +155,21 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
   const name = transferDisplayName(item.name);
   const canRetry = !item.terminal || (item.errorCode === 'QUOTA_EXCEEDED' && Boolean(item.retry));
   const makeLocalOnly = item.terminal ? item.makeLocalOnly : undefined;
+
+  async function runRowAction(kind: 'local-only' | 'retry', action: TransferItem['retry'], fallback: string) {
+    if (!action || pendingAction) return;
+    setPendingAction(kind);
+    setActionError(undefined);
+    try {
+      await action();
+    } catch (error) {
+      const current = useTransferStore.getState().items[item.id];
+      if (current?.status === 'error') setActionError({ item: current, message: formatCanvasError(error, fallback) });
+    } finally {
+      setPendingAction(undefined);
+    }
+  }
+
   return <li className="transfer-queue-row" data-transfer-channel={item.channel} data-transfer-row-status={unreadable ? 'error' : item.status}>
     <div className="transfer-queue-row-heading">
       <Direction className="transfer-queue-direction" size={13} strokeWidth={1.5} aria-hidden="true" />
@@ -143,12 +194,16 @@ function TransferRow({ item, pdfOpenError }: { item: TransferItem; pdfOpenError?
         <span className="transfer-queue-error-message">{readableTransferError(item.error)}</span>
         {(makeLocalOnly || canRetry) && <div className="transfer-queue-error-actions">
           {makeLocalOnly && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm"
-            className="transfer-queue-action" onClick={() => { void Promise.resolve().then(makeLocalOnly).catch(() => undefined); }}>
-            改为仅本地
+            className="transfer-queue-action" disabled={Boolean(pendingAction)}
+            onClick={() => { void runRowAction('local-only', makeLocalOnly, '切换为仅本地失败，请重试'); }}>
+            {pendingAction === 'local-only' ? '处理中…' : '改为仅本地'}
           </LiquidPillButton>}
           {canRetry && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
-            disabled={!item.retry} onClick={() => { void Promise.resolve(item.retry?.()).catch(() => undefined); }}>重试</LiquidPillButton>}
+            disabled={!item.retry || Boolean(pendingAction)} onClick={() => { void runRowAction('retry', item.retry, '重试失败，请稍后再试'); }}>
+            {pendingAction === 'retry' ? '重试中…' : '重试'}
+          </LiquidPillButton>}
         </div>}
+        {actionError?.item === item && <p className="transfer-queue-action-error" role="alert">{actionError.message}</p>}
       </div>}
     </>}
   </li>;
@@ -168,6 +223,12 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
   const clearJustSynced = useTransferStore((state) => state.clearJustSynced);
   const [open, setOpen] = useState(false);
   const [diagnosticOpen, setDiagnosticOpen] = useState(false);
+  const [manualFeedback, setManualFeedback] = useState<{ kind: 'checking' | 'queued' | 'success' | 'error'; text: string }>();
+  const feedbackTimer = useRef<number | undefined>(undefined);
+  const wasSyncing = useRef(false);
+  const manualSyncToken = useRef(0);
+  const awaitingManualPromise = useRef(false);
+  const mounted = useRef(true);
   useNativeWebPaneOverlayFreeze(open);
   const anchor = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -222,12 +283,81 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     };
   }, [open, visible]);
 
-  if (!visible) return null;
-
   const failed = syncProgress?.stage === 'failed' || syncProgress?.aborted
     || syncErrorPrefixes.some((prefix) => syncStatus?.startsWith(prefix));
-  const syncing = syncingDocument || syncStatus?.startsWith('正在同步')
-    || Boolean(syncProgress && !['idle', 'done', 'pending'].includes(syncProgress.stage) && !failed);
+  const syncing = !failed && (syncingDocument || syncStatus?.startsWith('正在同步')
+    || Boolean(syncProgress && !syncProgress.conflictBlocked && !['idle', 'done', 'pending'].includes(syncProgress.stage)));
+
+  function clearFeedbackTimer() {
+    if (feedbackTimer.current !== undefined) window.clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = undefined;
+  }
+
+  function finishManualFeedback(result?: void | string | ManualSyncResult, stateFailed = false) {
+    clearFeedbackTimer();
+    const message = typeof result === 'string' ? result : undefined;
+    const resultObject = typeof result === 'object' && result !== null ? result : undefined;
+    if (message || stateFailed) {
+      setManualFeedback({ kind: 'error', text: message || syncStatus || '同步失败，请稍后重试' });
+    } else if (resultObject?.pendingChanges) {
+      setManualFeedback({ kind: 'error', text: `${resultObject.pendingChanges} 条更改待上传` });
+    } else if (resultObject?.repairedBlobs) {
+      setManualFeedback({ kind: 'success', text: `已同步 · 补传 ${resultObject.repairedBlobs} 个文件` });
+    } else {
+      setManualFeedback({ kind: 'success', text: '已同步 · 云端已是最新' });
+    }
+    feedbackTimer.current = window.setTimeout(() => setManualFeedback(undefined), 4000);
+  }
+
+  function requestManualSync() {
+    clearFeedbackTimer();
+    const token = ++manualSyncToken.current;
+    awaitingManualPromise.current = false;
+    wasSyncing.current = syncing;
+    setManualFeedback({ kind: syncing ? 'queued' : 'checking', text: syncing ? '已排队，当前完成后立即同步' : '正在检查云端同步…' });
+    try {
+      const result = onSync?.();
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        awaitingManualPromise.current = true;
+        void Promise.resolve(result as Promise<void | string | ManualSyncResult>).then((value) => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          awaitingManualPromise.current = false;
+          finishManualFeedback(value);
+        }).catch((error: unknown) => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          awaitingManualPromise.current = false;
+          finishManualFeedback(error instanceof Error ? error.message : String(error));
+        });
+      } else if (result !== undefined) finishManualFeedback(result as string | ManualSyncResult);
+      else if (!syncing) {
+        feedbackTimer.current = window.setTimeout(() => {
+          if (!mounted.current || manualSyncToken.current !== token) return;
+          finishManualFeedback(undefined, failed);
+        }, 0);
+      }
+    } catch (error) {
+      awaitingManualPromise.current = false;
+      finishManualFeedback(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  useEffect(() => {
+    if (!awaitingManualPromise.current && wasSyncing.current && !syncing &&
+      (manualFeedback?.kind === 'queued' || manualFeedback?.kind === 'checking')) {
+      finishManualFeedback(undefined, failed);
+    }
+    wasSyncing.current = syncing;
+  }, [syncing, failed]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearFeedbackTimer();
+    };
+  }, []);
+
+  if (!visible) return null;
   const conflictBlocked = syncProgress?.conflictBlocked;
   const settled = failed || syncProgress?.stage === 'done';
   const showBatch = settled || syncProgress?.stage === 'push';
@@ -239,9 +369,9 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     showPage && syncProgress.page !== undefined ? `第 ${syncProgress.page} 页 · ${syncProgress.pageOps ?? 0} 条` : '',
     syncProgress.reason,
     conflictBlocked ? '409 冲突 · 已阻断推送' : '',
-    syncing && syncProgress.elapsedSeconds !== undefined ? `已耗时 ${syncProgress.elapsedSeconds} 秒` : '',
     `重试次数 ${syncProgress.retries}`,
   ].filter(Boolean).join(' · ') : undefined;
+  const elapsed = syncing && syncProgress?.elapsedSeconds !== undefined ? `已耗时 ${syncProgress.elapsedSeconds} 秒` : undefined;
   const lastSyncText = lastSyncedAt === null ? '尚未同步' : `上次同步 ${new Date(lastSyncedAt).toLocaleString()}`;
   let state: 'active' | 'error' | 'syncing' | 'synced' | 'idle' = 'idle';
   let tone: 'upload' | 'cache' | undefined;
@@ -295,14 +425,20 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     title = label = '已同步';
   }
   if (state === 'idle') label = summary;
+  if (!label) label = summary;
+  let accessibleTitle = title;
   if (syncEntries && !pdfOpenError) {
     const isSyncSummary = state === 'syncing' || (state === 'error' && errorCount === 0);
-    title = isSyncSummary && label !== '离线' ? syncEntries : `${title} · ${syncEntries}`;
+    accessibleTitle = isSyncSummary && label !== '离线' ? syncEntries : `${title} · ${syncEntries}`;
+    title = elapsed ? `${accessibleTitle} · ${elapsed}` : accessibleTitle;
   }
-  if (!label) label = summary;
+  if (state === 'idle') accessibleTitle = label;
+  if (state === 'syncing') accessibleTitle = label.replace(/ · 已耗时 \d+ 秒$/, '');
 
   const syncIssue = failed || conflictBlocked;
-  const syncFeedback = syncEntries && <div className="transfer-queue-details transfer-queue-sync-progress" role="status">{syncEntries}</div>;
+  const syncFeedback = syncEntries && <div className="transfer-queue-details transfer-queue-sync-progress">
+    <span><span role="status">{syncEntries}</span>{elapsed && ` · ${elapsed}`}</span>
+  </div>;
   const syncIssueActions = syncIssue && <>
     {Boolean(syncDiagnostic?.length) && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
       aria-expanded={diagnosticOpen} onClick={() => setDiagnosticOpen((value) => !value)}>查看详情</LiquidPillButton>}
@@ -318,23 +454,24 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
 
   return <div className="ink-popover transfer-pill-anchor" ref={anchor}>
     <button ref={trigger} type="button" className="lg-control transfer-pill dynamic-status-pill" data-transfer-pill data-transfer-state={state}
-      data-transfer-tone={tone} data-transfer-channel={activeItem?.channel} title={title} aria-label={`${queueTitle} · ${title}`}
+      data-transfer-tone={tone} data-transfer-channel={activeItem?.channel} title={title} aria-label={`${queueTitle} · ${accessibleTitle}`}
       aria-expanded={open} aria-controls={open ? popoverId : undefined} onClick={() => setOpen(!open)}>
       <span className="lg-refract-backdrop" data-refract-bucket="pill-sm" aria-hidden="true" />
-      {state !== 'idle' && <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      {state !== 'idle' && state !== 'syncing' && <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
         <g transform="rotate(-90 16 16)">
           {state === 'active' && <circle cx="16" cy="16" r={transferRingRadius} strokeWidth="1.75" stroke="var(--lg-track-bg)" />}
           <circle className="transfer-pill-ring-value" cx="16" cy="16" r={transferRingRadius}
-            stroke="currentColor" strokeWidth={state === 'syncing' ? 1.5 : 1.75} strokeLinecap="round"
-            strokeDasharray={state === 'active' ? transferRingLength : state === 'syncing' ? `15 ${transferRingLength - 15}` : undefined}
+            stroke="currentColor" strokeWidth="1.75" strokeLinecap="round"
+            strokeDasharray={state === 'active' ? transferRingLength : undefined}
             strokeDashoffset={state === 'active' ? transferRingLength * (1 - percent / 100) : undefined}
             opacity={state === 'active' && percent === 0 ? 0 : undefined} />
         </g>
       </svg>}
       <Icon className="transfer-pill-icon" size={14} strokeWidth={1.5} aria-hidden="true" />
       {state === 'error' && <span className="transfer-pill-error-dot" aria-hidden="true" />}
-      <span className="sr-only">{label}{bytes ? ` · ${bytes}` : ''}{state !== 'active' && title !== label ? ` · ${title}` : ''}</span>
+      <span className="sr-only">{label}{bytes ? ` · ${bytes}` : ''}{state === 'error' && title !== label ? ` · ${title}` : ''}</span>
     </button>
+    {state === 'syncing' && <SyncingTransferRing />}
     {open && <LiquidSurface tier="control" bucket="lg-refract-card" id={popoverId}
       className="ink-popover-panel ink-popover-end transfer-queue-panel lg-popover-glass"
       role="group" aria-labelledby={titleId} data-transfer-popover>
@@ -351,10 +488,15 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
               if (currentItems[item.id]?.status === 'done') removeTransfer(item.id);
             }
           }}>清除已完成</LiquidPillButton>}
-          <SyncButton onSync={onSync} />
+          <SyncButton onSync={onSync} busy={manualFeedback?.kind === 'checking' || manualFeedback?.kind === 'queued'} onClick={requestManualSync} />
           {cancel}
           {syncIssueActions}
         </div>
+        {manualFeedback && <div className={`transfer-manual-feedback transfer-manual-feedback-${manualFeedback.kind}`} role={manualFeedback.kind === 'error' ? 'alert' : 'status'}>
+          {(manualFeedback.kind === 'checking' || manualFeedback.kind === 'queued') &&
+            <RefreshCw className="transfer-sync-spin" size={12} strokeWidth={1.5} aria-hidden="true" />}
+          <span>{manualFeedback.text}</span>
+        </div>}
         {syncFeedback}
         {diagnostic}
         <div className="transfer-queue-details">{!syncProgress && (!pdfOpenError || failed || syncing) && syncStatus && syncStatus !== lastSyncText && !(lastSyncedAt !== null && syncStatus === '尚未同步') && <span>{syncStatus}</span>}{syncDetails}</div>
@@ -369,10 +511,15 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
         <div className="transfer-queue-actions">
           {syncIssueActions}
           {cancel}
-          <SyncButton onSync={onSync} />
+          <SyncButton onSync={onSync} busy={manualFeedback?.kind === 'checking' || manualFeedback?.kind === 'queued'} onClick={requestManualSync} />
         </div>
+        {manualFeedback && <div className={`transfer-manual-feedback transfer-manual-feedback-${manualFeedback.kind}`} role={manualFeedback.kind === 'error' ? 'alert' : 'status'}>
+          {(manualFeedback.kind === 'checking' || manualFeedback.kind === 'queued') &&
+            <RefreshCw className="transfer-sync-spin" size={12} strokeWidth={1.5} aria-hidden="true" />}
+          <span>{manualFeedback.text}</span>
+        </div>}
       </div>}
-      <SyncPanel onResync={onSync} />
+      <SyncPanel onResync={() => { requestManualSync(); }} />
     </LiquidSurface>}
   </div>;
 }

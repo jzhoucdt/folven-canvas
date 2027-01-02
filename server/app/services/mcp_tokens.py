@@ -28,12 +28,15 @@ def _public(row):
     }
 
 
-def _limit_scope(scope, role):
+def limit_scope(scope, role):
     if role in ("viewer", "commenter"):
         return "read"
     if role == "editor":
         return ",".join(s for s in scope.split(",") if s not in ("admin", "write_any_layer")) or "read"
     return scope
+
+
+_limit_scope = limit_scope
 
 
 def verify_mcp_token(raw_token, db, acl_service):

@@ -1,11 +1,12 @@
 import { Link2, LoaderCircle, Palette, Trash2 } from 'lucide-react';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { InkCanvas } from '../canvas/InkCanvas';
-import { renderRegionCopyPng } from '../canvas/clipboard';
+import type { SelectionSubstrate } from '../canvas/clipboard';
 import { isDarkPaper, renderPaper, resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmRejection';
 import { stopFollowingViewport } from '../canvas/collabViewport';
 import { ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { useCollabStore } from '../store/collabStore';
@@ -17,6 +18,7 @@ import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import type { BBox, CanvasTargetId, PaperConfig, PdfClipCard, ReadingState } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { useEntityImageUrl } from '../sync/clipBlobStorage';
+import { getHostMemoryBudgets, getHostMemoryTier, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { clampMarginPx, MAX_PDF_MARGIN_PX } from './margin';
 import type { OrderedPdfPage } from './pdfPageOrder';
 import { capturePdfRegionToDataUrl, releaseCanvas } from './pdfClipCapture';
@@ -87,7 +89,6 @@ interface PdfPageFrameProps {
 const LINK_CLICK_SIZE = { width: 140, height: 60 };
 
 type Point = { x: number; y: number };
-type SubstrateRegion = { imageDataUrl: string; bounds: BBox; opacity?: number };
 interface ClipDrag {
   start: Point;
   lastLocal: Point;
@@ -146,7 +147,23 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   });
   const [inkMounted, setInkMounted] = useState(false);
   const showInk = hasContent || inkMounted || hasRemoteInk;
-  const activateInk = useCallback(() => flushSync(() => setInkMounted(true)), []);
+  const inkMountedRef = useRef(false);
+  const pointerInsideRef = useRef(false);
+  const interactingRef = useRef(false);
+  const setInkMountedState = useCallback((mounted: boolean) => {
+    inkMountedRef.current = mounted;
+    setInkMounted(mounted);
+  }, []);
+  const activateInk = useCallback(() => flushSync(() => setInkMountedState(true)), [setInkMountedState]);
+  const inViewport = frame.top < scrollViewport.top + scrollViewport.height && frame.top + frameHeight > scrollViewport.top &&
+    frameLeft < scrollViewport.left + scrollViewport.width && frameLeft + frameWidth > scrollViewport.left;
+  const releaseIdleInk = useCallback(() => {
+    if (hasContent || hasRemoteInk || (pointerInsideRef.current && inViewport) || interactingRef.current || (isActive && inViewport)) return;
+    if (inkMountedRef.current) setInkMountedState(false);
+  }, [hasContent, hasRemoteInk, inViewport, isActive, setInkMountedState]);
+  useEffect(() => {
+    releaseIdleInk();
+  }, [releaseIdleInk]);
   useLayoutEffect(() => showInk ? undefined : registerLazyTarget(targetId, activateInk), [activateInk, registerLazyTarget, showInk, targetId]);
   const reboxing = useInkStore((state) => !readOnly && state.reboxingLink?.targetId === targetId);
   const [loadedPage, setLoadedPage] = useState<{ pdf: PDFDocumentProxy; id: number; page: PDFPageProxy }>();
@@ -192,16 +209,18 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     minX: -margin / zoom, minY: 0, maxX: (frameWidth - margin) / zoom, maxY: frameHeight / zoom,
   }), [frameWidth, frameHeight, margin, zoom]);
   const viewport = useMemo(() => page?.getViewport({ scale: zoom }), [page, zoom]);
-  const baseDensity = useMemo(() => viewport ? pdfRasterSize(viewport.width, viewport.height, deviceDpr).density : 0, [viewport, deviceDpr]);
+  const pixelLimit = getHostMemoryBudgets(useSyncExternalStore(subscribeHostMemoryTier, getHostMemoryTier)).pdfPagePixels;
+  const baseDensity = useMemo(() => viewport ? pdfRasterSize(viewport.width, viewport.height, deviceDpr, pixelLimit).density : 0,
+    [viewport, deviceDpr, pixelLimit]);
   const detailEnabled = !resolvedPaper && !!viewport && baseVisible && ready && !rasterEvicted &&
     rasterPriority >= PdfRasterPriority.Visible;
   const previousDetail = useRef<{ viewport: NonNullable<typeof viewport>; deviceDpr: number; tile: PdfDetailTile } | null>(null);
   const detailTile = useMemo(() => detailEnabled && viewport ? computePdfDetailTile({
     contentLeft: frameLeft + margin, contentTop: frame.top, contentWidth: frame.contentWidth, contentHeight: frameHeight,
-    scrollViewport, deviceDpr, baseDensity,
+    scrollViewport, deviceDpr, baseDensity, pixelLimit,
     previous: previousDetail.current?.viewport === viewport && previousDetail.current.deviceDpr === deviceDpr
       ? previousDetail.current.tile : undefined,
-  }) : null, [baseDensity, detailEnabled, deviceDpr, frame.contentWidth, frame.top, frameHeight, frameLeft, margin, scrollViewport, viewport]);
+  }) : null, [baseDensity, detailEnabled, deviceDpr, frame.contentWidth, frame.top, frameHeight, frameLeft, margin, pixelLimit, scrollViewport, viewport]);
   useLayoutEffect(() => {
     previousDetail.current = viewport && detailTile ? { viewport, deviceDpr, tile: detailTile } : null;
   }, [detailTile, deviceDpr, viewport]);
@@ -211,7 +230,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   const linkContext = useSpatialLinkContext();
   const picking = !readOnly && (reboxing || (linkMode && Boolean(onLinkRegion)));
 
-  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SubstrateRegion | null> => {
+  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SelectionSubstrate | null> => {
     if (paper || !page || !baseVisible) return null;
     const viewport = page.getViewport({ scale: 1 });
     const clampedRect = {
@@ -299,7 +318,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     if (!host || (!page && !resolvedPaper)) return;
     const controller = new AbortController();
     const { width, height, density } = pdfRasterSize(viewport?.width ?? paperWidth,
-      viewport?.height ?? paperHeight, deviceDpr);
+      viewport?.height ?? paperHeight, deviceDpr, pixelLimit);
     const revision = `${width}x${height}:${paper ?? 'pdf'}:${JSON.stringify(paperConfig ?? null)}`;
     const backend: RasterBackend | undefined = resolvedPaper ? undefined : rasterBackend(pdf, pageId);
     const metadata: PreviewBitmapMetadata = { page: pageId, zoom, sourceSha, revision, backend };
@@ -397,7 +416,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       }
     });
     return () => controller.abort();
-  }, [pdf, docId, sourceSha, pageId, page, zoom, viewport, deviceDpr, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface]);
+  }, [pdf, docId, sourceSha, pageId, page, zoom, viewport, deviceDpr, pixelLimit, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface]);
 
   useLayoutEffect(() => () => pdfRasterPool.release(detailSurface), [detailEnabled, detailSurface, deviceDpr, viewport]);
 
@@ -544,7 +563,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   }
 
   function startClip(event: PointerEvent<HTMLDivElement>) {
-    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current || (event.pointerType === 'touch' && (palmRejection || !allowTouch))) return;
+    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current ||
+      (event.pointerType === 'touch' && isTouchBlockedBySettings({ palmRejection, allowMouseAndTouchDraw: allowTouch }, readStylusSeenSession()))) return;
     event.preventDefault();
     setClipError(false);
     setActiveTarget(targetId);
@@ -682,8 +702,17 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       data-zero-margin={margin === 0 || undefined}
       data-pdf-page-width={page ? frame.contentWidth / zoom : undefined} data-pdf-page-height={page ? frame.contentHeight / zoom : undefined}
       style={{ top: frame.top, width: frameWidth, height: frame.contentHeight }}
+      onPointerEnter={() => { pointerInsideRef.current = true; }}
+      onPointerLeave={(event) => {
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+        pointerInsideRef.current = false;
+        releaseIdleInk();
+      }}
+      onPointerUpCapture={() => { interactingRef.current = false; releaseIdleInk(); }}
+      onPointerCancelCapture={() => { interactingRef.current = false; releaseIdleInk(); }}
       onPointerDownCapture={(event) => {
         if (event.target instanceof HTMLElement && event.target.matches('[data-lazy-ink-placeholder], .pdf-margin-resize-handle')) return;
+        interactingRef.current = true;
         onActivate(pageNumber);
       }}>
       <div className="pdf-page-label">
@@ -732,7 +761,8 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
         finitePageBounds={finitePageBounds} onFiniteCanvasCountChange={setInkCanvasCount}
         onPan={onPan} onZoomChange={onZoomChange} onClipSource={onClipSource} onCaptureSubstrateRegion={captureSubstrateRegion} readOnly={readOnly} collabPage={pageNumber} />
         : <div className="pdf-ink-lazy-placeholder" data-lazy-ink-placeholder="true"
-          onPointerEnter={() => setInkMounted(true)} onPointerDown={startInk} />}
+          onPointerEnter={() => { pointerInsideRef.current = true; activateInk(); }}
+          onPointerDown={(event) => { interactingRef.current = true; startInk(event); }} />}
       {!readOnly && (isActive || resizingMargin) && <>
         <div ref={rightMarginHandle}
         className={`pdf-margin-resize-handle pdf-margin-resize-handle-right pdf-margin-handle${dialCoupled ? ' is-dial-coupled' : ''}`}

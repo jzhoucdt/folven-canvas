@@ -4,6 +4,7 @@ import { act, render, waitFor } from '@testing-library/react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasPageFrame } from '../../types/ink';
@@ -32,7 +33,7 @@ describe('canvas PDF page frame raster', () => {
     const cleanup = vi.fn();
     const getViewport = ({ scale }: { scale: number }) => ({ width: 400 * scale, height: 200 * scale });
     const renderPage = vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() }));
-    const getPage = vi.fn(async () => ({ getViewport, render: renderPage, cleanup }));
+    const getPage = vi.fn(async (pageNumber: number) => ({ pageNumber, getViewport, render: renderPage, cleanup }));
     const pdf = { numPages: 2, getPage } as unknown as PDFDocumentProxy;
     const destroy = vi.fn(async () => undefined);
     vi.mocked(loadPdf).mockReturnValue({ promise: Promise.resolve(pdf), destroy } as unknown as ReturnType<typeof loadPdf>);
@@ -69,11 +70,19 @@ describe('canvas PDF page frame raster', () => {
       expect(secondCanvas).toMatchObject({ width: 320, height: 160 });
       expect(previewBitmapCache.get(pageFrameBitmapKey(doc.id), frame.page)?.canvas).toBe(secondCanvas);
       expect(destroy).not.toHaveBeenCalled();
+
+      const sourceBytes = () => canvasMemoryGovernor.snapshot().subsystems['pdf-open-sources'].bytes;
+      const subscribedBytes = sourceBytes();
+      expect(subscribedBytes).toBeGreaterThan(0);
+      act(() => { canvasMemoryGovernor.trimIdleOffViewport(); });
+      expect(sourceBytes()).toBe(subscribedBytes);
+      expect(destroy).not.toHaveBeenCalled();
     } finally {
       unmount();
     }
     expect(previewBitmapCache.size).toBe(0);
     expect(pdfRasterPool.usage.totalPixels).toBe(0);
+    expect(canvasMemoryGovernor.snapshot().subsystems['pdf-open-sources'].bytes).toBe(0);
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 

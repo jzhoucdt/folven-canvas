@@ -19,8 +19,10 @@ export async function capturePdfRegionToDataUrl(pdf: PDFDocumentProxy, page: PDF
   const width = Math.max(1, rect.maxX - rect.minX);
   const height = Math.max(1, rect.maxY - rect.minY);
   const scale = computeClipCaptureScale(width, height, dpr);
-  const pixelWidth = Math.min(2800, Math.ceil(width * scale));
-  const pixelHeight = Math.min(2800, Math.ceil(height * scale));
+  const scaledWidth = width * scale;
+  const scaledHeight = height * scale;
+  const pixelWidth = Math.min(2800, Math.ceil(scaledWidth));
+  const pixelHeight = Math.min(2800, Math.ceil(scaledHeight));
   const releasePage = retainPdfPage(page);
   try {
     signal.throwIfAborted();
@@ -33,19 +35,28 @@ export async function capturePdfRegionToDataUrl(pdf: PDFDocumentProxy, page: PDF
         output.width = pixelWidth;
         output.height = pixelHeight;
         try {
+          const ctx = output.getContext('2d');
+          if (ctx && typeof ctx.fillRect === 'function') {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, pixelWidth, pixelHeight);
+          }
           const raster = getRaster?.();
           const pageSize = raster && page.getViewport({ scale: 1 });
           const scaleX = raster && pageSize ? raster.width / pageSize.width : 0;
           const scaleY = raster && pageSize ? raster.height / pageSize.height : 0;
           if (raster && Math.min(scaleX, scaleY) >= scale * 0.98) {
-            output.getContext('2d')?.drawImage(raster,
+            ctx?.drawImage(raster,
               rect.minX * scaleX, rect.minY * scaleY, width * scaleX, height * scaleY,
-              0, 0, width * scale, height * scale);
+              0, 0, pixelWidth, pixelHeight);
           } else {
-            await drawWithFallback(page, {
+            const params: Parameters<PDFPageProxy['render']>[0] = {
               canvas: output,
               viewport: page.getViewport({ scale, offsetX: -rect.minX * scale, offsetY: -rect.minY * scale }),
-            }, renderSignal, pdf);
+            };
+            if (pixelWidth !== scaledWidth || pixelHeight !== scaledHeight) {
+              params.transform = [pixelWidth / scaledWidth, 0, 0, pixelHeight / scaledHeight, 0, 0];
+            }
+            await drawWithFallback(page, params, renderSignal, pdf);
           }
           renderSignal.throwIfAborted();
           return output.toDataURL('image/png');

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 import gzip
 import hashlib
 import json
@@ -29,6 +30,7 @@ _FIELD_PATTERNS = tuple(f"%{marker}%" for marker in _FIELD_MARKERS)
 _JSON_TOKEN = re.compile(rb'"(?:[^"\\]++|\\.)*+"|[\[\]{}:,]')
 _JSON_FIELD = re.compile(rb'"(?:' + b"|".join(field.encode() for field in sorted(_REFERENCE_FIELDS)) + rb')"\s*:')
 _ORPHAN = """NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM workspace_blobs w WHERE w.sha256 = blobs.sha256)
     AND NOT EXISTS (SELECT 1 FROM blob_uploads u WHERE u.sha256 = blobs.sha256 AND u.expires_at > ?)"""
 _TRASH_FIELDS = ("trashedAt", "deletedAt", "trashed_at", "deleted_at")
 _WORKSPACE_KINDS = "('documents', 'workspaces', 'pages')"
@@ -176,6 +178,7 @@ class CloudStorageDatabaseMixin:
                )""")
         run("CREATE INDEX IF NOT EXISTS workspace_blobs_owner_workspace ON workspace_blobs(owner, workspace_id)")
         run("CREATE INDEX IF NOT EXISTS workspace_blobs_owner_sha256 ON workspace_blobs(owner, sha256)")
+        run("CREATE INDEX IF NOT EXISTS workspace_blobs_sha256_idx ON workspace_blobs(sha256)")
         run("""CREATE TABLE IF NOT EXISTS user_preferences (
                    owner TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}',
                    updated_at BIGINT NOT NULL DEFAULT 0
@@ -548,7 +551,12 @@ class CloudStorageDatabaseMixin:
         with self.transaction(write=True) as run:
             self._cloud_lock(run, "owner-media", owner)
             row = run("SELECT prefs_json FROM user_preferences WHERE owner = ?", (owner,)).fetchone()
-            preferences = {**(json.loads(row["prefs_json"]) if row else {}), **patch}
+            preferences = json.loads(row["prefs_json"]) if row else {}
+            incoming = patch.get("language_updated_at")
+            stored = preferences.get("language_updated_at")
+            if incoming and stored and datetime.fromisoformat(incoming) <= datetime.fromisoformat(stored):
+                patch = {key: value for key, value in patch.items() if key not in ("language", "language_updated_at")}
+            preferences.update(patch)
             run("""INSERT INTO user_preferences (owner, prefs_json, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT (owner) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at""",
                 (owner, json.dumps(preferences), int(time.time())))
@@ -557,7 +565,8 @@ class CloudStorageDatabaseMixin:
     def sync_blob_orphans(self, now):
         with self.transaction(write=True) as run:
             rescued = run("""UPDATE blobs SET unreferenced_since = NULL WHERE unreferenced_since IS NOT NULL
-                             AND EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)""").rowcount
+                             AND (EXISTS (SELECT 1 FROM blob_owners o WHERE o.sha256 = blobs.sha256)
+                                  OR EXISTS (SELECT 1 FROM workspace_blobs w WHERE w.sha256 = blobs.sha256))""").rowcount
             marked = run(f"UPDATE blobs SET unreferenced_since = ? WHERE unreferenced_since IS NULL AND {_ORPHAN}",
                          (now, now)).rowcount
         return {"marked_unreferenced": marked, "rescued": rescued}
@@ -579,7 +588,8 @@ class CloudStorageDatabaseMixin:
                 return False
             delete_physical(sha256, row["storage_backend"], row["storage_key"])
             run("""DELETE FROM blob_contents WHERE sha256 = ?
-                   AND NOT EXISTS (SELECT 1 FROM blob_owners WHERE sha256 = ?)""", (sha256, sha256))
+                   AND NOT EXISTS (SELECT 1 FROM blob_owners WHERE sha256 = ?)
+                   AND NOT EXISTS (SELECT 1 FROM workspace_blobs WHERE sha256 = ?)""", (sha256, sha256, sha256))
             return bool(run(f"DELETE FROM blobs WHERE sha256 = ? AND {_ORPHAN}", (sha256, now)).rowcount)
 
     def _retire_operations(self, run, predicate, args, *, collect_blob_refs=False):
@@ -604,6 +614,7 @@ class CloudStorageDatabaseMixin:
                         refs.update(blob_references(json.loads(row["payload"]).get("value")))
         else:
             run(delete, args)
+        self.invalidate_share_blob_scopes(run)
         collection = self._operation_field("collection")
         entity = self._operation_field("entityId")
         timestamp = self._operation_timestamp()

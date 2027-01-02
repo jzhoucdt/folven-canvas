@@ -37,7 +37,26 @@ function pdfServer(bytes: Uint8Array<ArrayBuffer>, { acceptRanges = true, headSt
 }
 
 describe('PDF byte ranges', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  const blobUrl = `${config.serverUrl}/api/blobs/hash`;
+  const signingUrl = `${blobUrl}/url?ttl=1800&purpose=pdf_range`;
+  const proxyUrl = `${blobUrl}?redirect=false`;
+  const signedUrl = 'https://files.example.test/pdf';
+  const renewedUrl = `${signedUrl}-renewed`;
+
+  function signedPlan(url: string, expiresAt = Date.now() / 1000 + 1800) {
+    return Response.json({ direct: true, supports_range: true, size: 3, url, expires_at: expiresAt });
+  }
+
+  function partial(offset: number) {
+    return new Response(new Uint8Array([offset]), {
+      status: 206, headers: { 'Content-Range': `bytes ${offset}-${offset}/3` },
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it('fetches authenticated byte ranges, uses an inclusive HTTP end, and delivers the chunk to PDF.js', async () => {
     const fetchMock = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), {
@@ -54,10 +73,104 @@ describe('PDF byte ranges', () => {
     await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith({
       type: 'range', begin: 7, chunk: new Uint8Array([1, 2, 3]),
     }));
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${config.serverUrl}/api/blobs/hash`, expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${config.serverUrl}/api/blobs/hash?redirect=false`, expect.objectContaining({
       headers: new Headers({ Authorization: 'Bearer test-session', Range: 'bytes=7-9' }),
     }));
     expect(onChunkLoaded).toHaveBeenCalledExactlyOnceWith(3);
+  });
+
+  it('resumes delivery on the same transport when a signed URL is rejected and the proxy is temporarily unavailable', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(signedPlan(signedUrl))
+      .mockResolvedValueOnce(partial(0))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(signedPlan(renewedUrl))
+      .mockResolvedValueOnce(partial(1));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const read = createSyncClient(config).createBlobRangeReader('hash', 'pdf_range', 3);
+    const onError = vi.fn();
+    const onFailure = vi.fn();
+    const listener = vi.fn();
+    const transport = new InkPdfRangeTransport(3, read, { onError });
+    void transport.failure.then(onFailure);
+    transport.transportReady(listener);
+    transport.requestDataRange(0, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'range', begin: 0, chunk: new Uint8Array([0]) });
+
+    transport.requestDataRange(1, 2);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([signingUrl, signedUrl, signedUrl, proxyUrl]);
+    expect(listener).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      signingUrl, signedUrl, signedUrl, proxyUrl, signingUrl, renewedUrl,
+    ]);
+    for (const index of [2, 3, 5]) {
+      expect(new Headers(fetchMock.mock.calls[index][1]?.headers).get('Range')).toBe('bytes=1-1');
+    }
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenLastCalledWith({ type: 'range', begin: 1, chunk: new Uint8Array([1]) });
+    expect(onError).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it('tries signing again after a 503 during proactive renewal at the five-minute boundary', async () => {
+    vi.useFakeTimers();
+    const expiresAt = Math.floor(Date.now() / 1000) + 1800;
+    const fetchMock = vi.fn<(url: string) => Promise<Response>>()
+      .mockResolvedValueOnce(signedPlan(signedUrl, expiresAt))
+      .mockResolvedValueOnce(partial(0))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(partial(1))
+      .mockResolvedValueOnce(signedPlan(renewedUrl, expiresAt + 1500))
+      .mockResolvedValueOnce(partial(2));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const read = createSyncClient(config).createBlobRangeReader('hash', 'pdf_range', 3);
+    await expect(read(0, 1)).resolves.toEqual(new Uint8Array([0]));
+    vi.setSystemTime(expiresAt * 1000 - 300_000);
+    await expect(read(1, 2)).resolves.toEqual(new Uint8Array([1]));
+    await expect(read(2, 3)).resolves.toEqual(new Uint8Array([2]));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      signingUrl, signedUrl, signingUrl, proxyUrl, signingUrl, renewedUrl,
+    ]);
+  });
+
+  it('times out both the signed and proxy range body reads after 20 seconds each', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === signingUrl) return signedPlan(signedUrl);
+      const signal = init?.signal;
+      const body = new ReadableStream({
+        start(controller) {
+          signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+        },
+      });
+      return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 0-0/3' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const read = createSyncClient(config).createBlobRangeReader('hash', 'pdf_range', 3);
+    const outcome = read(0, 1).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(19_999);
+    const signedSignal = fetchMock.mock.calls[1][1]?.signal;
+    expect(signedSignal?.aborted).toBe(false);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([signingUrl, signedUrl]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signedSignal?.reason).toMatchObject({ name: 'TimeoutError' });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([signingUrl, signedUrl, proxyUrl]);
+    const proxySignal = fetchMock.mock.calls[2][1]?.signal;
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(proxySignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxySignal?.aborted).toBe(true);
+    expect(await outcome).toMatchObject({ name: 'TimeoutError' });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('falls back to the token endpoint without sending owner credentials or caching room PDFs', async () => {
@@ -81,8 +194,8 @@ describe('PDF byte ranges', () => {
     source.rangeTransport.requestDataRange(7, 10);
     await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'range', begin: 7, chunk: new Uint8Array([1, 2, 3]) }));
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([edgeUrl, shareUrl,
-      edgeUrl + '/url?ttl=1800&purpose=pdf_range', shareUrl]);
-    expect(fetchMock).toHaveBeenLastCalledWith(shareUrl, expect.objectContaining({
+      edgeUrl + '/url?ttl=1800&purpose=pdf_range', `${shareUrl}?redirect=false`]);
+    expect(fetchMock).toHaveBeenLastCalledWith(`${shareUrl}?redirect=false`, expect.objectContaining({
       referrerPolicy: 'no-referrer', credentials: 'omit', headers: new Headers({ ...shareHeaders, Range: 'bytes=7-9' }),
     }));
   });
@@ -295,6 +408,64 @@ describe('PDF source waterfall', () => {
     await expect(source.fallbackDownload()).rejects.toThrow('文件校验失败');
     expect(await inkDb.blobs.get(sha256)).toBeUndefined();
   });
+
+  it('streams byte ranges for cloud-only PDFs above threshold and tracks chunk cache for LRU eviction', async () => {
+    const { bytes, sha256, options } = await makePdf(RANGE_STREAM_THRESHOLD + 1);
+    await inkDb.documents.put({
+      id: options.docId,
+      title: options.name,
+      type: 'pdf',
+      sourceSha256: sha256,
+      syncState: 'cloud-only',
+      createdAt: 1,
+      updatedAt: 1,
+    } as never);
+    const rangeHeaders: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        expect(init.cache).toBe('no-store');
+        return new Response(null, {
+          headers: { 'Accept-Ranges': 'bytes', 'Content-Length': String(bytes.length), 'Content-Type': 'application/pdf' },
+        });
+      }
+      if (url.includes('/url?')) {
+        expect(init?.cache).toBe('no-store');
+        return new Response(null, { status: 404 });
+      }
+      expect(init?.cache).toBe('default');
+      const range = new Headers(init?.headers).get('Range');
+      expect(range).toBeTruthy();
+      rangeHeaders.push(range!);
+      const [start, end] = range!.slice(6).split('-').map(Number);
+      return new Response(bytes.slice(start, end + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const source = await openPdfSourceWithWaterfall(config, options);
+    expect(source.mode).toBe('range');
+    if (source.mode !== 'range') throw new Error('Expected range source for cloud-only PDF');
+
+    const chunkEvent = deferred<unknown>();
+    source.rangeTransport.transportReady(chunkEvent.resolve);
+    source.rangeTransport.requestDataRange(0, 1024);
+    expect(await chunkEvent.promise).toEqual({ type: 'range', begin: 0, chunk: bytes.slice(0, 1024) });
+    expect(rangeHeaders).toEqual(['bytes=0-524287']);
+    expect(await inkDb.blobs.get(sha256)).toBeUndefined();
+    expect(await inkDb.blob_chunks.count()).toBe(1);
+
+    const { getOnDemandCacheStats, evictOnDemandCacheLru } = await import('../onDemandCache');
+    const stats = await getOnDemandCacheStats();
+    expect(stats.itemCount).toBe(1);
+    expect(stats.totalBytes).toBe(524288);
+
+    const evicted = await evictOnDemandCacheLru({ maxBytes: 0, ttlDays: 0 });
+    expect(evicted.evictedSha256s).toEqual([sha256]);
+    expect(await inkDb.blob_chunks.count()).toBe(0);
+    expect((await inkDb.documents.get(options.docId))?.onDemandCachedAt).toBeNull();
+  });
 });
 
 describe('PDF source in a share room', () => {
@@ -393,7 +564,7 @@ describe('PDF source in a share room', () => {
     source.rangeTransport.transportReady(listener);
     source.rangeTransport.requestDataRange(7, 10);
     await vi.waitFor(() => expect(listener).toHaveBeenCalledWith({ type: 'range', begin: 7, chunk: bytes.slice(7) }));
-    expect(fetchMock).toHaveBeenLastCalledWith(`${config.serverUrl}/api/blobs/${sha256}`, expect.objectContaining({
+    expect(fetchMock).toHaveBeenLastCalledWith(`${config.serverUrl}/api/blobs/${sha256}?redirect=false`, expect.objectContaining({
       headers: new Headers({ ...shareHeaders, Range: 'bytes=0-9' }),
     }));
     expect(await db.blobs.get(sha256)).toBeUndefined();

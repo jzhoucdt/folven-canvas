@@ -29,19 +29,20 @@ if not __package__:
 
 from .ink_glyphs import make_strokes
 from server.app.services.acl_service import PermissionDeniedError
+from server.app.services.privacy_service import is_entity_visible, layer_id
 from server.app.services.sync_service import ConflictError
 from .tools.containers import manage_document, manage_folder, manage_share, manage_workspace
 from .tools.content import extract_content, import_content, manage_annotations, manage_layers, manage_links
 from .tools.elements import batch_edit, mutate_elements, query_elements
 from .tools.history import manage_snapshots, query_permissions, revert_batch, workspace_overview
 from .tools.layout import arrange_layout
+from .tools.diagram import author_diagram
 from .tools.outline import query_outline
 from .tools.spatial import anchor_to, query_spatial
 from .ink_render import open_pdf_page, overview_extent, pdf_page_size, render, shape_paths
 from .ink_store import (
     append_operations, append_strokes, as_bbox, blob_available, BOX_KEYS, cached_clusters, create_pre_write_snapshot,
-    _document_records,
-    create_workspace_snapshot, database, document_id_for_target, entity_timestamp, find_cluster,
+    create_workspace_snapshot, database, document_id_for_target, document_records, entity_timestamp, find_cluster,
     latest_entity_operation, list_snapshots, list_workspace_snapshots, list_workspaces, live_entities,
     make_operation, millis, paper_for_target, parse_target_page, pdf_source_for_target, read_blob, read_session_state,
     render_strokes, resolve_workspace, save_transcription, spatial_link_deletions, target_category, union_boxes,
@@ -165,12 +166,11 @@ def _clusters(db, owner, workspace=None, *, doc_id=None, target_id=None):
     else:
         clusters = cached_clusters(db, owner)
     caller = db.actor.user_id if db.actor else owner
-    documents = _document_records(db, owner)
+    documents = document_records(db, owner)
     layers_by_document = {doc_id: {layer.get("id"): layer for layer in doc.get("layers", []) if isinstance(layer, dict)}
                           for doc_id, doc in documents.items()}
     clusters = [cluster for cluster in clusters if all(
-        not ((layer := layers_by_document.get(cluster.doc_id, {}).get(stroke.get("layerId"), {})).get("visibility") == "private"
-             and layer.get("ownerUserId", layer.get("owner_user_id")) != caller)
+        is_entity_visible(stroke, caller, layer=layers_by_document.get(cluster.doc_id, {}).get(layer_id(stroke)))
         for stroke in cluster.strokes)]
     if workspace is not None:
         clusters = [cluster for cluster in clusters if cluster.doc_id in workspace.doc_ids]
@@ -338,10 +338,8 @@ def ink_get_workspace_overview(workspace_id: Id | None = None, doc_id: Id | None
         virtual = [{"docId": member_id, "targetId": f"pdf-page:{member_id}:{page['id']}", **page}
                    for member_id, document in workspace.documents.items() for page in _virtual_pages(document)]
         snapshot_count = len(list_workspace_snapshots(db, owner, workspace, None))
-        if db.has_table("snapshots"):
-            for member_id in workspace.doc_ids:
-                snapshot_count += db.execute("SELECT COUNT(*) AS count FROM snapshots WHERE owner = ? AND doc_id = ?",
-                                             (owner, member_id)).fetchone()["count"]
+        for member_id in workspace.doc_ids:
+            snapshot_count += db.count_snapshots(owner, member_id)
         config = workspace.config
         return {**_workspace_summary(workspace, len(links)), "groups": config.get("groups") or [],
                 "resources": resources, "canvases": [item for item in resources if item.get("kind") == "canvas"],
@@ -571,11 +569,13 @@ def _render_target(db, owner, workspace, doc_id, target_id, *, author_filter=Non
     document = workspace.documents.get(doc_id, {})
     layer_map = {layer.get("id"): layer for layer in document.get("layers", []) if isinstance(layer, dict)}
     def visible(item):
-        layer = layer_map.get(item.get("layerId"), {})
+        key = layer_id(item)
+        layer = layer_map.get(key)
         caller = db.actor.user_id if db.actor else owner
-        if layer.get("visibility") == "private" and layer.get("ownerUserId", layer.get("owner_user_id")) != caller:
+        if not is_entity_visible(item, caller, layer=layer):
             return False
-        if layer_filter and layer_filter.casefold() not in str(item.get("layerId", "")).casefold() and layer_filter.casefold() not in str(layer.get("name", "")).casefold():
+        layer_info = layer or {}
+        if layer_filter and layer_filter.casefold() not in (key or "").casefold() and layer_filter.casefold() not in str(layer_info.get("name", "")).casefold():
             return False
         author = item.get("authorUserId") or item.get("authorName") or ""
         return not author_filter or author_filter.casefold() in str(author).casefold()
@@ -765,7 +765,7 @@ def _new_note(note_id, target_id, layer_id, content, timestamp, **style):
             "createdAt": timestamp, "updatedAt": timestamp, **style}
 
 
-def _new_vector(target_id, annotation_id, vertices, timestamp, *, kind, color, width, opacity=1, shape=None):
+def new_vector(target_id, annotation_id, vertices, timestamp, *, kind, color, width, opacity=1, shape=None):
     xs, ys = zip(*vertices)
     padding = width / 2
     stroke = {"id": str(uuid4()), "targetId": target_id, "layerId": AI_LAYER, "aiAnnotationId": annotation_id,
@@ -778,6 +778,9 @@ def _new_vector(target_id, annotation_id, vertices, timestamp, *, kind, color, w
     if shape is not None:
         stroke["shape"] = shape
     return stroke
+
+
+_new_vector = new_vector
 
 
 def _shape_vector(target_id, annotation_id, position, shape, color, width, timestamp):
@@ -1204,7 +1207,8 @@ READ_TOOLS = (query_elements, query_spatial, anchor_to, extract_content, query_o
 TOOLS = _tool_entries((manage_folder, manage_workspace, manage_document, manage_share,
                        query_elements, mutate_elements, batch_edit, query_spatial, anchor_to,
                        manage_layers, manage_annotations, manage_links, extract_content, import_content, query_outline,
-                       workspace_overview, manage_snapshots, revert_batch, query_permissions, arrange_layout))
+                       workspace_overview, manage_snapshots, revert_batch, query_permissions, arrange_layout,
+                       author_diagram))
 READ_ONLY_TOOLS = frozenset(function.__name__ for function in READ_TOOLS)
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 

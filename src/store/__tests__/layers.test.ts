@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import type { BrushKind, CanvasImage, MarkdownNote, PdfClipCard, Stroke } from '../../types/ink';
 import { createDefaultLayers, normalizeLayers, resolveStrokeLayerId } from '../layers';
-import { newDocument } from '../library';
+import { newDocument, refreshLibrary } from '../library';
 import { CURRENT_SETTINGS_VERSION, migrateStoredPreferences, selectActiveLayers, useInkStore } from '../useInkStore';
 
 const get = useInkStore.getState;
@@ -132,8 +132,8 @@ describe('document layers', () => {
     get().deleteClipCard(targetId, clip.id);
     expect(get().strokesByTarget[targetId]).toEqual([legacy]);
     expect(get().notesByTarget[targetId]).toEqual([{ ...note, layerId: custom }]);
-    expect(get().imagesByTarget[targetId]).toEqual([{ ...image, layerId: custom }]);
-    expect(get().clipsByTarget[targetId]).toEqual([{ ...clip, layerId: custom }]);
+    expect(get().imagesByTarget[targetId]).toEqual([{ ...image, layerId: custom, updatedAt: image.createdAt }]);
+    expect(get().clipsByTarget[targetId]).toEqual([{ ...clip, layerId: custom, updatedAt: clip.createdAt }]);
   });
 
   it('deletes a layer and its contents only on the active document and re-creates automatic layers on demand', () => {
@@ -162,5 +162,71 @@ describe('document layers', () => {
     expect(resolveStrokeLayerId(stroke('main', 'pencil'), docLayers)).toBe('tool:pencil');
     expect(resolveStrokeLayerId(stroke('annotation', 'highlighter', 'annotation'), docLayers)).toBe('tool:highlighter');
     expect(docLayers.every(({ opacity }) => opacity === 1)).toBe(true);
+  });
+
+  it('undoes local layer rename, visibility toggle, and creation via deltas without removing remotely added layers', async () => {
+    useInkStore.setState({ openTabIds: [docId] });
+    const localId = get().createLayer();
+    get().renameLayer('tool:gel', 'Local Ink');
+    get().toggleLayerVisibility('tool:pencil');
+    await get().flushPersistence();
+
+    const remoteLayer = { id: 'custom:remote-peer', name: 'Remote Layer', visible: true, locked: false, opacity: 1 };
+    const stored = (await inkDb.documents.get(docId))!;
+    await inkDb.documents.put({ ...stored, layers: [...(stored.layers ?? []), remoteLayer] });
+    await refreshLibrary();
+    expect(selectActiveLayers(get()).some(({ id }) => id === remoteLayer.id)).toBe(true);
+
+    // Undo visibility toggle
+    get().undo(targetId);
+    expect(selectActiveLayers(get()).find(({ id }) => id === 'tool:pencil')?.visible).toBe(true);
+    expect(selectActiveLayers(get()).some(({ id }) => id === remoteLayer.id)).toBe(true);
+
+    // Undo rename
+    get().undo(targetId);
+    expect(selectActiveLayers(get()).find(({ id }) => id === 'tool:gel')?.name).not.toBe('Local Ink');
+    expect(selectActiveLayers(get()).some(({ id }) => id === remoteLayer.id)).toBe(true);
+
+    // Undo local layer creation
+    get().undo(targetId);
+    expect(selectActiveLayers(get()).some(({ id }) => id === localId)).toBe(false);
+    expect(selectActiveLayers(get()).some(({ id }) => id === remoteLayer.id)).toBe(true);
+
+    // Redo local layer creation still preserves remote layer
+    get().redo(targetId);
+    expect(selectActiveLayers(get()).some(({ id }) => id === localId)).toBe(true);
+    expect(selectActiveLayers(get()).some(({ id }) => id === remoteLayer.id)).toBe(true);
+  });
+
+  it('prunes conflicting local layer undo entries when remote updates modify or delete the same layer ID', async () => {
+    useInkStore.setState({ openTabIds: [docId] });
+    const localA = get().createLayer();
+    const localB = get().createLayer();
+    get().renameLayer(localA, 'Local A');
+    get().renameLayer(localB, 'Local B');
+    await get().flushPersistence();
+
+    // Remote peer edits localB and leaves localA untouched.
+    const stored = (await inkDb.documents.get(docId))!;
+    await inkDb.documents.put({
+      ...stored,
+      layers: (stored.layers ?? []).map((layer) => layer.id === localB ? { ...layer, name: 'Remote B' } : layer),
+    });
+    await refreshLibrary();
+
+    // Conflicting entries touching localB were pruned; localA's rename undo still works.
+    get().undo(targetId);
+    expect(selectActiveLayers(get()).find(({ id }) => id === localA)?.name).not.toBe('Local A');
+    expect(selectActiveLayers(get()).find(({ id }) => id === localB)?.name).toBe('Remote B');
+
+    // Remote peer deletes localA -> remaining undo entry creating localA is pruned.
+    await get().flushPersistence();
+    const afterUndo = (await inkDb.documents.get(docId))!;
+    await inkDb.documents.put({
+      ...afterUndo,
+      layers: (afterUndo.layers ?? []).filter((layer) => layer.id !== localA),
+    });
+    await refreshLibrary();
+    expect(get().workspaceUndoById[docId] ?? []).toEqual([]);
   });
 });

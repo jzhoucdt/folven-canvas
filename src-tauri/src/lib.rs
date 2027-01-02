@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", test))]
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use std::{
     fs::File,
@@ -5,12 +7,24 @@ use std::{
     path::{Component, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "android", test))]
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    time::{Duration as ExportDuration, SystemTime},
+};
 #[cfg(desktop)]
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{ipc::Response, AppHandle, Manager};
+#[cfg(target_os = "android")]
+use tauri::ipc::Request;
+use tauri::{
+    ipc::Response,
+    AppHandle, Manager,
+};
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -19,9 +33,12 @@ use tauri::{
 };
 
 mod deep_link;
+mod host_memory;
 mod local_streamer;
 mod native_drag;
+mod net_policy;
 mod ocr_sidecar;
+mod platform;
 mod stylus_detect;
 mod updater;
 #[cfg(desktop)]
@@ -205,7 +222,7 @@ fn validate_external_url(raw: &str) -> Result<url::Url, String> {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let parsed = validate_external_url(&url)?;
-    open_system_url(&parsed)
+    platform::open_system_url(parsed.as_str())
 }
 
 #[tauri::command]
@@ -225,48 +242,7 @@ fn open_suite_desktop_url(url: String) -> Result<(), String> {
     {
         return Err("桌面应用链接无效".to_owned());
     }
-    open_system_url(&parsed)
-}
-
-fn open_system_url(parsed: &url::Url) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::{
-            core::{w, HSTRING},
-            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        };
-        let address = HSTRING::from(parsed.as_str());
-        let result =
-            unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
-        if result.0 as isize <= 32 {
-            return Err("无法打开系统浏览器".to_owned());
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|error| format!("无法打开系统浏览器: {error}"))?;
-        Ok(())
-    }
-
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        let _ = parsed;
-        Err("当前平台不支持打开系统浏览器".to_owned())
-    }
+    platform::open_system_url(parsed.as_str())
 }
 
 #[tauri::command]
@@ -419,56 +395,237 @@ async fn read_local_file_chunk(
     Ok(Response::new(bytes))
 }
 
-#[cfg(windows)]
-struct StartupLock(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(target_os = "android")]
+const EXPORT_CACHE_SUBDIR: &str = "exports";
+#[cfg(target_os = "android")]
+const EXPORT_CACHE_MAX_AGE: ExportDuration = ExportDuration::from_secs(24 * 60 * 60);
+#[cfg(target_os = "android")]
+const MAX_EXPORT_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(any(target_os = "android", test))]
+const MAX_EXPORT_FILENAME_CHARS: usize = 180;
 
-#[cfg(windows)]
-impl StartupLock {
-    fn acquire(identifier: &str) -> std::io::Result<Self> {
-        use windows_sys::Win32::{
-            Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
-            System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE},
-        };
+#[cfg(any(target_os = "android", test))]
+fn decode_export_bytes(data: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let size_error = || format!("Export payload exceeds maximum size of {max_bytes} bytes");
+    if data.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(size_error());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|error| format!("Invalid base64 export payload: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(size_error());
+    }
+    Ok(bytes)
+}
 
-        let name: Vec<u16> = format!("{identifier}-startup")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // The single-instance plugin creates its activation window after claiming its mutex.
-        // Serialize startup until that window exists so a simultaneous launch cannot miss it.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(std::io::Error::last_os_error());
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedExportFile {
+    path: String,
+    filename: String,
+    mime_type: String,
+    bytes: usize,
+    saved: bool,
+    cancelled: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn decode_header_filename(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
         }
-        if matches!(
-            unsafe { WaitForSingleObject(handle, INFINITE) },
-            WAIT_OBJECT_0 | WAIT_ABANDONED
-        ) {
-            return Ok(Self(handle));
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(any(target_os = "android", test))]
+fn sanitize_export_filename(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
         }
-        let error = std::io::Error::last_os_error();
-        unsafe { CloseHandle(handle) };
-        Err(error)
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        return "download".to_owned();
+    }
+
+    if trimmed.chars().count() <= MAX_EXPORT_FILENAME_CHARS {
+        return trimmed.to_owned();
+    }
+
+    if let Some(dot_idx) = trimmed.rfind('.') {
+        let ext = &trimmed[dot_idx..];
+        let ext_chars = ext.chars().count();
+        if dot_idx > 0 && ext_chars <= 16 {
+            let stem_budget = MAX_EXPORT_FILENAME_CHARS.saturating_sub(ext_chars);
+            let stem: String = trimmed[..dot_idx].chars().take(stem_budget).collect();
+            let stem = stem.trim_end();
+            return if stem.is_empty() {
+                format!("download{ext}")
+            } else {
+                format!("{stem}{ext}")
+            };
+        }
+    }
+
+    let truncated: String = trimmed.chars().take(MAX_EXPORT_FILENAME_CHARS).collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        "download".to_owned()
+    } else {
+        truncated.to_owned()
     }
 }
 
-#[cfg(windows)]
-impl Drop for StartupLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
-
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
+#[cfg(any(target_os = "android", test))]
+fn cleanup_stale_export_cache(dir: &Path, max_age: ExportDuration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let is_stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = fs::remove_file(path);
         }
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn write_export_file_to_dir(
+    dir: &Path,
+    raw_filename: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    fs::create_dir_all(dir).map_err(|err| format!("无法创建导出缓存目录: {err}"))?;
+    let safe_name = sanitize_export_filename(raw_filename);
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name.as_str(), ""),
+    };
+
+    let mut suffix = 1u32;
+    loop {
+        let candidate_name = if suffix == 1 {
+            safe_name.clone()
+        } else {
+            format!("{stem} ({suffix}){ext}")
+        };
+        let candidate_path = dir.join(&candidate_name);
+        let mut output = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| "无法找到可用的导出文件名".to_owned())?;
+                continue;
+            }
+            Err(error) => return Err(format!("写入导出文件失败: {error}")),
+        };
+
+        output
+            .write_all(bytes)
+            .map_err(|err| format!("写入导出文件失败: {err}"))?;
+        return Ok((candidate_path, candidate_name));
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn save_export_file(
+    app: AppHandle,
+    request: Request<'_>,
+    data: &str,
+) -> Result<SavedExportFile, String> {
+    let raw_bytes = decode_export_bytes(data, MAX_EXPORT_BYTES)?;
+
+    let raw_filename = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .map(decode_header_filename)
+        .unwrap_or_else(|| "download".to_owned());
+
+    let mime_type = request
+        .headers()
+        .get("x-mime-type")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+
+    let export_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("无法获取应用缓存目录: {err}"))?
+        .join(EXPORT_CACHE_SUBDIR);
+
+    let byte_len = raw_bytes.len();
+    let (written_path, final_name) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(PathBuf, String), String> {
+            cleanup_stale_export_cache(&export_dir, EXPORT_CACHE_MAX_AGE);
+            write_export_file_to_dir(&export_dir, &raw_filename, &raw_bytes)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+
+    Ok(SavedExportFile {
+        path: written_path.to_string_lossy().into_owned(),
+        filename: final_name,
+        mime_type,
+        bytes: byte_len,
+        saved: true,
+        cancelled: false,
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(windows)]
-    let startup_lock = StartupLock::acquire(&context.config().identifier)
+    let startup_lock = platform::StartupLock::acquire(&context.config().identifier)
         .expect("could not serialize InkOS startup");
 
     let builder = tauri::Builder::default();
@@ -501,6 +658,7 @@ pub fn run() {
             #[cfg(desktop)]
             acknowledge_app_close_request,
             get_runtime_info,
+            host_memory::get_host_memory_info,
             stylus_detect::detect_stylus_hardware,
             set_minimize_to_tray,
             get_minimize_to_tray,
@@ -510,6 +668,7 @@ pub fn run() {
             local_streamer::register_direct_stream,
             local_streamer::unregister_direct_stream,
             native_drag::start_native_selection_drag,
+            native_drag::cancel_native_selection_drag,
             native_drag::stage_native_selection_drag,
             native_drag::begin_pointer_drag_preview,
             native_drag::move_pointer_drag_preview,
@@ -548,6 +707,25 @@ pub fn run() {
             updater::apply_downloaded_update,
             updater::install_update
         ]);
+
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::new("android-export")
+            .invoke_handler(tauri::generate_handler![
+                #![plugin(android_export)]
+                save_export_file
+            ])
+            .setup(|app, _| {
+                if let Ok(cache_dir) = app.path().app_cache_dir() {
+                    cleanup_stale_export_cache(
+                        &cache_dir.join(EXPORT_CACHE_SUBDIR),
+                        EXPORT_CACHE_MAX_AGE,
+                    );
+                }
+                Ok(())
+            })
+            .build(),
+    );
 
     #[cfg(desktop)]
     let builder = builder
@@ -674,5 +852,64 @@ mod tests {
         guard.request(true, now).unwrap();
         guard.acknowledge();
         assert_eq!(guard.request(true, now + Duration::from_secs(4)), None);
+    }
+
+    #[test]
+    fn sanitizes_export_filenames_and_decodes_utf8_headers() {
+        assert_eq!(sanitize_export_filename("../../etc/passwd"), "_._etc_passwd");
+        assert_eq!(
+            sanitize_export_filename("notes/2026:report\u{0000}\r\n.pdf"),
+            "notes_2026_report.pdf"
+        );
+        assert_eq!(sanitize_export_filename("..."), "download");
+        assert_eq!(sanitize_export_filename("   "), "download");
+        assert_eq!(
+            decode_header_filename("%E7%B4%A0%E5%B9%85%20C++%20(1).pdf"),
+            "素幅 C++ (1).pdf"
+        );
+    }
+
+    #[test]
+    fn decodes_android_ipc_payload_and_enforces_byte_limit() {
+        assert_eq!(decode_export_bytes("JVBERg==", 4).unwrap(), b"%PDF");
+        assert_eq!(
+            decode_export_bytes("JVBERi0=", 4).unwrap_err(),
+            "Export payload exceeds maximum size of 4 bytes"
+        );
+        assert_eq!(
+            decode_export_bytes("JVBERi0xLg==", 4).unwrap_err(),
+            "Export payload exceeds maximum size of 4 bytes"
+        );
+        assert!(decode_export_bytes("not base64", 16)
+            .unwrap_err()
+            .starts_with("Invalid base64 export payload"));
+    }
+
+    #[test]
+    fn writes_export_bytes_and_cleans_stale_cache_entries() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "inkos-export-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload = vec![0x25u8, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37];
+
+        let (first_path, first_name) =
+            write_export_file_to_dir(&temp_root, "dir/素幅.pdf", &payload).unwrap();
+        assert_eq!(first_name, "dir_素幅.pdf");
+        assert_eq!(fs::read(&first_path).unwrap(), payload);
+
+        let (second_path, second_name) =
+            write_export_file_to_dir(&temp_root, "dir/素幅.pdf", &payload).unwrap();
+        assert_eq!(second_name, "dir_素幅 (2).pdf");
+        assert_ne!(first_path, second_path);
+
+        cleanup_stale_export_cache(&temp_root, ExportDuration::ZERO);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

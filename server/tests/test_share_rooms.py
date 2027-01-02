@@ -6,6 +6,7 @@ import re
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 import pytest
@@ -269,7 +270,7 @@ def test_shared_pdf_and_image_use_targeted_blob_queries(room_client, large_unsha
     assert share_queries == []
     assert client.get(f"{url}/{image}").content == b"shared image"
     assert client.get(f"{url}/{private}").status_code == 404
-    assert len(share_queries) == 2
+    assert len(share_queries) == 1
     for sql, (owner, document_ids), matched in share_queries:
         assert owner == "owner" and json.loads(document_ids) == [WORKSPACE]
         assert "json_extract(payload, '$.collection') IN ('images', 'clips')" in sql
@@ -425,7 +426,7 @@ def test_password_unlock_sessions_are_scoped_and_invalidated(room_client, monkey
     assert info.json() == {
         "shareId": share_id, "workspaceId": WORKSPACE, "title": "Shared field notes", "permission": "view",
         "allowMathOcr": False, "requiresPassword": True, "unlocked": False,
-        "expiresAt": now + 7200, "activeCount": 0, "participants": [],
+        "expiresAt": now + 7200, "activeCount": 0, "maxParticipants": 32, "participants": [],
     }
     assert_private(info)
     for headers in ({}, OTHER, {SHARE_SESSION: "invalid"}):
@@ -939,7 +940,7 @@ def test_viewport_extensions_and_avatar_url_sanitization(room_client):
 
 def test_presentation_state_lifecycle_and_late_joiner(room_client):
     client, _ = room_client
-    token = create_share(client)["token"]
+    token = create_share(client, permission="edit")["token"]
     url = f"/api/share/{token}/ws"
     with client.websocket_connect(f"{url}?clientId=host&nickname=Host") as host:
         welcome(host)
@@ -967,7 +968,7 @@ def test_presentation_state_lifecycle_and_late_joiner(room_client):
 
 def test_presenter_disconnect_ends_presentation(room_client):
     client, _ = room_client
-    token = create_share(client)["token"]
+    token = create_share(client, permission="edit")["token"]
     url = f"/api/share/{token}/ws"
     with client.websocket_connect(f"{url}?clientId=host") as host:
         welcome(host)
@@ -989,10 +990,180 @@ def test_presenter_disconnect_ends_presentation(room_client):
             assert listener.receive_json() == {"type": "presentation_state", "active": False, "presenterClientId": None}
 
 
-def assert_closed(socket, code):
+def test_presenter_following_another_participant_ends_presentation(room_client):
+    client, _ = room_client
+    token = create_share(client, permission="edit")["token"]
+    url = f"/api/share/{token}/ws"
+    with (
+        client.websocket_connect(f"{url}?clientId=host") as host,
+        client.websocket_connect(f"{url}?clientId=guest") as guest,
+    ):
+        welcome(host)
+        welcome(guest)
+        assert host.receive_json()["type"] == "presence"
+        host.send_json({"type": "presentation_state", "active": True})
+        assert host.receive_json() == guest.receive_json()
+
+        host.send_json({"type": "follow_state", "followingClientId": "missing"})
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "follow_state", "clientId": "host", "followingClientId": None,
+        }
+
+        host.send_json({"type": "follow_state", "followingClientId": "guest"})
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "presentation_state", "active": False, "presenterClientId": None,
+        }
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "follow_state", "clientId": "host", "followingClientId": "guest",
+        }
+        with client.websocket_connect(f"{url}?clientId=late") as late:
+            entered = welcome(late)
+            assert entered["presentationMode"] is False
+            assert entered["presenterClientId"] is None
+
+
+def test_presentation_state_rejects_read_only_guest(room_client):
+    client, _ = room_client
+    created = create_share(client, permission="view")
+    share_id, token = created["share"]["id"], created["token"]
+    owner_url = f"/api/shares/{share_id}/ws?nickname=Host&token=owner-token"
+    guest_url = f"/api/share/{token}/ws?clientId=c_guest&nickname=Guest"
+    with client.websocket_connect(owner_url) as owner:
+        host = welcome(owner)
+        with client.websocket_connect(guest_url) as guest:
+            joined = welcome(guest)
+            assert joined["permission"] == "view"
+            assert owner.receive_json()["type"] == "presence"
+
+            # Read-only guest cannot start presentation.
+            guest.send_json({"type": "presentation_state", "active": True})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "This share is read-only",
+            }
+
+            # Owner can still start presentation on a read-only share.
+            owner.send_json({"type": "presentation_state", "active": True})
+            started_owner = owner.receive_json()
+            started_guest = guest.receive_json()
+            assert started_owner == started_guest
+            assert started_owner["type"] == "presentation_state"
+            assert started_owner["active"] is True
+            assert started_owner["presenterClientId"] == host["clientId"]
+
+            # Read-only guest cannot hijack or stop the owner's presentation.
+            guest.send_json({"type": "presentation_state", "active": True})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "This share is read-only",
+            }
+            guest.send_json({"type": "presentation_state", "active": False})
+            assert guest.receive_json() == {
+                "type": "error", "code": "forbidden", "detail": "Only the presenter or owner can stop presentation",
+            }
+
+            # Presenter remains the owner for late joiners.
+            with client.websocket_connect(f"/api/share/{token}/ws?clientId=c_late") as late:
+                entered = welcome(late)
+                assert entered["presentationMode"] is True
+                assert entered["presenterClientId"] == host["clientId"]
+                assert owner.receive_json()["type"] == guest.receive_json()["type"] == "presence"
+
+
+def test_presentation_state_blocks_non_owner_displacement_and_allows_owner_takeover(room_client):
+    client, _ = room_client
+    created = create_share(client, permission="edit")
+    share_id, token = created["share"]["id"], created["token"]
+    owner_url = f"/api/shares/{share_id}/ws?nickname=Host&token=owner-token"
+    ed1_url = f"/api/share/{token}/ws?clientId=c_ed1&nickname=Editor1"
+    ed2_url = f"/api/share/{token}/ws?clientId=c_ed2&nickname=Editor2"
+    with client.websocket_connect(owner_url) as owner:
+        host = welcome(owner)
+        with client.websocket_connect(ed1_url) as ed1:
+            welcome(ed1)
+            assert owner.receive_json()["type"] == "presence"
+            with client.websocket_connect(ed2_url) as ed2:
+                welcome(ed2)
+                assert owner.receive_json()["type"] == ed1.receive_json()["type"] == "presence"
+
+                # Owner starts presentation; editor cannot displace owner.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["active"] is True
+                    assert event["presenterClientId"] == host["clientId"]
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                assert ed1.receive_json() == {
+                    "type": "error", "code": "forbidden", "detail": "Another participant is already presenting",
+                }
+
+                # Active presenter (owner) can re-send active=True idempotently.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == host["clientId"]
+
+                # Owner stops presentation so an editor can start presenting.
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
+
+                # Editor1 starts presentation and can re-send active=True idempotently.
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                # Editor2 cannot displace Editor1.
+                ed2.send_json({"type": "presentation_state", "active": True})
+                assert ed2.receive_json() == {
+                    "type": "error", "code": "forbidden", "detail": "Another participant is already presenting",
+                }
+
+                # Owner can take over presentation from Editor1.
+                owner.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["active"] is True
+                    assert event["presenterClientId"] == host["clientId"]
+
+                # Owner stops, Editor1 starts again, and Owner stops Editor1's presentation.
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
+
+                ed1.send_json({"type": "presentation_state", "active": True})
+                for sock in (owner, ed1, ed2):
+                    event = sock.receive_json()
+                    assert event["type"] == "presentation_state"
+                    assert event["presenterClientId"] == "c_ed1"
+
+                owner.send_json({"type": "presentation_state", "active": False})
+                for sock in (owner, ed1, ed2):
+                    assert sock.receive_json() == {
+                        "type": "presentation_state", "active": False, "presenterClientId": None,
+                    }
+
+
+def assert_closed(socket, code, reason=None):
     with pytest.raises(WebSocketDisconnect) as closed:
         socket.receive_json()
     assert closed.value.code == code
+    if reason is not None:
+        assert closed.value.reason == reason
 
 
 def test_websocket_presence_live_messages_and_persisted_operations(room_client):
@@ -1455,8 +1626,11 @@ def test_room_capacity_frame_limit_and_rejoin(room_client):
             by_count[len(participants)] = peer
         assert set(by_count) == set(range(1, 33))
         last = by_count[32]
+        full_info = client.get(f"/api/share/{token}/info").json()
+        assert full_info["activeCount"] == 32
+        assert full_info["maxParticipants"] == 32
         with client.websocket_connect(path) as extra:
-            assert_closed(extra, 4429)
+            assert_closed(extra, 4429, reason="room_full")
         ping = '{"type":"ping"}'
         last.send_text(ping.ljust(65_536))
         assert last.receive_json() == {"type": "pong"}
@@ -1639,11 +1813,87 @@ def test_participant_async_backpressure_timeout_closes_queue():
             peer.send({"type": "ping"})
         await peer.send_async({"type": "overflow"}, timeout=0.001)
         assert peer.closing
+        assert peer.close_reason == "slow_consumer"
         assert peer.queue.get_nowait() == (None, 4429)
         await peer.send_async({"type": "after-close"})
         assert peer.queue.empty()
 
     asyncio.run(exercise())
+
+
+def test_slow_consumer_websocket_close_sends_slow_consumer_reason():
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("peer", "Guest", "#123456", "guest")
+        room = share_rooms._Room({"id": "r1", "expires_at": None}, None, cursor=0, peers={"peer": peer})
+        for _ in range(share_rooms._MAX_PENDING_MESSAGES):
+            peer.send({"type": "ping"})
+        peer.send({"type": "overflow"})
+        assert peer.closing
+        assert peer.close_reason == "slow_consumer"
+
+        closed_with = []
+
+        class FakeWebSocket:
+            async def send_text(self, text):
+                pass
+
+            async def close(self, code=1000, reason=None):
+                closed_with.append((code, reason))
+
+        await service._write_socket(FakeWebSocket(), room, peer)
+        assert closed_with == [(4429, "slow_consumer")]
+
+    asyncio.run(exercise())
+
+
+def test_read_socket_closes_an_idle_peer(monkeypatch):
+    monkeypatch.setattr(share_rooms, "_SOCKET_IDLE_TIMEOUT_SECONDS", 0.01)
+
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("idle", "Idle", "#123456", "owner")
+        room = share_rooms._Room({"id": "r1", "expires_at": None}, None, peers={peer.client_id: peer})
+        closed_with = []
+
+        class SilentSocket:
+            async def receive(self):
+                await asyncio.Event().wait()
+
+            async def close(self, code):
+                closed_with.append(code)
+
+        socket = SilentSocket()
+        await asyncio.wait_for(service._read_socket(socket, room, peer, Operation), timeout=1)
+        assert peer.closing
+        await asyncio.wait_for(service._write_socket(socket, room, peer), timeout=1)
+        assert closed_with == [4000]
+
+    asyncio.run(exercise())
+
+
+def test_full_local_room_replaces_stale_peer_for_same_authenticated_account():
+    hub = share_rooms.ShareRoomHub(max_participants=1)
+    share = {
+        "id": "room", "workspace_id": WORKSPACE, "permission": "edit",
+        "allow_math_ocr": False, "expires_at": None, "revoked": 0,
+    }
+    scope = SimpleNamespace(cursor=0, blob_hashes=set())
+    socket = SimpleNamespace(query_params={"clientId": "peer"})
+
+    room, previous = hub.join(socket, share, scope, "guest", None, latest_cursor=0, account="member")
+    for account in (None, "another-member"):
+        with pytest.raises(HTTPException) as rejected:
+            hub.join(socket, share, scope, "guest", None, latest_cursor=0, account=account)
+        assert rejected.value.status_code == 429
+        assert not previous.closing
+
+    _, replacement = hub.join(socket, share, scope, "guest", None, latest_cursor=0, account="member")
+    assert previous.closing
+    assert previous.queue.get_nowait() == (None, 4000)
+    assert replacement.client_id == previous.client_id
+    hub.leave(room, previous)
+    assert room.peers == {"peer": replacement}
 
 
 def test_share_bootstrap_returns_json_response_via_threadpool_and_bypasses_jsonable_encoder(room_client, monkeypatch):
@@ -2053,9 +2303,20 @@ def test_mixed_codec_room_operation_and_http_catchup_serialize_once_per_codec(ro
         serialized.clear()
         d1_a.send_json({"type": "cursor", "targetId": target, "x": 3, "y": 4, "tool": "pen", "ts": 1})
         received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
-        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" for msg in received)
+        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" and "visible" not in msg for msg in received)
         broadcast_cursor_calls = [msg for msg in serialized if msg.get("type") == "cursor" and "clientId" in msg]
         assert len(broadcast_cursor_calls) == 1
+
+        # Explicit cursor-leave (visible: False) is validated and broadcast to peers.
+        d1_a.send_json({
+            "type": "cursor", "targetId": target, "x": 0, "y": 0, "tool": "pen",
+            "active": False, "visible": False, "ts": 2,
+        })
+        leave_received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
+        assert all(
+            msg["type"] == "cursor" and msg["clientId"] == "d1-a" and msg["visible"] is False and msg["active"] is False
+            for msg in leave_received
+        )
 
 
 def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypatch):
@@ -2113,3 +2374,101 @@ def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypa
         assert len(frame_calls) == 1
 
     asyncio.run(exercise())
+
+
+def test_share_http_op_persists_oversized_guest_stroke_and_notifies_peers_to_resync(room_client):
+    client, _db = room_client
+    created = create_share(client, permission="edit")
+    token = created["token"]
+    share_id = created["share"]["id"]
+    big_stroke = operation(
+        "strokes",
+        "huge-guest-stroke",
+        timestamp=500,
+        value={
+            "targetId": f"board:{WORKSPACE}",
+            "layerId": "tool:gel",
+            "label": "笔" * 25_000,
+            "points": [{"x": 1, "y": 2, "pressure": 0.5, "timestamp": 1}],
+        },
+    )
+
+    with (
+        client.websocket_connect(f"/api/shares/{share_id}/ws?nickname=Owner", headers=OWNER) as owner_ws,
+        client.websocket_connect(f"/api/share/{token}/ws?nickname=Guest") as guest_ws,
+    ):
+        owner_welcome = owner_ws.receive_json()
+        guest_welcome = guest_ws.receive_json()
+        assert owner_welcome["type"] == "welcome"
+        assert guest_welcome["type"] == "welcome"
+        # Drain initial presence updates.
+        while owner_ws.receive_json()["type"] != "presence":
+            pass
+        while guest_ws.receive_json()["type"] != "presence":
+            pass
+
+        resp = client.post(
+            f"/api/share/{token}/ops",
+            json={"op": big_stroke, "clientId": guest_welcome["clientId"], "nickname": "Guest"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["opId"] == big_stroke["opId"]
+        assert body["cursor"] > owner_welcome["cursor"]
+
+        # Owner receives compact resync-required control frame instead of a silent drop.
+        msg = owner_ws.receive_json()
+        while msg["type"] == "presence":
+            msg = owner_ws.receive_json()
+        assert msg == {"type": "resync-required", "cursor": body["cursor"], "reason": "frame-too-large"}
+
+    # Operation is persisted and visible in bootstrap.
+    boot = client.get(f"/api/share/{token}/bootstrap")
+    assert boot.status_code == 200
+    assert any(s["id"] == "huge-guest-stroke" for s in boot.json()["strokes"])
+
+
+def test_share_http_op_enforces_readonly_private_layer_and_workspace_scope_rules(room_client):
+    client, _db = room_client
+    readonly = create_share(client, permission="view")
+    stroke_op = operation("strokes", "s-readonly", value={"targetId": f"board:{WORKSPACE}", "points": [{"x": 0, "y": 0}]})
+    resp = client.post(f"/api/share/{readonly['token']}/ops", json={"op": stroke_op})
+    assert resp.status_code == 403
+
+    editable = create_share(client, permission="edit")
+    private_layer_op = operation(
+        "documents",
+        WORKSPACE,
+        timestamp=600,
+        value={"title": "Shared", "kind": "workspace", "layers": [{"id": "priv-1", "name": "Priv", "visibility": "private"}]},
+    )
+    resp = client.post(f"/api/share/{editable['token']}/ops", json={"op": private_layer_op})
+    assert resp.status_code == 403
+
+    outside_op = operation("strokes", "s-outside", document_id="other-workspace", value={"targetId": "board:other-workspace"})
+    resp = client.post(f"/api/share/{editable['token']}/ops", json={"op": outside_op})
+    assert resp.status_code == 403
+
+
+def test_oversized_broadcast_frame_sends_resync_required_instead_of_dropping():
+    async def check():
+        service = share_rooms.ShareService(None)
+        author = share_rooms._Participant("author", "A", "#123456", "owner", compact_strokes=True)
+        legacy_peer = share_rooms._Participant("legacy", "B", "#123456", "guest", compact_strokes=False)
+        room = share_rooms._Room({"id": "one"}, None, cursor=1, peers={"author": author, "legacy": legacy_peer})
+        oversized_op = {
+            **operation(
+                "strokes",
+                "big-broadcast",
+                value={"targetId": f"board:{WORKSPACE}", "label": "笔" * 25_000, "points": [{"x": 1, "y": 2}]},
+            ),
+            "cursor": 2,
+        }
+        service._broadcast_room_op(room, oversized_op, client_id="author", cursor=2, except_peer=author)
+        queued_frame, queued_code = legacy_peer.queue.get_nowait()
+        assert queued_code is None
+        assert json.loads(queued_frame.text) == {"type": "resync-required", "cursor": 2, "reason": "frame-too-large"}
+        assert author.queue.empty()
+
+    asyncio.run(check())

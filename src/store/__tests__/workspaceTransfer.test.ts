@@ -147,6 +147,13 @@ describe('workspace containers and archives', () => {
       expect(transfer.childDocs).toHaveLength(100);
       expect(transfer.content.notes).toHaveLength(100);
       expect(transfer.spatialLinks).toHaveLength(100);
+      const copiedIds = new Set([...transfer.spatialLinks, ...transfer.content.notes].map(({ id }) => id));
+      const pending = new Map((await inkDb.syncOps.filter((op) => copiedIds.has(op.entityId)).toArray())
+        .map((op) => [op.entityId, op.timestamp]));
+      for (const row of [...transfer.spatialLinks, ...transfer.content.notes]) {
+        expect(row.updatedAt).toBeGreaterThan(row.createdAt);
+        expect(pending.get(row.id)).toBe(row.updatedAt);
+      }
       const ids = new Set(transfer.childDocs.map(({ id }) => id));
       for (const { from, to } of transfer.spatialLinks) {
         expect(ids.has(from.docId)).toBe(true);

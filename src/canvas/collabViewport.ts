@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { getCollabRoomClient, useCollabStore, type RemoteViewportEvent } from '../store/collabStore';
 import type { CanvasTargetId } from '../types/ink';
+import { prefersReducedMotion, stepExponentialCamera } from './cameraMotion';
 import type { Camera } from './geometry';
 
 type Viewport = RemoteViewportEvent['viewport'];
@@ -9,8 +10,15 @@ export type PageFrame = { top: number; height: number; width?: number };
 
 export function isPresentationLocked(): boolean {
   const room = useCollabStore.getState();
-  return Boolean(room.presentationMode && !room.presentationDetached &&
-    room.followingClientId && room.followingClientId === room.presenterClientId);
+  return Boolean(
+    room.connectionStatus === 'connected' &&
+    room.presentationMode &&
+    !room.presentationDetached &&
+    room.followingClientId &&
+    room.presenterClientId &&
+    room.followingClientId === room.presenterClientId &&
+    room.participants.some((peer) => peer?.clientId === room.presenterClientId),
+  );
 }
 
 export function pauseFollowingViewport(): void {
@@ -120,25 +128,29 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
   const latest = useRef({ target, read, apply, blocked });
   const wake = useRef<(() => void) | null>(null);
   const needsSnap = useRef(false);
-  const hadTarget = useRef(false);
+  const lastMeasured = useRef<{ clientId: string; targetKey?: string; targetZoom: number; renderedZoom: number } | null>(null);
   useLayoutEffect(() => { latest.current = { target, read, apply, blocked }; });
 
-  // Snap once when following begins, switches target, or becomes measured after 0x0.
+  // Snap on target and zoom changes that put scroll coordinates in a different layout.
   useLayoutEffect(() => {
-    if (snapOnStart && clientId) needsSnap.current = true;
-    hadTarget.current = Boolean(target);
-  }, [clientId, snapOnStart, targetKey]);
-
-  useLayoutEffect(() => {
-    const hasTarget = Boolean(target);
-    if (snapOnStart && clientId && hasTarget && !hadTarget.current) needsSnap.current = true;
-    hadTarget.current = hasTarget;
-  }, [clientId, snapOnStart, target]);
+    if (!snapOnStart || !clientId || !target) {
+      lastMeasured.current = null;
+      needsSnap.current = false;
+      return;
+    }
+    const { zoom: renderedZoom } = latest.current.read();
+    const previous = lastMeasured.current;
+    if (!previous || previous.clientId !== clientId || previous.targetKey !== targetKey ||
+      Math.abs(previous.targetZoom - target.zoom) > .002 || Math.abs(previous.renderedZoom - renderedZoom) > .002) {
+      needsSnap.current = true;
+    }
+    lastMeasured.current = { clientId, targetKey, targetZoom: target.zoom, renderedZoom };
+  }, [clientId, snapOnStart, target, targetKey]);
 
   // A session owns one clock. Packets only move its destination, including during a stroke.
   useLayoutEffect(() => {
     if (!clientId) return;
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = prefersReducedMotion();
     let frame: number | undefined;
     let lastTime = 0;
     let camera: Camera;
@@ -155,19 +167,21 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
         return;
       }
       const snap = needsSnap.current;
-      const alpha = snap || reduceMotion ? 1 : 1 - Math.exp(-24 * dt / 1000);
       needsSnap.current = false;
-      const approach = (from: number, to: number, epsilon: number) =>
-        alpha === 1 || Math.abs(to - from) <= epsilon ? to : from + alpha * (to - from);
-      camera = { x: approach(camera.x, target.x, .1), y: approach(camera.y, target.y, .1),
-        zoom: approach(camera.zoom, target.zoom, .0001) };
+      const step = stepExponentialCamera(camera, target, dt, {
+        damping: 24,
+        positionEpsilon: .1,
+        zoomEpsilon: .0001,
+        snap: snap || reduceMotion,
+      });
+      camera = step.camera;
       isFollowingCameraUpdate = true;
       try {
         apply(camera);
       } finally {
         isFollowingCameraUpdate = false;
       }
-      if (camera.x !== target.x || camera.y !== target.y || camera.zoom !== target.zoom) frame = requestAnimationFrame(tick);
+      if (!step.settled) frame = requestAnimationFrame(tick);
     }
     wake.current = () => {
       if (frame !== undefined) return;
@@ -181,7 +195,7 @@ export function useFollowCamera(clientId: string | undefined, target: Camera | n
     };
   }, [clientId]);
 
-  useLayoutEffect(() => { wake.current?.(); }, [clientId, target?.x, target?.y, target?.zoom]);
+  useLayoutEffect(() => { wake.current?.(); }, [clientId, targetKey, target?.x, target?.y, target?.zoom]);
 }
 
 export function useDocumentFollow(follow: RemoteViewportEvent | null, pane: RefObject<HTMLDivElement | null>,

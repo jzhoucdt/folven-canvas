@@ -8,11 +8,16 @@ const { settings, runtime, invoke, openExternalUrl, setWorkspaceSettings } = vi.
   settings: { serverUrl: '', syncMode: 'local' as 'local' | 'cloud' | 'self-hosted', syncEnabled: false, authToken: '', accountId: undefined as string | undefined },
   runtime: { platform: 'web' as 'web' | 'tauri' }, invoke: vi.fn(), openExternalUrl: vi.fn().mockResolvedValue(undefined), setWorkspaceSettings: vi.fn((patch: object) => Object.assign(settings, patch)),
 }));
+const { notifyTokens, restoreGuard } = vi.hoisted(() => ({ notifyTokens: vi.fn(async () => undefined), restoreGuard: vi.fn(async () => undefined) }));
 
 vi.mock('../../store/useInkStore', () => ({
   useInkStore: Object.assign((select: (state: unknown) => unknown) => select({ workspaceSettings: settings }), {
     getState: () => ({ workspaceSettings: settings, setWorkspaceSettings }),
   }),
+}));
+vi.mock('../../db/accountSessionGuard', () => ({
+  notifyAccountSessionTokensUpdated: notifyTokens,
+  restoreAccountSessionGuard: restoreGuard,
 }));
 vi.mock('../../sync/workspaceSync', () => ({ assertWorkspaceSyncAccount: vi.fn() }));
 vi.mock('../../sync/localSafetySnapshot', () => ({ ensurePreCloudMergeSafetySnapshot: vi.fn(async () => undefined) }));
@@ -66,6 +71,8 @@ beforeEach(() => {
   settings.authToken = '';
   settings.accountId = undefined;
   setWorkspaceSettings.mockClear();
+  notifyTokens.mockClear();
+  restoreGuard.mockClear();
   delete suiteConfig.cloud;
   vi.stubEnv('VITE_SYNC_SERVER_URL', '');
   vi.stubGlobal('fetch', request);
@@ -385,6 +392,8 @@ describe('cloud authentication modal', () => {
     await waitFor(() => expect(calls('/api/auth/register')).toHaveLength(1));
     expect(payload(calls('/api/auth/register')[0])).toEqual({ username: 'alice', password: 'password123' });
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+    expect(restoreGuard).toHaveBeenCalledOnce();
+    expect(notifyTokens).toHaveBeenCalledOnce();
     expect(settings.syncMode).toBe('self-hosted');
   });
 
@@ -411,5 +420,24 @@ describe('cloud authentication modal', () => {
     await waitFor(() => expect(calls('/api/auth/login')).toHaveLength(1));
     expect(payload(calls('/api/auth/login')[0])).toEqual({ username: 'alice', password: 'password123' });
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+  });
+
+  it('explains a duplicate username when standalone registration returns a conflict', async () => {
+    request.mockImplementation(async (input) => {
+      const pathname = path(input);
+      if (pathname === '/api/auth/config') return Response.json({ auth_mode: 'password', signup_mode: 'open' });
+      if (pathname === '/api/auth/register') return Response.json({ detail: 'Username already exists' }, { status: 409 });
+      return missing();
+    });
+    const onSuccess = vi.fn();
+    render(<CloudAuthModal onClose={vi.fn()} onSuccess={onSuccess} serverUrl="https://standalone.example.test" />);
+    await screen.findByRole('heading', { name: '登录服务器账号' });
+    fireEvent.click(screen.getByRole('radio', { name: '注册' }));
+    fireEvent.change(screen.getByLabelText('用户名或邮箱'), { target: { value: 'alice' } });
+    fireEvent.change(screen.getByLabelText('密码（至少 8 位）'), { target: { value: 'password123' } });
+    fireEvent.change(screen.getByLabelText('确认密码'), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册账号' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('该用户名已注册，请换一个用户名或直接登录');
+    expect(onSuccess).not.toHaveBeenCalled();
   });
 });

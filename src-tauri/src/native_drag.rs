@@ -1,3 +1,7 @@
+#[cfg(windows)]
+use crate::web_pane::{
+    begin_web_pane_drag_hover, clear_web_pane_drag_hover, update_web_pane_drag_hover,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -15,19 +19,30 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(windows)]
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 #[cfg(windows)]
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 const MAX_PNG_BYTES: usize = 25 * 1024 * 1024;
+const MAX_PNG_PIXELS: u64 = 32_000_000;
 const STALE_FILE_TTL: Duration = Duration::from_secs(60 * 60);
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static DRAG_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static FORCE_CANCEL: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static MOUSE_DRAG_REQUESTS: Mutex<MouseDragRequests> = Mutex::new(MouseDragRequests {
+    active: None,
+    cancelled: VecDeque::new(),
+});
+#[cfg(windows)]
+struct MouseDragRequests {
+    active: Option<String>,
+    cancelled: VecDeque<String>,
+}
 #[cfg(windows)]
 static ACTIVE_DRAG_TID: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
@@ -40,12 +55,19 @@ static POINTER_TARGET_Y: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static POINTER_PREVIEW: OnceLock<Mutex<Option<PointerPreviewSession>>> = OnceLock::new();
 #[cfg(windows)]
+static POINTER_RELEASE: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
+#[cfg(windows)]
+static POINTER_RELEASE_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[cfg(windows)]
 struct PointerPreviewSession {
-    _preview: PreviewWindowGuard,
-    _window: tauri::Window,
+    preview: PreviewWindowGuard,
+    window: tauri::Window,
+    staged_id: Option<String>,
+    hover_generation: u64,
+    hover_filename: String,
 }
 
 struct StagedFile {
@@ -97,12 +119,33 @@ pub struct BeginPointerDragPreviewRequest {
     pub dpr: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeDragResult {
     pub status: &'static str,
     pub path: Option<String>,
     pub drop_effect: u32,
+    pub staged_id: Option<String>,
+    pub over_web_pane: bool,
+    #[serde(flatten)]
+    pub point: Option<DropScreenPoint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropScreenPoint {
+    screen_x: i32,
+    screen_y: i32,
+}
+
+#[cfg(windows)]
+impl From<windows::Win32::Foundation::POINT> for DropScreenPoint {
+    fn from(point: windows::Win32::Foundation::POINT) -> Self {
+        Self {
+            screen_x: point.x,
+            screen_y: point.y,
+        }
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -237,6 +280,7 @@ pub fn decode_and_validate_png(png_base64: &str) -> Result<Vec<u8>, String> {
     if !bytes.starts_with(&PNG_SIGNATURE) {
         return Err("Payload does not have a PNG signature".to_owned());
     }
+    decode_png_rgba(&bytes)?;
     Ok(bytes)
 }
 
@@ -338,8 +382,10 @@ fn stage_bytes(bytes: Vec<u8>) -> Result<StagedNativeDrag, String> {
 }
 
 #[tauri::command]
-pub fn stage_native_selection_drag(png_base64: String) -> Result<StagedNativeDrag, String> {
-    stage_bytes(decode_and_validate_png(&png_base64)?)
+pub async fn stage_native_selection_drag(png_base64: String) -> Result<StagedNativeDrag, String> {
+    tauri::async_runtime::spawn_blocking(move || stage_bytes(decode_and_validate_png(&png_base64)?))
+        .await
+        .map_err(|error| format!("Staging task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -347,8 +393,8 @@ pub fn begin_pointer_drag_preview(
     window: tauri::Window,
     request: BeginPointerDragPreviewRequest,
 ) -> Result<(), String> {
-    if !request.client_x.is_finite() || !request.client_y.is_finite() {
-        return Err("Pointer coordinates must be finite".to_owned());
+    if !valid_drag_client_point(request.client_x, request.client_y) {
+        return Err("Invalid pointer preview origin".to_owned());
     }
     if [
         request.origin_client_x,
@@ -367,7 +413,13 @@ pub fn begin_pointer_drag_preview(
     }
     #[cfg(windows)]
     {
-        end_pointer_drag_preview_internal();
+        let hwnd = window
+            .hwnd()
+            .map_err(|error| format!("Could not get main window handle: {error}"))?;
+        if !drag_window_is_foreground(hwnd) || DRAG_IN_PROGRESS.load(Ordering::Acquire) {
+            return Err("Pointer preview requires its foreground canvas".to_owned());
+        }
+        end_pointer_drag_preview_internal(None);
         let (path, png_bytes) = if let Some(staged_id) = request.staged_id.as_deref() {
             get_staged_file(staged_id).ok_or_else(|| "Staged drag PNG was not found".to_owned())?
         } else if let Some(png_base64) = request.png_base64.as_deref() {
@@ -379,9 +431,6 @@ pub fn begin_pointer_drag_preview(
             return Err("A stagedId or pngBase64 is required".to_owned());
         };
         let _dpi = DpiAwarenessGuard::per_monitor_v2();
-        let hwnd = window
-            .hwnd()
-            .map_err(|error| format!("Could not get main window handle: {error}"))?;
         let screen_point = client_point_to_screen(
             hwnd,
             request.client_x,
@@ -426,14 +475,41 @@ pub fn begin_pointer_drag_preview(
                 POINTER_TARGET_Y.load(Ordering::Acquire),
             ))
         });
-        let preview = create_preview_window_with_cursor(&png_bytes, &preview_request, provider)?;
-        let mut session = pointer_preview()
-            .lock()
-            .map_err(|_| "Pointer preview state is unavailable".to_owned())?;
+        let app = window.app_handle();
+        let hover_generation = begin_web_pane_drag_hover(app);
+        let hover_filename = drag_filename_from_path(&path);
+        let preview = create_preview_window_with_cursor(
+            &png_bytes,
+            &preview_request,
+            provider,
+            Some(hwnd.0 as usize),
+            Some(PreviewHoverHook {
+                app: app.clone(),
+                generation: hover_generation,
+                filename: hover_filename.clone(),
+                last_poll: None,
+            }),
+        )
+        .inspect_err(|_| clear_web_pane_drag_hover(app))?;
+        let Ok(mut session) = pointer_preview().lock() else {
+            clear_web_pane_drag_hover(app);
+            return Err("Pointer preview state is unavailable".to_owned());
+        };
         *session = Some(PointerPreviewSession {
-            _preview: preview,
-            _window: window.clone(),
+            preview,
+            window: window.clone(),
+            staged_id: request.staged_id,
+            hover_generation,
+            hover_filename: hover_filename.clone(),
         });
+        drop(session);
+        update_web_pane_drag_hover(
+            app,
+            Some(hover_generation),
+            screen_point.0,
+            screen_point.1,
+            &hover_filename,
+        );
         let _ = window.emit("inkos://native-selection-drag-state", true);
         Ok(())
     }
@@ -463,8 +539,8 @@ pub fn move_pointer_drag_preview(
     viewport_height: Option<f64>,
     dpr: Option<f64>,
 ) -> Result<(), String> {
-    if !client_x.is_finite() || !client_y.is_finite() {
-        return Err("Pointer coordinates must be finite".to_owned());
+    if !valid_drag_client_point(client_x, client_y) {
+        return Err("Invalid pointer preview position".to_owned());
     }
     if [viewport_width, viewport_height, dpr]
         .into_iter()
@@ -475,17 +551,25 @@ pub fn move_pointer_drag_preview(
     }
     #[cfg(windows)]
     {
-        if pointer_preview()
+        let session = pointer_preview()
             .lock()
-            .map_err(|_| "Pointer preview state is unavailable".to_owned())?
-            .is_none()
-        {
+            .map_err(|_| "Pointer preview state is unavailable".to_owned())?;
+        let Some(active) = session
+            .as_ref()
+            .filter(|active| active.window.label() == window.label())
+        else {
             return Ok(());
-        }
+        };
+        let (generation, filename) = (active.hover_generation, active.hover_filename.clone());
+        drop(session);
         let _dpi = DpiAwarenessGuard::per_monitor_v2();
         let hwnd = window
             .hwnd()
             .map_err(|error| format!("Could not get main window handle: {error}"))?;
+        if !drag_window_is_foreground(hwnd) {
+            end_pointer_drag_preview_internal(Some(&window));
+            return Err("Pointer preview requires its foreground canvas".to_owned());
+        }
         let point = client_point_to_screen(
             hwnd,
             client_x,
@@ -495,6 +579,13 @@ pub fn move_pointer_drag_preview(
         )?;
         POINTER_TARGET_X.store(point.0, Ordering::Release);
         POINTER_TARGET_Y.store(point.1, Ordering::Release);
+        update_web_pane_drag_hover(
+            window.app_handle(),
+            Some(generation),
+            point.0,
+            point.1,
+            &filename,
+        );
     }
     #[cfg(not(windows))]
     let _ = (window, viewport_width, viewport_height, dpr);
@@ -502,15 +593,68 @@ pub fn move_pointer_drag_preview(
 }
 
 #[tauri::command]
-pub fn end_pointer_drag_preview(window: tauri::Window) -> Result<(), String> {
+pub fn end_pointer_drag_preview(
+    window: tauri::Window,
+    client_x: Option<f64>,
+    client_y: Option<f64>,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    dpr: Option<f64>,
+) -> Option<DropScreenPoint> {
     #[cfg(windows)]
     {
-        end_pointer_drag_preview_internal();
-        let _ = window.emit("inkos://native-selection-drag-state", false);
+        let (staged_id, preview_was_active, generation) =
+            end_pointer_drag_preview_internal(Some(&window))?;
+        if !preview_was_active {
+            return None;
+        }
+        let _dpi = DpiAwarenessGuard::per_monitor_v2();
+        let point = client_x.zip(client_y).and_then(|(x, y)| {
+            let hwnd = window.hwnd().ok()?;
+            if !drag_window_is_foreground(hwnd) || !valid_drag_client_point(x, y) {
+                return None;
+            }
+            let (screen_x, screen_y) = client_point_to_screen(
+                hwnd,
+                x,
+                y,
+                viewport_width.zip(viewport_height),
+                dpr.unwrap_or(1.0),
+            )
+            .ok()?;
+            Some(DropScreenPoint { screen_x, screen_y })
+        });
+        if point.is_some() {
+            let outside = client_x
+                .zip(client_y)
+                .zip(viewport_width.zip(viewport_height))
+                .is_some_and(|((x, y), (width, height))| {
+                    width.is_finite()
+                        && height.is_finite()
+                        && width > 0.0
+                        && height > 0.0
+                        && (x < 0.0 || y < 0.0 || x > width || y > height)
+                });
+            if let (true, Some(staged_id), Ok(mut release)) =
+                (outside, staged_id, POINTER_RELEASE.lock())
+            {
+                *release = Some((window.label().to_owned(), staged_id, generation));
+            }
+        }
+        point
     }
     #[cfg(not(windows))]
-    let _ = window;
-    Ok(())
+    {
+        let _ = (
+            window,
+            client_x,
+            client_y,
+            viewport_width,
+            viewport_height,
+            dpr,
+        );
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -519,15 +663,59 @@ fn pointer_preview() -> &'static Mutex<Option<PointerPreviewSession>> {
 }
 
 #[cfg(windows)]
-fn end_pointer_drag_preview_internal() {
-    if let Ok(mut session) = pointer_preview().lock() {
-        let old = session.take();
-        let window = old.as_ref().map(|active| active._window.clone());
-        drop(old);
-        if let Some(window) = window {
-            let _ = window.emit("inkos://native-selection-drag-state", false);
+fn end_pointer_drag_preview_internal(
+    window: Option<&tauri::Window>,
+) -> Option<(Option<String>, bool, u64)> {
+    let generation = POINTER_RELEASE_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    if let Ok(mut release) = POINTER_RELEASE.lock() {
+        if window.is_none_or(|window| {
+            release
+                .as_ref()
+                .is_some_and(|(owner, _, _)| owner == window.label())
+        }) {
+            *release = None;
         }
     }
+    let old = pointer_preview().lock().ok().and_then(|mut session| {
+        if window.is_none_or(|window| {
+            session
+                .as_ref()
+                .is_some_and(|active| active.window.label() == window.label())
+        }) {
+            session.take()
+        } else {
+            None
+        }
+    })?;
+    let owner = old.window.clone();
+    let staged_id = old.staged_id.clone();
+    let preview_was_active = !old.preview.stop_flag.load(Ordering::Acquire);
+    drop(old);
+    clear_web_pane_drag_hover(owner.app_handle());
+    let _ = owner.emit("inkos://native-selection-drag-state", false);
+    Some((staged_id, preview_was_active, generation))
+}
+
+fn valid_drag_client_point(x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)
+}
+
+#[cfg(windows)]
+fn drag_window_is_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible};
+    unsafe {
+        GetForegroundWindow() == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    }
+}
+
+#[cfg(windows)]
+fn primary_mouse_button_is_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 }
 }
 
 #[cfg(windows)]
@@ -563,13 +751,34 @@ fn client_point_to_screen(
 }
 
 #[tauri::command]
-pub async fn copy_drag_png_to_clipboard(staged_id: String) -> Result<(), String> {
+pub async fn copy_drag_png_to_clipboard(
+    window: tauri::Window,
+    staged_id: String,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let hwnd_value = window.hwnd().map_err(|error| error.to_string())?.0 as usize;
+        let generation = {
+            let mut release = POINTER_RELEASE
+                .lock()
+                .map_err(|_| "Pointer release state is unavailable")?;
+            if !release
+                .as_ref()
+                .is_some_and(|(owner, id, _)| owner == window.label() && id == &staged_id)
+            {
+                return Err("No verified pointer release for the staged PNG".to_owned());
+            }
+            let (_, _, generation) = release.take().ok_or("No verified pointer release")?;
+            generation
+        };
         let (path, png_bytes) = get_staged_file(&staged_id)
             .ok_or_else(|| "Staged drag PNG was not found".to_owned())?;
         tauri::async_runtime::spawn_blocking(move || {
-            copy_png_and_file_to_clipboard(&path, &png_bytes)
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_value as *mut std::ffi::c_void);
+            copy_png_and_file_to_clipboard(hwnd, &path, &png_bytes, || {
+                POINTER_RELEASE_GENERATION.load(Ordering::Acquire) == generation
+                    && drag_window_is_foreground(hwnd)
+            })
         })
         .await
         .map_err(|error| format!("Clipboard task failed: {error}"))??;
@@ -577,7 +786,7 @@ pub async fn copy_drag_png_to_clipboard(staged_id: String) -> Result<(), String>
     }
     #[cfg(not(windows))]
     {
-        let _ = staged_id;
+        let _ = (window, staged_id);
         Err("Unsupported platform".into())
     }
 }
@@ -599,6 +808,10 @@ impl DragGuard {
 }
 impl Drop for DragGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Ok(mut requests) = MOUSE_DRAG_REQUESTS.lock() {
+            requests.active = None;
+        }
         DRAG_IN_PROGRESS.store(false, Ordering::Release);
         #[cfg(windows)]
         {
@@ -612,39 +825,64 @@ impl Drop for DragGuard {
 #[tauri::command]
 pub async fn start_native_selection_drag(
     window: tauri::Window,
+    request_id: String,
     request: StartNativeDragRequest,
 ) -> Result<NativeDragResult, String> {
+    #[cfg(windows)]
+    let main_hwnd = {
+        let hwnd = window
+            .hwnd()
+            .map_err(|error| format!("Could not get main window handle: {error}"))?;
+        if !drag_window_is_foreground(hwnd)
+            || !primary_mouse_button_is_down()
+            || !request
+                .origin_client_x
+                .zip(request.origin_client_y)
+                .is_some_and(|(x, y)| valid_drag_client_point(x, y))
+        {
+            return Ok(NativeDragResult {
+                status: "cancelled",
+                ..Default::default()
+            });
+        }
+        hwnd
+    };
     let Some(_guard) = DragGuard::acquire(
         #[cfg(windows)]
         window.clone(),
     ) else {
         return Ok(NativeDragResult {
             status: "busy",
-            path: None,
-            drop_effect: 0,
+            ..Default::default()
         });
     };
     #[cfg(windows)]
     {
+        let mut requests = MOUSE_DRAG_REQUESTS
+            .lock()
+            .map_err(|_| "Native drag request state is unavailable")?;
+        if let Some(cancelled) = requests.cancelled.iter().position(|id| id == &request_id) {
+            requests.cancelled.remove(cancelled);
+            return Ok(NativeDragResult {
+                status: "cancelled",
+                ..Default::default()
+            });
+        }
+        requests.active = Some(request_id);
         FORCE_CANCEL.store(false, Ordering::Release);
+        drop(requests);
         let _ = window.emit("inkos://native-selection-drag-state", true);
     }
-    let staged = if let Some(id) = request.staged_id.as_deref() {
-        cache()
-            .lock()
-            .map_err(|_| "Staged drag cache is unavailable".to_owned())?
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| (entry.path.clone(), entry.png_bytes.clone()))
-    } else {
-        None
-    };
-    let (path, bytes) = if let Some(staged) = staged {
+    let staged = request.staged_id.as_deref().and_then(|id| {
+        let (path, bytes) = get_staged_file(id)?;
+        Some((id.to_owned(), path, bytes))
+    });
+    let (staged_id, path, bytes) = if let Some(staged) = staged {
         staged
     } else if let Some(encoded) = request.png_base64.as_deref() {
         let bytes = decode_and_validate_png(encoded)?;
-        let path = write_temp_drag_png(&std::env::temp_dir().join("folven-canvas-drag"), &bytes)?;
-        (path, bytes)
+        let staged = stage_bytes(bytes.clone())?;
+        (staged.staged_id, PathBuf::from(staged.path), bytes)
     } else {
         return Err("A stagedId or pngBase64 is required".to_owned());
     };
@@ -656,9 +894,6 @@ pub async fn start_native_selection_drag(
             Graphics::Gdi::ClientToScreen,
             UI::WindowsAndMessaging::{GetClientRect, GetWindowThreadProcessId},
         };
-        let main_hwnd = window
-            .hwnd()
-            .map_err(|error| format!("Could not get main window handle: {error}"))?;
         let main_tid = unsafe { GetWindowThreadProcessId(main_hwnd, None) };
         if let Some((client_x, client_y)) = request
             .origin_client_x
@@ -691,26 +926,28 @@ pub async fn start_native_selection_drag(
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let main_hwnd_value = main_hwnd.0 as usize;
+        let app = window.app_handle().clone();
         std::thread::Builder::new()
             .name("folven-native-drag".to_owned())
             .spawn(move || {
                 let hwnd =
                     windows::Win32::Foundation::HWND(main_hwnd_value as *mut std::ffi::c_void);
-                let result = run_windows_drag(&path, &bytes, request, hwnd, main_tid);
+                let result = run_windows_drag(&path, &bytes, request, hwnd, main_tid, app);
                 let _ = sender.send(result);
             })
             .map_err(|error| format!("Could not start native drag thread: {error}"))?;
-        receiver
+        let mut result = receiver
             .await
-            .map_err(|error| format!("Native drag task ended: {error}"))?
+            .map_err(|error| format!("Native drag task ended: {error}"))??;
+        result.staged_id = Some(staged_id);
+        Ok(result)
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, path, bytes, request);
+        let _ = (window, path, bytes, request_id, request, staged_id);
         Ok(NativeDragResult {
             status: "unsupported",
-            path: None,
-            drop_effect: 0,
+            ..Default::default()
         })
     }
 }
@@ -831,11 +1068,16 @@ pub fn build_dib24_bytes(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn copy_png_and_file_to_clipboard(path: &Path, png_bytes: &[u8]) -> Result<(), String> {
+fn copy_png_and_file_to_clipboard(
+    owner: windows::Win32::Foundation::HWND,
+    path: &Path,
+    png_bytes: &[u8],
+    is_current: impl Fn() -> bool,
+) -> Result<(), String> {
     use windows::{
         core::w,
         Win32::{
-            Foundation::{GlobalFree, HANDLE},
+            Foundation::{GlobalFree, HANDLE, HGLOBAL},
             System::{
                 DataExchange::{
                     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
@@ -853,24 +1095,20 @@ pub(crate) fn copy_png_and_file_to_clipboard(path: &Path, png_bytes: &[u8]) -> R
             }
         }
     }
-    let lock = CLIPBOARD_LOCK.get_or_init(|| Mutex::new(()));
-    let _serial = lock
-        .lock()
-        .map_err(|_| "Clipboard lock is unavailable".to_owned())?;
-    let mut opened = false;
-    for _ in 0..15 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
+    struct ClipboardMemory(Option<HGLOBAL>);
+    impl Drop for ClipboardMemory {
+        fn drop(&mut self) {
+            if let Some(memory) = self.0.take() {
+                unsafe {
+                    let _ = GlobalFree(Some(memory));
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(15));
     }
-    if !opened {
-        return Err("Could not open Windows clipboard".to_owned());
+    if !is_current() {
+        return Err("Selection release is no longer in the foreground".to_owned());
     }
-    let _clipboard = ClipboardGuard;
-    unsafe { EmptyClipboard() }
-        .map_err(|error| format!("Could not empty Windows clipboard: {error}"))?;
+    let dib = build_dib24_bytes(png_bytes)?;
     let normalized = normalize_shell_path_str(&path.to_string_lossy());
     let formats = [
         (15u32, build_hdrop_bytes(&normalized)),
@@ -882,33 +1120,54 @@ pub(crate) fn copy_png_and_file_to_clipboard(path: &Path, png_bytes: &[u8]) -> R
             unsafe { RegisterClipboardFormatW(w!("PNG")) },
             png_bytes.to_vec(),
         ),
-        (8u32, build_dib24_bytes(png_bytes)?),
+        (8u32, dib),
     ];
+    let mut prepared = Vec::with_capacity(formats.len());
     for (format, bytes) in formats {
         if format == 0 {
             return Err("Could not register Windows clipboard format".to_owned());
         }
         let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
             .map_err(|error| format!("Could not allocate clipboard data: {error}"))?;
+        let allocation = ClipboardMemory(Some(memory));
         let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
         if pointer.is_null() {
-            unsafe {
-                let _ = GlobalFree(Some(memory));
-            }
             return Err("Could not lock clipboard data".to_owned());
         }
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
             let _ = GlobalUnlock(memory);
         }
-        if let Err(error) = unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) } {
-            unsafe {
-                let _ = GlobalFree(Some(memory));
-            }
-            return Err(format!(
-                "Could not set Windows clipboard format {format}: {error}"
-            ));
+        prepared.push((format, memory, allocation));
+    }
+    let lock = CLIPBOARD_LOCK.get_or_init(|| Mutex::new(()));
+    let _serial = lock
+        .lock()
+        .map_err(|_| "Clipboard lock is unavailable".to_owned())?;
+    let mut opened = false;
+    for _ in 0..15 {
+        if !is_current() {
+            return Err("Selection release is no longer in the foreground".to_owned());
         }
+        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("Could not open Windows clipboard".to_owned());
+    }
+    let _clipboard = ClipboardGuard;
+    if !is_current() {
+        return Err("Selection release is no longer in the foreground".to_owned());
+    }
+    unsafe { EmptyClipboard() }
+        .map_err(|error| format!("Could not empty Windows clipboard: {error}"))?;
+    for (format, memory, mut allocation) in prepared {
+        unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) }
+            .map_err(|error| format!("Could not set Windows clipboard format {format}: {error}"))?;
+        allocation.0.take();
     }
     Ok(())
 }
@@ -925,6 +1184,26 @@ pub fn spring_pop_scale(elapsed_secs: f64) -> f64 {
     }
 }
 
+fn preview_halo_color(angle: f32) -> [f32; 3] {
+    const STOPS: [[f32; 3]; 4] = [
+        [255.0, 142.0, 199.0],
+        [180.0, 155.0, 255.0],
+        [111.0, 212.0, 255.0],
+        [255.0, 210.0, 125.0],
+    ];
+    let u = (angle / std::f32::consts::TAU).rem_euclid(1.0) * 4.0;
+    if !u.is_finite() {
+        return STOPS[0];
+    }
+    // A remainder just below 1 can round up to 1 for a small negative angle.
+    let stop = (u.floor() as usize) % STOPS.len();
+    let next = (stop + 1) % STOPS.len();
+    let t = u.fract().clamp(0.0, 1.0);
+    std::array::from_fn(|channel| {
+        STOPS[stop][channel] + (STOPS[next][channel] - STOPS[stop][channel]) * t
+    })
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn render_preview_frame_bgra(
     thumb: &[u8],
@@ -938,19 +1217,6 @@ pub fn render_preview_frame_bgra(
     let fw = width + pad * 2;
     let fh = height + pad * 2;
     let mut out = vec![0u8; fw * fh * 4];
-    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
-    };
-    let stops = [
-        [255., 142., 199.],
-        [180., 155., 255.],
-        [111., 212., 255.],
-        [255., 210., 125.],
-    ];
     for y in 0..fh {
         for x in 0..fw {
             let cx = fw as f32 * 0.5;
@@ -962,13 +1228,7 @@ pub fn render_preview_frame_bgra(
             let qx = dx.abs() - (hx - radius);
             let qy = dy.abs() - (hy - radius);
             let sdf = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - radius;
-            let angle = dy.atan2(dx) + phase;
-            let u = (angle / std::f32::consts::TAU).rem_euclid(1.0) * 4.0;
-            let color = lerp(
-                stops[u.floor() as usize % 4],
-                stops[(u.floor() as usize + 1) % 4],
-                u.fract(),
-            );
+            let color = preview_halo_color(dy.atan2(dx) + phase);
             let glow = ((1.0 - sdf.abs() / 18.0).clamp(0.0, 1.0) * 0.78).min(if sdf < 0.0 {
                 0.20
             } else {
@@ -1029,10 +1289,21 @@ pub fn render_preview_frame_bgra(
 }
 
 #[cfg(windows)]
+pub(crate) fn active_preview_hwnd() -> usize {
+    ACTIVE_PREVIEW_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
 pub fn cancel_active_drag() {
+    cancel_mouse_drag();
+    end_pointer_drag_preview_internal(None);
+}
+
+#[cfg(windows)]
+fn cancel_mouse_drag() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     FORCE_CANCEL.store(true, Ordering::Release);
-    let hwnd_value = ACTIVE_PREVIEW_HWND.load(Ordering::Acquire);
+    let hwnd_value = active_preview_hwnd();
     if hwnd_value != 0 {
         let state = windows::Win32::Foundation::HWND(hwnd_value as *mut std::ffi::c_void);
         unsafe {
@@ -1043,7 +1314,23 @@ pub fn cancel_active_drag() {
     if tid != 0 {
         wake_drag_thread(tid, true);
     }
-    end_pointer_drag_preview_internal();
+}
+
+#[tauri::command]
+pub fn cancel_native_selection_drag(request_id: String) {
+    #[cfg(windows)]
+    if let Ok(mut requests) = MOUSE_DRAG_REQUESTS.lock() {
+        if requests.active.as_ref() == Some(&request_id) {
+            cancel_mouse_drag();
+        } else if !requests.cancelled.contains(&request_id) {
+            requests.cancelled.push_back(request_id);
+            if requests.cancelled.len() > 16 {
+                requests.cancelled.pop_front();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = request_id;
 }
 
 #[cfg(windows)]
@@ -1079,8 +1366,24 @@ fn wake_drag_thread(drag_tid: u32, cancel: bool) {
 type PreviewCursor = std::sync::Arc<dyn Fn() -> Option<(i32, i32)> + Send + Sync>;
 
 #[cfg(windows)]
+struct PreviewHoverHook {
+    app: tauri::AppHandle,
+    generation: u64,
+    filename: String,
+    last_poll: Option<Instant>,
+}
+
+#[cfg(windows)]
+fn drag_filename_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folven-selection.png".to_owned())
+}
+
+#[cfg(windows)]
 struct PreviewState {
     hwnd: windows::Win32::Foundation::HWND,
+    owner: Option<usize>,
     frame: Vec<u8>,
     thumb: Vec<u8>,
     thumb_width: usize,
@@ -1099,6 +1402,7 @@ struct PreviewState {
     stop_flag: std::sync::Arc<AtomicBool>,
     saw_pressed: bool,
     geometry_lut: Vec<PreviewPixelGeometry>,
+    hover: Option<PreviewHoverHook>,
 }
 #[cfg(windows)]
 unsafe impl Send for PreviewState {}
@@ -1238,14 +1542,17 @@ unsafe extern "system" fn preview_wnd_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, HTTRANSPARENT, MA_NOACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE,
-        WM_NCHITTEST, WM_TIMER,
+    use windows::Win32::{
+        Foundation::LRESULT,
+        UI::WindowsAndMessaging::{
+            DefWindowProcW, PostQuitMessage, HTTRANSPARENT, MA_NOACTIVATE, WM_DPICHANGED,
+            WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER,
+        },
     };
-    match message {
-        WM_NCHITTEST => windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize),
-        WM_DPICHANGED => windows::Win32::Foundation::LRESULT(0),
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => LRESULT(0),
         WM_TIMER => {
             if preview_state()
                 .lock()
@@ -1257,27 +1564,48 @@ unsafe extern "system" fn preview_wnd_proc(
                 })
                 .unwrap_or(false)
             {
-                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
-                return windows::Win32::Foundation::LRESULT(0);
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
             }
             let _ = tick_preview();
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }));
+    match result {
+        Ok(result) => result,
+        Err(payload) => {
+            // Dropping a custom panic payload could panic again at the Win32 boundary.
+            std::mem::forget(payload);
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
     }
 }
 
-#[cfg(windows)]
 fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Could not decode drag PNG: {e}"))?;
-    let mut output = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || u64::from(info.width) * u64::from(info.height) > MAX_PNG_PIXELS
+    {
+        return Err("Selection PNG has invalid dimensions".to_owned());
+    }
+    let output_size = reader
+        .output_buffer_size()
+        .ok_or("Selection PNG has invalid dimensions")?;
+    let mut output = vec![0; output_size];
     let info = reader
         .next_frame(&mut output)
         .map_err(|e| format!("Could not decode drag PNG frame: {e}"))?;
+    reader
+        .finish()
+        .map_err(|e| format!("Could not finish drag PNG: {e}"))?;
     let pixels = &output[..info.buffer_size()];
     let width = info.width as usize;
     let height = info.height as usize;
@@ -1303,6 +1631,14 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
             return Err("Indexed drag PNG was not expanded by the decoder".to_owned())
         }
     }
+    if !rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 0 && (pixel[0] != 255 || pixel[1] != 255 || pixel[2] != 255))
+    {
+        return Err("Selection PNG is blank".to_owned());
+    }
     Ok((rgba, width, height))
 }
 
@@ -1310,6 +1646,8 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
 fn create_preview_window(
     png: &[u8],
     request: &StartNativeDragRequest,
+    owner: Option<usize>,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<PreviewWindowGuard, String> {
     let last_cursor = Mutex::new(None);
     let cursor_provider = std::sync::Arc::new(move || {
@@ -1320,7 +1658,7 @@ fn create_preview_window(
         }
         *last_cursor
     });
-    create_preview_window_with_cursor(png, request, cursor_provider)
+    create_preview_window_with_cursor(png, request, cursor_provider, owner, hover)
 }
 
 #[cfg(windows)]
@@ -1328,6 +1666,8 @@ fn create_preview_window_with_cursor(
     png: &[u8],
     request: &StartNativeDragRequest,
     cursor_provider: PreviewCursor,
+    owner: Option<usize>,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<PreviewWindowGuard, String> {
     use std::sync::mpsc;
     let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -1344,6 +1684,8 @@ fn create_preview_window_with_cursor(
                 &request,
                 cursor_provider,
                 thread_stop.clone(),
+                owner,
+                hover,
             ) {
                 Ok(hwnd) => hwnd,
                 Err(error) => {
@@ -1371,9 +1713,11 @@ fn create_preview_window_with_cursor(
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             }
             ACTIVE_PREVIEW_HWND.store(0, Ordering::Release);
-            if let Ok(mut state) = preview_state().lock() {
-                *state = None;
-            }
+            let mut state = preview_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = None;
+            preview_state().clear_poison();
         })
         .map_err(|error| format!("Could not start native preview thread: {error}"))?;
     let (hwnd, thread_id) = ready_rx
@@ -1394,6 +1738,8 @@ fn initialize_preview_window(
     request: &StartNativeDragRequest,
     cursor_provider: PreviewCursor,
     stop_flag: std::sync::Arc<AtomicBool>,
+    owner: Option<usize>,
+    hover: Option<PreviewHoverHook>,
 ) -> Result<windows::Win32::Foundation::HWND, String> {
     use windows::{
         core::w,
@@ -1460,6 +1806,16 @@ fn initialize_preview_window(
             x: center.0 - fw / 2,
             y: center.1 - fh / 2,
         };
+        if let Some(owner) = owner {
+            let owner = HWND(owner as *mut std::ffi::c_void);
+            let pointer_driven = request.pointer_type.as_deref() == Some("pointer");
+            if !drag_window_is_foreground(owner)
+                || (!pointer_driven
+                    && (FORCE_CANCEL.load(Ordering::Acquire) || !primary_mouse_button_is_down()))
+            {
+                return Err("Selection drag ended before its preview opened".to_owned());
+            }
+        }
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             w!("FolvenCanvasNativeDragPreview"),
@@ -1485,6 +1841,7 @@ fn initialize_preview_window(
             }
             *state = Some(PreviewState {
                 hwnd,
+                owner,
                 frame,
                 thumb,
                 thumb_width: width,
@@ -1503,6 +1860,7 @@ fn initialize_preview_window(
                 stop_flag,
                 saw_pressed: false,
                 geometry_lut,
+                hover,
             });
             Ok(())
         });
@@ -1602,22 +1960,8 @@ fn render_preview_frame_from_lut(
     let frame_width = width + pad * 2;
     let frame_height = height + pad * 2;
     let mut output = vec![0; frame_width * frame_height * 4];
-    let stops = [
-        [255.0, 142.0, 199.0],
-        [180.0, 155.0, 255.0],
-        [111.0, 212.0, 255.0],
-        [255.0, 210.0, 125.0],
-    ];
     for (index, geometry) in lut.iter().enumerate() {
-        let u = ((geometry.angle + phase) / std::f32::consts::TAU).rem_euclid(1.0) * 4.0;
-        let stop = u.floor() as usize;
-        let next = (stop + 1) % 4;
-        let t = u.fract();
-        let color = [
-            stops[stop][0] + (stops[next][0] - stops[stop][0]) * t,
-            stops[stop][1] + (stops[next][1] - stops[stop][1]) * t,
-            stops[stop][2] + (stops[next][2] - stops[stop][2]) * t,
-        ];
+        let color = preview_halo_color(geometry.angle + phase);
         let glow = ((1.0 - geometry.sdf.abs() / 18.0).clamp(0.0, 1.0) * 0.78)
             .min(if geometry.sdf < 0.0 { 0.20 } else { 0.78 });
         let mut alpha = (glow + geometry.shadow * (1.0 - glow)).clamp(0.0, 1.0);
@@ -1672,6 +2016,26 @@ fn tick_preview() -> Result<(), String> {
         return Err("Preview window state is unavailable".to_owned());
     };
     let drag_tid = ACTIVE_DRAG_TID.load(Ordering::Acquire);
+    if state.owner.is_some_and(|owner| {
+        !drag_window_is_foreground(windows::Win32::Foundation::HWND(
+            owner as *mut std::ffi::c_void,
+        ))
+    }) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            KillTimer, PostQuitMessage, ShowWindow, SW_HIDE,
+        };
+        unsafe {
+            let _ = KillTimer(Some(state.hwnd), 1);
+            let _ = ShowWindow(state.hwnd, SW_HIDE);
+            PostQuitMessage(0);
+        }
+        state.stop_flag.store(true, Ordering::Release);
+        if drag_tid != 0 && !state.pointer_driven {
+            FORCE_CANCEL.store(true, Ordering::Release);
+            wake_drag_thread(drag_tid, true);
+        }
+        return Ok(());
+    }
     if drag_tid != 0 && !state.pointer_driven {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
@@ -1735,7 +2099,19 @@ fn tick_preview() -> Result<(), String> {
         x: x - state.width / 2,
         y: y - state.height / 2,
     };
-    update_layered_surface(state.hwnd, &state.surface, &state.frame, point, size)
+    update_layered_surface(state.hwnd, &state.surface, &state.frame, point, size)?;
+    let hover = state.hover.as_mut().filter(|hook| {
+        hook.last_poll
+            .is_none_or(|time| time.elapsed() >= Duration::from_millis(50))
+    });
+    if let Some(hook) = hover {
+        hook.last_poll = Some(Instant::now());
+        let (app, generation, filename) =
+            (hook.app.clone(), hook.generation, hook.filename.clone());
+        drop(state_guard);
+        update_web_pane_drag_hover(&app, Some(generation), cursor.0, cursor.1, &filename);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1766,17 +2142,30 @@ impl Drop for PreviewWindowGuard {
 }
 
 #[cfg(windows)]
+struct DragHoverGuard {
+    app: tauri::AppHandle,
+}
+
+#[cfg(windows)]
+impl Drop for DragHoverGuard {
+    fn drop(&mut self) {
+        clear_web_pane_drag_hover(&self.app);
+    }
+}
+
+#[cfg(windows)]
 fn run_windows_drag(
     path: &Path,
     png: &[u8],
     request: StartNativeDragRequest,
     main_hwnd: windows::Win32::Foundation::HWND,
     main_tid: u32,
+    app: tauri::AppHandle,
 ) -> Result<NativeDragResult, String> {
     use windows::{
         core::{implement, BOOL, HRESULT},
         Win32::{
-            Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK},
+            Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, POINT, S_OK},
             System::Threading::{AttachThreadInput, GetCurrentThreadId},
             System::{
                 Ole::{
@@ -1794,7 +2183,31 @@ fn run_windows_drag(
             },
         },
     };
+    fn cursor_point() -> Option<POINT> {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        Some(point)
+    }
+
+    struct DragEnd {
+        preview: Option<PreviewWindowGuard>,
+        point: Option<POINT>,
+        over_web_pane: bool,
+        explicit_cancel: bool,
+    }
+
     let _ = (request.preview_width, request.preview_height);
+    if !drag_window_is_foreground(main_hwnd)
+        || !primary_mouse_button_is_down()
+        || FORCE_CANCEL.load(Ordering::Acquire)
+    {
+        return Ok(NativeDragResult {
+            status: "cancelled",
+            ..Default::default()
+        });
+    }
+    let hover_generation = begin_web_pane_drag_hover(&app);
+    let _hover = DragHoverGuard { app: app.clone() };
     unsafe {
         let init = OleInitialize(None);
         if init.is_err() {
@@ -1876,55 +2289,121 @@ fn run_windows_drag(
             attached,
         };
         let _ = ReleaseCapture();
-        if request.pointer_type.as_deref() != Some("pen")
-            && (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) == 0
+        if !drag_window_is_foreground(main_hwnd)
+            || !primary_mouse_button_is_down()
+            || FORCE_CANCEL.load(Ordering::Acquire)
         {
             return Ok(NativeDragResult {
-                status: "released",
-                path: Some(path.to_string_lossy().into_owned()),
-                drop_effect: 0,
+                status: "cancelled",
+                ..Default::default()
             });
         }
         #[implement(IDropSource)]
         struct Source {
             tracker: Mutex<ContinueDragTracker>,
+            end: std::sync::Arc<Mutex<DragEnd>>,
+            app: tauri::AppHandle,
+            owner: usize,
         }
         impl IDropSource_Impl for Source_Impl {
             fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
                 if FORCE_CANCEL.load(Ordering::Acquire)
                     || escape.as_bool()
                     || unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+                    || !drag_window_is_foreground(windows::Win32::Foundation::HWND(
+                        self.owner as *mut std::ffi::c_void,
+                    ))
                 {
+                    clear_web_pane_drag_hover(&self.app);
+                    if let Ok(mut end) = self.end.lock() {
+                        end.explicit_cancel = true;
+                    }
                     return DRAGDROP_S_CANCEL;
                 }
                 let down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-                let mut tracker = self.tracker.lock().unwrap();
-                match tracker.update(
+                let Ok(mut tracker) = self.tracker.lock() else {
+                    clear_web_pane_drag_hover(&self.app);
+                    return DRAGDROP_S_CANCEL;
+                };
+                let decision = tracker.update(
                     escape.as_bool(),
                     if keys.0 & MK_LBUTTON.0 != 0 { 1 } else { 0 },
                     down,
                     Instant::now(),
-                ) {
+                );
+                drop(tracker);
+                match decision {
                     DragDecision::Continue => S_OK,
-                    DragDecision::Drop => DRAGDROP_S_DROP,
-                    DragDecision::Cancel => DRAGDROP_S_CANCEL,
+                    DragDecision::Drop => {
+                        clear_web_pane_drag_hover(&self.app);
+                        let Ok(mut end) = self.end.lock() else {
+                            return DRAGDROP_S_CANCEL;
+                        };
+                        end.point = cursor_point();
+                        // Join the preview thread before asking Win32 which window is under it.
+                        drop(end.preview.take());
+                        end.over_web_pane = end.point.is_some_and(|point| {
+                            self.app
+                                .try_state::<crate::web_pane::WebPaneRegistry>()
+                                .is_some_and(|registry| {
+                                    crate::web_pane::windows_web_pane_at_point(&registry, point)
+                                        .is_some()
+                                })
+                        });
+                        if end.over_web_pane {
+                            DRAGDROP_S_CANCEL
+                        } else {
+                            DRAGDROP_S_DROP
+                        }
+                    }
+                    DragDecision::Cancel => {
+                        clear_web_pane_drag_hover(&self.app);
+                        DRAGDROP_S_CANCEL
+                    }
                 }
             }
             fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
                 windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
             }
         }
+        let data = create_file_drop_data_object(&path.to_string_lossy())?;
+        let end = std::sync::Arc::new(Mutex::new(DragEnd {
+            preview: Some(create_preview_window(
+                png,
+                &request,
+                Some(main_hwnd.0 as usize),
+                Some(PreviewHoverHook {
+                    app: app.clone(),
+                    generation: hover_generation,
+                    filename: drag_filename_from_path(path),
+                    last_poll: None,
+                }),
+            )?),
+            point: None,
+            over_web_pane: false,
+            explicit_cancel: false,
+        }));
         let source: IDropSource = Source {
             tracker: Mutex::new(ContinueDragTracker::new(
                 request.pointer_type.as_deref(),
                 Instant::now(),
             )),
+            end: end.clone(),
+            app,
+            owner: main_hwnd.0 as usize,
         }
         .into();
-        let data = create_file_drop_data_object(&path.to_string_lossy())?;
-        let _preview = create_preview_window(png, &request)?;
         let mut effect = DROPEFFECT(0);
         let result = DoDragDrop(&data, &source, DROPEFFECT(1), &mut effect);
+        let mut end = end
+            .lock()
+            .map_err(|_| "Native drag state is unavailable".to_owned())?;
+        let point = if end.explicit_cancel || FORCE_CANCEL.load(Ordering::Acquire) {
+            None
+        } else {
+            end.point
+        };
+        drop(end.preview.take());
         let status = if result == DRAGDROP_S_DROP {
             "dropped"
         } else if result == DRAGDROP_S_CANCEL {
@@ -1936,6 +2415,9 @@ fn run_windows_drag(
             status,
             path: Some(path.to_string_lossy().into_owned()),
             drop_effect: effect.0,
+            point: point.map(Into::into),
+            over_web_pane: point.is_some() && end.over_web_pane,
+            staged_id: None,
         })
     }
 }
@@ -2157,10 +2639,35 @@ fn create_file_drop_data_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_drag_reports_physical_release_coordinates_only_when_available() {
+        let mut result = NativeDragResult {
+            status: "cancelled",
+            staged_id: Some("staged-png".into()),
+            over_web_pane: true,
+            point: Some(DropScreenPoint {
+                screen_x: -480,
+                screen_y: 120,
+            }),
+            ..Default::default()
+        };
+        let released = serde_json::to_value(&result).unwrap();
+        assert_eq!(released["screenX"], -480);
+        assert_eq!(released["screenY"], 120);
+        assert_eq!(released["overWebPane"], true);
+        assert_eq!(released["stagedId"], "staged-png");
+
+        result.point = None;
+        result.over_web_pane = false;
+        let cancelled = serde_json::to_value(&result).unwrap();
+        assert!(cancelled.get("screenX").is_none());
+        assert!(cancelled.get("screenY").is_none());
+    }
     #[cfg(windows)]
     static REAL_WIN32_TEST_LOCK: Mutex<()> = Mutex::new(());
     fn sample_png() -> Vec<u8> {
-        vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]
+        rgba_test_png(1, 1, &[32, 64, 128, 255])
     }
     fn encode(bytes: &[u8]) -> String {
         STANDARD.encode(bytes)
@@ -2173,17 +2680,8 @@ mod tests {
     }
     #[cfg(windows)]
     fn valid_test_png() -> Vec<u8> {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, 32, 32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            writer.write_image_data(&vec![255; 32 * 32 * 4]).unwrap();
-        }
-        bytes
+        rgba_test_png(32, 32, &[32, 64, 128, 255].repeat(32 * 32))
     }
-    #[cfg(windows)]
     fn rgba_test_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
@@ -2210,6 +2708,12 @@ mod tests {
         assert!(decode_and_validate_png("").is_err());
         assert!(decode_and_validate_png("%%%bad%%%").is_err());
         assert!(decode_and_validate_png(&encode(b"no png")).is_err());
+        assert!(decode_and_validate_png(&encode(&PNG_SIGNATURE)).is_err());
+        let png = sample_png();
+        assert!(decode_and_validate_png(&encode(&png[..png.len() - 12])).is_err());
+        for pixels in [[255, 255, 255, 255], [0, 0, 0, 0]] {
+            assert!(decode_and_validate_png(&encode(&rgba_test_png(1, 1, &pixels))).is_err());
+        }
     }
 
     #[test]
@@ -2220,7 +2724,11 @@ mod tests {
         for index in 0..5 {
             let path = dir.join(format!("{index}.png"));
             fs::write(&path, sample_png()).expect("write staged test PNG");
-            entries.push_back(StagedFile { id: index.to_string(), path, png_bytes: sample_png() });
+            entries.push_back(StagedFile {
+                id: index.to_string(),
+                path,
+                png_bytes: sample_png(),
+            });
         }
         let evicted_path = entries.front().expect("oldest staged file").path.clone();
         evict_staged_files(&mut entries);
@@ -2253,12 +2761,15 @@ mod tests {
         use windows::{
             core::w,
             Win32::{
-                Foundation::HGLOBAL,
+                Foundation::{HGLOBAL, HWND},
                 System::{
                     DataExchange::{
                         CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
                     },
                     Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+                },
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
                 },
             },
         };
@@ -2266,7 +2777,33 @@ mod tests {
         let png = rgba_test_png(1, 2, &[255, 0, 0, 0, 0, 0, 255, 255]);
         let dir = temp_dir("clipboard");
         let path = write_temp_drag_png(&dir, &png).unwrap();
-        copy_png_and_file_to_clipboard(&path, &png).unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        struct ClipboardOwner(HWND);
+        impl Drop for ClipboardOwner {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let owner = ClipboardOwner(hwnd);
+        copy_png_and_file_to_clipboard(owner.0, &path, &png, || true).unwrap();
         unsafe { OpenClipboard(None) }.unwrap();
         struct ClipboardTestGuard;
         impl Drop for ClipboardTestGuard {
@@ -2454,6 +2991,50 @@ mod tests {
         }
     }
 
+    fn assert_preview_halo_phase_edges(
+        width: usize,
+        height: usize,
+        pad: usize,
+        render: impl Fn(f32) -> Vec<u8>,
+    ) {
+        // A pixel directly to the right of the card center has an angle of zero.
+        let halo = ((pad + height / 2) * (width + pad * 2) + pad + width) * 4;
+        let baseline = render(0.0);
+        let expected = &baseline[halo..halo + 4];
+        assert!(expected.iter().all(|channel| *channel > 0));
+        for phase in [
+            -1e-8_f32,
+            -f32::EPSILON,
+            std::f32::consts::TAU,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let frame = render(phase);
+            assert_eq!(&frame[halo..halo + 4], expected, "phase {phase:?}");
+        }
+    }
+
+    #[test]
+    fn bgra_preview_wraps_halo_phase_edges() {
+        let (width, height, pad) = (3, 1, 2);
+        let thumb = vec![0; width * height * 4];
+        assert_preview_halo_phase_edges(width, height, pad, |phase| {
+            render_preview_frame_bgra(&thumb, width, height, pad, 0.5, phase, 1.0)
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lut_preview_wraps_halo_phase_edges() {
+        let (width, height, pad) = (3, 1, 2);
+        let thumb = vec![0; width * height * 4];
+        let lut = build_preview_geometry_lut(width, height, pad, 0.5);
+        assert_preview_halo_phase_edges(width, height, pad, |phase| {
+            render_preview_frame_from_lut(&thumb, width, height, pad, &lut, phase)
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn real_win32_preview_window_renders_moves_and_tears_down_without_gdi_leaks() {
@@ -2479,7 +3060,7 @@ mod tests {
             preview_height: None,
             dpr: Some(1.0),
         };
-        let _warmup = create_preview_window(&png, &request).unwrap();
+        let _warmup = create_preview_window(&png, &request, None, None).unwrap();
         drop(_warmup);
         let baseline = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
 
@@ -2495,7 +3076,8 @@ mod tests {
                     y_provider.load(Ordering::Acquire),
                 ))
             });
-            let preview = create_preview_window_with_cursor(&png, &request, provider).unwrap();
+            let preview =
+                create_preview_window_with_cursor(&png, &request, provider, None, None).unwrap();
             let hwnd = preview.hwnd;
             assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
             let assert_center = |target: (i32, i32)| {

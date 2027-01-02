@@ -1,15 +1,17 @@
 import {
-  ChevronLeft, ChevronRight, CircleHelp, Columns2, Download, Expand,
-  FilePlus2, History, Layers, Maximize2, Minimize2, Minus, MoreHorizontal,
-  PanelLeftClose, PanelLeftOpen, PanelsTopLeft, Plus, Redo2, ScanSearch, ScanLine, Search, Settings, Share2, SlidersHorizontal, Trash2, Undo2,
+  ChevronLeft, ChevronRight, CircleHelp, Columns2, Copy, Download, Expand,
+  FilePlus2, History, Layers, Maximize2, Minimize2, Minus, Monitor, MoreHorizontal,
+  PanelLeftClose, PanelLeftOpen, PanelsTopLeft, Plus, Redo2, ScanLine, Search, Settings, Share2, SlidersHorizontal, Trash2, Undo2, X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { useI18n, type MessageKey } from '../i18n';
 import { useCollabStore } from '../store/collabStore';
 import { useTransferStore } from '../store/transferStore';
 import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
 import { getDockLayoutPreset, listAllTabs, type DockLayoutPreset } from '../store/dockLayout';
 import { addBoard, setWorkspaceDockPreset, showLibrary } from '../store/library';
 import type { SyncProgressState } from '../sync/syncProgress';
+import type { ManualSyncHandler } from '../sync/syncDisplay';
 import type { CanvasTargetId, InkDocument } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -26,7 +28,8 @@ import { WorkspaceReferencesPopover } from './WorkspaceReferencesPopover';
 import { WindowControls, WindowDragRegion } from './WindowControls';
 import type { FocusedContext } from '../store/focusedContext';
 import { runtimeAdapter } from '../runtime/adapter';
-import { buildDesktopDeepLinkUrl } from '../runtime/deepLink';
+import { launchDesktopDeepLink, type DesktopDeepLinkFallbackInfo } from '../runtime/deepLink';
+import { usePenBoxVisible } from './penBoxVisibility';
 
 interface TopBarProps {
   zoom: number;
@@ -48,7 +51,7 @@ interface TopBarProps {
   syncStatus?: string;
   syncDiagnostic?: string[];
   syncProgress?: SyncProgressState;
-  onSync?(): void;
+  onSync?: ManualSyncHandler;
   onCancelSync?(): void;
   onSyncForShare?: SyncBeforeShare;
   /** Attach a resource (PDF/PPTX/DOCX/Canvas) to the current workspace. Optional for backwards compatibility. */
@@ -58,14 +61,16 @@ interface TopBarProps {
   onCreateBlockDoc?(): void;
   onDeleteQuickPdf?(): void;
   collaborationTabs?: ReactNode;
+  /** Override whether RadialPenWheel or FloatingPenBox is visible (defaults to reactive mount state). */
+  penBoxVisible?: boolean;
 }
 
-const layoutPresets: { id: DockLayoutPreset; label: string }[] = [
-  { id: 'single', label: '单格' },
-  { id: 'split-2', label: '双格' },
-  { id: 't-3', label: 'T型三格' },
-  { id: 'cols-3', label: '三栏' },
-  { id: 'grid-2x2', label: '2×2 四格' },
+const layoutPresets: { id: DockLayoutPreset; labelKey: MessageKey }[] = [
+  { id: 'single', labelKey: 'topbar.layout.single' },
+  { id: 'split-2', labelKey: 'topbar.layout.split-2' },
+  { id: 't-3', labelKey: 'topbar.layout.t-3' },
+  { id: 'cols-3', labelKey: 'topbar.layout.cols-3' },
+  { id: 'grid-2x2', labelKey: 'topbar.layout.grid-2x2' },
 ];
 
 function LayoutGlyph({ preset, active }: { preset: DockLayoutPreset; active: boolean }) {
@@ -86,22 +91,23 @@ const legacyLayoutPresets: Partial<Record<string, DockLayoutPreset>> = {
 };
 
 function LayoutPresetPopover({ doc }: { doc: InkDocument }) {
+  const { t } = useI18n();
   const workspace = doc.workspace;
   const layout = workspace?.dockRoot
     ? getDockLayoutPreset(workspace.dockRoot)
     : legacyLayoutPresets[workspace?.layout ?? 'single'] ?? 'single';
-  return <Popover label="布局" align="end" trigger={<>
+  return <Popover label={t('topbar.layout')} align="end" trigger={<>
     <Columns2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
-    <span>布局</span>
+    <span>{t('topbar.layout')}</span>
   </>} triggerClassName={documentPillClass(false)}>
     <div className="grid w-[180px] gap-1 p-1">
-      {layoutPresets.map(({ id, label }) => <button key={id} type="button" data-menu-item
+      {layoutPresets.map(({ id, labelKey }) => <button key={id} type="button" data-menu-item
         onClick={() => { void setWorkspaceDockPreset(doc.id, id); }}
         aria-pressed={layout === id}
         className={`flex w-full items-center gap-2.5 rounded-[7px] px-2 py-1.5 text-left text-[12px] transition-colors ${layout === id
           ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]' : 'text-[var(--ink-text-primary)] hover:bg-[var(--ink-subtle)]'}`}>
         <span className="shrink-0 text-[var(--ink-text-secondary)]"><LayoutGlyph preset={id} active={layout === id} /></span>
-        <span>{label}</span>
+        <span>{t(labelKey)}</span>
       </button>)}
     </div>
   </Popover>;
@@ -126,7 +132,9 @@ const documentPillClass = (active: boolean) => `ws-tool-pill flex h-7 shrink-0 i
 
 export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudAuth, onAbout, historyTarget, document: doc,
   workspaceStage = Boolean(doc), activeReader, focusedContext, onExport, onCommand, onScratchpad, syncStatus, syncDiagnostic, syncProgress,
-  onSync, onCancelSync, onSyncForShare, onAttachResource, onConvertQuickPdf, onCreateCanvas, onCreateBlockDoc, onDeleteQuickPdf, collaborationTabs }: TopBarProps) {
+  onSync, onCancelSync, onSyncForShare, onAttachResource, onConvertQuickPdf, onCreateCanvas, onCreateBlockDoc, onDeleteQuickPdf,
+  collaborationTabs, penBoxVisible }: TopBarProps) {
+  const { t } = useI18n();
   const zen = useInkStore((state) => state.zenMode && Boolean(state.activeTabId));
   const setZen = useInkStore((state) => state.setZenMode);
   const zenHoverReadyAt = useRef(Infinity);
@@ -146,11 +154,17 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   const authToken = useInkStore((state) => state.workspaceSettings.authToken);
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
-  const exportAllowed = !isSharedWorkspace || allowForkExport;
+  const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
+  const exportAllowed = isCollabOwner || !isSharedWorkspace || allowForkExport;
   const share = useCollabStore((state) => doc && state.activeShareByWorkspace[doc.id]);
   const following = useCollabStore((state) => state.workspaceId === doc?.id && state.followingClientId !== null);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
   const [shareOpen, setShareOpen] = useState(false);
+  const [desktopFallback, setDesktopFallback] = useState<DesktopDeepLinkFallbackInfo | null>(null);
+  const [copiedFallbackUrl, setCopiedFallbackUrl] = useState(false);
+  const cancelDeepLinkRef = useRef<(() => void) | null>(null);
+  const mountedPenBoxVisible = usePenBoxVisible();
+  const showUndoRedo = !(penBoxVisible ?? mountedPenBoxVisible);
   const focusedDocId = focusedContext?.readerDoc?.id ?? (focusedContext?.kind === 'companion'
     ? focusedContext.ownerDoc?.id : focusedContext?.kind === 'canvas' || focusedContext?.kind === 'empty'
       ? undefined : doc?.workspace?.focusedDocId ?? doc?.id);
@@ -194,11 +208,25 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   }, [zen]);
 
   useEffect(() => { setShareOpen(false); }, [doc?.id]);
+  useEffect(() => () => { cancelDeepLinkRef.current?.(); }, []);
 
   if (!doc) return null;
   const store = useInkStore.getState();
   const onlineCount = share?.activeCount ?? 0;
-  const shareLabel = onlineCount ? `分享 · ${onlineCount}` : '分享';
+  const shareLabel = onlineCount ? t('topbar.shareOnline', { count: onlineCount }) : t('topbar.share');
+  const showOpenInDesktop = runtimeAdapter.platform !== 'tauri' && window.location.pathname.startsWith('/w/');
+  const openInDesktop = () => {
+    cancelDeepLinkRef.current?.();
+    setDesktopFallback(null);
+    setCopiedFallbackUrl(false);
+    cancelDeepLinkRef.current = launchDesktopDeepLink({
+      targetUrl: window.location.href,
+      onFallback: (info) => {
+        cancelDeepLinkRef.current = null;
+        setDesktopFallback(info);
+      },
+    });
+  };
   const goToPage = (next: number) => {
     pauseFollow();
     if (marginDocument) store.requestPdfJump(Math.max(1, Math.min(pageCount, next)), undefined, marginDocument.id, focusedContext?.groupId ?? undefined);
@@ -222,7 +250,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
           }}>
           <button type="button" onClick={() => setZen(false)}
             className="flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors">
-            <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} /><span>退出禅模式</span>
+            <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} /><span>{t('topbar.exitZen')}</span>
             <kbd className="font-mono-tabular text-[10px] text-[var(--ink-text-muted)]">Tab</kbd>
           </button>
         </LiquidSurface>
@@ -231,25 +259,25 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
     </>;
   }
 
-  const zoomPill = <div className="ws-view-well flex shrink-0 items-center gap-0.5 rounded-full px-0.5 py-0.5" role="group" aria-label="缩放">
-    <button type="button" aria-label="缩小" title="缩小" onClick={() => changeZoom(zoom / 1.2)}
+  const zoomPill = <div className="ws-view-well flex shrink-0 items-center gap-0.5 rounded-full px-0.5 py-0.5" role="group" aria-label={t('topbar.zoomAria')}>
+    <button type="button" aria-label={t('topbar.zoomOut')} title={t('topbar.zoomOut')} onClick={() => changeZoom(zoom / 1.2)}
       className="flex h-5 w-5 items-center justify-center rounded-[5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)]"><Minus className="h-3 w-3" strokeWidth={1.5} /></button>
-    <button type="button" title="恢复 100%" aria-label={`缩放 ${Math.round(zoom * 100)}%，恢复原始大小`} onClick={() => changeZoom(1)}
+    <button type="button" title={t('topbar.zoomReset')} aria-label={t('topbar.zoomResetAria', { percent: Math.round(zoom * 100) })} onClick={() => changeZoom(1)}
       className="font-mono-tabular min-w-[46px] rounded-[5px] px-1 text-center text-[11.5px] font-medium text-[var(--ink-text-primary)] hover:bg-[var(--ink-subtle)]">
       {Math.round(zoom * 100)}%</button>
-    <button type="button" aria-label="放大" title="放大" onClick={() => changeZoom(zoom * 1.2)}
+    <button type="button" aria-label={t('topbar.zoomIn')} title={t('topbar.zoomIn')} onClick={() => changeZoom(zoom * 1.2)}
       className="flex h-5 w-5 items-center justify-center rounded-[5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)]"><Plus className="h-3 w-3" strokeWidth={1.5} /></button>
     {divider}
-    <button type="button" aria-label={paginated ? '适应宽度' : '适应内容'} title={paginated ? '适应宽度' : '适应内容'} onClick={() => { pauseFollow(); onFit(); }}
+    <button type="button" aria-label={paginated ? t('topbar.fitWidth') : t('topbar.fitContent')} title={paginated ? t('topbar.fitWidth') : t('topbar.fitContent')} onClick={() => { pauseFollow(); onFit(); }}
       className="flex h-5 w-5 items-center justify-center rounded-[5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)]"><Expand className="h-3 w-3" strokeWidth={1.5} /></button>
   </div>;
 
   const pager = paginated && <div className="ws-view-well ws-ctx-delta flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5">
-    <button type="button" onClick={() => goToPage(page - 1)} disabled={page <= 1} aria-label="上一页"
+    <button type="button" onClick={() => goToPage(page - 1)} disabled={page <= 1} aria-label={t('topbar.prevPage')}
       className="flex h-5 w-5 items-center justify-center rounded-[5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)] disabled:opacity-35"><ChevronLeft className="h-3 w-3" strokeWidth={1.5} /></button>
     <span className="font-mono-tabular px-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-text-primary)]"
-      aria-label={`第 ${pageCount ? page : 0} 页，共 ${pageCount} 页`}>{pageCount ? page : 0} / {pageCount}</span>
-    <button type="button" onClick={() => goToPage(page + 1)} disabled={page >= pageCount} aria-label="下一页"
+      aria-label={t('topbar.pageAria', { page: pageCount ? page : 0, count: pageCount })}>{pageCount ? page : 0} / {pageCount}</span>
+    <button type="button" onClick={() => goToPage(page + 1)} disabled={page >= pageCount} aria-label={t('topbar.nextPage')}
       className="flex h-5 w-5 items-center justify-center rounded-[5px] text-[var(--ink-text-secondary)] hover:bg-[var(--ink-subtle)] disabled:opacity-35"><ChevronRight className="h-3 w-3" strokeWidth={1.5} /></button>
   </div>;
 
@@ -258,20 +286,20 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
     {focusedContext?.kind === 'companion' && focusedContext.ownerDoc &&
       <PaperSettingsPopover document={focusedContext.ownerDoc} target="scratchpad" showLabel={false} />}
     {marginDocument && <MarginControl document={marginDocument} />}
-    {paginated && <IconButton label="区域摘录" active={clipMode} className="ws-ctx-delta" onClick={() => store.setClipMode(!clipMode)}>
+    {paginated && <IconButton label={t('topbar.clip')} active={clipMode} className="ws-ctx-delta" onClick={() => store.setClipMode(!clipMode)}>
       <ScanLine className={icon} strokeWidth={1.5} />
     </IconButton>}
-    {!onConvertQuickPdf && (paginated || scratchpad) && <button type="button" aria-label="随页笔记" title="打开或关闭随页笔记" aria-pressed={scratchpad} disabled={!pageCount && !scratchpad}
+    {!onConvertQuickPdf && (paginated || scratchpad) && <button type="button" aria-label={t('topbar.scratchpad')} title={t('topbar.scratchpadTitle')} aria-pressed={scratchpad} disabled={!pageCount && !scratchpad}
       onClick={() => onScratchpad(!scratchpad)}
       className={`${documentPillClass(scratchpad)} ws-ctx-delta`}>
       <Columns2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
-      <span>随页笔记</span>
+      <span>{t('topbar.scratchpad')}</span>
     </button>}
   </>;
 
   const contextActions = <>
     <LayoutPresetPopover doc={doc} />
-    <Popover label="图层" disabled={!layerOwner} trigger={<Layers className={icon} strokeWidth={1.5} />} align="end">
+    <Popover label={t('topbar.layers')} disabled={!layerOwner} trigger={<Layers className={icon} strokeWidth={1.5} />} align="end">
       {layerOwner && <LayerPanel key={`${layerOwner.id}:${layerKind}`}
         ownerDocId={layerOwner.id} resourceKind={layerKind} targetId={historyTarget} />}
     </Popover>
@@ -281,7 +309,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   const workspaceTabs = <>
     <WorkspaceTabs />
     {collaborationTabs}
-    <IconButton label="新建工作区" title="新建工作区" className="ws-new-workspace" onClick={() => void addBoard()}>
+    <IconButton label={t('topbar.newWorkspace')} title={t('topbar.newWorkspace')} className="ws-new-workspace" onClick={() => void addBoard()}>
       <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
     </IconButton>
   </>;
@@ -289,36 +317,38 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   const account = <AccountBadge onCloudAuth={onCloudAuth} onSettings={onSettings} onSync={onSync} syncStatus={pdfOpenError?.message ?? syncStatus} />;
 
   return <header className="ink-top-bar ink-material-l1 relative z-30 flex shrink-0 items-center border-b border-[var(--ink-border)] px-2.5 select-none"
-    aria-label="工作区工具栏" data-collab-following={following || undefined}
+    aria-label={t('topbar.aria')} data-collab-following={following || undefined}
     data-workspace-stage={workspaceStage ? 'true' : undefined} data-context-paper={canvasPaper || undefined}>
     <WindowDragRegion />
     <div className="ws-capsule ws-capsule-left ink-topbar-navigation workspace-glass"
       data-lg-proximity-target="true">
       <div className="ws-primary-app-switcher"><AppSwitcher onSettings={onSettings} /></div>
       {divider}
-      <button type="button" onClick={showLibrary} aria-label="返回书架" title="返回书架"
+      <button type="button" onClick={showLibrary} aria-label={t('topbar.backToLibrary')} title={t('topbar.backToLibrary')}
         className="ws-icon-button ws-library-button flex h-7 shrink-0 items-center gap-1 px-1.5 text-[12px] font-medium whitespace-nowrap">
         <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
-        <span className="ws-library-label">书架</span>
+        <span className="ws-library-label">{t('topbar.library')}</span>
       </button>
       {onConvertQuickPdf ? <LiquidPillButton variant="prominent" size="sm" className="ws-convert-quick" onClick={onConvertQuickPdf}>
-        <PanelsTopLeft size={14} strokeWidth={1.5} />转为工作区
+        <PanelsTopLeft size={14} strokeWidth={1.5} />{t('topbar.convertToWorkspace')}
       </LiquidPillButton> : <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ws-explorer-toggle">
-        <IconButton label={'展开/收起工作区资料栏 (Ctrl+\\)'} active={sidebarOpen} aria-controls="workspace-explorer"
+        <IconButton label={t('topbar.toggleExplorer')} active={sidebarOpen} aria-controls="workspace-explorer"
           aria-expanded={sidebarOpen} onClick={toggleSidebar}>
           {sidebarOpen ? <PanelLeftClose className={icon} strokeWidth={1.5} /> : <PanelLeftOpen className={icon} strokeWidth={1.5} />}
         </IconButton>
       </LiquidSurface>}
       {workspaceTabs}
-      <Popover label="切换工作区" className="ws-compact-tabs"
+      <Popover label={t('topbar.switchWorkspace')} className="ws-compact-tabs"
         trigger={<PanelsTopLeft className={icon} strokeWidth={1.5} />}>
         <div className="ws-compact-tab-list">
           {workspaceTabs}
         </div>
       </Popover>
-      {divider}
-      <IconButton label="撤销 (Ctrl+Z)" disabled={!canUndo} onClick={() => store.undo(historyTarget, doc.id)}><Undo2 className={icon} strokeWidth={1.5} /></IconButton>
-      <IconButton label="重做 (Ctrl+Y)" disabled={!canRedo} onClick={() => store.redo(historyTarget, doc.id)}><Redo2 className={icon} strokeWidth={1.5} /></IconButton>
+      {showUndoRedo && <>
+        {divider}
+        <IconButton label={t('topbar.undo')} disabled={!canUndo} onClick={() => store.undo(historyTarget, doc.id)}><Undo2 className={icon} strokeWidth={1.5} /></IconButton>
+        <IconButton label={t('topbar.redo')} disabled={!canRedo} onClick={() => store.redo(historyTarget, doc.id)}><Redo2 className={icon} strokeWidth={1.5} /></IconButton>
+      </>}
     </div>
 
     {focusedContext?.kind !== 'empty' && <div className="ws-capsule ws-capsule-center workspace-glass"
@@ -328,7 +358,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
         {pager}
         {contextActions}
       </div>
-      <Popover label="视图工具" className="ink-topbar-compact-document-tools"
+      <Popover label={t('topbar.viewTools')} className="ink-topbar-compact-document-tools"
         trigger={<SlidersHorizontal className={icon} strokeWidth={1.5} />}>
         <div className="ws-compact-context">
           <div className="ws-compact-view-controls">{zoomPill}</div>
@@ -340,55 +370,60 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
 
     <div className="ws-capsule ws-capsule-right ink-topbar-actions workspace-glass"
       data-lg-proximity-target="true">
-      {runtimeAdapter.platform !== 'tauri' && window.location.pathname.startsWith('/w/') &&
-        <LiquidPillButton size="sm" onClick={() => { window.location.href = buildDesktopDeepLinkUrl(window.location.href); }}>在桌面端打开</LiquidPillButton>}
-      {onAttachResource && <IconButton label="添加资料" title="向当前工作区添加资料" className="ws-desktop-action" onClick={onAttachResource}>
-        <Plus className={icon} strokeWidth={1.5} />
-      </IconButton>}
-      <IconButton label="时光机" title="时光机 — 历史快照" active={timeMachineOpen} className="ws-desktop-action"
-        onClick={() => setTimeMachineOpen(!timeMachineOpen)}><History className={icon} strokeWidth={1.5} /></IconButton>
-      <IconButton label="搜索 (Ctrl+K / Ctrl+F)" onClick={onCommand}><Search className={icon} strokeWidth={1.5} /></IconButton>
-      {!onConvertQuickPdf && <WorkspaceReferencesPopover key={doc.id} doc={doc} />}
-      <button type="button" aria-label={shareLabel} title="分享工作区" aria-haspopup="dialog" onClick={() => setShareOpen(true)}
-        className={`${documentPillClass(Boolean(share))} ws-desktop-action ws-share-button`}>
+      <IconButton label={t('topbar.search')} onClick={onCommand}><Search className={icon} strokeWidth={1.5} /></IconButton>
+      <button type="button" aria-label={shareLabel} title={t('topbar.shareTitle')} aria-haspopup="dialog" onClick={() => setShareOpen(true)}
+        className={`${documentPillClass(Boolean(share))} ws-share-button`}>
         <Share2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
         {onlineCount > 0 && <span className="collab-live-dot" aria-hidden="true" />}
       </button>
-      <IconButton label="导出" className="ws-compact-action" onClick={onExport}><Download className={icon} strokeWidth={1.5} /></IconButton>
       <div className="ws-system-status"><CollabPresence workspaceId={doc.id} /></div>
       <TransferStatusPill pdfOpenError={pdfOpenError} syncStatus={syncStatus} syncDiagnostic={syncDiagnostic} syncProgress={syncProgress}
         onSync={onSync} onCancelSync={onCancelSync} />
       <div className="ws-system-status ink-topbar-account">{account}</div>
-      <IconButton label="设置" onClick={onSettings} className="ws-compact-action"><Settings className={icon} strokeWidth={1.5} /></IconButton>
-      <Popover label="更多操作" className="ws-more-actions" trigger={<MoreHorizontal className={icon} strokeWidth={1.5} />} align="end" closeOnSelect>
+      <IconButton label={t('topbar.settings')} onClick={onSettings}><Settings className={icon} strokeWidth={1.5} /></IconButton>
+      <Popover label={t('topbar.moreActions')} className="ws-more-actions" trigger={<MoreHorizontal className={icon} strokeWidth={1.5} />} align="end" closeOnSelect>
         <div className="grid w-56 max-w-full gap-0.5">
           <div className="ws-compact-system-status">
             <CollabPresence workspaceId={doc.id} />
             {account}
           </div>
-          {onAttachResource && <MenuRow icon={FilePlus2} label="添加资料到工作区" onClick={onAttachResource} />}
-          {onCreateBlockDoc && <MenuRow icon={FilePlus2} label="新建块文档" onClick={onCreateBlockDoc} />}
-          {onCreateCanvas && <MenuRow icon={Plus} label="新建画布" onClick={onCreateCanvas} />}
-          {onDeleteQuickPdf && <MenuRow icon={Trash2} label="删除 PDF" onClick={onDeleteQuickPdf} />}
-          <MenuRow icon={History} label={timeMachineOpen ? '关闭时光机' : '时光机'} onClick={() => setTimeMachineOpen(!timeMachineOpen)} />
-          <MenuRow icon={Share2} label={shareLabel} onClick={() => setShareOpen(true)}
-            indicator={onlineCount > 0 && <span className="collab-live-dot mr-1.5" aria-hidden="true" />} />
-          {exportAllowed && <MenuRow icon={Download} label="导出" onClick={onExport} />}
-          <MenuRow icon={FilePlus2} label="导入 PDF / DOCX / .inkos" onClick={onOpen} />
-          <MenuRow icon={ScanSearch} label="搜索与命令" hint="Ctrl K" onClick={onCommand} />
-          <MenuRow icon={Settings} label="设置" onClick={onSettings} />
-          <RecentDropdown />
-          <MenuRow icon={Maximize2} label="禅模式" hint="Ctrl Shift \" onClick={() => setZen(true)} />
-          <MenuRow icon={CircleHelp} label="关于与开源致谢" onClick={onAbout} />
+          {onAttachResource && <MenuRow icon={FilePlus2} label={t('topbar.addResourceMenu')} onClick={onAttachResource} />}
+          {onCreateBlockDoc && <MenuRow icon={FilePlus2} label={t('topbar.newBlockDoc')} onClick={onCreateBlockDoc} />}
+          {onCreateCanvas && <MenuRow icon={Plus} label={t('topbar.newCanvas')} onClick={onCreateCanvas} />}
+          {onDeleteQuickPdf && <MenuRow icon={Trash2} label={t('topbar.deletePdf')} onClick={onDeleteQuickPdf} />}
+          <MenuRow icon={History} label={timeMachineOpen ? t('topbar.closeTimeMachine') : t('topbar.timeMachine')} onClick={() => setTimeMachineOpen(!timeMachineOpen)} />
+          {!onConvertQuickPdf && <WorkspaceReferencesPopover key={doc.id} doc={doc} menuRow />}
+          {exportAllowed && <MenuRow icon={Download} label={t('topbar.export')} onClick={onExport} />}
+          <MenuRow icon={FilePlus2} label={t('topbar.importMenu')} onClick={onOpen} />
+          <div className="ws-more-actions-divider" role="separator" />
+          {showOpenInDesktop && <MenuRow icon={Monitor} label={t('topbar.openInDesktop')} onClick={openInDesktop} />}
+          <MenuRow icon={Maximize2} label={t('topbar.zenMode')} hint="Ctrl Shift \" onClick={() => setZen(true)} />
+          <RecentDropdown menuRow />
+          <MenuRow icon={CircleHelp} label={t('topbar.about')} onClick={onAbout} />
         </div>
       </Popover>
-      <button type="button" onClick={() => setZen(true)} title="禅模式 (Ctrl+Shift+\)" aria-label="禅模式"
-        className="ws-icon-button ws-compact-action grid h-7 w-7 shrink-0 place-items-center">
-        <Maximize2 className={icon} strokeWidth={1.5} />
-      </button>
     </div>
     <WindowControls className="ws-window-controls workspace-glass" />
     <CollabFollowStatus workspaceId={doc.id} />
+    {desktopFallback && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ws-desktop-fallback-notice" role="status">
+      <span>{t('topbar.desktopFallbackMessage')}</span>
+      <div className="ws-desktop-fallback-actions">
+        <LiquidPillButton size="sm" onClick={() => {
+          void navigator.clipboard?.writeText(desktopFallback.targetUrl).then(() => setCopiedFallbackUrl(true)).catch(() => undefined);
+        }}>
+          <Copy size={12} strokeWidth={1.6} aria-hidden="true" />
+          {copiedFallbackUrl ? t('topbar.copiedLink') : t('topbar.copyLink')}
+        </LiquidPillButton>
+        <a href={desktopFallback.downloadUrl} target="_blank" rel="noopener noreferrer"
+          className="inline-flex h-7 items-center rounded-full bg-[var(--accent)] px-2.5 text-[11.5px] font-medium text-white no-underline hover:opacity-90">
+          {t('topbar.downloadDesktop')}
+        </a>
+        <button type="button" aria-label={t('topbar.desktopFallbackClose')} onClick={() => setDesktopFallback(null)}
+          className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-text-muted)] hover:bg-[var(--ink-subtle)] hover:text-[var(--ink-text-primary)]">
+          <X size={13} strokeWidth={1.6} />
+        </button>
+      </div>
+    </LiquidSurface>}
     {shareOpen && <ShareWorkspaceModal key={doc.id} workspaceId={doc.id} resourceKind="workspace" unified title={doc.title}
       config={syncEnabled && serverUrl.trim() ? { serverUrl, authToken } : null}
       onClose={() => setShareOpen(false)} onSync={onSyncForShare}
