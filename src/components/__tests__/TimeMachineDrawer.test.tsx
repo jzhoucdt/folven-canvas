@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { t } from '../../i18n';
+import { useCollabStore } from '../../store/collabStore';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { SnapshotKind, WorkspaceSnapshot } from '../../types/ink';
@@ -38,6 +39,7 @@ describe('Time Machine drawer', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     await inkDb.open();
     useInkStore.setState(useInkStore.getInitialState(), true);
+    useCollabStore.setState(useCollabStore.getInitialState(), true);
     onRestore.mockClear();
     onClose.mockClear();
     addedDialogMethods.length = 0;
@@ -117,13 +119,36 @@ describe('Time Machine drawer', () => {
 
     await renderStatus({ kind: 'running', cancelling: false, progress: { collection: 'strokes', processed: 100, total: 480 } });
     expect(mount.querySelector('[role="status"]')?.textContent).toContain('笔迹 100/480');
-    expect(button('恢复整个工作区到 恢复测试').disabled).toBe(true);
+    expect(button(t('timeMachine.restoreSnapshot', { label: milestone.label })).disabled).toBe(true);
     await act(() => button('取消恢复').click());
     expect(onCancelRestore).toHaveBeenCalledOnce();
 
     await renderStatus({ kind: 'cancelled', message: '已取消恢复 · 已回滚到恢复前状态' });
     expect(mount.querySelector('[role="status"]')?.textContent).toContain('已回滚到恢复前状态');
-    expect(button('恢复整个工作区到 恢复测试').disabled).toBe(false);
+    expect(button(t('timeMachine.restoreSnapshot', { label: milestone.label })).disabled).toBe(false);
+  });
+
+  it('shows cloud retention only while an authenticated owner sync is active', async () => {
+    await render([]);
+    const badge = () => mount.querySelector('.tm-permanent-pill')?.textContent;
+    expect(badge()).toBe(t('timeMachine.localOnly'));
+
+    await act(() => {
+      useInkStore.setState((state) => ({
+        workspaceSettings: { ...state.workspaceSettings, syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: ' ' },
+      }));
+    });
+    expect(badge()).toBe(t('timeMachine.localOnly'));
+
+    await act(() => {
+      useInkStore.setState((state) => ({
+        workspaceSettings: { ...state.workspaceSettings, syncEnabled: true, serverUrl: 'https://sync.example.test', authToken: 'token' },
+      }));
+    });
+    expect(badge()).toBe(t('timeMachine.cloudPermanent'));
+
+    await act(() => useCollabStore.setState({ mode: 'guest' }));
+    expect(badge()).toBe(t('timeMachine.localOnly'));
   });
 
   it('pins named milestones above the latest three backups and lets the user expand or collapse them', async () => {
@@ -132,7 +157,7 @@ describe('Time Machine drawer', () => {
 
     const sections = Array.from(mount.querySelectorAll('.tm-timeline > section'));
     expect(sections[0].textContent).toContain('命名里程碑');
-    expect(sections[0].textContent).toContain('云端硬盘永久保留');
+    expect(sections[0].textContent).toContain(t('timeMachine.localOnly'));
     expect(sections[0].textContent).toContain('完成推导');
     expect(sections[0].textContent).toContain('+2 笔迹');
     expect(sections[0].querySelector('.tm-count-badge')?.textContent).toBe('1');
@@ -151,8 +176,15 @@ describe('Time Machine drawer', () => {
     await act(() => autoHeading().click());
     expect(visibleBackups()).toHaveLength(5);
 
-    await act(() => button('恢复整个工作区到 完成推导').click());
-    expect(onRestore).toHaveBeenCalledExactlyOnceWith(milestone.id);
+    await act(() => button(t('timeMachine.restoreSnapshot', { label: milestone.label })).click());
+    expect(onRestore).not.toHaveBeenCalled();
+    await act(() => button(t('timeMachine.restoreWorkspace')).click());
+    expect(onRestore).toHaveBeenCalledExactlyOnceWith(milestone.id, 'workspace');
+
+    onRestore.mockClear();
+    await act(() => button(t('timeMachine.restoreSnapshot', { label: '版本 4' })).click());
+    await act(() => button(t('timeMachine.restorePage')).click());
+    expect(onRestore).toHaveBeenCalledExactlyOnceWith('backup-4', 'page');
   });
 
   it('expands all backups without milestones and previews and deletes a safety backup', async () => {

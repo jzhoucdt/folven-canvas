@@ -88,7 +88,6 @@ html.dark .fv-suite-menu { background: #161719; }
   .fv-mobile-suite .fv-suite-trigger { gap: 4px; font-size: 12px; }
   .fv-mobile-suite .fv-suite-trigger img,
   .fv-mobile-suite .fv-suite-trigger .fv-brand-mark { width: 23px !important; height: 23px !important; }
-  .ink-top-bar .ws-capsule-left .ws-primary-app-switcher { display: block; }
   .ws-primary-app-switcher .fv-suite-trigger { gap: 3px; font-size: 11px; padding-inline: 2px; }
   .ws-primary-app-switcher .fv-suite-trigger img,
   .ws-primary-app-switcher .fv-suite-trigger .fv-brand-mark { width: 21px !important; height: 21px !important; }

@@ -393,7 +393,7 @@
   inset: 0;
   pointer-events: none;
 }
-.ink-selection, .ink-crop { z-index: 2; }
+.ink-selection, .ink-crop { z-index: 42; }
 .ink-selection-outline { stroke: none; fill: none; }
 .ink-guide-line {
   stroke: rgba(100, 108, 120, 0.24);
@@ -537,7 +537,7 @@
   background: transparent;
   pointer-events: auto;
   transform: translate(-50%, -50%);
-  z-index: 2;
+  z-index: 42;
 }
 .ink-edge-n, .ink-edge-s { cursor: ns-resize; }
 .ink-edge-e, .ink-edge-w { cursor: ew-resize; }
