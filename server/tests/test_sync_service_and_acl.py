@@ -716,6 +716,21 @@ def test_apply_batch_invalidates_target_and_auth_cache_on_bind_child(acl_db):
     assert json.loads(rows["post-op-2"]["payload"]).get("authorUserId") == "alice"
 
 
+def test_document_layer_updates_enforce_legacy_private_ownership():
+    from server.app.collab_canvas import CanvasRuleError, merge_document_layers
+
+    legacy = {"id": "draft", "private_owner_user_id": "alice"}
+    document = {"layers": [legacy]}
+    edited = merge_document_layers(document, document, "alice", "alice", protect=False)
+    assert edited["layers"] == [{**legacy, "visibility": "private", "ownerUserId": "alice"}]
+
+    assigned_to_bob = {"layers": [{**legacy, "private_owner_user_id": "bob"}]}
+    for previous in (None, document):
+        with pytest.raises(CanvasRuleError) as denied:
+            merge_document_layers(assigned_to_bob, previous, "alice", "alice", protect=False)
+        assert denied.value.code == "PRIVATE_LAYER_FORBIDDEN"
+
+
 def test_apply_batch_invalidates_document_cache_on_mid_batch_layer_edit(acl_db):
     from server.app.collab_canvas import CanvasRuleError
 
