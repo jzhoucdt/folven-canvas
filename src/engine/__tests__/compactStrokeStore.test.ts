@@ -2,7 +2,9 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import type { BrushPreset, Stroke } from '../../types/ink';
-import { CompactStrokeStore, toPlainStroke } from '../compactStrokeStore';
+import { isStrokeMetadataOnlyUpdate } from '../../sync/strokeMetadataPatch';
+import { CompactStrokeStore, compactStroke, compactStrokePoints, createStrokeInterner, estimateStrokeHeapBytes, getCompactPointsBacking, isCompactStrokePoints,
+  materializeStrokePoints, toPlainStroke } from '../compactStrokeStore';
 import { createEraserSegmentIndex, sliceStrokeByEraserBatch, StrokeSpatialIndex } from '../spatialIndex';
 
 const BASE_BRUSH: BrushPreset = {
@@ -60,6 +62,64 @@ function makeStroke(
 }
 
 describe('CompactStrokeStore', () => {
+  it('packs ordinary point fields into exact four- and six-field strides regardless of property order', () => {
+    for (const tiltX of [0, 12]) {
+      const points = Array.from({ length: 6 }, (_, i) => ({
+        timestamp: 1_735_392_000_000 + i * 8, pressure: 0.5, y: i * 2, tiltY: 0, x: i, tiltX,
+      }));
+      const compact = compactStrokePoints(points);
+      expect(getCompactPointsBacking(compact)?.stride).toBe(tiltX ? 6 : 4);
+      expect(getCompactPointsBacking(compact)?.data).toBeInstanceOf(Float32Array);
+      expect(materializeStrokePoints(compact)).toEqual(points);
+    }
+  });
+
+  it('keeps original points and their custom fields, including inherited fields and six-key objects', () => {
+    const makePoints = () => makeStroke('extras', 0, 0, 6, 100).points;
+    const own = makePoints();
+    Object.assign(own[4], { custom: true });
+    expect(compactStrokePoints(own)).toBe(own);
+
+    const inherited = makePoints();
+    Object.setPrototypeOf(inherited[4], { custom: true });
+    expect(compactStrokePoints(inherited)).toBe(inherited);
+
+    const sameCount = makePoints();
+    Object.defineProperty(sameCount[4], 'timestamp', { enumerable: false });
+    Object.assign(sameCount[4], { custom: true });
+    expect(Object.keys(sameCount[4])).toHaveLength(6);
+    expect(compactStrokePoints(sameCount)).toBe(sameCount);
+  });
+
+  it('compacts committed points while preserving array, JSON, metadata update, and clone behavior', () => {
+    const original = makeStroke('compact', 0.3, 1.7, 16, 1_735_392_000_000);
+    const originalHeapBytes = estimateStrokeHeapBytes(original);
+    const compact = compactStroke(original);
+    expect(isCompactStrokePoints(compact.points)).toBe(true);
+    expect(Array.isArray(compact.points)).toBe(true);
+    expect(JSON.stringify(compact.points)).toBe(JSON.stringify(original.points));
+    const metadata = { ...compact, dirty: true };
+    expect(metadata.points).toBe(compact.points);
+    expect(isStrokeMetadataOnlyUpdate(compact, metadata)).toBe(true);
+    const plain = toPlainStroke(compact);
+    expect(Array.isArray(plain.points)).toBe(true);
+    expect(plain.points).not.toBe(compact.points);
+    expect(structuredClone(plain)).toEqual({ ...plain, points: materializeStrokePoints(plain.points) });
+    expect(estimateStrokeHeapBytes(compact)).toBeLessThan(originalHeapBytes);
+  });
+
+  it('interns brush and transcription references across a cluster', () => {
+    const interner = createStrokeInterner();
+    const transcription = { clusterId: 'cluster-a', text: 'shared recognition payload'.repeat(40), source: 'local-ocr' as const,
+      bbox: { minX: 0, minY: 1, maxX: 20, maxY: 30 }, updatedAt: 50, strokeCount: 200, strokeHash: 'hash', geometryHash: 'geometry' };
+    const strokes = Array.from({ length: 200 }, (_, index) => compactStroke(makeStroke(`cluster-${index}`, 0, index * 10, 12,
+      1_735_392_000_000 + index, { brush: { ...BASE_BRUSH }, cluster_id: 'cluster-a', transcription: { ...transcription, bbox: { ...transcription.bbox } } }), interner));
+    expect(strokes.every((stroke) => stroke.transcription === strokes[0].transcription)).toBe(true);
+    expect(strokes.every((stroke) => stroke.brush === strokes[0].brush)).toBe(true);
+    expect(Object.isFrozen(strokes[0].transcription)).toBe(true);
+    expect(Object.isFrozen(strokes[0].brush)).toBe(true);
+  });
+
   it('preserves Float64 base timestamp precision with Float32 relative offsets', () => {
     const store = new CompactStrokeStore();
     const epochBase = 1_735_392_000_123.5; // modern Unix epoch ms

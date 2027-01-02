@@ -1,7 +1,47 @@
 import { PDFDataRangeTransport } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-type FetchRange = (begin: number, endExclusive: number, signal: AbortSignal, priority: RequestPriority) => Promise<Uint8Array>;
-type RangeCallbacks = { onChunkLoaded?: (bytes: number) => void; onError?: (error: unknown) => void };
+export type FetchRange = (begin: number, endExclusive: number, signal: AbortSignal, priority: RequestPriority) => Promise<Uint8Array>;
+export type RangeCallbacks = {
+  onChunkLoaded?: (bytes: number) => void;
+  onError?: (error: unknown) => void;
+  maxRetries?: number;
+  retryDelaysMs?: readonly number[];
+  onRetry?: (attempt: number, error: unknown) => void;
+  refreshUrl?: (signal: AbortSignal, error: unknown) => Promise<void> | void;
+};
+
+const DEFAULT_RETRY_DELAYS_MS = [250, 750, 1750] as const;
+const RETRYABLE_HTTP_STATUSES = new Set([401, 403, 404, 408, 429]);
+const TRANSIENT_ERROR_MESSAGE = /文件数据不完整|PDF 数据不完整|文件下载失败|failed to fetch|network|offline|load failed|timeout|timed? out|超时|(?:incomplete|truncated) (?:stream|download)|premature close|terminated|unexpected end of (?:stream|file|data|body)/i;
+
+export function isRetryableRangeError(error: unknown): boolean {
+  const details = error && typeof error === 'object' ? error as { name?: unknown; message?: unknown; status?: unknown; detail?: unknown } : undefined;
+  const name = details?.name;
+  const message = typeof error === 'string' ? error : details?.message;
+  if (name === 'AbortError' || name === 'SyncAbortError' || name === 'PasswordException' ||
+    message === '已关闭文档' || message === 'Invalid PDF byte range' || message === 'Incomplete PDF byte range') return false;
+
+  const status = details?.status;
+  if (typeof status === 'number' && status >= 400) return status >= 500 || RETRYABLE_HTTP_STATUSES.has(status);
+  if (name === 'TypeError' || name === 'TimeoutError' || name === 'SyncStallError') return true;
+  return (typeof message === 'string' && TRANSIENT_ERROR_MESSAGE.test(message)) ||
+    (typeof details?.detail === 'string' && TRANSIENT_ERROR_MESSAGE.test(details.detail));
+}
+
+function sleepWithSignal(delay: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delay);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export class InkPdfRangeTransport extends PDFDataRangeTransport {
   private readonly requests = new Set<AbortController>();
@@ -26,15 +66,39 @@ export class InkPdfRangeTransport extends PDFDataRangeTransport {
     const endExclusive = Math.min(end, this.length);
     void (async () => {
       try {
-        if (begin < 0 || begin >= endExclusive) throw new Error('Invalid PDF byte range');
-        const chunk = await this.fetchRange(begin, endExclusive, controller.signal, this.priority);
-        if (controller.signal.aborted) return;
+        if (begin < 0 || begin >= endExclusive || !Number.isInteger(begin) || !Number.isInteger(endExclusive)) {
+          throw new Error('Invalid PDF byte range');
+        }
+        const { signal } = controller;
+        const maxRetries = this.callbacks?.maxRetries ?? DEFAULT_RETRY_DELAYS_MS.length;
+        const retryDelays = this.callbacks?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+        let lastError: unknown;
+        let chunk: Uint8Array;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            if (attempt > 0) {
+              this.callbacks?.onRetry?.(attempt, lastError);
+              const delay = retryDelays[attempt - 1] ?? retryDelays.at(-1) ?? DEFAULT_RETRY_DELAYS_MS[0];
+              await sleepWithSignal(delay, signal);
+              signal.throwIfAborted();
+              await this.callbacks?.refreshUrl?.(signal, lastError);
+              signal.throwIfAborted();
+            }
+            chunk = await this.fetchRange(begin, endExclusive, signal, this.priority);
+            break;
+          } catch (error) {
+            if (this.aborted || signal.aborted) return;
+            if (attempt >= maxRetries || !isRetryableRangeError(error)) throw error;
+            lastError = error;
+          }
+        }
+        if (this.aborted || signal.aborted) return;
         if (chunk.byteLength !== endExclusive - begin) throw new Error('Incomplete PDF byte range');
         const size = chunk.byteLength;
         this.onDataRange(begin, chunk);
-        this.callbacks?.onChunkLoaded?.(size);
+        if (!this.aborted && !signal.aborted) this.callbacks?.onChunkLoaded?.(size);
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (this.aborted || controller.signal.aborted) return;
         // PDF.js waits for the data and has no range error callback of its own.
         this.resolveFailure(error);
         this.abort();
@@ -47,9 +111,9 @@ export class InkPdfRangeTransport extends PDFDataRangeTransport {
 
   abort(): void {
     if (this.aborted) return;
-    this.aborted = true;
     const reason = new Error('已关闭文档');
     this.resolveFailure(reason);
+    this.aborted = true;
     for (const request of this.requests) request.abort(reason);
     this.requests.clear();
   }

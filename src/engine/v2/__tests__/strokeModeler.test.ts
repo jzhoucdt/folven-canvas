@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { BrushPreset, StrokePoint } from '../../../types/ink';
-import { fairModeledSpans, modelStrokeV2, StrokeModelerV2 } from '../strokeModeler';
+import { modelStrokeV2, predictStrokeEnd, StrokeModelerV2 } from '../strokeModeler';
 import { V2_BRUSH_PROFILES } from '../profiles';
 
 const brush: BrushPreset = { id: 'fountain', name: 'Fountain', kind: 'fountain', color: '#111', size: 3, opacity: 1, smoothing: 0.28 };
 const point = (x: number, y: number, timestamp: number): StrokePoint => ({ x, y, pressure: 0.6, tiltX: 0, tiltY: 0, timestamp });
 const interpolate = (samples: readonly { x: number; y: number; timestamp: number }[], timestamp: number) => {
-	let upper = samples.findIndex((sample) => sample.timestamp >= timestamp);
+	const upper = samples.findIndex((sample) => sample.timestamp >= timestamp);
 	if (upper <= 0) return samples[Math.max(upper, 0)];
 	const a = samples[upper - 1];
 	const b = samples[upper];
@@ -104,7 +104,7 @@ describe('StrokeModelerV2', () => {
 		expect(batch.some((sample) => sample.isCornerPin)).toBe(true);
 		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
 		for (const sample of points) modeler.feed(sample);
-		// Incremental live preview must already pin the corner once lookahead >= 6px / 12ms
+		// Live preview locks the corner when the 4px / 8.33ms lookahead expires.
 		expect(modeler.getPreviewSamples().some((sample) => sample.isCornerPin)).toBe(true);
 		const streamed = modeler.finish();
 		expect(streamed).toEqual(batch);
@@ -118,7 +118,7 @@ describe('StrokeModelerV2', () => {
 		));
 		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
 		for (const sample of points) modeler.feed(sample);
-		const preview = modeler.getPreviewSamples();
+		const preview = modeler.getCommittedSamples();
 		expect(preview.length).toBeLessThanOrEqual(1 + 8 * (points.length - 1));
 		expect(preview.some((sample) => sample.isCornerPin)).toBe(false);
 		const interior = preview.filter(({ timestamp }) => timestamp >= 54 && timestamp <= 486);
@@ -140,7 +140,7 @@ describe('StrokeModelerV2', () => {
 		const points = [point(0, 0, 0), point(32, 0, 28)];
 		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
 		for (const sample of points) modeler.feed(sample);
-		expect(modeler.getPreviewSamples().map(({ timestamp }) => timestamp)).toEqual([0, 28]);
+		expect(modeler.getCommittedSamples().map(({ timestamp }) => timestamp)).toEqual([0, 28]);
 		expect(modeler.finish()).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain));
 	});
 
@@ -160,7 +160,7 @@ describe('StrokeModelerV2', () => {
 		}
 	});
 
-	it.each([90, 45])('keeps a sparse %i° apex pinned and both legs straight', (interiorAngle) => {
+	it.each([90, 45])('keeps a sparse %i掳 apex pinned and both legs straight', (interiorAngle) => {
 		const turn = (180 - interiorAngle) * Math.PI / 180;
 		const direction = { x: Math.cos(turn), y: Math.sin(turn) };
 		const points = Array.from({ length: 7 }, (_, index) => {
@@ -182,13 +182,13 @@ describe('StrokeModelerV2', () => {
 		}
 	});
 
-	it('leaves the contact cadence unchanged at 250Hz and 1–3px spacing', () => {
+	it('leaves the contact cadence unchanged at 250Hz and 1鈥?px spacing', () => {
 		const points = Array.from({ length: 48 }, (_, index) => point(index * 2, 10 * Math.sin(index / 12), index * 4));
 		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
 		for (const sample of points) modeler.feed(sample);
-		const preview = modeler.getPreviewSamples();
+		const preview = modeler.getCommittedSamples();
 		expect(preview.map(({ timestamp }) => timestamp)).toEqual(points.map(({ timestamp }) => timestamp));
-		expect(preview).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain, { isFinal: false }));
+		expect(modeler.getPreviewSamples()).toEqual(modelStrokeV2(points, brush, V2_BRUSH_PROFILES.fountain, { isFinal: false }));
 	});
 
 	it('feedBatch updates long strokes without quadratic point feeding', () => {
@@ -217,18 +217,14 @@ describe('StrokeModelerV2', () => {
 		expect(modeledEnergy / rawEnergy).toBeLessThan(0.15);
 	});
 
-	it('fairing reduces wobble while preserving endpoints and corner pins exactly', () => {
-		const samples = Array.from({ length: 81 }, (_, index) => ({
-			...point(index * 0.5, (index % 2 ? 0.55 : -0.55) + 0.08 * Math.sin(index), index * 2),
-			isCornerPin: index === 40,
-		}));
-		const result = fairModeledSpans(samples, brush, V2_BRUSH_PROFILES.fountain);
-		const energy = (values: number[]) => values.slice(2).reduce((sum, value, index) =>
-			sum + (value - 2 * values[index + 1] + values[index]) ** 2, 0);
-		expect(energy(result.map(({ y }) => y))).toBeLessThan(energy(samples.map(({ y }) => y)));
-		expect(result[0]).toEqual(samples[0]);
-		expect(result.at(-1)).toEqual(samples.at(-1));
-		expect(result[40]).toEqual(samples[40]);
+	it('finishes by appending exactly the predicted short tail to unchanged contacts', () => {
+		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		modeler.feedBatch(Array.from({ length: 81 }, (_, index) => point(index * 0.5, 2 * Math.sin(index / 12), index * 2)));
+		const contacts = modeler.getCommittedSamples().slice();
+		const preview = predictStrokeEnd(contacts, brush);
+		expect(preview.length).toBeGreaterThan(contacts.length);
+		expect(modeler.finish()).toEqual(preview);
+		expect(preview.slice(0, contacts.length)).toEqual(contacts);
 	});
 
 	it('keeps most of the radius of a fast 12px circle', () => {
@@ -253,7 +249,7 @@ describe('StrokeModelerV2', () => {
 			return point(radius * Math.cos(angle), radius * Math.sin(angle), index);
 		});
 		for (let index = 0; index < points.length; index += 6) modeler.feedBatch(points.slice(index, index + 6));
-		const preview = modeler.getPreviewSamples();
+		const preview = modeler.getCommittedSamples();
 		const furthestInward = Math.min(...preview.map(({ x, y }) => Math.hypot(x, y)));
 		expect(furthestInward).toBeGreaterThan(.84 * radius);
 		const rawStep = 2 * radius * Math.sin(stepAngle / 2);
@@ -268,5 +264,29 @@ describe('StrokeModelerV2', () => {
 		for (let index = 0; index < 1500; index++) modeler.feed(point(index * 0.3, 0, index * 4));
 		expect(modeler.getCommittedSamples()).toHaveLength(1500);
 		expect(modeler.getCommittedSamples().every((sample) => Number.isFinite(sample.x))).toBe(true);
+	});
+
+	it.each([
+		[point(3.99, 0, 1), point(4, 0, 2)],
+		[point(0.1, 0, 8), point(0.2, 0, 9)],
+	])('locks the prefix at either lookahead limit', (beforeLimit, afterLimit) => {
+		const modeler = new StrokeModelerV2(brush, V2_BRUSH_PROFILES.fountain);
+		modeler.feedBatch([point(0, 0, 0), beforeLimit]);
+		expect(modeler.getFrozenCount()).toBe(0);
+		modeler.feed(afterLimit);
+		expect(modeler.getFrozenCount()).toBe(1);
+		const frozen = modeler.getCommittedSamples()[0];
+		modeler.feed(point(afterLimit.x, 8, 17));
+		expect(modeler.finish()[0]).toBe(frozen);
+	});
+
+	it('uses the full adjacent time delta for unsmoothed velocity', () => {
+		const directBrush = { ...brush, smoothing: 0 };
+		const points = [point(12, 9, 20), point(22, 4, 120), point(20, 7, 130)];
+		const modeler = new StrokeModelerV2(directBrush, V2_BRUSH_PROFILES.fountain);
+		modeler.feedBatch(points);
+		const expected = [{ x: 0, y: 0 }, { x: 0.1, y: -0.05 }, { x: -0.2, y: 0.3 }];
+		expect(modeler.getPreviewSamples().map(({ velocity }) => velocity)).toEqual(expected);
+		expect(modeler.finish()).toEqual(modelStrokeV2(points, directBrush, V2_BRUSH_PROFILES.fountain));
 	});
 });

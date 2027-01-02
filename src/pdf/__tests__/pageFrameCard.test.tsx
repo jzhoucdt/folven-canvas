@@ -4,6 +4,7 @@ import { act, render, waitFor } from '@testing-library/react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasPageFrame } from '../../types/ink';
@@ -69,11 +70,19 @@ describe('canvas PDF page frame raster', () => {
       expect(secondCanvas).toMatchObject({ width: 320, height: 160 });
       expect(previewBitmapCache.get(pageFrameBitmapKey(doc.id), frame.page)?.canvas).toBe(secondCanvas);
       expect(destroy).not.toHaveBeenCalled();
+
+      const sourceBytes = () => canvasMemoryGovernor.snapshot().subsystems['pdf-open-sources'].bytes;
+      const subscribedBytes = sourceBytes();
+      expect(subscribedBytes).toBeGreaterThan(0);
+      act(() => { canvasMemoryGovernor.trimIdleOffViewport(); });
+      expect(sourceBytes()).toBe(subscribedBytes);
+      expect(destroy).not.toHaveBeenCalled();
     } finally {
       unmount();
     }
     expect(previewBitmapCache.size).toBe(0);
     expect(pdfRasterPool.usage.totalPixels).toBe(0);
+    expect(canvasMemoryGovernor.snapshot().subsystems['pdf-open-sources'].bytes).toBe(0);
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 

@@ -1,9 +1,10 @@
 import { Download, FileImage, FileText, FileType2, Package, X, type LucideIcon } from 'lucide-react';
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { downloadExport, exportDocuments, type ExportOptions, type FocusedExportContext, type WorkspaceExportContext } from '../export/exportEngine';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import type { InkDocument, InkSelection } from '../types/ink';
+import { useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
@@ -55,7 +56,8 @@ function yieldToBrowser() {
 export function ExportModal({ documents, allWorkspaces, selectedPages, selection, forceZip, folderName, focused, workspace, onClose }: ExportModalProps) {
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
-  const exportAllowed = !isSharedWorkspace || allowForkExport;
+  const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
+  const exportAllowed = isCollabOwner || !isSharedWorkspace || allowForkExport;
   const focusedCanvas = focused?.kind === 'canvas' || focused?.kind === 'companion';
   const boards = focused ? (focusedCanvas ? [focused.ownerDoc] : []) : documents.filter(({ kind }) => kind === 'board');
   const hasPages = focused ? !focusedCanvas : boards.length !== documents.length;
@@ -74,10 +76,24 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
     padding: 24, scale: 2, paper: true, scratchpad: true, range: '', selection, selectedPages,
   });
   const [stage, setStage] = useState<0 | 1 | 2 | null>(null);
+  const [progress, setProgress] = useState(0);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const exporting = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const busy = stage !== null;
   const [error, setError] = useState('');
+
+  useEffect(() => () => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const cancelOrClose = () => {
+    if (exporting.current) {
+      abortControllerRef.current?.abort();
+      return;
+    }
+    onClose();
+  };
   const rangeDescriptionId = useId();
   const showCanvas = boards.length > 0 && (options.mode === 'canvas' || options.mode === 'annotated-pdf');
   const showPages = hasPages && options.mode !== 'inkos';
@@ -108,38 +124,57 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
     event.preventDefault();
     if (!exportAllowed || exporting.current || invalid || documents.length === 0) return;
     exporting.current = true;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setError('');
+    setProgress(0);
     setStage(0);
     try {
       await yieldToBrowser();
+      controller.signal.throwIfAborted();
       setStage(1);
+      const reportProgress = (value: number) => {
+        if (!controller.signal.aborted && Number.isFinite(value)) {
+          setProgress(Math.max(0, Math.min(1, value)));
+        }
+      };
       const file = workspaceScope ? await exportDocuments(focused ? [focused.rootDoc] : documents,
-        { ...options, onPdfDownload: setDownloadingPdf, mode: workspaceFormat }, { forceZip, folderName, workspaceZip: workspaceFormat !== 'inkos' })
+        { ...options, onPdfDownload: setDownloadingPdf, onProgress: reportProgress, signal: controller.signal, mode: workspaceFormat },
+        { forceZip, folderName, workspaceZip: workspaceFormat !== 'inkos' })
         : await exportDocuments(documents, {
-        ...options, onPdfDownload: setDownloadingPdf,
+        ...options, onPdfDownload: setDownloadingPdf, onProgress: reportProgress, signal: controller.signal,
         ...(focused ? { targetId: focused.targetId, livePage: focused.livePage } : {}),
       }, { forceZip, folderName, focused });
+      controller.signal.throwIfAborted();
+      setProgress(1);
       setStage(2);
       await yieldToBrowser();
+      controller.signal.throwIfAborted();
       downloadExport(file);
       onClose();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '导出失败');
+      const aborted = controller.signal.aborted || (reason instanceof DOMException && reason.name === 'AbortError');
+      if (!aborted) {
+        setError(reason instanceof Error ? reason.message : '导出失败');
+      }
     } finally {
+      abortControllerRef.current = null;
       exporting.current = false;
       setStage(null);
+      setProgress(0);
+      setDownloadingPdf(false);
     }
   }
 
   return exportAllowed ? (
-    <Dialog title={title} className="ink-export-dialog" headless onClose={() => { if (!exporting.current) onClose(); }}>
+    <Dialog title={title} className="ink-export-dialog" headless onClose={cancelOrClose}>
       <form className="export-form" onSubmit={(event) => void submit(event)}>
         <header className="export-header">
             <div className="export-header-copy">
               <h2 className="font-display">{title}</h2>
               <p>{subtitle}</p>
             </div>
-            <button type="button" className="ink-dialog-close-btn" disabled={busy} onClick={onClose} aria-label="关闭">
+            <button type="button" className="ink-dialog-close-btn" onClick={cancelOrClose} aria-label={busy ? '取消导出' : '关闭'}>
               <X size={15} strokeWidth={1.5} aria-hidden="true" />
             </button>
         </header>
@@ -289,23 +324,37 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
         </div>
         {stage !== null && (
             <div className="export-progress-ribbon">
-              <span className="sr-only" role="status">{downloadingPdf ? '正在从云端下载 PDF…' : progressStages[stage]}</span>
+              <span className="sr-only" role="status">
+                {downloadingPdf ? '正在从云端下载 PDF…' : stage === 1 && progress > 0 && progress < 1
+                  ? `${progressStages[stage]} ${Math.round(progress * 100)}%` : progressStages[stage]}
+              </span>
               <ol className="export-ribbon-stages" aria-label="导出进度">
-                {progressStages.map((label, index) => (
-                  <li key={label} aria-current={index === stage ? 'step' : undefined}>
-                    <div className="export-ribbon-track" aria-hidden="true">
-                      <div className="export-ribbon-fill" data-stage={index < stage ? 'complete' : index === stage ? 'current' : 'pending'} />
-                    </div>
-                    {downloadingPdf && index === stage ? '正在从云端下载 PDF…' : label}
-                  </li>
-                ))}
+                {progressStages.map((label, index) => {
+                  const stageStatus = index < stage ? 'complete' : index === stage ? 'current' : 'pending';
+                  const stageStyle = index === 1 && stage === 1 && progress > 0
+                    ? { width: `${Math.round(Math.max(0.05, Math.min(1, progress)) * 100)}%` }
+                    : undefined;
+                  const stageText = downloadingPdf && index === stage
+                    ? '正在从云端下载 PDF…'
+                    : index === 1 && stage === 1 && progress > 0 && progress < 1
+                      ? `${label} ${Math.round(progress * 100)}%`
+                      : label;
+                  return (
+                    <li key={label} aria-current={index === stage ? 'step' : undefined}>
+                      <div className="export-ribbon-track" aria-hidden="true">
+                        <div className="export-ribbon-fill" data-stage={stageStatus} style={stageStyle} />
+                      </div>
+                      {stageText}
+                    </li>
+                  );
+                })}
               </ol>
             </div>
         )}
         <footer className="export-footer">
             <span className="export-summary">{summary}<span className="font-mono-tabular"> · {ext}</span></span>
             <div className="export-actions">
-              <LiquidPillButton variant="subtle" disabled={busy} onClick={onClose}>取消</LiquidPillButton>
+              <LiquidPillButton variant="subtle" onClick={cancelOrClose}>{busy ? '取消导出' : '取消'}</LiquidPillButton>
               <LiquidPillButton variant="prominent" className="export-submit" type="submit"
                 disabled={busy || invalid || documents.length === 0}>
                 <Download size={14} strokeWidth={1.5} aria-hidden="true" />

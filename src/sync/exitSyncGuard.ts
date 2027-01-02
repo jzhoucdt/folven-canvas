@@ -1,3 +1,7 @@
+import { t } from '../i18n';
+import { isTransientNetworkError, NetworkResilienceError } from './networkGuard';
+import { SyncStallError } from './syncErrors';
+
 export interface ExitDirtyState {
   pendingSyncOps: number;
   hasActiveUploads: boolean;
@@ -31,6 +35,18 @@ function workLeft(state: ExitDirtyState) {
   return state.pendingSyncOps + Number(state.hasActiveUploads) + Number(state.dirtyLocalPersistence);
 }
 
+function canRetryPush(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  while (!visited.has(error)) {
+    if (error && typeof error === 'object' && 'retryable' in error && error.retryable === false) return false;
+    if (error instanceof SyncStallError || isTransientNetworkError(error)) return true;
+    if (!(error instanceof Error)) break;
+    visited.add(error);
+    error = error.cause;
+  }
+  return false;
+}
+
 export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (prompt: ExitPrompt | null) => void) {
   let disposed = false;
   let checking = false;
@@ -40,12 +56,15 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
   let poll: ReturnType<typeof setInterval> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let cancelPushRetry: (() => void) | undefined;
   let attempt = 0;
 
   // Invalidate late completions when the user cancels or switches to immediate exit.
   function stopWaiting() {
     clearInterval(poll);
     clearTimeout(timeout);
+    cancelPushRetry?.();
+    cancelPushRetry = undefined;
     return ++attempt;
   }
 
@@ -80,7 +99,7 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
       if (disposed) return;
       exiting = false;
       if (!unlisten) void listen();
-      reportFailure('退出失败，请重试。');
+      reportFailure(t('sync.exit.nativeExitFailed'));
     }
   }
 
@@ -93,7 +112,7 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
       if (isExitDirty(dirty)) show(dirty);
       else await finish();
     } catch {
-      if (!disposed) reportFailure('无法读取同步状态，请重试。');
+      if (!disposed) reportFailure(t('sync.exit.readFailed'));
     } finally {
       checking = false;
     }
@@ -110,13 +129,13 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
       const dirty = await deps.readState();
       if (id !== attempt) return;
       if (dirty.dirtyLocalPersistence) {
-        show(dirty, '本地更改尚未保存，请重试。');
+        show(dirty, t('sync.exit.saveIncomplete'));
         return;
       }
       if (isExitDirty(dirty)) await deps.persistPending(dirty);
       if (id === attempt) await finish();
     } catch {
-      if (id === attempt) reportFailure('本地保存失败，请重试。');
+      if (id === attempt) reportFailure(t('sync.exit.saveFailed'));
     }
   }
 
@@ -152,7 +171,7 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
           };
           render(prompt);
         } catch {
-          if (id === attempt) reportFailure('无法读取同步状态，请重试。');
+          if (id === attempt) reportFailure(t('sync.exit.readFailed'));
         } finally {
           refreshing = false;
         }
@@ -160,19 +179,48 @@ export function createExitSyncGuard(deps: ExitSyncGuardDependencies, render: (pr
       await refresh();
       if (id !== attempt) return;
       poll = setInterval(refresh, 500);
-      if (prompt.dirty.pendingSyncOps > 0) {
+      let pushRetryDelayMs = 1500;
+      while (id === attempt && prompt && prompt.dirty.pendingSyncOps > 0) {
         pushing = true;
+        let failure: { error: unknown } | undefined;
         try {
+          if (globalThis.navigator?.onLine === false) throw new NetworkResilienceError('offline');
           await deps.push();
-        } catch {
-          if (id === attempt) await exitNow();
+        } catch (error) {
+          failure = { error };
+        } finally {
+          pushing = false;
+        }
+        if (id !== attempt || !prompt) return;
+        if (!failure) {
+          prompt = { ...prompt, error: undefined };
+          await refresh();
+          break;
+        }
+        if (!canRetryPush(failure.error)) {
+          const detail = failure.error instanceof Error && failure.error.message;
+          reportFailure(detail ? t('sync.exit.pushFailedDetail', { detail }) : t('sync.exit.pushFailed'));
           return;
         }
-        pushing = false;
+        const canTryAgain = Date.now() + pushRetryDelayMs < deadline;
+        prompt = { ...prompt, error: t(canTryAgain ? 'sync.exit.retrying' : 'sync.exit.waitForTimeout') };
+        render(prompt);
+        if (!canTryAgain) return;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            cancelPushRetry = undefined;
+            resolve();
+          }, pushRetryDelayMs);
+          cancelPushRetry = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        pushRetryDelayMs = Math.min(pushRetryDelayMs * 2, 8000);
         await refresh();
       }
     } catch {
-      if (id === attempt) reportFailure('本地保存失败，请重试。');
+      if (id === attempt) reportFailure(t('sync.exit.saveFailed'));
     }
   }
 

@@ -15,6 +15,7 @@ import type {
   DesktopUpdaterConfig,
   UpdateInstallProgress,
 } from './appUpdater';
+import type { HostMemoryInfo } from './hostMemoryTier';
 
 export type SidecarOcrEngine = 'rapidocr' | 'pix2text' | 'rapid-latex-ocr' | 'auto';
 export type SidecarOcrMode = 'auto' | 'formula' | 'text';
@@ -134,13 +135,15 @@ export interface TauriCommandMap {
   exit_app: { args: undefined; result: void };
   acknowledge_app_close_request: { args: undefined; result: void };
   get_runtime_info: { args: undefined; result: RuntimeInfo };
+  get_host_memory_info: { args: undefined; result: HostMemoryInfo };
   detect_stylus_hardware: { args: undefined; result: StylusHardwareStatus };
   set_minimize_to_tray: { args: { enabled: boolean }; result: void };
   open_external_url: { args: { url: string }; result: void };
   open_suite_desktop_url: { args: { url: string }; result: void };
   register_direct_stream: { args: { request: RegisterDirectStreamRequest }; result: RegisteredDirectStream };
   unregister_direct_stream: { args: { streamId: string }; result: void };
-  start_native_selection_drag: { args: { request: StartNativeSelectionDragRequest }; result: NativeSelectionDragResponse };
+  start_native_selection_drag: { args: { requestId: string; request: StartNativeSelectionDragRequest }; result: NativeSelectionDragResponse };
+  cancel_native_selection_drag: { args: { requestId: string }; result: void };
   stage_native_selection_drag: { args: { pngBase64: string }; result: StagedNativeSelectionDrag };
   begin_pointer_drag_preview: { args: { request: BeginPointerDragPreviewRequest }; result: void };
   move_pointer_drag_preview: { args: MovePointerDragPreviewArgs; result: void };
@@ -200,6 +203,7 @@ export const TAURI_COMMANDS = {
   exit_app: true,
   acknowledge_app_close_request: true,
   get_runtime_info: true,
+  get_host_memory_info: true,
   detect_stylus_hardware: true,
   set_minimize_to_tray: true,
   open_external_url: true,
@@ -207,6 +211,7 @@ export const TAURI_COMMANDS = {
   register_direct_stream: true,
   unregister_direct_stream: true,
   start_native_selection_drag: true,
+  cancel_native_selection_drag: true,
   stage_native_selection_drag: true,
   begin_pointer_drag_preview: true,
   move_pointer_drag_preview: true,

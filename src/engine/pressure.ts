@@ -87,7 +87,7 @@ export function maximumStrokeRadius(brush: BrushPreset): number {
   const sizeMultiplier = brush.kind === 'fountain' ? fountainSizeMultiplier : 1
   const radius = brush.size * sizeMultiplier * tiltWidth * (0.5 + thinningByBrush[brush.kind] / 2)
   const v1Radius = isWritingBrush(brush.kind) ? Math.max(radius, minimumWritingDotDiameter(brush.size) / 2) : radius
-  if (brush.kind !== 'fountain' && brush.kind !== 'gel') return v1Radius
+  if (brush.kind !== 'fountain' && brush.kind !== 'gel' && brush.kind !== 'ballpoint') return v1Radius
 	const profile = V2_BRUSH_PROFILES[brush.kind]
 	const v2Radius = brush.size * profile.baseScale * (1 + profile.thinning) *
 		(1 + profile.entryAccent) * 0.5 * 1.05

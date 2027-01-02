@@ -4,7 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { emptySelection } from '../../canvas/geometry';
 import { inkDb } from '../../db/inkDb';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
-import type { PdfClipCard, SpatialAnchor, SpatialLink, Stroke } from '../../types/ink';
+import { createSyncOperation } from '../../sync/syncClient';
+import type { CanvasImage, CanvasPageFrame, PdfClipCard, SpatialAnchor, SpatialLink, Stroke } from '../../types/ink';
 import * as library from '../library';
 import { createClipSpatialLink } from '../spatialLinks';
 import { getRecordedStrokeChanges, useInkStore } from '../useInkStore';
@@ -172,14 +173,98 @@ it('tracks batched appends and checks IDs against replaced stroke arrays without
 
   const external = [second, first];
   useInkStore.setState({ strokesByTarget: { [targetId]: external }, undoByTarget: {}, redoByTarget: {} });
+  vi.spyOn(Date, 'now').mockReturnValue(2);
   const replacement = { ...first, updatedAt: 2 };
   expect(state().addStroke(replacement)).toBe(true);
   expect(state().strokesByTarget[targetId]).toEqual([second, replacement]);
   expect(external).toEqual([second, first]);
   state().undo(targetId);
-  expect(state().strokesByTarget[targetId]).toEqual([second, first]);
+  expect(state().strokesByTarget[targetId]).toEqual([second, { ...first, updatedAt: 3 }]);
   state().redo(targetId);
-  expect(state().strokesByTarget[targetId]).toEqual([second, replacement]);
+  expect(state().strokesByTarget[targetId]).toEqual([second, { ...replacement, updatedAt: 4 }]);
+});
+
+it('stamps same-millisecond clip, image crop, page frame and link edits over legacy rows', async () => {
+  const state = useInkStore.getState;
+  await inkDb.open();
+  await state().hydrateFromDb();
+  const targetId = 'board:default';
+  const bbox = { minX: 0, minY: 0, maxX: 40, maxY: 50 };
+  const image: CanvasImage = {
+    id: 'crop', targetId, layerId: 'tool:images', x: 0, y: 0, width: 40, height: 50, imageDataUrl: '', createdAt: 10,
+  };
+  const clip: PdfClipCard = { ...image, id: 'clip', sourceDocId: 'pdf', sourcePage: 1, sourceRect: bbox };
+  const frame: CanvasPageFrame = {
+    id: 'frame', targetId, layerId: 'tool:images', docId: 'pdf', page: 1, x: 0, y: 0, w: 40, h: 50, z: 0, createdAt: 10,
+  };
+  const managed = createClipSpatialLink('default', clip, 'default');
+  const linked: SpatialLink = {
+    ...managed, id: 'linked-image', kind: 'link', updatedAt: undefined,
+    to: { ...managed.to, kind: 'canvas-selection', elementIds: [image.id] },
+  };
+  const legacyManaged = { ...managed, updatedAt: undefined };
+  await Promise.all([inkDb.clips.put(clip), inkDb.images.put(image), inkDb.pageFrames.put(frame),
+    inkDb.spatialLinks.bulkPut([legacyManaged, linked])]);
+  await state().hydrateWorkspace('default', { force: true });
+  vi.spyOn(Date, 'now').mockReturnValue(10);
+
+  const crop = { x: 0.25, y: 0, width: 0.5, height: 0.5 };
+  for (const x of [5, 15]) {
+    state().updateClipCard(targetId, clip.id, { x });
+    state().updateImage(targetId, image.id, { x, width: 20, height: 25, crop });
+    state().updatePageFrame(targetId, frame.id, { x });
+    state().renameSpatialLink(linked.id, `Crop ${x}`);
+  }
+  const link = (id: string) => state().spatialLinks.find((entry) => entry.id === id);
+  expect(state().clipsByTarget[targetId][0]).toMatchObject({ x: 15, updatedAt: 12 });
+  expect(state().imagesByTarget[targetId][0]).toMatchObject({ x: 15, width: 20, height: 25, crop, updatedAt: 12 });
+  expect(state().pageFramesByTarget[targetId][0]).toMatchObject({ x: 15, updatedAt: 12 });
+  expect(link(managed.id)).toMatchObject({ updatedAt: 12, to: { bbox: { minX: 15 } } });
+  expect(link(linked.id)).toMatchObject({ updatedAt: 14, label: 'Crop 15', to: { bbox: { minX: 15, maxX: 35 } } });
+  await state().flushPersistence();
+
+  for (const [collection, entityId, timestamp] of [
+    ['clips', clip.id, 12], ['images', image.id, 12], ['pageFrames', frame.id, 12],
+    ['spatialLinks', managed.id, 12], ['spatialLinks', linked.id, 14],
+  ] as const) {
+    const row = await inkDb[collection].get(entityId);
+    expect(row?.updatedAt).toBe(timestamp);
+    expect(await inkDb.syncOps.where('[collection+entityId]').equals([collection, entityId]).toArray())
+      .toMatchObject([{ timestamp, value: row }]);
+  }
+});
+
+it('writes edits and history replay past independently newer acknowledged and pending heads', async () => {
+  const state = useInkStore.getState;
+  await inkDb.open();
+  await state().hydrateFromDb();
+  const image: CanvasImage = {
+    id: 'old-clock', targetId: 'board:default', layerId: 'tool:images', x: 0, y: 0,
+    width: 30, height: 40, imageDataUrl: '', createdAt: 10,
+  };
+  await inkDb.images.put(image);
+  await inkDb.kv.put({ key: 'workspace-sync:previous-endpoint', value: { seeded: true } });
+  await inkDb.syncVersions.put({ key: `previous-endpoint:images:${image.id}`, timestamp: 100, opId: 'acknowledged' });
+  const pending = createSyncOperation('images', 'default', image.id, image, 110);
+  await inkDb.syncOps.put(pending);
+  await state().hydrateWorkspace('default', { force: true });
+  vi.spyOn(Date, 'now').mockReturnValue(10);
+  const expectWrite = async (x: number, timestamp: number) => {
+    await state().flushPersistence();
+    const row = await inkDb.images.get(image.id);
+    expect(row).toEqual({ ...image, x, updatedAt: timestamp });
+    expect(await inkDb.syncOps.where('[collection+entityId]').equals(['images', image.id]).toArray())
+      .toMatchObject([{ action: 'put', timestamp, value: row }]);
+  };
+
+  state().updateImage(image.targetId, image.id, { x: 5 });
+  await expectWrite(5, 111);
+  await inkDb.syncVersions.update(`previous-endpoint:images:${image.id}`, { timestamp: 120 });
+  await inkDb.syncOps.where('[collection+entityId]').equals(['images', image.id]).delete();
+  state().undo(image.targetId);
+  await expectWrite(0, 121);
+  state().redo(image.targetId);
+  await expectWrite(5, 122);
 });
 
 it('rolls back a local deletion when its tombstone cannot commit', async () => {

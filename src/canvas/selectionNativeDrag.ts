@@ -3,15 +3,16 @@ import {
   invokeTauri,
   isTauriRuntime,
   listenTauriEvent,
-  type NativeSelectionDragResponse,
   type StagedNativeSelectionDrag,
 } from '../runtime/tauriIpc';
+import { readBlobBytes, validateSelectionPng } from './selectionPngValidation';
 
 const listeners = new Set<(active: boolean) => void>();
 let active = false;
 let generation = 0;
 let settleTimer: ReturnType<typeof setTimeout> | null = null;
 let nativeSubscriptionStarted = false;
+let nativeMouseDragId: string | null = null;
 
 function publish(next: boolean) {
   if (active === next) return;
@@ -70,6 +71,8 @@ export type StagedSelectionDrag = StagedNativeSelectionDrag;
 
 export interface StartSelectionNativeDragOptions {
   blob: Blob;
+  isCurrent: () => boolean;
+  onStart?: () => void;
   stagedId?: string;
   pointerType?: 'mouse' | 'pen' | 'touch';
   originScreenX?: number;
@@ -84,9 +87,9 @@ export interface StartSelectionNativeDragOptions {
 }
 
 export interface BeginPointerDragPreviewOptions {
+  isCurrent: () => boolean;
   stagedId?: string;
   blob?: Blob;
-  pngBase64?: string;
   clientX: number;
   clientY: number;
   originClientX?: number;
@@ -107,7 +110,7 @@ export interface MovePointerDragPreviewOptions {
 }
 
 let pointerMoveFrame = 0;
-let pointerMoveInFlight = false;
+let pointerMoveInFlight: Promise<void> | null = null;
 let pendingPointerMove: MovePointerDragPreviewOptions | null = null;
 let pointerPreviewActive = false;
 let pointerPreviewGeneration = 0;
@@ -120,9 +123,8 @@ function queuePointerPreviewTransition<T>(transition: () => Promise<T>): Promise
 }
 
 function sendPointerMove(options: MovePointerDragPreviewOptions): void {
-  pointerMoveInFlight = true;
-  void invokeTauri('move_pointer_drag_preview', { ...options }).catch(() => undefined).finally(() => {
-    pointerMoveInFlight = false;
+  pointerMoveInFlight = invokeTauri('move_pointer_drag_preview', { ...options }).catch(() => undefined).finally(() => {
+    pointerMoveInFlight = null;
     if (pendingPointerMove && pointerPreviewActive) {
       const latest = pendingPointerMove;
       pendingPointerMove = null;
@@ -132,21 +134,23 @@ function sendPointerMove(options: MovePointerDragPreviewOptions): void {
 }
 
 export async function beginPointerDragPreview(options: BeginPointerDragPreviewOptions): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+  const { blob, isCurrent, ...request } = options;
+  if (!isTauriRuntime() || !isCurrent()) return false;
   const generation = ++pointerPreviewGeneration;
-  beginNativeSelectionDrag();
-  try {
-    const { blob, ...request } = options;
-    await queuePointerPreviewTransition(async () => invokeTauri('begin_pointer_drag_preview', { request: {
-      ...request,
-      ...(!request.stagedId && blob ? { pngBase64: await blobBase64(blob) } : {}),
-    } }));
-    if (generation === pointerPreviewGeneration) pointerPreviewActive = true;
-    return true;
-  } catch {
-    if (generation === pointerPreviewGeneration) endNativeSelectionDrag();
-    return false;
-  }
+  return queuePointerPreviewTransition(async () => {
+    if (generation !== pointerPreviewGeneration || !isCurrent()) return false;
+    try {
+      const pngBase64 = !request.stagedId && blob ? await validatedBlobBase64(blob) : undefined;
+      if (generation !== pointerPreviewGeneration || !isCurrent()) return false;
+      beginNativeSelectionDrag();
+      await invokeTauri('begin_pointer_drag_preview', { request: { ...request, ...(pngBase64 ? { pngBase64 } : {}) } });
+      if (generation === pointerPreviewGeneration) pointerPreviewActive = true;
+      return true;
+    } catch {
+      if (generation === pointerPreviewGeneration) endNativeSelectionDrag();
+      return false;
+    }
+  });
 }
 
 /** Coalesces pen and touch updates to one scheduled or in-flight IPC call. */
@@ -171,9 +175,12 @@ export async function endPointerDragPreview(release?: MovePointerDragPreviewOpti
   pendingPointerMove = null;
   try {
     if (!isTauriRuntime()) return null;
-    return await queuePointerPreviewTransition(() => release
-      ? invokeTauri('end_pointer_drag_preview', { ...release })
-      : invokeTauri('end_pointer_drag_preview'));
+    return await queuePointerPreviewTransition(async () => {
+      if (pointerMoveInFlight) await pointerMoveInFlight;
+      return release && generation === pointerPreviewGeneration
+        ? invokeTauri('end_pointer_drag_preview', { ...release })
+        : invokeTauri('end_pointer_drag_preview');
+    });
   } finally {
     if (generation === pointerPreviewGeneration) endNativeSelectionDrag();
   }
@@ -188,20 +195,18 @@ export async function dropPngIntoAnyWebPaneAtCursor(options: { stagedId: string;
   return invokeTauri('drop_png_into_any_web_pane_at_cursor', options);
 }
 
-export async function copyDragPngToClipboard(stagedId: string): Promise<void> {
+export async function copyDragPngToClipboard(stagedId: string, isCurrent: () => boolean): Promise<void> {
+  if (!isCurrent() || !document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Selection release has ended');
   await invokeTauri('copy_drag_png_to_clipboard', { stagedId });
 }
 
-async function blobBase64(blob: Blob): Promise<string> {
-  const buffer = typeof blob.arrayBuffer === 'function'
-    ? await blob.arrayBuffer()
-    : await new Promise<ArrayBuffer>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => reader.result instanceof ArrayBuffer ? resolve(reader.result) : reject(new Error('Unable to read PNG blob'));
-      reader.onerror = () => reject(reader.error ?? new Error('Unable to read PNG blob'));
-      reader.readAsArrayBuffer(blob);
-    });
-  const bytes = new Uint8Array(buffer);
+export async function cancelNativeSelectionDrag(): Promise<void> {
+  if (nativeMouseDragId && isTauriRuntime()) await invokeTauri('cancel_native_selection_drag', { requestId: nativeMouseDragId });
+}
+
+async function validatedBlobBase64(blob: Blob): Promise<string> {
+  await validateSelectionPng(blob);
+  const bytes = new Uint8Array(await readBlobBytes(blob));
   const parts: string[] = [];
   const chunkSize = 0x7ffe;
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
@@ -210,7 +215,9 @@ async function blobBase64(blob: Blob): Promise<string> {
   return parts.join('');
 }
 
-async function copyPng(blob: Blob): Promise<void> {
+export async function copyVerifiedDragPngToClipboard(blob: Blob, isCurrent: () => boolean): Promise<void> {
+  await validateSelectionPng(blob);
+  if (!isCurrent() || !document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Selection release has ended');
   if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
     return;
@@ -218,54 +225,44 @@ async function copyPng(blob: Blob): Promise<void> {
   throw new Error('Image clipboard is unavailable');
 }
 
-export async function stageSelectionNativeDrag(blob: Blob): Promise<StagedSelectionDrag | null> {
-  if (!isTauriRuntime()) return null;
+export async function stageSelectionNativeDrag(blob: Blob, isCurrent?: () => boolean): Promise<StagedSelectionDrag | null> {
+  if (!isTauriRuntime() || isCurrent?.() === false) return null;
   try {
-    return await invokeTauri('stage_native_selection_drag', { pngBase64: await blobBase64(blob) });
+    const pngBase64 = await validatedBlobBase64(blob);
+    if (isCurrent?.() === false) return null;
+    return await invokeTauri('stage_native_selection_drag', { pngBase64 });
   } catch {
     return null;
   }
 }
 
-/** Starts an OS file drag when available and falls back to copying the PNG. */
-export async function startSelectionNativeDrag(input: Blob | StartSelectionNativeDragOptions): Promise<'dropped' | 'dropped-webpane' | 'cancelled' | 'released' | 'copied'> {
-  const options = input instanceof Blob ? { blob: input } : input;
-  const { blob } = options;
-  if (isTauriRuntime()) {
+export async function startSelectionNativeDrag(options: StartSelectionNativeDragOptions): Promise<'dropped' | 'dropped-webpane' | 'cancelled' | 'released'> {
+  const { blob, isCurrent, onStart, stagedId: requestedStagedId, ...metadata } = options;
+  if (!isTauriRuntime() || !isCurrent() || nativeMouseDragId) return 'cancelled';
+  let requestId: string | undefined;
+  try {
+    const payload = requestedStagedId ? { stagedId: requestedStagedId } : { pngBase64: await validatedBlobBase64(blob) };
+    if (!isCurrent() || nativeMouseDragId) return 'cancelled';
+    requestId = crypto.randomUUID();
+    nativeMouseDragId = requestId;
+    onStart?.();
     beginNativeSelectionDrag();
-    let result: NativeSelectionDragResponse | undefined;
-    try {
-      const request = {
-        ...(options.stagedId ? { stagedId: options.stagedId } : { pngBase64: await blobBase64(blob) }),
-        pointerType: options.pointerType,
-        originScreenX: options.originScreenX,
-        originScreenY: options.originScreenY,
-        originClientX: options.originClientX,
-        originClientY: options.originClientY,
-        viewportWidth: options.viewportWidth,
-        viewportHeight: options.viewportHeight,
-        previewWidth: options.previewWidth,
-        previewHeight: options.previewHeight,
-        dpr: options.dpr,
-      };
-      result = await invokeTauri('start_native_selection_drag', { request });
-      if (result.status === 'dropped' || result.status === 'cancelled' || result.status === 'released') {
-        const { screenX, screenY } = result;
-        const stagedId = result.stagedId ?? options.stagedId;
-        // An explicit cancellation has no release point and must never paste.
-        if (stagedId && screenX !== undefined && screenY !== undefined && (result.overWebPane || result.status === 'cancelled' || !result.dropEffect)) {
-          if (await dropPngIntoAnyWebPaneAtCursor({ stagedId, screenX, screenY })) return 'dropped-webpane';
-        }
-        return result.status;
-      }
-      if (result.status === 'busy') return 'cancelled';
-    } catch (error) {
-      if (result) throw error;
-      // Browser clipboard remains available when native drag cannot start.
-    } finally {
+    const result = await invokeTauri('start_native_selection_drag', { requestId, request: { ...payload, ...metadata } });
+    if (!isCurrent() || result.status === 'busy' || result.status === 'unsupported') return 'cancelled';
+
+    const { screenX, screenY } = result;
+    const stagedId = result.stagedId ?? requestedStagedId;
+    // A native release may target an embedded browser that cannot consume the OLE file directly.
+    if (stagedId && screenX !== undefined && screenY !== undefined && Number.isFinite(screenX) && Number.isFinite(screenY) &&
+      (result.overWebPane || result.status === 'cancelled' || !result.dropEffect) &&
+      await dropPngIntoAnyWebPaneAtCursor({ stagedId, screenX, screenY })) return 'dropped-webpane';
+    return result.status;
+  } catch {
+    return 'cancelled';
+  } finally {
+    if (requestId) {
+      nativeMouseDragId = null;
       endNativeSelectionDrag();
     }
   }
-  await copyPng(blob);
-  return 'copied';
 }

@@ -6,6 +6,7 @@ export type ClusterStroke = ClusterInput & {
   brush?: Pick<Stroke['brush'], 'color'>;
   points?: readonly Pick<StrokePoint, 'x' | 'y'>[];
   createdAt?: number;
+  boundaryOpening?: number | null;
 };
 
 type InkColor = 'dark' | 'red' | 'orange' | 'green' | 'blue' | 'purple';
@@ -235,15 +236,32 @@ function attachCompactColors(groups: Groups, { height, padX }: Scale): void {
   attachBestForeign(groups, attachments);
 }
 
-function boundaryDirection(stroke: ClusterStroke, box: Box, height: number): -1 | 0 | 1 | undefined {
-  const { points } = stroke;
-  if (!points || points.length < 2) return undefined;
+export function* measureBoundaryOpening(points: ClusterStroke['points'], box: BBox): Generator<void, number | null> {
+  if (!points || points.length < 2) return null;
   const first = points[0];
   const last = points[points.length - 1];
-  if (Math.abs(first.y - last.y) < 0.70 * box.h) return undefined;
-  const middle = points.filter(({ y }) => Math.abs(y - box.cy) <= 0.25 * box.h).map(({ x }) => x);
+  const height = box.maxY - box.minY;
+  if (Math.abs(first.y - last.y) < 0.70 * height) return null;
+  const centerY = (box.minY + box.maxY) / 2;
+  const middle: number[] = [];
+  for (let index = 0; index < points.length; index++) {
+    const { x, y } = points[index];
+    if (Math.abs(y - centerY) <= 0.25 * height) middle.push(x);
+    if ((index & 255) === 255) yield;
+  }
   if (!middle.length) return 0;
-  const opening = (first.x + last.x) / 2 - median(middle);
+  return (first.x + last.x) / 2 - median(middle);
+}
+
+function boundaryDirection(stroke: ClusterStroke, box: Box, height: number): -1 | 0 | 1 | undefined {
+  let opening = stroke.boundaryOpening;
+  if (opening === undefined) {
+    const steps = measureBoundaryOpening(stroke.points, box);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    opening = step.value;
+  }
+  if (opening === null) return undefined;
   if (Math.abs(opening) < 0.35 * height) return 0;
   return opening > 0 ? 1 : -1;
 }

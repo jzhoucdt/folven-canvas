@@ -47,6 +47,8 @@ describe('blob-backed PDF clips and canvas images in clipboard rendering and cop
   let urlCounter = 0;
 
   beforeEach(async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.stubGlobal('createImageBitmap', async (blob: Blob) => Object.assign(await loadImage(new Uint8Array(await readBlob(blob))), { close() {} }));
     await inkDb.open();
     clearEntityImageUrlCache();
     objectUrlMap.clear();

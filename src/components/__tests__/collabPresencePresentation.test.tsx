@@ -171,6 +171,77 @@ describe('Presentation Mode, Follower Popover & Reconnect Preservation', () => {
 
     detachRoom();
   });
+
+  it('shows reconnecting and disconnected status after owner presence clears', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'owner',
+      share: {
+        id: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        hasPassword: false, createdAt: 0, updatedAt: 0, revoked: false, activeCount: 1, participants: [],
+      },
+    });
+    const originalLanguage = document.documentElement.lang;
+    try {
+      document.documentElement.lang = 'zh-CN';
+      client.emit('status', { type: 'status', status: 'connecting' });
+      const { rerender } = render(<CollabPresence workspaceId="ws-1" />);
+      const badge = screen.getByTestId('collab-connection-badge');
+      expect(badge.getAttribute('data-status')).toBe('connecting');
+      expect(badge.textContent).toBe('协作重连中');
+
+      document.documentElement.lang = 'en-US';
+      client.emit('status', { type: 'status', status: 'disconnected' });
+      rerender(<CollabPresence workspaceId="ws-1" />);
+      expect(badge.getAttribute('data-status')).toBe('disconnected');
+      expect(badge.textContent).toBe('Collaboration disconnected');
+
+      client.emit('welcome', {
+        type: 'welcome', clientId: 'host', role: 'owner', nickname: 'Host', color: '#527d9a',
+        shareId: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        participants: [{ clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' }],
+      });
+      client.emit('status', { type: 'status', status: 'connected' });
+      rerender(<CollabPresence workspaceId="ws-1" />);
+      expect(screen.queryByTestId('collab-connection-badge')).toBeNull();
+    } finally {
+      document.documentElement.lang = originalLanguage;
+      detachRoom();
+    }
+  });
+
+  it('exposes the regular follow controls when a viewer follows a third peer during presentation', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'guest', token: 'tok',
+      share: { id: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null, hasPassword: false, activeCount: 3 },
+      participants: [],
+    });
+    try {
+      client.emit('welcome', {
+        type: 'welcome', clientId: 'guest', role: 'guest', nickname: 'Guest', color: '#64866e',
+        shareId: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        participants: [
+          { clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' },
+          { clientId: 'guest', nickname: 'Guest', color: '#64866e', role: 'guest' },
+          { clientId: 'peer', nickname: 'Peer', color: '#b47171', role: 'guest' },
+        ],
+        presentationMode: true, presenterClientId: 'host',
+      });
+      client.emit('status', { type: 'status', status: 'connected' });
+      render(<><CollabPresence workspaceId="ws-1" /><CollabFollowStatus workspaceId="ws-1" /></>);
+      expect(screen.queryByTestId('follow-pill')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('follow-peer-peer'));
+      expect(screen.getByTestId('presentation-pill').getAttribute('data-detached')).toBe('true');
+      expect(screen.getByTestId('follow-pill').textContent).toContain('Peer');
+      fireEvent.click(screen.getByTestId('follow-exit'));
+      expect(screen.queryByTestId('follow-pill')).toBeNull();
+      expect(client.sendFollowState).toHaveBeenLastCalledWith(null);
+    } finally {
+      detachRoom();
+    }
+  });
 });
 
   it('disables presentation start for read-only guests and non-owners while another participant presents', () => {

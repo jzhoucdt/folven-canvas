@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { mountSpringLens } from './glassEngine';
+import { useRovingTabindex } from './useRovingTabindex';
 
 export interface LiquidNavItem {
   id: string;
@@ -23,6 +24,13 @@ export function LiquidNavRail({ items, activeId, onSelect, orientation = 'vertic
   const rootRef = useRef<HTMLElement>(null);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
+  const roving = useRovingTabindex({
+    count: items.length,
+    activeIndex: items.findIndex((item) => item.id === activeId),
+    isDisabled: (index) => Boolean(items[index]?.disabled),
+    orientation,
+    onActivate: (index) => { const item = items[index]; if (item) selectRef.current(item.id); },
+  });
   const railStyle: CSSProperties = {
     position: 'relative', isolation: 'isolate', display: 'flex',
     flexDirection: orientation === 'vertical' ? 'column' : 'row', gap: 4,
@@ -44,17 +52,20 @@ export function LiquidNavRail({ items, activeId, onSelect, orientation = 'vertic
       style={railStyle}
     >
       <span className={`lg-sel-lens lg-sel-lens-${variant}`} aria-hidden="true" />
-      {items.map((item) => (
+      {items.map((item, index) => (
         <button
           key={item.id}
           type="button"
           role="tab"
           disabled={item.disabled}
+          ref={roving.setItemRef(index)}
+          tabIndex={roving.getTabIndex(index)}
           aria-selected={activeId === item.id}
           aria-current={activeId === item.id ? 'page' : undefined}
           data-active={activeId === item.id ? 'true' : 'false'}
           style={{ position: 'relative', zIndex: 2, display: 'inline-flex', alignItems: 'center', gap: 9, border: 0, background: 'transparent', color: 'var(--ink-text-primary)', padding: '9px 12px', textAlign: 'start', cursor: item.disabled ? 'default' : 'pointer' }}
           onClick={() => selectRef.current(item.id)}
+          onKeyDown={(event) => roving.onKeyDown(event, index)}
         >
           {item.icon && <span className="lg-nav-icon">{item.icon}</span>}
           <span className="lg-nav-label">{item.label}</span>

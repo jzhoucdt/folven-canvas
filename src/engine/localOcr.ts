@@ -54,6 +54,7 @@ interface LocalOcrOptions {
   trustedServerUrl?: string;
   shareHeaders?: ShareAuthHeaders;
   evaluate?: boolean;
+  rejectUpstreamFailures?: boolean;
 }
 
 export interface OcrRequest {
@@ -354,8 +355,13 @@ export function getWorkspaceMathEvalEndpoints(settings: WorkspaceOcrSettings): {
   return { endpoints, authToken: relative && noBrowser ? undefined : sameOriginToken({ ...settings, serverUrl }, endpoint) };
 }
 
-function availablePayload(result: unknown, clusterId: string): OcrPayload | undefined {
-  if (result && typeof result === 'object' && 'available' in result && result.available === false) return;
+function availablePayload(result: unknown, clusterId: string, rejectUnavailable = false): OcrPayload | undefined {
+  if (result && typeof result === 'object' && 'available' in result && result.available === false) {
+    if (rejectUnavailable) {
+      throw new Error('detail' in result && typeof result.detail === 'string' ? result.detail : 'OCR service unavailable');
+    }
+    return;
+  }
   const payload = parseOcrPayload(result, clusterId);
   if (payload.text.trim() || payload.latex?.trim()) return payload;
 }
@@ -382,13 +388,14 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
           try {
             const result = await invokeTauri('run_local_ocr_cluster', { request });
             signal?.throwIfAborted();
-            const payload = availablePayload(result, cluster.clusterId);
+            const payload = availablePayload(result, cluster.clusterId, options.rejectUpstreamFailures && !endpoint);
             if (payload) {
               sidecarRetryAt.delete(options.engine);
               return { ...payload, provider: 'tauri-sidecar' };
             }
-          } catch {
+          } catch (error) {
             signal?.throwIfAborted();
+            if (options.rejectUpstreamFailures && !endpoint) throw error;
           }
           if (endpoint) sidecarRetryAt.set(options.engine, Date.now() + sidecarRetryDelayMs);
         }
@@ -409,11 +416,12 @@ export function createLocalOcrProvider(options: LocalOcrOptions): OcrProvider {
           if (!response.ok) throw new Error(`OCR request failed (${response.status})`);
           const result: unknown = await response.json();
           signal?.throwIfAborted();
-          const payload = availablePayload(result, cluster.clusterId);
+          const payload = availablePayload(result, cluster.clusterId, options.rejectUpstreamFailures);
           if (payload) return { ...payload, provider: 'web-backend' };
         }
-      } catch {
+      } catch (error) {
         signal?.throwIfAborted();
+        if (options.rejectUpstreamFailures) throw error;
       }
       return heuristic(cluster);
     },

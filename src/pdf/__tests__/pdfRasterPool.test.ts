@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { canvasMemoryGovernor } from '../../runtime/canvasMemoryGovernor';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
-import { MAX_PDF_RASTER_EDGE, MAX_PDF_RASTER_PIXELS, PdfRasterPool, PdfRasterPriority, pdfRasterSize } from '../pdfRasterPool';
+import { MAX_PDF_RASTER_EDGE, MAX_PDF_RASTER_PIXELS, pdfRasterPool, PdfRasterPool, PdfRasterPriority, pdfRasterSize } from '../pdfRasterPool';
 
 const tick = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 const newSignal = () => new AbortController().signal;
@@ -14,6 +15,37 @@ describe('PDF raster pool', () => {
   afterEach(() => {
     resetWritingFreezeForTest();
     vi.useRealTimers();
+  });
+
+  it('evicts hidden rasters immediately when the pool budget shrinks and keeps visible pages', async () => {
+    const pool = new PdfRasterPool(2, 24, 4);
+    const visible = { priority: PdfRasterPriority.Visible };
+    const hidden = { priority: PdfRasterPriority.Visible };
+    const disposeVisible = vi.fn();
+    const disposeHidden = vi.fn();
+    for (const [surface, dispose] of [[visible, disposeVisible], [hidden, disposeHidden]] as const) {
+      await pool.schedule({ pixels: 6, priority: surface.priority, surface, signal: newSignal(),
+        run: (_, retain) => retain(dispose) }).promise;
+    }
+    pool.setPriority(hidden, PdfRasterPriority.Background);
+    pool.setMaxPixels(12);
+    expect(pool.usage.retainedPixels).toBe(6);
+    expect(disposeHidden).toHaveBeenCalledWith(true);
+    expect(disposeVisible).not.toHaveBeenCalled();
+  });
+
+  it('fits adjacent high-DPR pages and a replacement in the compact pixel budget', async () => {
+    const pool = new PdfRasterPool(2, 16_000_000, 4_000_000);
+    const { width, height } = pdfRasterSize(2400, 3200, 2, pool.replacementPixels);
+    const renderPage = (surface: { priority: PdfRasterPriority }) => pool.schedule({
+      pixels: width * height, priority: surface.priority, surface, signal: newSignal(),
+      run: (_, retain) => retain(() => undefined),
+    }).promise;
+    const page = { priority: PdfRasterPriority.FocusedPage };
+    await Promise.all([renderPage(page), renderPage({ priority: PdfRasterPriority.Visible })]);
+    await renderPage(page);
+    expect(pool.usage.retainedPixels).toBe(2 * width * height);
+    expect(pool.usage.totalPixels).toBeLessThanOrEqual(8_000_000);
   });
 
   it('holds only background and thumbnail jobs without reserving pixels and wakes after cooldown', async () => {
@@ -259,5 +291,38 @@ describe('PDF raster pool', () => {
     pool.release(overscan);
     pool.release(visible);
     expect(pool.usage.totalPixels).toBe(0);
+  });
+
+  it('charges 8 bytes per pixel and trims offscreen rasters after retained growth and demotion', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const createRaster = (priority: PdfRasterPriority) => ({ surface: { priority }, dispose: vi.fn() });
+    const pinned = [PdfRasterPriority.Visible, PdfRasterPriority.FocusedPane, PdfRasterPriority.FocusedPage,
+      PdfRasterPriority.Clip].map(createRaster);
+    const offscreen = [PdfRasterPriority.Overscan, PdfRasterPriority.Thumbnail, PdfRasterPriority.Background].map(createRaster);
+    const rasters = [...pinned, ...offscreen];
+    const poolBytes = () => canvasMemoryGovernor.snapshot().subsystems['pdf-raster-pool'].bytes;
+    try {
+      await Promise.all(rasters.map(({ surface, dispose }) => pdfRasterPool.schedule({
+        pixels: 4_000_000, surface, priority: surface.priority, signal: newSignal(),
+        run: (_, retain) => retain(dispose),
+      }).promise));
+      expect(poolBytes()).toBe(28_000_000 * 8);
+
+      await vi.advanceTimersByTimeAsync(14_999);
+      for (const raster of rasters) expect(raster.dispose).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      for (const raster of offscreen) expect(raster.dispose).toHaveBeenCalledExactlyOnceWith(true);
+      for (const raster of pinned) expect(raster.dispose).not.toHaveBeenCalled();
+      expect(poolBytes()).toBe(16_000_000 * 8);
+
+      pdfRasterPool.setPriority(pinned[0].surface, PdfRasterPriority.Overscan);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(pinned[0].dispose).toHaveBeenCalledExactlyOnceWith(true);
+      for (const raster of pinned.slice(1)) expect(raster.dispose).not.toHaveBeenCalled();
+      expect(poolBytes()).toBe(12_000_000 * 8);
+    } finally {
+      for (const raster of rasters) pdfRasterPool.release(raster.surface);
+      canvasMemoryGovernor.trimIdleOffViewport();
+    }
   });
 });

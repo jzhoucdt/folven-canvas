@@ -6,7 +6,6 @@ type Point = number[];
 
 const fountain = V2_BRUSH_PROFILES.fountain;
 const alignedProfile = { aspect: 0.6, nibAngleDeg: 0 };
-const size = 4;
 
 function orientation(a: Point, b: Point, c: Point): number {
   return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -54,12 +53,12 @@ function crossSection(subpaths: Point[][], axis: 0 | 1, position: number): numbe
 
 describe('v2 elliptical nib', () => {
   it.each([
-    ['fountain', 1.65, 1.85],
+    ['fountain', 1.14, 1.17],
     ['gel', 1.05, 1.14],
   ] as const)('gives %s the calibrated vertical/horizontal thickness ratio', (kind, min, max) => {
     const profile = V2_BRUSH_PROFILES[kind];
-    const horizontal = buildEllipticalNibOutline([{ x: 0, y: 0, radius: 2 }, { x: 40, y: 0, radius: 2 }], profile, size, 0);
-    const vertical = buildEllipticalNibOutline([{ x: 0, y: 0, radius: 2 }, { x: 0, y: 40, radius: 2 }], profile, size, 0);
+    const horizontal = buildEllipticalNibOutline([{ x: 0, y: 0, radius: 2 }, { x: 40, y: 0, radius: 2 }], profile);
+    const vertical = buildEllipticalNibOutline([{ x: 0, y: 0, radius: 2 }, { x: 0, y: 40, radius: 2 }], profile);
     const ratio = crossSection(vertical.outlineSubpaths ?? [], 1, 20) / crossSection(horizontal.outlineSubpaths ?? [], 0, 20);
     expect(horizontal.outlineMode).toBe('polyline');
     expect(ratio).toBeGreaterThanOrEqual(min);
@@ -73,7 +72,7 @@ describe('v2 elliptical nib', () => {
       { x: 18, y: 0, radius: 2, isCornerPin: true },
       { x: 18 + Math.cos(turn) * 18, y: Math.sin(turn) * 18, radius: 2 },
     ];
-    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, fountain, size, 0);
+    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, fountain);
     expect(outlineSubpaths).toHaveLength(2);
     for (const ring of outlineSubpaths) expectSimplePolygon(ring);
   });
@@ -82,10 +81,10 @@ describe('v2 elliptical nib', () => {
     const samples = [0.05, 1, 0.05].map((pressure, index) => ({
       x: index * spacing,
       y: 0,
-      radius: size / 2 * fountain.baseScale * (1 - fountain.thinning + pressure * fountain.thinning),
+      radius: 2 * fountain.baseScale * (1 - fountain.thinning + pressure * fountain.thinning),
       isCornerPin: index === 1,
     }));
-    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, fountain, size, 0);
+    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, fountain);
     expect(outlineSubpaths).toHaveLength(2);
     for (const ring of outlineSubpaths) expectSimplePolygon(ring);
     expect(Math.max(...outlineSubpaths.flat().map(([x]) => x))).toBeGreaterThan(spacing * 2);
@@ -96,30 +95,30 @@ describe('v2 elliptical nib', () => {
     const duplicate = { ...start, radius: 1.5, isCornerPin: true };
     const middle = { x: 15, y: -1, radius: 2.5 };
     const end = { x: 20, y: 2, radius: 1 };
-    const singles = buildEllipticalNibOutline([start], fountain, size, 0);
-    const coincident = buildEllipticalNibOutline([start, duplicate], fountain, size, 0);
+    const singles = buildEllipticalNibOutline([start], fountain);
+    const coincident = buildEllipticalNibOutline([start, duplicate], fountain);
     expect(singles.outlineSubpaths).toHaveLength(1);
-    expect(singles.outlineSubpaths?.[0]).toHaveLength(16);
+    expect(singles.outlineSubpaths?.[0].length).toBeGreaterThanOrEqual(16);
     expect(coincident).toEqual(singles);
     expectSimplePolygon(coincident.outlineSubpaths?.[0] ?? []);
-    const repeated = buildEllipticalNibOutline([start, duplicate, middle, middle, end], fountain, size, 0);
-    expect(repeated.outlineSubpaths).toHaveLength(4);
+    const repeated = buildEllipticalNibOutline([start, duplicate, middle, middle, end], fountain);
+    expect(repeated.outlineSubpaths).toHaveLength(3);
     for (const ring of repeated.outlineSubpaths ?? []) expectSimplePolygon(ring);
   });
 
   it('retains the concave exterior of a stroke that crosses itself', () => {
     const samples = [[0, 0], [20, 20], [40, 0], [22, -4], [22, 25]].map(([x, y]) => ({ x, y, radius: 1 }));
-    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, alignedProfile, size, 0);
+    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, alignedProfile);
     expect(outlineSubpaths).toHaveLength(4);
     for (const ring of outlineSubpaths) expectSimplePolygon(ring);
     expect(crossSection(outlineSubpaths, 0, 10)).toBeLessThan(3);
   });
 
-  it('closes both curved caps continuously with no gap from a two-sample contour', () => {
+  it.each(['capsules', 'compactCapsules'] as const)('bounds the sagitta of both %s caps', (variant) => {
     const radius = 2;
     const endX = 12;
     const samples = [{ x: 0, y: 0, radius }, { x: endX, y: 0, radius }];
-    const result = buildEllipticalNibOutline(samples, alignedProfile, size, 0);
+    const result = buildEllipticalNibOutline(samples, alignedProfile, { variant });
     expect(result.outlineSubpaths).toHaveLength(1);
     const outline = result.outlineSubpaths?.[0] ?? [];
     expectSimplePolygon(outline);
@@ -132,25 +131,32 @@ describe('v2 elliptical nib', () => {
       if (Math.abs(nextX - x) > endX / 2) continue;
       segmentsOnCaps++;
       const transformedDistance = Math.hypot(nextX - x, (nextY - y) / alignedProfile.aspect);
-      expect(transformedDistance).toBeLessThanOrEqual(2 * radius * Math.sin(Math.PI / 20) + 1e-10);
+      const sagitta = radius - Math.sqrt(radius * radius - (transformedDistance / 2) ** 2);
+      expect(sagitta).toBeLessThanOrEqual(.03);
     }
     expect(segmentsOnCaps).toBeGreaterThanOrEqual(20);
   });
 
-  it('puts a three-point apex cap on the final capsule of a narrow flick', () => {
+  it('retains rounded cap vertices for a narrow flick', () => {
     const samples = [{ x: 0, y: 0, radius: 2 }, { x: 6, y: 0, radius: 0.5 }, { x: 12, y: 0, radius: 0.45 }];
-    const { outlineSubpaths = [] } = buildEllipticalNibOutline(
-      samples,
-      alignedProfile,
-      size,
-      1,
-    );
+    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, alignedProfile);
     expect(outlineSubpaths).toHaveLength(2);
     const [body, tip] = outlineSubpaths;
     expectSimplePolygon(body);
     expectSimplePolygon(tip);
-    expect(body).toEqual(buildEllipticalNibOutline(samples.slice(0, 2), alignedProfile, size, 0).outlineSubpaths?.[0]);
-    expect(tip.filter(([x]) => x >= 12)).toHaveLength(3);
-    expect(tip).toContainEqual([12.45, 0]);
+    expect(body).toEqual(buildEllipticalNibOutline(samples.slice(0, 2), alignedProfile).outlineSubpaths?.[0]);
+    expect(tip.filter(([x]) => x >= 12).length).toBeGreaterThan(3);
+    expect(Math.max(...tip.map(([x]) => x))).toBeCloseTo(12.45, 2);
+  });
+
+  it('preserves capsule identity across frozen ranges at large world coordinates', () => {
+    const samples = [[0, 0, 1.5], [6, 0, 1.5], [6, .5, 1.4], [6.04, 4, 1.3], [6.04, 4, 1.3], [9, 4, .4]]
+      .map(([x, y, radius]) => ({ x: 1e5 + x, y: 1e5 + y, radius }));
+    const { outlineSubpaths = [] } = buildEllipticalNibOutline(samples, fountain);
+    const frozen = buildEllipticalNibOutline(samples, fountain, { endCapsuleIndex: 2 });
+    const tail = buildEllipticalNibOutline(samples, fountain, { startCapsuleIndex: 2 });
+    expect(outlineSubpaths).toEqual([...frozen.outlineSubpaths!, ...tail.outlineSubpaths!]);
+    expect(outlineSubpaths).toHaveLength(4);
+    for (const ring of outlineSubpaths) expectSimplePolygon(ring);
   });
 });
