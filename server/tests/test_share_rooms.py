@@ -6,6 +6,7 @@ import re
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 import pytest
@@ -425,7 +426,7 @@ def test_password_unlock_sessions_are_scoped_and_invalidated(room_client, monkey
     assert info.json() == {
         "shareId": share_id, "workspaceId": WORKSPACE, "title": "Shared field notes", "permission": "view",
         "allowMathOcr": False, "requiresPassword": True, "unlocked": False,
-        "expiresAt": now + 7200, "activeCount": 0, "participants": [],
+        "expiresAt": now + 7200, "activeCount": 0, "maxParticipants": 32, "participants": [],
     }
     assert_private(info)
     for headers in ({}, OTHER, {SHARE_SESSION: "invalid"}):
@@ -989,6 +990,38 @@ def test_presenter_disconnect_ends_presentation(room_client):
             assert listener.receive_json() == {"type": "presentation_state", "active": False, "presenterClientId": None}
 
 
+def test_presenter_following_another_participant_ends_presentation(room_client):
+    client, _ = room_client
+    token = create_share(client, permission="edit")["token"]
+    url = f"/api/share/{token}/ws"
+    with (
+        client.websocket_connect(f"{url}?clientId=host") as host,
+        client.websocket_connect(f"{url}?clientId=guest") as guest,
+    ):
+        welcome(host)
+        welcome(guest)
+        assert host.receive_json()["type"] == "presence"
+        host.send_json({"type": "presentation_state", "active": True})
+        assert host.receive_json() == guest.receive_json()
+
+        host.send_json({"type": "follow_state", "followingClientId": "missing"})
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "follow_state", "clientId": "host", "followingClientId": None,
+        }
+
+        host.send_json({"type": "follow_state", "followingClientId": "guest"})
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "presentation_state", "active": False, "presenterClientId": None,
+        }
+        assert host.receive_json() == guest.receive_json() == {
+            "type": "follow_state", "clientId": "host", "followingClientId": "guest",
+        }
+        with client.websocket_connect(f"{url}?clientId=late") as late:
+            entered = welcome(late)
+            assert entered["presentationMode"] is False
+            assert entered["presenterClientId"] is None
+
+
 def test_presentation_state_rejects_read_only_guest(room_client):
     client, _ = room_client
     created = create_share(client, permission="view")
@@ -1125,10 +1158,12 @@ def test_presentation_state_blocks_non_owner_displacement_and_allows_owner_takeo
                     }
 
 
-def assert_closed(socket, code):
+def assert_closed(socket, code, reason=None):
     with pytest.raises(WebSocketDisconnect) as closed:
         socket.receive_json()
     assert closed.value.code == code
+    if reason is not None:
+        assert closed.value.reason == reason
 
 
 def test_websocket_presence_live_messages_and_persisted_operations(room_client):
@@ -1591,8 +1626,11 @@ def test_room_capacity_frame_limit_and_rejoin(room_client):
             by_count[len(participants)] = peer
         assert set(by_count) == set(range(1, 33))
         last = by_count[32]
+        full_info = client.get(f"/api/share/{token}/info").json()
+        assert full_info["activeCount"] == 32
+        assert full_info["maxParticipants"] == 32
         with client.websocket_connect(path) as extra:
-            assert_closed(extra, 4429)
+            assert_closed(extra, 4429, reason="room_full")
         ping = '{"type":"ping"}'
         last.send_text(ping.ljust(65_536))
         assert last.receive_json() == {"type": "pong"}
@@ -1775,11 +1813,87 @@ def test_participant_async_backpressure_timeout_closes_queue():
             peer.send({"type": "ping"})
         await peer.send_async({"type": "overflow"}, timeout=0.001)
         assert peer.closing
+        assert peer.close_reason == "slow_consumer"
         assert peer.queue.get_nowait() == (None, 4429)
         await peer.send_async({"type": "after-close"})
         assert peer.queue.empty()
 
     asyncio.run(exercise())
+
+
+def test_slow_consumer_websocket_close_sends_slow_consumer_reason():
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("peer", "Guest", "#123456", "guest")
+        room = share_rooms._Room({"id": "r1", "expires_at": None}, None, cursor=0, peers={"peer": peer})
+        for _ in range(share_rooms._MAX_PENDING_MESSAGES):
+            peer.send({"type": "ping"})
+        peer.send({"type": "overflow"})
+        assert peer.closing
+        assert peer.close_reason == "slow_consumer"
+
+        closed_with = []
+
+        class FakeWebSocket:
+            async def send_text(self, text):
+                pass
+
+            async def close(self, code=1000, reason=None):
+                closed_with.append((code, reason))
+
+        await service._write_socket(FakeWebSocket(), room, peer)
+        assert closed_with == [(4429, "slow_consumer")]
+
+    asyncio.run(exercise())
+
+
+def test_read_socket_closes_an_idle_peer(monkeypatch):
+    monkeypatch.setattr(share_rooms, "_SOCKET_IDLE_TIMEOUT_SECONDS", 0.01)
+
+    async def exercise():
+        service = share_rooms.ShareService(None)
+        peer = share_rooms._Participant("idle", "Idle", "#123456", "owner")
+        room = share_rooms._Room({"id": "r1", "expires_at": None}, None, peers={peer.client_id: peer})
+        closed_with = []
+
+        class SilentSocket:
+            async def receive(self):
+                await asyncio.Event().wait()
+
+            async def close(self, code):
+                closed_with.append(code)
+
+        socket = SilentSocket()
+        await asyncio.wait_for(service._read_socket(socket, room, peer, Operation), timeout=1)
+        assert peer.closing
+        await asyncio.wait_for(service._write_socket(socket, room, peer), timeout=1)
+        assert closed_with == [4000]
+
+    asyncio.run(exercise())
+
+
+def test_full_local_room_replaces_stale_peer_for_same_authenticated_account():
+    hub = share_rooms.ShareRoomHub(max_participants=1)
+    share = {
+        "id": "room", "workspace_id": WORKSPACE, "permission": "edit",
+        "allow_math_ocr": False, "expires_at": None, "revoked": 0,
+    }
+    scope = SimpleNamespace(cursor=0, blob_hashes=set())
+    socket = SimpleNamespace(query_params={"clientId": "peer"})
+
+    room, previous = hub.join(socket, share, scope, "guest", None, latest_cursor=0, account="member")
+    for account in (None, "another-member"):
+        with pytest.raises(HTTPException) as rejected:
+            hub.join(socket, share, scope, "guest", None, latest_cursor=0, account=account)
+        assert rejected.value.status_code == 429
+        assert not previous.closing
+
+    _, replacement = hub.join(socket, share, scope, "guest", None, latest_cursor=0, account="member")
+    assert previous.closing
+    assert previous.queue.get_nowait() == (None, 4000)
+    assert replacement.client_id == previous.client_id
+    hub.leave(room, previous)
+    assert room.peers == {"peer": replacement}
 
 
 def test_share_bootstrap_returns_json_response_via_threadpool_and_bypasses_jsonable_encoder(room_client, monkeypatch):
@@ -2189,9 +2303,20 @@ def test_mixed_codec_room_operation_and_http_catchup_serialize_once_per_codec(ro
         serialized.clear()
         d1_a.send_json({"type": "cursor", "targetId": target, "x": 3, "y": 4, "tool": "pen", "ts": 1})
         received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
-        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" for msg in received)
+        assert all(msg["type"] == "cursor" and msg["clientId"] == "d1-a" and "visible" not in msg for msg in received)
         broadcast_cursor_calls = [msg for msg in serialized if msg.get("type") == "cursor" and "clientId" in msg]
         assert len(broadcast_cursor_calls) == 1
+
+        # Explicit cursor-leave (visible: False) is validated and broadcast to peers.
+        d1_a.send_json({
+            "type": "cursor", "targetId": target, "x": 0, "y": 0, "tool": "pen",
+            "active": False, "visible": False, "ts": 2,
+        })
+        leave_received = [sock.receive_json() for sock in (d1_b, leg_a, leg_b)]
+        assert all(
+            msg["type"] == "cursor" and msg["clientId"] == "d1-a" and msg["visible"] is False and msg["active"] is False
+            for msg in leave_received
+        )
 
 
 def test_op_fanout_preserves_per_peer_privacy_filtering_without_leaking(monkeypatch):

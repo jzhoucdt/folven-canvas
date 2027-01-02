@@ -1,8 +1,9 @@
 import type * as React from 'react';
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Feather, LayoutGrid, PanelBottom, Pencil, Plus, RotateCcw, Trash2, Undo2, Wrench, type LucideIcon } from 'lucide-react';
+import { Check, Feather, LayoutGrid, Move, PanelBottom, Pencil, Plus, RotateCcw, SlidersHorizontal, Trash2, Undo2, Wrench, X, type LucideIcon } from 'lucide-react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
+import { useI18n } from '../i18n';
 import {
   DEFAULT_HIGHLIGHTER_QUICK_INKS, DEFAULT_WRITING_QUICK_INKS, normalizeUiScale, quickInkGroupForBrush,
   sanitizeQuickInkSlots, selectCanRedo, selectCanUndo, useInkStore,
@@ -11,7 +12,10 @@ import { DEFAULT_LASER_CONFIG, DEFAULT_SHAPE_CONFIG, DEFAULT_WHEEL_SLOTS, defaul
 import { resolveMathAutoMode } from '../store/libraryState';
 import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, ToolSet, WheelSlotConfig, WheelToolKind, MathAutoMode } from '../types/ink';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
+import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { enterWritingLock, exitWritingLock } from '../ui/glass/glassEngine';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
+import { useInertRef } from '../utils/useInert';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
@@ -324,19 +328,6 @@ function ribbonPadding({ radius, width }: Ribbon) {
   return Math.max(0, Math.ceil(radius + width / 2 - (orbit.expandedStage - orbit.originOffset) + 24));
 }
 
-const RibbonBackdrop = memo(function RibbonBackdrop({ orientation, base, inner, outer }: {
-  orientation: OrbitalOrientation; base: Ribbon; inner?: Ribbon; outer?: Ribbon;
-}) {
-  const spec = ORBITAL_ORIENTATIONS[orientation];
-  const visible = [base, inner, outer].filter((shape): shape is Ribbon => !!shape);
-  const pad = Math.max(...visible.map(ribbonPadding));
-  const paths = visible.map(({ radius, width, start, end }) => orbitalRibbon(radius, width, start, end, orientation, pad));
-  return <div className="orb-layer orb-ribbon-backdrop" aria-hidden="true" style={{
-    inset: -pad, width: spec.planeW + pad * 2, height: spec.planeH + pad * 2,
-    '--orb-ribbons-clip': `path("${paths.join(' ')}")`, '--orb-base-clip': `path("${paths[0]}")`,
-  } as React.CSSProperties} />;
-});
-
 function trackRibbonMotion(event: React.TransitionEvent<HTMLDivElement>) {
   if (event.target !== event.currentTarget || event.nativeEvent.propertyName !== 'transform') return;
   event.currentTarget.toggleAttribute('data-moving', event.type === 'transitionrun');
@@ -464,11 +455,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
       window.removeEventListener('pointerup', fallbackUp, true);
       window.removeEventListener('pointercancel', fallbackCancel, true);
       window.removeEventListener('blur', cancel);
-      try {
-        if (anchor.hasPointerCapture?.(pointerId) !== false) anchor.releasePointerCapture?.(pointerId);
-      } catch {
-        // Cancellation or removal may have already cleared capture.
-      }
+      releasePointerSafely(anchor, pointerId);
     };
     const cancel = () => {
       stop();
@@ -480,11 +467,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
     window.addEventListener('pointerup', fallbackUp, true);
     window.addEventListener('pointercancel', fallbackCancel, true);
     window.addEventListener('blur', cancel);
-    try {
-      anchor.setPointerCapture?.(pointerId);
-    } catch {
-      // The window listeners also cover environments without pointer capture.
-    }
+    capturePointerSafely(anchor, pointerId);
     update(event, false);
   };
   const path = orbitalArc(radius, start, end, orientation);
@@ -546,7 +529,8 @@ function ExpandedOrbits({ orientation, controller, scale, onPick, open }: {
   };
   const railProps = { orientation, controller, scale, hue, changeHue, open };
   const ramp = monochrome ? [...MONOCHROME_LENS_RAMP] : buildInkLensGradient(base);
-  return <div className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
+  const expandedInertRef = useInertRef(!open);
+  return <div ref={expandedInertRef} className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
     {attributes.map((attribute) => <OrbitalRail key={attribute} attribute={attribute} {...railProps} />)}
     <div className={colorAvailable ? undefined : 'is-disabled'}>
       <Prism orientation={orientation} angle={hue} />
@@ -845,7 +829,6 @@ function OrbitalDetailArc({ open = true, item, index, orientation, darkSurface, 
   return <div ref={subarcRef} className="orb-subarc" data-presence={phase} aria-hidden={exiting ? true : undefined} inert={exiting ? true : undefined}
     data-ink-pen-ui="wheel-detail" data-slot-index={String(index)} data-orbital-subarc="true"
     data-mirrored={ORBITAL_ORIENTATIONS[orientation].sideLight === -1} data-glass-tone={darkSurface ? 'dark' : undefined} role="dialog" aria-label={`笔轮槽位 ${index + 1} 设置`}>
-    <RibbonBackdrop orientation={orientation} base={ribbons.detail} inner={ribbons.categories} outer={parameters?.shape} />
     <GlassRibbon shape={ribbons.detail} orientation={orientation} />
     {view === 'brushes' && <div className="orb-subarc-options" role="group" aria-label="画笔">
       {detailBrushKinds.map((kind, optionIndex) => <DetailArcOption key={kind} kind={kind} label={brushLabels[kind]}
@@ -951,7 +934,42 @@ function QuickIsland({ controller, orientation, onExpand }: {
   </div>;
 }
 
+const wheelGuideHints = [
+  { icon: SlidersHorizontal, topic: 'brush' },
+  { icon: Move, topic: 'dock' },
+  { icon: PanelBottom, topic: 'return' },
+] as const;
+
+function WheelGuide({ darkSurface, onDismiss, onSwitchToCapsule }: {
+  darkSurface: boolean;
+  onDismiss(): void;
+  onSwitchToCapsule(): void;
+}) {
+  const { t } = useI18n();
+  return <LiquidSurface as="aside" darkTone={darkSurface} className="rpw-guide-card" data-ink-pen-ui="wheel-guide"
+    role="region" aria-label={t('toolbar.guide.title')} onPointerDown={(event) => event.stopPropagation()}>
+    <div className="rpw-guide-header">
+      <strong>{t('toolbar.guide.title')}</strong>
+      <button type="button" className="rpw-guide-close" aria-label={t('toolbar.guide.close')} onClick={onDismiss}>
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+    <ul className="rpw-guide-list">
+      {wheelGuideHints.map(({ icon: Icon, topic }) => <li key={topic}>
+        <Icon className="rpw-guide-icon" aria-hidden="true" />
+        <span><strong>{t(`toolbar.guide.${topic}Title`)}</strong> {t(`toolbar.guide.${topic}Body`)}</span>
+      </li>)}
+    </ul>
+    <div className="rpw-guide-actions">
+      <button type="button" onClick={onSwitchToCapsule}>{t('toolbar.switchCapsule')}</button>
+      <button type="button" className="rpw-guide-primary" onClick={onDismiss}>{t('toolbar.guide.done')}</button>
+    </div>
+  </LiquidSurface>;
+}
+
 export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clipAvailable = false }: RadialPenWheelProps) {
+  const { t } = useI18n();
+  const wheelGuideDismissed = useInkStore((state) => state.wheelGuideDismissed);
   useRegisterPenBoxVisible(true);
   const controller = usePenBoxController();
   const { isWriting, subscribeWriting } = useCanvasInteraction();
@@ -978,6 +996,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
   const root = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const controls = useRef<HTMLDivElement>(null);
+  const utilityButton = useRef<HTMLButtonElement>(null);
   const selectionKindVisible = !compact && expanded && isEditingSelection && controller.hasHandwritingSelection;
   const selectionGeometry = useMemo(() => ({ selectionKindVisible,
     selectionBadgeCount: isEditingSelection ? controller.selectionCount : undefined,
@@ -1181,7 +1200,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       window.removeEventListener('pointercancel', cancelPointer, true);
       window.removeEventListener('blur', cancel);
       orb.removeEventListener('lostpointercapture', cancelPointer);
-      if (orb.hasPointerCapture?.(pointerId)) orb.releasePointerCapture(pointerId);
+      releasePointerSafely(orb, pointerId);
     };
     orbGesture.current = { stop };
     window.addEventListener('pointermove', move, true);
@@ -1189,11 +1208,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     window.addEventListener('pointercancel', cancelPointer, true);
     window.addEventListener('blur', cancel);
     orb.addEventListener('lostpointercapture', cancelPointer);
-    try {
-      orb.setPointerCapture?.(pointerId);
-    } catch {
-      // A pointer without capture is still tracked by the window listeners.
-    }
+    capturePointerSafely(orb, pointerId);
   }
 
   function clickOrb(event: React.MouseEvent, activateOrb: () => void) {
@@ -1350,9 +1365,14 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     };
   };
   const editingItem = popover === 'detail' && editingSlotIndex !== null ? items[editingSlotIndex] ?? null : null;
+  const islandInertRef = useInertRef(expanded);
   const detailOpen = popover === 'detail' && Boolean(editingItem);
   const lastDetailRef = useRef<{ item: WheelItem; index: number } | null>(null);
   if (detailOpen && editingItem) lastDetailRef.current = { item: editingItem, index: editingSlotIndex };
+  const switchToCapsule = () => {
+    closeAllPopovers();
+    useInkStore.getState().setPenBoxStyle('capsule');
+  };
   return <div ref={root} className={`rpw-root${isWriting() ? ' is-writing' : ''}`}
     data-ink-pen-ui="wheel" data-wheel-zone="pen-wheel" data-glass-tone={darkSurface ? 'dark' : undefined}
     data-editing-selection={isEditingSelection || undefined} data-mirrored={mirrored}
@@ -1362,21 +1382,18 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     style={{ '--orb-origin': `${spec.originX}px ${spec.originY}px` } as React.CSSProperties}>
     <div ref={stage} className="rpw-stage" data-positioned={isCustomPositioned ? 'true' : undefined}
       style={{ width: stageWidth, height: stageHeight, ...stagePosition }}>
-      <div className="orb-plane" data-ribbon-expanded={expanded} style={{ ...pigment(display.color), ...(scale !== 1 ? { transform: `scale(${scale})` } : {}),
+      <div className="orb-plane" style={{ ...pigment(display.color), ...(scale !== 1 ? { transform: `scale(${scale})` } : {}),
         width: spec.planeW, height: spec.planeH }}>
         {compact ? <button type="button" className="orb-at orb-glass rpw-compact-orb" aria-label="展开环形笔轮"
           style={position(0, 0, orientation)} onPointerDown={startOrbDrag} onClick={(event) => clickOrb(event, () => setCompact(false))}>
           <i /><OrbitalToolGlyph kind={tool} />
         </button> : <>
-          <RibbonBackdrop orientation={orientation} base={ribbons.tools}
-            inner={expanded ? controller.colorAvailable ? ribbons.prism : undefined : ribbons.quick}
-            outer={selectionKindVisible ? ribbons.selection : undefined} />
           <GlassRibbon shape={ribbons.tools} orientation={orientation} />
           {items.map((item, index) => <ToolSlot key={item.slotId} item={item} index={index} count={items.length}
             orientation={orientation} active={index === activeWheelSlotIndex} onSelect={() => activate(item, index)}
             onConfigure={() => configure(index)} />)}
           <div className="orb-layer orb-transition-plane">
-            <div className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
+            <div ref={islandInertRef} className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
               onTransitionRun={trackRibbonMotion} onTransitionEnd={trackRibbonMotion} onTransitionCancel={trackRibbonMotion}>
               <QuickIsland controller={controller} orientation={orientation} onExpand={() => { closeAllPopovers(); setExpanded(true); }} />
             </div>
@@ -1417,20 +1434,23 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
         onClick={mirrorWheel}>
         <OrbitalToolGlyph kind="mirror" size={18} />
       </button>
-      <button type="button" aria-label="更多工具与笔盒设置" aria-expanded={popover === 'utility'}
+      <button ref={utilityButton} type="button" aria-label={t('toolbar.more')} aria-expanded={popover === 'utility'}
         onClick={() => { setExpanded(false); controller.togglePopover('utility'); }}><OrbitalToolGlyph kind="more" size={16} /></button>
       <button type="button" className="rpw-collapse" aria-label="折叠环形笔轮" title="折叠星轨角轮"
         onClick={() => { close(); setCompact(true); }}><OrbitalToolGlyph kind="collapse" size={16} /></button>
+      {!wheelGuideDismissed && !expanded && !popover && !picking && <WheelGuide darkSurface={darkSurface}
+        onDismiss={() => { useInkStore.getState().dismissWheelGuide(); utilityButton.current?.focus(); }}
+        onSwitchToCapsule={() => { useInkStore.getState().dismissWheelGuide(); switchToCapsule(); }} />}
     </div>}
     <CanvasEyedropper active={picking} onPick={(hex) => { controller.applyColor(hex); setPicking(false); }} onCancel={() => setPicking(false)} />
     <FloatingPanel open={popover === 'utility'} place={panelPlace} placeKey={panelKey} className="w-[256px] max-h-[calc(100dvh-90px)] max-w-[calc(100vw-24px)] p-2"
-      data-ink-pen-ui="wheel-utility" role="menu" aria-label="更多工具与笔盒设置">
+      data-ink-pen-ui="wheel-utility" role="menu" aria-label={t('toolbar.more')}>
       <ToolSetsSection />
       <div className="my-1 h-px bg-[var(--ink-border)]" />
       <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-[var(--ink-text-muted)]">手写求值</div>
       <MathModeSwitch />
       <div className="my-1 h-px bg-[var(--ink-border)]" />
-      <UtilityRow icon={PanelBottom} label="切换胶囊笔条" onClick={() => { closeAllPopovers(); useInkStore.getState().setPenBoxStyle('capsule'); }} />
+      <UtilityRow icon={PanelBottom} label={t('toolbar.switchCapsule')} onClick={switchToCapsule} />
       <UtilityRow icon={RotateCcw} label="复位笔轮位置" onClick={() => { storeAnchor(null); closeAllPopovers(); }} />
       <UtilityRow icon={RotateCcw} label="重置笔轮槽位" onClick={() => { useInkStore.getState().resetWheelSlots(); closeAllPopovers(); }} />
     </FloatingPanel>

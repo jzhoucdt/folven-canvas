@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from server.app.db import Database
 from server.app.services.acl_service import PermissionDeniedError, TreeAclService
+from server.app.services.mcp_repository import statement_timeout_ms
 from server.app.services.mcp_tokens import verify_mcp_token
+from server.app.services.privacy_service import is_entity_visible, layer_id
 from server.app.services.sync_service import resolve_target
 from server.app.services.spatial_index import normalize_bbox
 from ..ink_store import as_bbox, database, database_url, parse_target, request_actor
@@ -88,22 +90,7 @@ def reference_identity(credential):
     if not credential:
         raise PermissionDeniedError("An MCP reference token is required")
     url = database_url()
-    db = Database(url)
-    if db.postgres:
-        raw_timeout = os.environ.get("INKOS_MCP_STATEMENT_TIMEOUT_MS", "30000")
-        try:
-            timeout = int(raw_timeout)
-        except (TypeError, ValueError):
-            timeout = 30000
-        timeout = timeout if timeout > 0 else 30000
-        connect = db._connect
-
-        def timed_connect():
-            connection = connect()
-            connection.execute(f"SET statement_timeout = {timeout}")
-            return connection
-
-        db._connect = timed_connect
+    db = Database(url, statement_timeout_ms=statement_timeout_ms())
     with closing(db):
         if not db.postgres and not Path(db.path).is_file():
             raise PermissionDeniedError("Unknown MCP session")
@@ -168,73 +155,24 @@ class Canvas:
         self.document = json.loads(self.head["payload"]).get("value") if self.head else None
         if not self.document or self.document.get("trashedAt") or self.document.get("deleted"):
             raise ValueError("Unknown or deleted document")
-        self.cursor = store.execute("SELECT cursor FROM sync_sequence WHERE id = 1").fetchone()["cursor"]
+        self.cursor = store.current_cursor()
         self.layers = {layer.get("id"): layer for layer in self.document.get("layers", []) if isinstance(layer, dict)}
         self.role = store.sync_service.acl.resolve_effective_role(store.actor.user_id, "workspace", self.workspace,
                                                                    run=store.execute) or "collaborator"
 
     def visible_to_caller(self, value):
-        layer = self.layers.get(value.get("layerId"), {})
-        actor_id = self.store.actor.user_id
-        private_owner = (value.get("privateOwnerUserId") or value.get("private_owner_user_id")
-                         or value.get("ownerUserId") or value.get("owner_user_id")
-                         or layer.get("privateOwnerUserId") or layer.get("private_owner_user_id")
-                         or layer.get("ownerUserId") or layer.get("owner_user_id"))
-        private = (value.get("visibility") == "private" or layer.get("visibility") == "private"
-                   or value.get("private") is True or value.get("isPrivate") is True)
-        return not private or private_owner == actor_id
+        layer = self.layers.get(layer_id(value))
+        return is_entity_visible(value, self.store.actor.user_id, layer=layer)
 
     def operations(self):
         # Merge personal pre-share heads with current workspace heads before filtering
         # on target. A delete or a move to another page must hide an older winner.
-        store = self.store
-        document = store.json_field("o.payload", "documentId")
-        marks = ", ".join("?" for _ in INDEX_COLLECTIONS)
-        candidate_collection = store.json_field("payload", "collection")
-        candidate_entity = store.json_field("payload", "entityId")
-        candidate_document = store.json_field("payload", "documentId")
-        sql = f"""WITH candidates AS (
-            SELECT DISTINCT ({candidate_collection}) AS collection, ({candidate_entity}) AS entity_id
-            FROM operations WHERE owner = ?
-              AND ({candidate_collection}) IN ({marks}) AND ({candidate_document}) = ?
-            UNION
-            SELECT DISTINCT ({candidate_collection}) AS collection, ({candidate_entity}) AS entity_id
-            FROM operations WHERE ops_namespace = 'shared' AND namespace_id = ?
-              AND ({candidate_collection}) IN ({marks}) AND ({candidate_document}) = ?
-        ), ranked AS (
-            SELECT h.winner_cursor, ROW_NUMBER() OVER (
-                PARTITION BY h.collection, h.entity_id ORDER BY h.timestamp DESC, h.op_id DESC
-            ) AS position FROM candidates c JOIN entity_heads h
-              ON h.collection = c.collection AND h.entity_id = c.entity_id
-            WHERE (h.namespace = 'personal' AND h.namespace_id = ?) OR
-                  (h.namespace = 'shared' AND h.namespace_id = ?)
-        ) SELECT o.payload, o.author_user_id FROM ranked r JOIN operations o ON o.cursor = r.winner_cursor
-          WHERE r.position = 1 AND ({document}) = ?
-          ORDER BY o.cursor"""
-        args = (self.owner, *INDEX_COLLECTIONS, self.doc_id, self.workspace, *INDEX_COLLECTIONS, self.doc_id,
-                self.owner, self.workspace, self.doc_id)
-        with store.stream(sql, args) as rows:
-            for row in rows:
-                op = json.loads(row["payload"])
-                value = op.get("value") or {}
-                document_layers = {layer.get("id"): layer for layer in self.layers.values()}
-                layer = document_layers.get(value.get("layerId"), {})
-                private_owner = (layer.get("privateOwnerUserId") or layer.get("private_owner_user_id")
-                                 or layer.get("ownerUserId") or layer.get("owner_user_id"))
-                private_entity_owner = (value.get("privateOwnerUserId") or value.get("private_owner_user_id")
-                                        or value.get("ownerUserId") or value.get("owner_user_id"))
-                private_entity = (value.get("visibility") == "private" or value.get("private") is True
-                                  or value.get("isPrivate") is True or private_entity_owner is not None)
-                if (op["action"] == "put" and not value.get("deleted")
-                        and (value.get("targetId") or value.get("canvasTargetId")) == self.target
-                        and self.visible_to_caller(value)
-                        and (layer.get("visibility") != "private" or private_owner == store.actor.user_id)
-                        and (not private_entity or private_entity_owner == store.actor.user_id)):
-                    op["authorUserId"] = row["author_user_id"] or op.get("authorUserId")
-                    yield op
+        return self.store.stream_canvas_operations(
+            self.owner, self.workspace, self.doc_id, INDEX_COLLECTIONS, self.target, self.layers,
+        )
 
     def index(self):
         key = (self.store.db_identity, self.owner, self.workspace, self.store.actor.user_id)
         # Pass a lazy one-shot generator so large boards spill compact overflow geometry
-        # to CanvasIndex._spill instead of re-executing SQL inside psycopg streaming cursors.
+        # to CanvasIndex._spill without reopening the database stream.
         return self.store.sync_service.spatial_index.for_canvas(key, self.target, self.cursor, self.operations())

@@ -2,6 +2,7 @@ import { getSelectionBounds, objectCorners, type Point } from './geometry';
 import { groupLayerContent, visibleLayerContent } from './layerContent';
 import { escapeHtml, renderMarkdownAsync } from './markdown';
 import { isDarkPaper, renderPaper } from './paperRenderer';
+import { readBlobBytes, validateSelectionPng } from './selectionPngValidation';
 import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
@@ -9,6 +10,9 @@ import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards'
 import { resolveEntityImageUrl } from '../sync/clipBlobStorage';
 import { setPngResolution, StreamingPngEncoder } from '../export/streamingPng';
 import type { BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, Stroke } from '../types/ink';
+import { traceRoundedRect } from '../utils/domCompat';
+
+export { validateSelectionPng } from './selectionPngValidation';
 
 const storageKey = 'inkos-clipboard-v1';
 const attribute = 'data-inkos-clipboard';
@@ -138,7 +142,7 @@ function canvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 
 function roundedRect(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number) {
   context.beginPath();
-  context.roundRect(x, y, width, height, radius);
+  traceRoundedRect(context, x, y, width, height, radius);
 }
 
 function applyPosition(context: CanvasRenderingContext2D, object: { x: number; y: number; rotation?: number; skew?: number }) {
@@ -814,19 +818,10 @@ function legacyCopy(html: string, text: string): boolean {
   }
 }
 
-let pendingCopy: { selection: InkSelection; controller?: AbortController } | null = null;
+let pendingCopy: { selection: InkSelection; controller: AbortController } | null = null;
 
 async function blobHash(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await new Promise<ArrayBuffer>((resolve, reject) => {
-    if (typeof blob.arrayBuffer === 'function') {
-      blob.arrayBuffer().then(resolve, reject);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  }));
+  const bytes = new Uint8Array(await readBlobBytes(blob));
   let hash = 2166136261;
   for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619);
   return `${bytes.length}:${(hash >>> 0).toString(16)}`;
@@ -866,11 +861,12 @@ async function decodedFingerprint(blob: Blob): Promise<ImageFingerprint | null> 
 }
 
 export async function copySelection(selection: InkSelection, options: CopyOptions = {}, requireSystem = false): Promise<boolean> {
+  if (!document.hasFocus() || document.visibilityState !== 'visible' || options.signal?.aborted) return false;
   const serialized = JSON.stringify({ version: 1, selection });
   const text = textFromSelection(selection);
   const html = `<div ${attribute}="${escapeHtml(serialized)}">${escapeHtml(text)}</div>`;
   if (!requireSystem) mirror(serialized, text);
-  pendingCopy?.controller?.abort();
+  pendingCopy?.controller.abort();
   pendingCopy = null;
   function fallbackCopy() {
     if (!legacyCopy(html, text)) return false;
@@ -881,29 +877,35 @@ export async function copySelection(selection: InkSelection, options: CopyOption
   if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
     return !options.signal?.aborted && fallbackCopy();
   }
-  const controller = options.captureSubstrate ? new AbortController() : undefined;
-  const signal = controller && options.signal
-    ? AbortSignal.any([controller.signal, options.signal])
-    : controller?.signal ?? options.signal;
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   const request = { selection, controller };
   pendingCopy = request;
+  window.addEventListener('blur', () => controller.abort(), { signal });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') controller.abort();
+  }, { signal });
+  const isCurrent = () => pendingCopy === request && !signal.aborted && document.hasFocus() && document.visibilityState === 'visible';
   try {
     const png = await renderSelectionCopyPng(selection, { ...options, signal });
-    if (pendingCopy !== request || signal?.aborted) return false;
+    if (!isCurrent()) return false;
+    await validateSelectionPng(png, signal);
+    if (!isCurrent()) return false;
     const [bytes, pixels] = await Promise.all([blobHash(png), decodedFingerprint(png)]);
-    if (pendingCopy !== request || signal?.aborted) return false;
+    if (!isCurrent()) return false;
     await navigator.clipboard.write([new ClipboardItem({
       'text/html': new Blob([html], { type: 'text/html' }),
       'text/plain': new Blob([text], { type: 'text/plain' }),
       'image/png': png,
     })]);
-    if (pendingCopy !== request || signal?.aborted) return false;
+    if (!isCurrent()) return false;
     lastCopied = { selection, bytes, pixels };
     if (requireSystem) mirror(serialized, text);
     return true;
   } catch {
-    return pendingCopy === request && !signal?.aborted && fallbackCopy();
+    return isCurrent() && fallbackCopy();
   } finally {
+    controller.abort();
     if (pendingCopy === request) pendingCopy = null;
   }
 }

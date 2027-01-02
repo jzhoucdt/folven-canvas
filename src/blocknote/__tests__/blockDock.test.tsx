@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { StudyWorkspaceView } from '../../components/StudyWorkspaceView';
@@ -11,14 +11,15 @@ import { useInkStore } from '../../store/useInkStore';
 import { resolveStudyWorkspace } from '../../store/workspaceModel';
 import { embedCanvasSelection } from '../blockWorkspace';
 
-function Workspace() {
+function Workspace({ onImport }: { onImport?: () => void }) {
   const documents = useInkStore((state) => state.documents);
   return <CanvasInteractionProvider onOpenPdf={() => undefined}>
-    <StudyWorkspaceView doc={documents[0]} documents={documents} />
+    <StudyWorkspaceView doc={documents[0]} documents={documents} onImport={onImport} />
   </CanvasInteractionProvider>;
 }
 
 beforeEach(async () => {
+  document.documentElement.lang = 'zh-CN';
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900);
@@ -33,6 +34,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  document.documentElement.lang = '';
   await useInkStore.getState().flushPersistence();
   await flushLibrary();
   await inkDb.delete();
@@ -77,4 +79,53 @@ it('creates a block document for a canvas selection and focuses the same world c
     expect(focus?.style.width).toBe('222px');
     expect(focus?.style.height).toBe('101px');
   });
+});
+
+it('creates a Block Doc from an empty workspace, exposes media import, and auto-creates 全局画布 on canvas embed', async () => {
+  // Strip all resources so the workspace starts completely empty (0 resources, 0 canvases).
+  const current = useInkStore.getState().documents[0];
+  const emptyDoc = {
+    ...current,
+    workspace: { ...current.workspace!, resources: [], dockRoot: undefined },
+  };
+  await inkDb.documents.put(emptyDoc);
+  useInkStore.setState({ documents: [emptyDoc] });
+
+  const onImport = vi.fn();
+  const { container } = render(<Workspace onImport={onImport} />);
+
+  // Empty workspace renders all 3 action pills.
+  const emptyState = within(container.querySelector<HTMLElement>('.study-empty-workspace')!);
+  expect(emptyState.getByRole('button', { name: '添加 PDF / DOCX' })).toBeTruthy();
+  expect(emptyState.getByRole('button', { name: '新建画布' })).toBeTruthy();
+  const createBlockDocBtn = emptyState.getByRole('button', { name: '新建块文档' });
+  expect(createBlockDocBtn).toBeTruthy();
+
+  // Clicking 新建块文档 creates and opens a Block Doc.
+  fireEvent.click(createBlockDocBtn);
+  const paragraph = await screen.findByPlaceholderText('输入 / 选择块类型');
+  expect(paragraph).toBeTruthy();
+
+  // Inserting 媒体引用 in a media-less workspace renders an inline import button wired to onImport.
+  fireEvent.keyDown(paragraph, { key: '/' });
+  fireEvent.click(screen.getByRole('option', { name: '媒体引用' }));
+  const importMediaBtn = await screen.findByRole('button', { name: '导入 PDF / 图片 / 视频' });
+  fireEvent.click(importMediaBtn);
+  expect(onImport).toHaveBeenCalledOnce();
+
+  const embedCanvas = screen.getByRole('button', { name: '嵌入画布' });
+  fireEvent.click(embedCanvas);
+  fireEvent.click(embedCanvas);
+  fireEvent.click(screen.getByRole('button', { name: '添加段落' }));
+  fireEvent.change(screen.getByRole('textbox', { name: '正文' }), { target: { value: '新增内容' } });
+  await waitFor(() => {
+    const resources = blockWorkspace('study').resources;
+    const canvases = resources.filter((resource) => resource.kind === 'canvas');
+    expect(canvases.map(({ label }) => label)).toEqual(['全局画布']);
+    const blockDoc = resources.find((r) => r.kind === 'blockdoc')?.blockDoc;
+    const embeds = blockDoc?.blocks.filter((block) => block.type === 'canvasEmbed');
+    expect(embeds?.map((block) => block.canvasEmbed?.resourceId)).toEqual([canvases[0].id, canvases[0].id]);
+    expect(blockDoc?.blocks.at(-1)?.text).toBe('新增内容');
+  });
+  await waitFor(() => expect(container.querySelectorAll('.study-dock-frame')).toHaveLength(2));
 });

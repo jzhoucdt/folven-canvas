@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { suiteConfig } from '../../config/suiteConfig';
+import * as accountSessionGuard from '../../db/accountSessionGuard';
 import { finishAccountLogin, getAccountGuardState, restoreAccountSessionGuard } from '../../db/accountSessionGuard';
 import { inkDb } from '../../db/inkDb';
 import * as legacyStrokeCleanup from '../../db/legacyStrokeCleanup';
@@ -22,6 +23,11 @@ vi.mock('../StudyWorkspaceView', () => ({
 }));
 vi.mock('../SharedWorkspaceView', () => ({
   SharedWorkspaceView: ({ token }: { token: string }) => <div data-testid="public-share">{token}</div>,
+}));
+vi.mock('../CloudAuthModal', () => ({
+  CloudAuthModal: ({ onSuccess }: { onSuccess(): void }) => (
+    <button type="button" onClick={onSuccess}>完成登录</button>
+  ),
 }));
 
 const server = 'https://sync.example.test';
@@ -188,5 +194,27 @@ describe('account startup and revocation boundary', () => {
     expect(documents).not.toHaveBeenCalled();
     expect(preferences).not.toHaveBeenCalled();
     expect(await inkDb.blobs.count()).toBe(1);
+  });
+
+  it('runs prepareAccountCache only once when CloudAuthModal succeeds while libraryReady is false', async () => {
+    useInkStore.setState({
+      hydrated: true,
+      workspaceSettings: { ...defaultWorkspaceSettings, syncEnabled: true, authToken: '' },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true })));
+    render(<App pathname="/" />);
+    await waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true));
+
+    const loginButtons = screen.getAllByRole('button', { name: '登录织野账号 · Folven ID' });
+    await act(async () => { fireEvent.click(loginButtons[0]); });
+    const completeLogin = await screen.findByRole('button', { name: '完成登录' });
+
+    const prepareSpy = vi.spyOn(accountSessionGuard, 'prepareAccountCache');
+    await act(async () => {
+      useInkStore.setState({ workspaceSettings: session, libraryReady: false });
+      fireEvent.click(completeLogin);
+    });
+    await waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true));
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,12 +8,25 @@ from pydantic import BaseModel, ConfigDict
 from uuid import uuid4
 
 from server.app.services.acl_service import PermissionDeniedError
+from server.app.services.privacy_service import is_layer_visible
 
 from ..ink_store import (
-    _document_records, _document_resource, _resource_doc_id, append_operations, list_workspaces,
-    make_operation, millis, read_blob, resolve_workspace,
+    append_operations, document_records, document_resource, list_workspaces,
+    make_operation, millis, read_blob, resolve_workspace, resource_doc_id,
 )
 from .common import Id, session
+
+
+def _visible_document(document, viewer):
+    layers = document.get("layers")
+    if not isinstance(layers, list):
+        return document
+    return {**document, "layers": [layer for layer in layers if is_layer_visible(layer, viewer)]}
+
+
+def _document_metadata(document):
+    # Sync preserves all current layers when a metadata update omits the layer list.
+    return {key: value for key, value in document.items() if key != "layers"} if document is not None else None
 
 
 class WorkspaceConfigPatch(BaseModel):
@@ -47,18 +60,13 @@ def _folder(store, folder_id, workspace_id):
         # Personal folders from clients predating ACL nodes are private to the
         # token owner. A workspace-scoped owner token may still access these
         # folders when its workspace root is also an unregistered personal root.
-        row = store.execute("SELECT payload FROM metadata WHERE owner = ? AND kind = 'folders' AND id = ?",
-                            (store.actor.user_id, folder_id)).fetchone()
-        value = json.loads(row["payload"]) if row else None
+        value = store.get_metadata_payload(store.actor.user_id, "folders", folder_id)
         if value and not value.get("deleted"):
             if not workspace_id:
                 return value
-            root = store.execute("SELECT payload FROM metadata WHERE owner = ? AND kind = 'documents' AND id = ?",
-                                 (store.actor.user_id, workspace_id)).fetchone()
-            if root:
-                root_value = json.loads(root["payload"])
-                if not root_value.get("deleted") and root_value.get("trashedAt") is None:
-                    return value
+            root_value = store.get_metadata_payload(store.actor.user_id, "documents", workspace_id)
+            if root_value and not root_value.get("deleted") and root_value.get("trashedAt") is None:
+                return value
         return None
     _, _, workspace = service.resource_access(store.execute, store.actor, "folder", folder_id, workspace_id)
     row = service.db.entity_history(store.execute, store.actor.user_id, "folders", folder_id,
@@ -83,11 +91,9 @@ def manage_folder(
                 # Include legacy personal folders for an unregistered
                 # workspace owned by this actor. _folder applies the same
                 # workspace-root check before returning each candidate.
-                keys.update(row["id"] for row in store.execute(
-                    "SELECT id FROM metadata WHERE owner = ? AND kind = 'folders'", (actor.user_id,)))
+                keys.update(store.list_metadata_ids(actor.user_id, "folders"))
             else:
-                keys = {row["id"] for row in store.execute(
-                    "SELECT id FROM metadata WHERE owner = ? AND kind = 'folders'", (owner,))}
+                keys = set(store.list_metadata_ids(owner, "folders"))
             for folder_id in keys:
                 try:
                     folder = _folder(store, folder_id, workspace)
@@ -113,7 +119,7 @@ def manage_folder(
         timestamp = max(millis(), (prior or {}).get("updatedAt", 0) + 1)
         if operation == "delete":
             node = service.db.get_acl_node("folder", key, run=store.execute)
-            for child in store.execute("SELECT * FROM acl_nodes WHERE parent_id = ?", (node["id"],)):
+            for child in store.list_acl_children(node["id"]):
                 collection = "folders" if child["res_kind"] == "folder" else "documents"
                 row = service.db.entity_history(store.execute, actor.user_id, collection, child["res_id"],
                                                 workspace, document_id=child["res_id"])
@@ -148,7 +154,7 @@ def _initial_config(root):
     return {
         "version": 1, "isStudyWorkspace": True, "layout": "single", "focusedPaneId": "p0",
         "focusedDocId": None, "panes": [{"paneId": "p0", "resourceId": root["id"]}],
-        "resources": [_document_resource(root)], "groups": [],
+        "resources": [document_resource(root)], "groups": [],
         "ratios": {"split-2": [0.5, 0.5], "split-3-t": {"leftWidth": 0.5, "leftTopHeight": 0.5},
                    "split-3-col": [0.333, 0.334, 0.333]},
     }
@@ -161,16 +167,17 @@ def manage_workspace(
 ) -> dict:
     """Manage a board root and its StudyWorkspaceConfig. Archive marks trashedAt."""
     with session(write=operation not in {"list", "get"}) as (store, owner):
+        caller = store.actor.user_id
         if operation == "list":
-            caller = store.actor.user_id
             workspaces = []
             for item in list_workspaces(store, owner):
                 role = store.sync_service.acl.resolve_effective_role(caller, "workspace", item.id, run=store.execute)
                 if role:
-                    workspaces.append({**item.root, "accessRole": role, "isShared": role != "owner"})
+                    workspaces.append({**_visible_document(item.root, caller), "accessRole": role,
+                                       "isShared": role != "owner"})
             return {"workspaces": workspaces}
         key = _key(workspaceId or store.actor.workspace_id, operation)
-        records = _document_records(store, owner)
+        records = document_records(store, owner)
         prior = records.get(key)
         if prior and prior.get("parentWorkspaceId"):
             raise ValueError("Expected workspace root")
@@ -179,7 +186,7 @@ def manage_workspace(
         if operation != "create" and not prior:
             raise ValueError("Unknown workspace")
         if operation == "get":
-            return {"workspaceId": key, "workspace": prior}
+            return {"workspaceId": key, "workspace": _visible_document(prior, caller)}
         timestamp = max(millis(), (prior or {}).get("updatedAt", 0) + 1)
         if operation == "create":
             store.sync_service.register_container(store.execute, store.actor, "workspace", key, key, folderId)
@@ -203,8 +210,8 @@ def manage_workspace(
             if config is not None:
                 value["workspace"] = {**(value.get("workspace") or _initial_config(value)),
                                       **config.model_dump(exclude_unset=True, exclude_none=True)}
-        cursor = _write(store, owner, "documents", key, value, timestamp)
-        return {"workspaceId": key, "workspace": value, "cursor": cursor}
+        cursor = _write(store, owner, "documents", key, _document_metadata(value), timestamp)
+        return {"workspaceId": key, "workspace": _visible_document(value, caller), "cursor": cursor}
 
 
 def manage_document(
@@ -214,11 +221,13 @@ def manage_document(
 ) -> dict:
     """Add, list, rename or remove child documents. PDF and DOCX require an owned source blob's SHA-256."""
     with session(write=operation not in {"list", "get"}) as (store, owner):
+        caller = store.actor.user_id
         workspace = resolve_workspace(store, owner, workspace_id=workspaceId)
         if workspace.id != workspaceId:
             raise ValueError("Expected workspace root")
         if operation == "list":
-            return {"documents": [doc for key, doc in workspace.documents.items() if key != workspaceId]}
+            return {"documents": [_visible_document(doc, caller) for key, doc in workspace.documents.items()
+                                  if key != workspaceId]}
         key = _key(documentId, operation)
         prior = workspace.documents.get(key)
         if key == workspaceId or (operation == "create" and prior):
@@ -226,7 +235,7 @@ def manage_document(
         if operation != "create" and not prior:
             raise ValueError("Unknown child document")
         if operation == "get":
-            return {"documentId": key, "document": prior}
+            return {"documentId": key, "document": _visible_document(prior, caller)}
         root = workspace.root
         timestamp = max(millis(), root.get("updatedAt", 0) + 1, (prior or {}).get("updatedAt", 0) + 1)
         if operation == "create":
@@ -248,12 +257,12 @@ def manage_document(
         config = dict(root.get("workspace") or _initial_config(root))
         resources = []
         for item in config.get("resources", []):
-            if _resource_doc_id(item) != key:
+            if resource_doc_id(item) != key:
                 resources.append(item)
             elif value:
                 resources.append({**item, "label": value["title"]})
         if operation == "create":
-            resources.append(_document_resource(value))
+            resources.append(document_resource(value))
         config["resources"] = resources
         if operation == "delete":
             if config.get("focusedDocId") == key:
@@ -268,10 +277,11 @@ def manage_document(
             config["panes"] = panes
         updated = {**root, "workspace": config, "updatedAt": timestamp}
         cursors = append_operations(store, owner, [
-            make_operation(key, "documents", key, timestamp, value),
-            make_operation(workspaceId, "documents", workspaceId, timestamp, updated),
+            make_operation(key, "documents", key, timestamp, _document_metadata(value)),
+            make_operation(workspaceId, "documents", workspaceId, timestamp, _document_metadata(updated)),
         ])
-        return {"documentId": key, "document": value, "cursor": cursors[-1]}
+        return {"documentId": key, "document": _visible_document(value, caller) if value is not None else None,
+                "cursor": cursors[-1]}
 
 
 def manage_share(

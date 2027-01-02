@@ -1,8 +1,11 @@
 import { useEffect, useRef } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { useInkStore } from '../store/useInkStore';
+import { scrollToInstant } from '../utils/domCompat';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
 import { isEditing } from './canvasInteraction';
+import { isPresentationLocked } from './collabViewport';
 
 interface ScrollPanStart {
   clientX: number;
@@ -46,6 +49,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
       apply: (camera) => {
         const element = pane.current;
         if (!element) return { x: 0, y: 0, zoom: 1 };
+        if (isPresentationLocked()) return { x: element.scrollLeft, y: element.scrollTop, zoom: 1 };
         const maxLeft = element.scrollWidth - element.clientWidth;
         const maxTop = element.scrollHeight - element.clientHeight;
         const nextLeft = maxLeft > 0 ? Math.max(0, Math.min(maxLeft, camera.x)) : Math.max(0, camera.x);
@@ -65,7 +69,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = false;
     element.style.scrollBehavior = '';
     delete element.dataset.panning;
-    try { element.releasePointerCapture?.(current.pointerId); } catch { /* Capture may already be lost. */ }
+    releasePointerSafely(element, current.pointerId);
     if (shouldCoast) {
       const { vx, vy } = velocityRef.current.velocity(performance.now());
       const coasted = motionRef.current?.coast(vx, vy, {
@@ -142,6 +146,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
         (previewing && event.pointerType !== 'touch')) && event.button === 0))) return;
     event.preventDefault();
     event.stopPropagation();
+    if (isPresentationLocked()) return;
     const element = event.currentTarget;
     const { scrollLeft, scrollTop } = element;
     drag.current = {
@@ -158,8 +163,8 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     isPanning.current = true;
     element.style.scrollBehavior = 'auto';
     element.dataset.panning = 'true';
-    element.scrollTo?.({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
-    try { element.setPointerCapture?.(event.pointerId); } catch { /* Capture can fail if the pointer ended. */ }
+    scrollToInstant(element, scrollLeft, scrollTop);
+    capturePointerSafely(element, event.pointerId);
   }
 
   function move(event: PointerEvent<HTMLDivElement>) {
@@ -167,6 +172,10 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     if (!current || event.pointerId !== current.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
+    if (isPresentationLocked()) {
+      finish(event.currentTarget);
+      return;
+    }
     const dx = -(event.clientX - current.lastClientX);
     const dy = -(event.clientY - current.lastClientY);
     current.lastClientX = event.clientX;
@@ -182,7 +191,7 @@ export function useScrollPan(pane: RefObject<HTMLDivElement | null>, isPanning: 
     if (event.pointerId !== drag.current?.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
-    finish(event.currentTarget, event.type === 'pointerup');
+    finish(event.currentTarget, event.type === 'pointerup' && !isPresentationLocked());
   }
 
   return {

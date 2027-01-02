@@ -176,12 +176,13 @@ export function readingPatchChanged(previous: ReadingState, patch: Partial<Readi
 }
 
 /** Read documents and run the lossless legacy canvas promotion used by normal and guest workspaces. */
-export async function loadWorkspaceDocuments(workspaceId?: string): Promise<InkDocument[]> {
+export async function loadWorkspaceDocuments(workspaceId?: string, preloaded?: CachedDocument[]): Promise<InkDocument[]> {
   const db = inkDb;
   if (db === personalInkDb && accountCacheBlocked()) return [];
   const collections = [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames];
   while (true) {
-    const stored = await db.documents.toArray();
+    const stored = preloaded ?? await db.documents.toArray();
+    preloaded = undefined;
     const session = store.getState().workspaceSettings;
     const documents = db === personalInkDb ? filterAccountDocuments(stored, session) : stored;
     const roots = documents.filter((doc) => (!workspaceId || doc.id === workspaceId) && doc.trashedAt === null && isTopLevelWorkspace(doc));
@@ -348,18 +349,18 @@ export function initializeLibrary(): Promise<void> {
     const generation = accountSessionGeneration();
     await store.getState().hydrateFromDb();
     const accountSession = store.getState().workspaceSettings;
-    if (db === personalInkDb) {
-      if (accountCacheBlocked()) return;
-      await prepareAccountCache(accountSession, db);
-    }
+    const isCurrent = () => db === inkDb && generation === accountSessionGeneration() && (db !== personalInkDb ||
+      (!accountCacheBlocked() && authenticatedAccountId(accountSession) === authenticatedAccountId(store.getState().workspaceSettings)));
+    if (!isCurrent()) return;
+    const prepared = db === personalInkDb ? await prepareAccountCache(accountSession, db) : undefined;
+    if (!isCurrent()) return;
     const [documents, folders, sessionRow, pendingSyncCount] = await Promise.all([
-      loadWorkspaceDocuments(),
-      db.folders.toArray(),
+      loadWorkspaceDocuments(undefined, prepared?.documents),
+      prepared?.folders ?? db.folders.toArray(),
       db.kv.get(sessionKey),
-      db.syncOps.count(),
+      prepared?.syncOpsCount ?? db.syncOps.count(),
     ]);
-    if (db !== inkDb || generation !== accountSessionGeneration() || (db === personalInkDb &&
-        (accountCacheBlocked() || authenticatedAccountId(accountSession) !== authenticatedAccountId(store.getState().workspaceSettings)))) return;
+    if (!isCurrent()) return;
     if (pendingSyncCount > MAX_PENDING_SYNC_OPS && !hasForeignAccountCache()) await compactPendingSyncOps();
     const session = sessionRow?.value as WorkspaceSession | undefined;
     const available = new Set(documents.filter((doc) => doc.trashedAt === null && isTopLevelWorkspace(doc)).map((doc) => doc.id));
@@ -1562,6 +1563,34 @@ export async function removeWorkspaceResource(workspaceId: string, resourceId: s
 
 export async function hashSource(bytes: ArrayBuffer): Promise<string> {
   return sha256Bytes(bytes);
+}
+
+/**
+ * Replaces the underlying binary source for an existing PDF or DOCX document
+ * while preserving its document ID, dock tabs, reading state, and annotations.
+ */
+export async function relinkDocumentSource(docId: string, file: Blob): Promise<string> {
+  if (!canEditWorkspaceContent()) throw new Error('当前为只读模式，无法重新关联文件');
+  const db = inkDb;
+  const generation = accountSessionGeneration();
+  const assertCurrentSession = () => {
+    if (db !== inkDb || (db === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration()))) {
+      throw new DOMException('账号会话已切换', 'AbortError');
+    }
+  };
+  await flushLibrary();
+  const hash = await hashImportContent(file);
+  await assertDocumentReadable(docId);
+  assertCurrentSession();
+  if (!store.getState().documents.some((doc) => doc.id === docId)) throw new Error('找不到目标文档');
+  await enqueue(async () => {
+    const exists = await db.blobs.get(hash);
+    assertCurrentSession();
+    if (!exists) await db.blobs.put({ sha256: hash, blob: file });
+  });
+  assertCurrentSession();
+  await updateDocument(docId, { sourceSha256: hash });
+  return hash;
 }
 
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,

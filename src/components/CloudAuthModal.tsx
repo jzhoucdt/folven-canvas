@@ -6,12 +6,14 @@ import { suiteConfig } from '../config/suiteConfig';
 import { healTauriServerUrl } from '../config/tauriOrigin';
 import { runtimeAdapter } from '../runtime/adapter';
 import { openExternalUrl } from '../runtime/externalUrl';
+import { hasTauriInvokeBridge, invokeTauri, listenTauriEvent } from '../runtime/tauriIpc';
 import { useInkStore } from '../store/useInkStore';
 import {
   applyVerifiedAccount, fallbackLifeosIdConfig, fetchInkAuthCaptchaConfig, fetchLifeosIdConfig, fetchLifeosMe, loginLifeosId, refreshActiveSuiteProfile,
   registerLifeosId, sendLifeosSmsCode, validateInviteCode, type LifeosIdConfig,
 } from '../sync/ssoClient';
 import { formatCanvasError } from '../sync/formatCanvasError';
+import { t } from '../i18n';
 import { createSyncClient, normalizeSyncUrl, SyncHttpError, type AuthSession, type PhoneAuthConfig, type StandaloneAuthConfig } from '../sync/syncClient';
 import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import { ensurePreCloudMergeSafetySnapshot } from '../sync/localSafetySnapshot';
@@ -47,6 +49,7 @@ function lifeosLink(value: unknown, fallback: string, serverUrl: string): string
 }
 
 function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message === t('auth.oidc.sessionStorageUnavailable')) return error.message;
   if (classifyNetworkError(error)) return formatNetworkError(error);
   if (error instanceof SyncHttpError) {
     if (error.status === 401) return '登录失败，请检查账号和凭据';
@@ -225,12 +228,10 @@ export function CloudAuthModal({ onClose, onSuccess, onReady, serverUrl: supplie
     let disposed = false;
     let unlisten: (() => void) | undefined;
     if (runtimeAdapter.platform === 'tauri') {
-      void import('@tauri-apps/api/event').then(({ listen }) =>
-        listen<string[]>('deep-link://new-url', ({ payload }) => {
-          const callback = payload.find((link) => link.startsWith(resolveOidcRedirectUri('tauri') + '?'));
-          if (!disposed && callback) finishOidc(new URL(callback));
-        }),
-      ).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => undefined);
+      void listenTauriEvent('deep-link://new-url', (links) => {
+        const callback = links.find((link) => link.startsWith(resolveOidcRedirectUri('tauri') + '?'));
+        if (!disposed && callback) finishOidc(new URL(callback));
+      }).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => undefined);
     } else if (window.location.pathname === oidcCallbackPath) {
       queueMicrotask(() => {
         if (disposed) return;
@@ -391,14 +392,11 @@ export function CloudAuthModal({ onClose, onSuccess, onReady, serverUrl: supplie
       if (signal.aborted) return;
       if (runtimeAdapter.platform === 'tauri') {
         try {
-          const { invoke } = await import('@tauri-apps/api/core');
           signal.throwIfAborted();
-          await invoke('open_external_url', { url: authorizeUrl });
+          await invokeTauri('open_external_url', { url: authorizeUrl });
         } catch (reason) {
           signal.throwIfAborted();
-          const native = window as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } };
-          if (typeof native.__TAURI_INTERNALS__?.invoke === 'function' &&
-              !/command .*not found|unknown command/i.test(String(reason))) throw reason;
+          if (hasTauriInvokeBridge() && !/command .*not found|unknown command/i.test(String(reason))) throw reason;
           const externalUrl = new URL(authorizeUrl);
           if (externalUrl.protocol !== 'https:' || externalUrl.username || externalUrl.password) {
             throw new Error('统一身份认证地址须为 HTTPS URL');

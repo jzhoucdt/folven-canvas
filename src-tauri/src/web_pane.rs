@@ -761,27 +761,18 @@ pub(crate) async fn drop_png_into_web_pane(
     let view = child(&webview, &pane)?;
     clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
     let _ = view.eval(build_drag_leave_script());
-    inject_staged_png(&view, &staged_id, (local_x, local_y)).await
+    inject_staged_png(&view, &staged_id, (local_x, local_y))
 }
 
-async fn inject_staged_png(
+fn inject_staged_png(
     view: &Webview,
     staged_id: &str,
     (local_x, local_y): (f64, f64),
 ) -> Result<(), String> {
-    let (path, png_bytes) = crate::native_drag::get_staged_file(staged_id)
+    let (_, png_bytes) = crate::native_drag::get_staged_file(staged_id)
         .ok_or_else(|| "Staged selection is unavailable".to_owned())?;
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
     let script = build_drop_png_script(&encoded, local_x, local_y)?;
-    #[cfg(windows)]
-    {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            crate::native_drag::copy_png_and_file_to_clipboard(&path, &png_bytes)
-        })
-        .await;
-    }
-    #[cfg(not(windows))]
-    let _ = path;
     view.eval(&script).map_err(message)
 }
 
@@ -1063,7 +1054,7 @@ pub(crate) async fn drop_png_into_any_web_pane_at_cursor(
     }
     clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
     let _ = view.eval(build_drag_leave_script());
-    inject_staged_png(&view, &staged_id, local).await?;
+    inject_staged_png(&view, &staged_id, local)?;
     Ok(true)
 }
 

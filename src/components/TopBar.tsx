@@ -399,7 +399,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
           {showOpenInDesktop && <MenuRow icon={Monitor} label={t('topbar.openInDesktop')} onClick={openInDesktop} />}
           <MenuRow icon={Maximize2} label={t('topbar.zenMode')} hint="Ctrl Shift \" onClick={() => setZen(true)} />
           <RecentDropdown menuRow />
-          <MenuRow icon={CircleHelp} label={t('topbar.about')} onClick={onAbout} />
+          <MenuRow icon={CircleHelp} label={t('help.title')} hint="?" onClick={onAbout} />
         </div>
       </Popover>
     </div>

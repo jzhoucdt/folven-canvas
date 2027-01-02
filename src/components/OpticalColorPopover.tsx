@@ -4,6 +4,8 @@ import { normalizeWheelDelta } from '../canvas/wheelRouter';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { usePopoverFocus } from '../ui/glass/usePopoverFocus';
 import { useRovingTabindex } from '../ui/glass/useRovingTabindex';
+import { capturePointerSafely } from '../utils/pointerCapture';
+import { useInert } from '../utils/useInert';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import {
   PRISM_ANGLE_MAX, PRISM_ANGLE_MIN, PRISM_STOPS, buildInkLensGradient, contrastTextColor, normalizeHex,
@@ -103,6 +105,7 @@ export function OpticalColorPopover({ open = true, color, recentColors, isEditin
   const { mounted, phase } = usePresence(open, panel);
   const darkTone = useDarkPenSurface();
   const [picking, setPicking] = useState(false);
+  useInert(panel, picking || phase === 'exiting');
   const current = normalizeHex(color) ?? '#000000';
   const [mode, setMode] = useState<typeof tabs[number]>('棱镜');
   const [ink, setInk] = useState(() => inkState(current));
@@ -191,7 +194,7 @@ export function OpticalColorPopover({ open = true, color, recentColors, isEditin
           if (event.button !== 0 || drag.current) return;
           event.preventDefault();
           event.currentTarget.focus({ preventScroll: true });
-          event.currentTarget.setPointerCapture?.(event.pointerId);
+          capturePointerSafely(event.currentTarget, event.pointerId);
           drag.current = { id: event.pointerId, start: ink };
           scrub(event);
         }}
