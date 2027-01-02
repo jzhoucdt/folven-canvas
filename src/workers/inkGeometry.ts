@@ -26,6 +26,12 @@ export interface PreparedStrokeGeometry {
   centerlineParts?: PreparedCenterlinePart[];
 }
 
+export function longCapsuleRingCount(geometry: PreparedStrokeGeometry | undefined): number {
+  if (geometry?.outlineMode !== 'polyline') return 0;
+  const count = geometry.outlineSubpathsFlat?.length ?? geometry.outlineSubpaths?.length ?? 0;
+  return count >= 512 ? count : 0;
+}
+
 /** Packs a ring of [x, y] pairs into a flat interleaved Float32Array [x0, y0, x1, y1, ...]. */
 function flattenOutlineRing(ring: readonly (readonly number[])[], precise = false): FlatOutline {
   const flat = precise ? new Float64Array(ring.length * 2) : new Float32Array(ring.length * 2);
@@ -76,7 +82,8 @@ export function compactPreparedGeometry(geometry: PreparedStrokeGeometry): Prepa
 /** Estimates retained heap bytes for a PreparedStrokeGeometry instance. */
 export function estimatePreparedGeometryBytes(geometry: PreparedStrokeGeometry | undefined): number {
   if (!geometry) return 0;
-  let bytes = 64;
+  // Reserve space for the capsule raster's lazy spatial index with the outline it belongs to.
+  let bytes = 64 + longCapsuleRingCount(geometry) * 96;
   if (geometry.outlineFlat) bytes += geometry.outlineFlat.byteLength + 32;
   if (geometry.outline) bytes += geometry.outline.length * 64 + 32;
   if (geometry.outlineSubpathsFlat) {

@@ -5,7 +5,7 @@ import { compactPackedStrokePoints, createBrushInterner, createCompactStrokePoin
   toPlainStroke, type CompactPointsBacking } from '../engine/compactStrokeStore';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { BBox, Stroke } from '../types/ink';
-import { estimatePreparedGeometryBytes, geometryZoomBucket, prepareStrokeGeometry,
+import { compactPreparedGeometry, estimatePreparedGeometryBytes, geometryZoomBucket, longCapsuleRingCount, prepareStrokeGeometry,
   strokeGeometryZoomBucket, type PreparedStrokeGeometry } from './inkGeometry';
 
 interface TileTransform {
@@ -378,7 +378,8 @@ export class InkRasterCache {
         const geometryZoom = engineV2 ? strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2) : geometryZoomBucket(zoom);
         if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
           this.deleteGeometry(entry);
-          entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
+          const prepared = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
+          entry.geometry = longCapsuleRingCount(prepared) ? compactPreparedGeometry(prepared) : prepared;
           const added = estimateRasterGeometryBytes(entry);
           entry.geometryBytes = added;
           this.geometryBytes += added;

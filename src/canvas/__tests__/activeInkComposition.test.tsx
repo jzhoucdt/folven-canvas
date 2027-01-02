@@ -12,6 +12,7 @@ import { prepareStrokeGeometry } from '../../workers/inkGeometry';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasInteraction';
 import { strokeBounds } from '../geometry';
 import { getLowLatency2DContext, InkCanvas } from '../InkCanvas';
+import { LiveInkLayer } from '../liveInk';
 import * as strokeRenderer from '../strokeRenderer';
 import { InkTileCache } from '../tileCache';
 
@@ -227,7 +228,10 @@ describe('active ink composition', () => {
     const gel = stroke('gel', 'lower-ink', 'gel', '#2a3677', [[435, 68], [573, 112]]);
     const upperInk = stroke('upper', 'upper-ink', upperBrush, '#4544ed', [[550, 58], [487, 147]]);
     const yellow = stroke('yellow', 'marker', 'highlighter', '#ffe025', [[457, 91], [570, 91]]);
-    const inkLive = stroke('ink-live', 'lower-ink', 'gel', '#2a7471', [[448, 115], [567, 89]]);
+    const points = Array.from({ length: 60 }, (_, i) => [448 + i * 2, 115 - i * .44] as const);
+    const inkLive = stroke('ink-live', 'lower-ink', 'gel', '#2a7471', points.slice(0, 40));
+    inkLive.engineVersion = 2;
+    const inkLayer = new LiveInkLayer();
     const markerLive = stroke('marker-live', 'marker', 'highlighter', '#32df6d', [[479, 65], [543, 124]]);
     const inkPreview = new Canvas(870, 230).getContext('2d')!;
     const markerPreview = new Canvas(870, 230).getContext('2d')!;
@@ -280,7 +284,12 @@ describe('active ink composition', () => {
       expect(largeDifferences).toBeLessThan(4500);
     }
 
-    cache.paintOverlay(inkPreview, [inkLive], inkLive);
+    cache.paintOverlay(inkPreview, [inkLive], inkLive, inkLayer);
+    expect(inkLayer.getV2BakedCapsuleCount()).toBeGreaterThan(24);
+    inkLive.points.push(...points.slice(40).map(([x, y], i) => ({
+      x, y, pressure: .65, tiltX: 0, tiltY: 0, timestamp: i + 40,
+    })));
+    cache.paintOverlay(inkPreview, [inkLive], inkLive, inkLayer);
     reference(inkReference, [gel, inkLive, upperInk], inkLive);
     reference(markerReference, [yellow]);
     expectPixelsMatch();

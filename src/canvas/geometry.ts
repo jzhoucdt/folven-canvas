@@ -1,9 +1,12 @@
+import RBush from 'rbush';
+import { createCompactStrokePoints, getCompactPointsBacking } from '../engine/compactStrokeStore';
 import { snapLine } from '../engine/magneticSnap';
 import { activeRulerSnap, maximumStrokeRadius, rulerSmoothingThreshold } from '../engine/pressure';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { computeShapeBBox } from '../engine/shapeSnap';
 import { isClosedShape, shapeCornerRadius, shapeFrame, shapeStrokePaths, shapeStrokePoints } from '../engine/shapeStroke';
+import { getStrokePointBlocks } from '../engine/strokePointBlocks';
 import { normalizeDocRefCard } from '../store/docRefCards';
 import { nextEntityUpdatedAt } from '../store/entityTimestamps';
 import { normalizePageFrame } from '../store/pageFrames';
@@ -242,12 +245,24 @@ export function applyStrokeBrushPatch(stroke: Stroke, patch: Partial<BrushPreset
   return next;
 }
 
+function transformStrokePoints(points: Stroke['points'], m: Matrix): Stroke['points'] {
+  const backing = getCompactPointsBacking(points);
+  if (!backing) return points.map((point) => ({ ...point, ...applyMatrix(point, m) }));
+  // Use doubles for transformed coordinates without changing pressure, tilt or timestamps.
+  const data = new Float64Array(backing.data);
+  for (let offset = 0; offset < data.length; offset += backing.stride) {
+    const x = data[offset], y = data[offset + 1];
+    data[offset] = m.a * x + m.c * y + m.e;
+    data[offset + 1] = m.b * x + m.d * y + m.f;
+  }
+  return createCompactStrokePoints({ ...backing, data });
+}
+
 export function transformSelectionStroke(stroke: Stroke, m: Matrix,
   { scaleStrokeWidth = false, now = Date.now() }: { scaleStrokeWidth?: boolean; now?: number } = {}): Stroke {
   const widthScale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
   const shape = stroke.shape && transformShapeStroke(stroke.shape, m, widthScale, scaleStrokeWidth);
-  const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) :
-    stroke.points.map((p) => ({ ...p, ...applyMatrix(p, m) }));
+  const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) : transformStrokePoints(stroke.points, m);
   const preserveTranscription = isTranslationOrUniformScale(m) && Boolean(stroke.transcription);
   const next = { ...stroke, shape, points,
     snappedShape: stroke.snappedShape && transformShape(stroke.snappedShape, m),
@@ -356,6 +371,11 @@ export interface PreparedPolygon {
   readonly edgeMaxX: Float64Array;
   readonly edgeMinY: Float64Array;
   readonly edgeMaxY: Float64Array;
+  readonly edgeIndex?: RBush<PolygonEdge>;
+}
+
+interface PolygonEdge extends BBox {
+  readonly index: number;
 }
 
 export interface IntersectsPolygonOptions {
@@ -389,6 +409,7 @@ export function preparePolygon(polygon: readonly Point[], region?: BBox, isRect?
   const edgeMaxX = new Float64Array(count);
   const edgeMinY = new Float64Array(count);
   const edgeMaxY = new Float64Array(count);
+  const indexedEdges = count >= 64 ? [] as PolygonEdge[] : undefined;
   for (let j = 0; j < count; j++) {
     const c = polygon[j];
     const d = polygon[(j + 1) % count];
@@ -396,8 +417,10 @@ export function preparePolygon(polygon: readonly Point[], region?: BBox, isRect?
     edgeMaxX[j] = Math.max(c.x, d.x);
     edgeMinY[j] = Math.min(c.y, d.y);
     edgeMaxY[j] = Math.max(c.y, d.y);
+    indexedEdges?.push({ index: j, minX: edgeMinX[j], minY: edgeMinY[j], maxX: edgeMaxX[j], maxY: edgeMaxY[j] });
   }
-  return { polygon, bounds, isAxisAlignedRect, edgeMinX, edgeMaxX, edgeMinY, edgeMaxY };
+  const edgeIndex = indexedEdges && new RBush<PolygonEdge>().load(indexedEdges);
+  return { polygon, bounds, isAxisAlignedRect, edgeMinX, edgeMaxX, edgeMinY, edgeMaxY, edgeIndex };
 }
 
 function segmentIntersectsRect(ax: number, ay: number, bx: number, by: number,
@@ -453,6 +476,76 @@ function intersectsAxisAlignedRect(path: readonly Point[], polygon: readonly Poi
   return closed && pointInPolygon(polygon[0], path);
 }
 
+function pointInPreparedPolygon(point: Point, prepared: PreparedPolygon): boolean {
+  const { bounds, edgeIndex, polygon } = prepared;
+  const { x, y } = point;
+  if (x < bounds.minX || x >= bounds.maxX || y < bounds.minY || y >= bounds.maxY) return false;
+  if (!edgeIndex) return pointInPolygon(point, polygon);
+  let inside = false;
+  for (const { index } of edgeIndex.search({ minX: x, maxX: bounds.maxX, minY: y, maxY: y })) {
+    const a = polygon[(index + 1) % polygon.length], b = polygon[index];
+    if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+const boxesOverlap = (a: BBox, b: BBox): boolean =>
+  a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
+
+const side = (a: Point, b: Point, p: Point) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+
+function openPathIntersectsPreparedPolygon(path: readonly Point[], start: number, end: number,
+  pathBox: BBox, prepared: PreparedPolygon): boolean {
+  const { bounds, polygon, edgeIndex, edgeMinX, edgeMaxX, edgeMinY, edgeMaxY } = prepared;
+  if (!boxesOverlap(pathBox, bounds)) return false;
+  const first = path[start];
+  if (pointInPreparedPolygon(first, prepared)) return true;
+  if (end - start < 2) return false;
+  if (prepared.isAxisAlignedRect) {
+    const { minX, minY, maxX, maxY } = bounds;
+    let a = first;
+    for (let i = start + 1; i < end; i++) {
+      const b = path[i];
+      if (segmentIntersectsRect(a.x, a.y, b.x, b.y, minX, minY, maxX, maxY)) return true;
+      a = b;
+    }
+    return false;
+  }
+
+  // A connected path can enter the polygon only through a boundary edge. One
+  // parity test plus an edge search replaces a parity test for every sample.
+  if (edgeIndex && !edgeIndex.collides(pathBox)) return false;
+  let a = first;
+  for (let i = start + 1; i < end; i++) {
+    const b = path[i];
+    const segment = { minX: Math.min(a.x, b.x), minY: Math.min(a.y, b.y), maxX: Math.max(a.x, b.x), maxY: Math.max(a.y, b.y) };
+    if (boxesOverlap(segment, bounds)) {
+      if (edgeIndex) {
+        for (const { index } of edgeIndex.search(segment)) {
+          const c = polygon[index], d = polygon[(index + 1) % polygon.length];
+          if (side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0) return true;
+        }
+      } else {
+        for (let j = 0; j < polygon.length; j++) {
+          if (segment.maxX < edgeMinX[j] || segment.minX > edgeMaxX[j] ||
+            segment.maxY < edgeMinY[j] || segment.minY > edgeMaxY[j]) continue;
+          const c = polygon[j], d = polygon[(j + 1) % polygon.length];
+          if (side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0) return true;
+        }
+      }
+    }
+    a = b;
+  }
+  return false;
+}
+
+export function strokePathIntersectsPolygon(points: Stroke['points'], pathBounds: BBox, prepared: PreparedPolygon): boolean {
+  if (!points.length || !prepared.polygon.length || !boxesOverlap(pathBounds, prepared.bounds)) return false;
+  const blocks = getStrokePointBlocks(points);
+  return blocks ? blocks.some((block) => openPathIntersectsPreparedPolygon(points, block.start, block.end, block, prepared)) :
+    openPathIntersectsPreparedPolygon(points, 0, points.length, pathBounds, prepared);
+}
+
 export function intersectsPolygon(path: readonly Point[], polygon: readonly Point[], closed = false,
   options?: IntersectsPolygonOptions): boolean {
   if (path.length === 0 || polygon.length === 0) return false;
@@ -494,6 +587,10 @@ export function intersectsPolygon(path: readonly Point[], polygon: readonly Poin
 
   if (isRect) {
     return intersectsAxisAlignedRect(path, polygon, pathMinX, pathMinY, pathMaxX, pathMaxY, polyBounds, closed);
+  }
+  if (!closed && prepared) {
+    return openPathIntersectsPreparedPolygon(path, 0, path.length,
+      { minX: pathMinX, minY: pathMinY, maxX: pathMaxX, maxY: pathMaxY }, prepared);
   }
 
   // Check if any polygon edge AABB overlaps pathBox. If none overlap, pathBox does not cross
@@ -559,7 +656,6 @@ export function intersectsPolygon(path: readonly Point[], polygon: readonly Poin
     }
   }
 
-  const side = (a: Point, b: Point, p: Point) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
   const segmentCount = closed ? path.length : path.length - 1;
   for (let i = 0; i < segmentCount; i++) {
     const a = path[i];

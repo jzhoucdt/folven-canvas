@@ -265,7 +265,7 @@ describe("large-canvas regression and performance coverage", () => {
 	);
 
 	it.skipIf(!nativeCanvas)(
-		"bakes opaque Ink v2 prefixes, excludes translucent strokes, and finalizes to committed geometry",
+		"bakes opaque and translucent Ink v2 prefixes and finalizes to committed geometry",
 		() => {
 			vi.stubGlobal("OffscreenCanvas", nativeCanvas!.Canvas);
 			vi.stubGlobal("Path2D", nativeCanvas!.Path2D);
@@ -288,11 +288,12 @@ describe("large-canvas regression and performance coverage", () => {
 			expect(opaqueLayer.getV2BakedCapsuleCount()).toBeGreaterThan(0);
 
 			const translucentLayer = new LiveInkLayer();
+			const translucentCanvas = makeCanvas(canvas.width, canvas.height);
 			const translucent = makeStroke(points, {
 				brush: { ...brush, opacity: 0.6 },
 			});
 			translucentLayer.paint(
-				canvas,
+				translucentCanvas,
 				translucent,
 				[],
 				camera,
@@ -301,10 +302,11 @@ describe("large-canvas regression and performance coverage", () => {
 				1,
 				false,
 			);
-			expect(translucentLayer.getV2BakedCapsuleCount()).toBe(0);
+			expect(translucentLayer.getV2BakedCapsuleCount()).toBeGreaterThan(0);
 			const layerOpacity = new LiveInkLayer();
+			const layerOpacityCanvas = makeCanvas(canvas.width, canvas.height);
 			layerOpacity.paint(
-				canvas,
+				layerOpacityCanvas,
 				makeStroke(points),
 				[],
 				camera,
@@ -313,7 +315,7 @@ describe("large-canvas regression and performance coverage", () => {
 				0.7,
 				false,
 			);
-			expect(layerOpacity.getV2BakedCapsuleCount()).toBe(0);
+			expect(layerOpacity.getV2BakedCapsuleCount()).toBeGreaterThan(0);
 
 			const finalStroke = makeStroke(points);
 			opaqueLayer.paint(canvas, finalStroke, [], camera, 1, false, 1, true);
@@ -338,10 +340,10 @@ describe("large-canvas regression and performance coverage", () => {
 				reference.height,
 			).data;
 			expect(actualPixels).toEqual(expectedPixels);
-			expect(opaqueLayer.getV2BakedCapsuleCount()).toBe(0);
 			opaqueLayer.clear(canvas);
-			translucentLayer.clear(canvas);
-			layerOpacity.clear(canvas);
+			expect(opaqueLayer.getV2BakedCapsuleCount()).toBe(0);
+			translucentLayer.clear(translucentCanvas);
+			layerOpacity.clear(layerOpacityCanvas);
 		},
 	);
 

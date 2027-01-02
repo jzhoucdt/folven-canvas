@@ -5,7 +5,7 @@ import type { SpatialAnchorTransform, TargetSpatialLink } from '../store/spatial
 import type { BBox, CanvasImage, CanvasPageFrame, DocRefCard, InkSelection, MarkdownNote, PdfClipCard, Stroke } from '../types/ink';
 import type { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
 import { applyMatrix, boxCorners, getSelectionBounds, intersectsPolygon, objectCorners,
-  polygonBoxIntersectionArea, preparePolygon, type Matrix, type Point } from './geometry';
+  polygonBoxIntersectionArea, preparePolygon, strokePathIntersectsPolygon, type Matrix, type Point } from './geometry';
 
 export function applyModifierSelection(currentIds: readonly string[], hitId: string | undefined, additive: boolean): string[] {
   if (!additive) return hitId ? [hitId] : [];
@@ -43,10 +43,12 @@ export interface AreaSpatialAnchorOptions {
 export function areaSpatialAnchorIds(polygon: Point[], elementIds: readonly string[],
   anchors: readonly TargetSpatialLink[], options?: AreaSpatialAnchorOptions): string[] {
   const elements = new Set(elementIds);
-  const prepared = preparePolygon(polygon, options?.region, options?.isRect);
+  const bounds = options?.region ?? computePointsBBox(polygon);
   const candidates = options?.entityIndex
-    ? options.entityIndex.queryAnchorsForSelection(prepared.bounds, elementIds)
+    ? options.entityIndex.queryAnchorsForSelection(bounds, elementIds)
     : anchors;
+  if (!candidates.length) return [];
+  const prepared = preparePolygon(polygon, bounds, options?.isRect);
   return candidates.filter(({ localAnchor }) => {
     const boundIds = localAnchor.elementIds;
     if (boundIds?.length) {
@@ -109,12 +111,10 @@ export function areaSelectionIds(polygon: Point[], region: BBox, candidates: rea
   { getCardLayerRank = () => 0, entityIndex, filterNote, filterCard, isRect, preselectedStrokeIds }: AreaSelectionOptions = {}): string[] {
   const prepared = preparePolygon(polygon, region, isRect);
   const preparedOpts = { prepared };
-  const strokeOpts: { prepared: typeof prepared; pathBounds?: BBox } = { prepared };
   const strokeIds = preselectedStrokeIds ?? candidates.filter((stroke) => {
     const { shape } = stroke;
     if (!shape && !stroke.snappedShape && !stroke.rulerSnap) {
-      strokeOpts.pathBounds = stroke.bbox;
-      return intersectsPolygon(stroke.points, polygon, false, strokeOpts);
+      return strokePathIntersectsPolygon(stroke.points, stroke.bbox, prepared);
     }
     const filled = !!shape && isClosedShape(shape) && (shape.fillMode !== 'stroke' || Boolean(shape.maskReveal));
     return strokePaths(stroke).some((path) => intersectsPolygon(path, polygon, filled, preparedOpts));
