@@ -1,10 +1,10 @@
 import { normalizeLayers, resolveImageLayerId, resolveNoteLayerId, resolveStrokeLayerId } from '../store/layers';
 import type { InkSelection, LayerMeta } from '../types/ink';
 
-export function groupLayerContent(content: InkSelection, layers: readonly LayerMeta[] = normalizeLayers()) {
-  const groups = new Map<string, { opacity: number; content: InkSelection }>();
+export function groupLayerContent(content: InkSelection, layers: readonly LayerMeta[] = normalizeLayers(), includeEmpty = false) {
+  const groups = new Map<string, { layerId: string; opacity: number; content: InkSelection }>();
   for (const { id, visible, opacity } of layers) {
-    if (visible && opacity > 0) groups.set(id, { opacity, content: { strokes: [], images: [], clips: [], notes: [], pageFrames: [] } });
+    if (visible && opacity > 0) groups.set(id, { layerId: id, opacity, content: { strokes: [], images: [], clips: [], notes: [], pageFrames: [] } });
   }
   for (const stroke of content.strokes) groups.get(resolveStrokeLayerId(stroke, layers))?.content.strokes.push(stroke);
   for (const image of content.images) groups.get(resolveImageLayerId(image, layers))?.content.images.push(image);
@@ -15,7 +15,8 @@ export function groupLayerContent(content: InkSelection, layers: readonly LayerM
   }
   for (const note of content.notes) groups.get(resolveNoteLayerId(note, layers))?.content.notes.push(note);
   for (const frame of content.pageFrames) groups.get(resolveImageLayerId(frame, layers))?.content.pageFrames.push(frame);
-  return [...groups.values()].filter(({ content }) =>
+  const values = [...groups.values()];
+  return includeEmpty ? values : values.filter(({ content }) =>
     content.strokes.length || content.images.length || content.clips.length || content.notes.length || content.docRefs?.length || content.pageFrames.length);
 }
 

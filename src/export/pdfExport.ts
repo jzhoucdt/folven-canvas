@@ -1,6 +1,7 @@
 import { BlendMode, LineCapStyle, LineJoinStyle, PDFDocument, PDFName, PDFNumber, PDFStream, concatTransformationMatrix, popGraphicsState,
   pushGraphicsState, rgb, setLineJoin, type PDFImage, type PDFPage } from 'pdf-lib';
 import type { PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist';
+import { type ExportStrokeSource, mergeExportBounds } from '../boardStore/chunkStreamingExport';
 import { decodeImage, selectionPng } from '../canvas/clipboard';
 import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
@@ -192,6 +193,7 @@ async function drawContent(
   previewLegacyWithV2 = false,
   signal?: AbortSignal,
   onProgress?: (progress: number) => void,
+  strokeSource?: ExportStrokeSource,
 ) {
   signal?.throwIfAborted();
   page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...transform), setLineJoin(LineJoinStyle.Round));
@@ -199,11 +201,11 @@ async function drawContent(
   const darkPaper = paper ? isDarkPaper(paper.config) : false;
   const hasDomCanvas = canUseDomCanvas2D();
 
-  const groups = groupLayerContent(content, layers);
+  const groups = groupLayerContent(content, layers, Boolean(strokeSource));
   const totalItems = groups.reduce(
     (sum, { content: layerContent }) => sum + layerContent.pageFrames.length + layerContent.images.length
       + layerContent.clips.length + (layerContent.docRefs?.length ?? 0) + layerContent.strokes.length + layerContent.notes.length,
-    0,
+    strokeSource?.totalStrokes ?? 0,
   );
   let processedItems = 0;
   const tickProgress = () => {
@@ -391,7 +393,7 @@ async function drawContent(
   }
 
   // 2. Per layer: images -> clips -> docRefs -> non-mask strokes -> notes (matching canvas/PNG/SVG z-order)
-  for (const { content: layerContent, opacity: layerOpacity } of groups) {
+  for (const { content: layerContent, opacity: layerOpacity, layerId } of groups) {
     for (const image of layerContent.images) {
       signal?.throwIfAborted();
       await drawCanvasImage(image, layerOpacity);
@@ -413,6 +415,12 @@ async function drawContent(
       drawVectorStroke(stroke, layerOpacity);
       tickProgress();
     }
+    if (strokeSource) {
+      for await (const strokes of strokeSource.batches(layerId, false)) {
+        signal?.throwIfAborted();
+        for (const stroke of strokes) { drawVectorStroke(stroke, layerOpacity); tickProgress(); }
+      }
+    }
     for (const note of layerContent.notes) {
       signal?.throwIfAborted();
       await drawNote(note, layerOpacity);
@@ -421,12 +429,18 @@ async function drawContent(
   }
 
   // 3. Mask-reveal strokes on top
-  for (const { content: layerContent, opacity: layerOpacity } of groups) {
+  for (const { content: layerContent, opacity: layerOpacity, layerId } of groups) {
     for (const stroke of layerContent.strokes) {
       if (!stroke.shape?.maskReveal) continue;
       signal?.throwIfAborted();
       drawVectorStroke(stroke, layerOpacity);
       tickProgress();
+    }
+    if (strokeSource) {
+      for await (const strokes of strokeSource.batches(layerId, true)) {
+        signal?.throwIfAborted();
+        for (const stroke of strokes) { drawVectorStroke(stroke, layerOpacity); tickProgress(); }
+      }
     }
   }
 
@@ -440,6 +454,7 @@ export async function generateCanvasPdf(content: InkSelection, bounds: BBox, opt
   previewLegacyWithV2?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
+  strokeSource?: ExportStrokeSource;
 } = {}): Promise<Uint8Array> {
   options.signal?.throwIfAborted();
   const document = await PDFDocument.create();
@@ -466,6 +481,7 @@ export async function generateCanvasPdf(content: InkSelection, bounds: BBox, opt
     options.previewLegacyWithV2,
     options.signal,
     options.onProgress,
+    options.strokeSource,
   );
   options.signal?.throwIfAborted();
   const bytes = await document.save();
@@ -505,6 +521,8 @@ interface AnnotationOptions {
   docId: string;
   pages: number[];
   getContent(targetId: CanvasTargetId): InkSelection;
+  getStrokeSource?(targetId: CanvasTargetId): ExportStrokeSource | undefined;
+  getStrokeBounds?(targetId: CanvasTargetId): BBox | null;
   includeScratchpad?: boolean;
   scratchpadPaper?: PaperConfig;
   layers?: readonly LayerMeta[];
@@ -530,7 +548,10 @@ async function addScratchpad(document: PDFDocument, options: AnnotationOptions, 
   for (const target of targets) {
     options.signal?.throwIfAborted();
     const content = visibleLayerContent(options.getContent(target.id), layers);
-    const bounds = computeContentBounds(content, 12);
+    const strokeBounds = options.getStrokeBounds?.(target.id);
+    const bounds = mergeExportBounds(computeContentBounds(content, 12), strokeBounds ? {
+      minX: strokeBounds.minX - 12, minY: strokeBounds.minY - 12, maxX: strokeBounds.maxX + 12, maxY: strokeBounds.maxY + 12,
+    } : null);
     if (!bounds) continue;
     const { width, height } = area(bounds);
     const page = document.addPage([letterbox.width, letterbox.height]);
@@ -538,7 +559,7 @@ async function addScratchpad(document: PDFDocument, options: AnnotationOptions, 
     page.drawText(target.title, { x: 32, y: letterbox.height - 34, size: 12, color: color('#53607b') });
     await drawContent(document, page, content, [scale, 0, 0, scale, 32 - bounds.minX * scale, letterbox.height - 52 + bounds.minY * scale],
       { bounds, config: options.scratchpadPaper ?? canvasPaper }, undefined, layers, options.docRefCover,
-      options.pageFramePreview, options.previewLegacyWithV2, options.signal);
+      options.pageFramePreview, options.previewLegacyWithV2, options.signal, undefined, options.getStrokeSource?.(target.id));
   }
 }
 
@@ -627,12 +648,13 @@ export async function generateAnnotatedPdf(
         }
       }
       const transform = pageTransform(page);
-      const content = visibleLayerContent(options.getContent(`pdf-page:${options.docId}:${id}`), layers);
-      extendPage(page, computeContentBounds(content), transform);
+      const targetId = `pdf-page:${options.docId}:${id}` as const;
+      const content = visibleLayerContent(options.getContent(targetId), layers);
+      extendPage(page, mergeExportBounds(computeContentBounds(content), options.getStrokeBounds?.(targetId) ?? null), transform);
       const paperOptions = paper && opacity > 0 ? { bounds: { minX: 0, minY: 0, maxX: letterbox.width, maxY: letterbox.height },
         config: resolveVirtualPagePaper({ paper, paperConfig: undefined }), opacity } : undefined;
       await drawContent(output, page, content, transform, paperOptions, undefined, layers, options.docRefCover,
-        options.pageFramePreview, options.previewLegacyWithV2, options.signal);
+        options.pageFramePreview, options.previewLegacyWithV2, options.signal, undefined, options.getStrokeSource?.(targetId));
       options.onProgress?.(((pageIndex + 1) / selected.length) * 0.9);
     }
   } finally {
@@ -705,11 +727,12 @@ export async function generateAnnotatedDocxPdf(source: string[], options: Annota
       const png = await rasterDocxPage(source[index - 1], width, height, padding, css);
       page.drawImage(await output.embedPng(png), { width: width * scale, height: height * scale, opacity });
     }
-    const content = visibleLayerContent(options.getContent(`docx-page:${options.docId}:${index}`), layers);
+    const targetId = `docx-page:${options.docId}:${index}` as const;
+    const content = visibleLayerContent(options.getContent(targetId), layers);
     const transform: Transform = [scale, 0, 0, scale, 0, height * scale];
-    extendPage(page, computeContentBounds(content), transform);
+    extendPage(page, mergeExportBounds(computeContentBounds(content), options.getStrokeBounds?.(targetId) ?? null), transform);
     await drawContent(output, page, content, transform, undefined, undefined, layers, options.docRefCover,
-      options.pageFramePreview, options.previewLegacyWithV2, options.signal);
+      options.pageFramePreview, options.previewLegacyWithV2, options.signal, undefined, options.getStrokeSource?.(targetId));
     options.onProgress?.(((pageIndex + 1) / selected.length) * 0.9);
   }
   await addScratchpad(output, options, selected);

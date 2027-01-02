@@ -102,6 +102,35 @@ function tightBbox(strokes: Stroke[]): BBox {
 
 function hashPayload(bytes: Uint8Array): Uint8Array { return blake3(bytes, { dkLen: 16 }); }
 
+class FchkLayerHasher {
+  private readonly hashers = new Map<string, ReturnType<typeof blake3.create>>();
+  private readonly cell = new DataView(new ArrayBuffer(8));
+  private readonly lengths = new DataView(new ArrayBuffer(12));
+
+  constructor(cx: number, cy: number) {
+    this.cell.setInt32(0, cx, true);
+    this.cell.setInt32(4, cy, true);
+  }
+
+  add(layerId: string, strokeId: string, extra: Uint8Array, rowContent: Uint8Array, points: Uint8Array): void {
+    let hasher = this.hashers.get(layerId);
+    if (!hasher) {
+      hasher = blake3.create({ dkLen: 16 }).update(new Uint8Array(this.cell.buffer));
+      this.hashers.set(layerId, hasher);
+    }
+    // Hash row content independently of layer slots and offsets in the chunk container.
+    const id = encoder.encode(strokeId);
+    this.lengths.setUint32(0, id.length, true);
+    this.lengths.setUint32(4, extra.length, true);
+    this.lengths.setUint32(8, points.length, true);
+    hasher.update(new Uint8Array(this.lengths.buffer)).update(id).update(extra).update(rowContent).update(points);
+  }
+
+  finish(): ReadonlyMap<string, Uint8Array> {
+    return new Map([...this.hashers].map(([layer, hasher]) => [layer, hasher.digest()]));
+  }
+}
+
 export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = {}): EncodedFchkChunk {
   const first = strokes.find((stroke) => stroke.points.length > 0)?.points[0];
   const cx = options.cx ?? Math.floor((first?.x ?? 0) / FCHK_CHUNK_SIZE);
@@ -143,11 +172,7 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
   const view = new DataView(buffer);
   const layerHist = Array(8).fill(0) as number[];
   const layerSlots = new Map([...new Set(strokes.map((stroke) => stroke.layerId).sort())].map((layerId, index) => [layerId, Math.min(index, 7)]));
-  const layerHashers = options.hashLayers ? new Map<string, ReturnType<typeof blake3.create>>() : undefined;
-  const cell = layerHashers && new DataView(new ArrayBuffer(8));
-  cell?.setInt32(0, cx, true);
-  cell?.setInt32(4, cy, true);
-  const rowLengths = layerHashers && new DataView(new ArrayBuffer(12));
+  const layerHasher = options.hashLayers ? new FchkLayerHasher(cx, cy) : undefined;
   let pointCursor = ptOff;
   let microCursor = microOff;
   let idCursor = idPoolOff;
@@ -212,20 +237,7 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
         for (const n of [point.x, point.y, point.pressure, point.tiltX, point.tiltY, point.timestamp]) { view.setFloat64(pointCursor, n, true); pointCursor += 8; }
       }
     }
-    if (layerHashers && cell && rowLengths) {
-      let hasher = layerHashers.get(stroke.layerId);
-      if (!hasher) {
-        hasher = blake3.create({ dkLen: 16 }).update(new Uint8Array(cell.buffer));
-        layerHashers.set(stroke.layerId, hasher);
-      }
-      // Hash row content independently of layer slots and offsets in the chunk container.
-      const id = encoder.encode(stroke.id);
-      rowLengths.setUint32(0, id.length, true);
-      rowLengths.setUint32(4, extra.length, true);
-      rowLengths.setUint32(8, pointCursor - pointStart, true);
-      hasher.update(new Uint8Array(rowLengths.buffer)).update(id).update(extra).update(bytes.subarray(rowByte + 18, rowByte + 36))
-        .update(bytes.subarray(pointStart, pointCursor));
-    }
+    layerHasher?.add(stroke.layerId, stroke.id, extra, bytes.subarray(rowByte + 18, rowByte + 36), bytes.subarray(pointStart, pointCursor));
     if (microCount) {
       for (let start = 0; start < stroke.points.length; start += MICRO_BLOCK_SIZE) {
         // Include the preceding point so the bridge between two blocks can be pruned safely.
@@ -254,7 +266,7 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
   const hash = hashPayload(bytes.subarray(FCHK_HEADER_BYTES, crcOffset));
   bytes.set(hash, 40);
   view.setUint32(crcOffset, crc32c(bytes.subarray(0, crcOffset)), true);
-  const layerContentHashes = layerHashers && new Map([...layerHashers].map(([layer, hasher]) => [layer, hasher.digest()]));
+  const layerContentHashes = layerHasher?.finish();
   return { buffer, ...(layerContentHashes && { layerContentHashes }), header: { version: FCHK_VERSION, flags: EXACT_ROWS, cx, cy, shardId: options.shardId ?? 0, rowCount: strokes.length, ptCount: strokes.reduce((n, stroke) => n + stroke.points.length, 0), hilNodeCount: nodes.length, lsn: BigInt(options.lsn ?? 0), hash, chunkEpochMs, layerHist, tightBbox: box, rowOff, ptOff, hilOff, microOff, paletteOff: 0, extrasOff: extrasPoolOff } };
 }
 
@@ -432,6 +444,24 @@ function decodePoints(view: DataView, row: FchkRow, start = 0, end = row.pointCo
 
 export function decodeFchkRow(chunk: EncodedFchkChunk, index: number, row = readFchkRow(chunk, index)): Stroke {
   return { ...row.stroke, points: decodePoints(new DataView(chunk.buffer), row) };
+}
+
+export function getFchkLayerContentHashes({ header, buffer }: EncodedFchkChunk): ReadonlyMap<string, Uint8Array> {
+  const chunk = { header, buffer };
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const hasher = new FchkLayerHasher(header.cx, header.cy);
+  for (let row = 0; row < header.rowCount; row++) {
+    const { stroke, pointOffset, pointCount, mode } = readFchkRow(chunk, row);
+    const offset = header.rowOff + row * FCHK_ROW_BYTES;
+    const extrasOffset = view.getUint32(offset + 60, true);
+    const extrasStart = extrasOffset + 4;
+    const extraLength = view.getUint16(offset + 18, true) & (1 << 10) ? view.getUint32(extrasOffset, true) : 0;
+    const pointEnd = pointOffset + pointCount * (mode === 0 ? 8 : mode === 1 ? 16 : 48);
+    hasher.add(stroke.layerId, stroke.id, bytes.subarray(extrasStart, extrasStart + extraLength),
+      bytes.subarray(offset + 18, offset + 36), bytes.subarray(pointOffset, pointEnd));
+  }
+  return hasher.finish();
 }
 
 export function decodeFchkChunk(input: ArrayBuffer | Uint8Array): DecodedFchkChunk {

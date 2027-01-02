@@ -4587,6 +4587,36 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     },
     saveLocalTranscriptionsBatch: (targetId, updates) => {
       if (!canEditWorkspaceContent()) return false;
+      const chunkEngine = getChunkStoreEngineForTarget(targetId);
+      if (chunkEngine) {
+        const candidates = updates.filter(({ strokes }) => strokes.length &&
+          strokes.every(({ id, targetId: target }) => target === targetId && chunkEngine.hasStroke(id)));
+        if (!candidates.length) return false;
+        runChunkOperation(targetId, async (engine) => {
+          const accepted = new Map<string, Partial<Stroke>>();
+          const now = Date.now();
+          for (const { strokes, transcription } of candidates) {
+            const current: Stroke[] = [];
+            for (const input of strokes) {
+              if (accepted.has(input.id)) break;
+              const stroke = await engine.getStroke(input.id);
+              if (!stroke || stroke.updatedAt !== input.updatedAt || stroke.layerId !== input.layerId ||
+                !compactPointArraysEqual(stroke.points, input.points)) break;
+              current.push(stroke);
+            }
+            if (current.length !== strokes.length) continue;
+            const sanitized = sanitizeInkTranscription(transcription);
+            if (current.every(({ dirty, cluster_id, transcription: saved }) => !dirty && cluster_id === sanitized.clusterId &&
+              saved && sameValue({ ...saved, updatedAt: sanitized.updatedAt }, sanitized))) continue;
+            const updatedAt = current.reduce((stamp, stroke) => timestampAfter(stroke, `strokes:${stroke.id}`, stamp),
+              Math.max(now, sanitized.updatedAt));
+            const next = { ...sanitized, updatedAt };
+            for (const { id } of current) accepted.set(id, { transcription: next, cluster_id: next.clusterId, dirty: false, updatedAt });
+          }
+          if (accepted.size) await engine.mutateStrokes([...accepted].map(([id, patch]) => ({ id, patch })), { recordHistory: false });
+        }, false);
+        return true;
+      }
       const source = get().strokesByTarget[targetId];
       if (!source?.length || !updates.length) return false;
       const requested = new Set(updates.flatMap(({ strokes }) => [...strokes]));

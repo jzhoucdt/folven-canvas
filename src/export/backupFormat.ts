@@ -1,4 +1,6 @@
 import JSZip from 'jszip';
+import { listChunkStoreEngines } from '../boardStore/chunkClientBridge';
+import { type ChunkExportEngine, type PinnedExportTarget, withPinnedExportTargets } from '../boardStore/chunkStreamingExport';
 import { validateSelection } from '../canvas/clipboard';
 import { t } from '../i18n';
 import { MAX_PDF_MARGIN_PX } from '../pdf/margin';
@@ -7,9 +9,10 @@ import { normalizePageFrame } from '../store/pageFrames';
 import { isDockNode } from '../store/dockLayout';
 import type { WorkspaceTransfer } from '../store/workspaceTransfer';
 import { documentIdForTarget } from '../sync/syncClient';
-import type { InkDocument, InkSelection, LayerMeta, PaperConfig, SpatialAnchor, SpatialLink } from '../types/ink';
+import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, PaperConfig, SpatialAnchor, SpatialLink, Stroke } from '../types/ink';
 import { isInkosBackupFile } from '../utils/importFileClassifier';
 import { sha256Bytes } from '../utils/sha256';
+import { crc32 } from './streamingPng';
 
 export interface InkOSBackup {
   document: InkDocument;
@@ -27,6 +30,65 @@ export interface InkOSBackup {
 type BackupLayer = Omit<LayerMeta, 'opacity'> & { opacity?: number };
 const autoLayerKeys = new Set<unknown>(normalizeLayers().map(({ autoKey }) => autoKey));
 
+export const LEGACY_INKOS_V1_STROKE_CEILING = 200_000;
+
+export class LegacyInkosV1StrokeLimitError extends Error {
+  constructor(readonly strokeCount: number) {
+    super(`笔迹数 ${strokeCount} 超过旧版 v1.0 .inkos 备份的 200,000 条上限。请使用 v1.1 分块归档导出。\n`
+      + `The ${strokeCount} strokes exceed the 200,000-stroke limit for legacy v1.0 .inkos backup. Use v1.1 chunked archive export.`);
+    this.name = 'LegacyInkosV1StrokeLimitError';
+  }
+}
+
+export function assertLegacyInkosV1StrokeLimit(strokeCount: number): void {
+  if (strokeCount > LEGACY_INKOS_V1_STROKE_CEILING) throw new LegacyInkosV1StrokeLimitError(strokeCount);
+}
+
+interface ChunkBackupOptions {
+  chunkEngines?: readonly ChunkExportEngine[];
+  signal?: AbortSignal;
+}
+
+function countLegacyBackupStrokes(strokes: readonly Stroke[], chunkTargets: ReadonlySet<CanvasTargetId>): number {
+  if (!chunkTargets.size) return strokes.length;
+  let count = 0;
+  for (const stroke of strokes) if (!chunkTargets.has(stroke.targetId)) count++;
+  return count;
+}
+
+function preflightLegacyBackup(strokes: readonly Stroke[], engines: readonly ChunkExportEngine[]): void {
+  const targets = new Set(engines.map(({ targetId }) => targetId));
+  const total = engines.reduce((sum, engine) => sum + engine.getTotalLiveStrokeCount(), 0);
+  assertLegacyInkosV1StrokeLimit(total + countLegacyBackupStrokes(strokes, targets));
+}
+
+async function serializeLegacyStrokes(strokes: readonly Stroke[], targets: ReadonlyMap<CanvasTargetId, PinnedExportTarget>,
+  signal?: AbortSignal, visit?: (stroke: Stroke) => void): Promise<string> {
+  const legacyCount = countLegacyBackupStrokes(strokes, new Set(targets.keys()));
+  const chunkCount = [...targets.values()].reduce((sum, { pin }) => sum + pin.manifest.totalStrokes, 0);
+  assertLegacyInkosV1StrokeLimit(legacyCount + chunkCount);
+  const parts: string[] = ['['];
+  const append = (stroke: Stroke) => {
+    visit?.(stroke);
+    if (parts.length > 1) parts.push(',');
+    parts.push(JSON.stringify(stroke));
+  };
+  for (const stroke of strokes) if (!targets.has(stroke.targetId)) append(stroke);
+  for (const { engine, pin } of targets.values()) {
+    for await (const batch of engine.iterateChunkBatches({ pin, evict: true })) {
+      signal?.throwIfAborted();
+      for (const stroke of batch.strokes) append(stroke);
+    }
+  }
+  signal?.throwIfAborted();
+  parts.push(']');
+  return parts.join('');
+}
+
+function manifestWithStrokes(manifest: Record<string, unknown>, strokeJson: string): string {
+  return `${JSON.stringify(manifest).slice(0, -1)},"strokes":${strokeJson}}`;
+}
+
 export function belongsToDocument(targetId: string, document: Pick<InkDocument, 'id' | 'kind'>): boolean {
   if (targetId === `pdf-scratch-doc:${document.id}`) return true;
   const canvasPrefix = `workspace-canvas:${document.id}:`;
@@ -36,25 +98,37 @@ export function belongsToDocument(targetId: string, document: Pick<InkDocument, 
   return targetId.startsWith(prefix) && /^[1-9]\d*$/.test(targetId.slice(prefix.length));
 }
 
-export async function makeInkOSPackage(backup: Omit<InkOSBackup, 'layers'> & { layers: readonly BackupLayer[] }): Promise<Uint8Array<ArrayBuffer>> {
+export async function makeInkOSPackage(backup: Omit<InkOSBackup, 'layers'> & { layers: readonly BackupLayer[] },
+  options: ChunkBackupOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
   if (backup.childDocs) {
-    return makeWorkspacePackage({ ...backup, childDocs: backup.childDocs, spatialLinks: backup.spatialLinks ?? [] }, backup.sources ?? new Map());
+    return makeWorkspacePackage({ ...backup, childDocs: backup.childDocs, spatialLinks: backup.spatialLinks ?? [] }, backup.sources ?? new Map(), options);
   }
   const { document, content, layers, sourceBytes, paper = document.paperOverride ?? document.paper } = backup;
+  const engines = options.chunkEngines ?? listChunkStoreEngines().filter(({ targetId }) => belongsToDocument(targetId, document));
+  preflightLegacyBackup(content.strokes, engines);
   const frames = backup.frames ?? document.frames ?? (document.artboard && document.artboard.preset !== 'infinite' ? [document.artboard] : []);
   const grouped = new Map<string, { id: string; targetId: string; strokeIds: string[] }>();
-  for (const stroke of content.strokes) {
-    if (stroke.cluster_id === null) continue;
+  const addToCluster = (stroke: Stroke) => {
+    if (stroke.cluster_id === null) return;
     const key = `${stroke.targetId}:${stroke.cluster_id}`;
     const cluster = grouped.get(key);
     if (cluster) cluster.strokeIds.push(stroke.id);
     else grouped.set(key, { id: stroke.cluster_id, targetId: stroke.targetId, strokeIds: [stroke.id] });
-  }
-  const clusters = backup.clusters ?? document.clusters ?? [...grouped.values()];
+  };
   if (document.kind !== 'board' && (!sourceBytes || !document.sourceSha256)) throw new Error('缺少原始文档文件');
   const zip = new JSZip();
-  zip.file('manifest.json', JSON.stringify({ schemaVersion: '1.0', document, layers, paper, frames, clusters,
-    sourceSha256: document.sourceSha256, ...content, pageFrames: (content.pageFrames ?? []).map(normalizePageFrame) }));
+  const { strokes, ...objects } = content;
+  const clusterMetadata = backup.clusters ?? document.clusters;
+  const common = { schemaVersion: '1.0', document, layers, paper, frames, sourceSha256: document.sourceSha256 };
+  const pageFrames = (content.pageFrames ?? []).map(normalizePageFrame);
+  if (engines.length) {
+    const strokeJson = await withPinnedExportTargets(engines, (targets) =>
+      serializeLegacyStrokes(strokes, targets, options.signal, clusterMetadata ? undefined : addToCluster));
+    zip.file('manifest.json', manifestWithStrokes({ ...common, clusters: clusterMetadata ?? [...grouped.values()], ...objects, pageFrames }, strokeJson));
+  } else {
+    if (!clusterMetadata) for (const stroke of strokes) addToCluster(stroke);
+    zip.file('manifest.json', JSON.stringify({ ...common, clusters: clusterMetadata ?? [...grouped.values()], ...content, pageFrames }));
+  }
   if (sourceBytes && document.sourceSha256) zip.file(`source/${document.sourceSha256}.${document.kind}`, sourceBytes);
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }) as Promise<Uint8Array<ArrayBuffer>>;
 }
@@ -191,18 +265,149 @@ function sourcePaths({ document, childDocs }: WorkspaceTransfer) {
   return paths;
 }
 
-export async function makeWorkspacePackage(workspace: WorkspaceTransfer, sources: ReadonlyMap<string, Uint8Array<ArrayBuffer>>) {
+export async function makeWorkspacePackage(workspace: WorkspaceTransfer, sources: ReadonlyMap<string, Uint8Array<ArrayBuffer>>,
+  options: ChunkBackupOptions = {}) {
   validateWorkspace(workspace);
   const { document: rootDoc, childDocs, content, spatialLinks } = workspace;
   const zip = new JSZip();
-  zip.file('manifest.json', JSON.stringify({ schemaVersion: '2.0', rootDoc, childDocs, spatialLinks,
-    ...content, pageFrames: content.pageFrames.map(normalizePageFrame) }));
+  const fields = { schemaVersion: '2.0', rootDoc, childDocs, spatialLinks };
+  const pageFrames = content.pageFrames.map(normalizePageFrame);
+  const engines = options.chunkEngines ?? [];
+  if (engines.length) {
+    preflightLegacyBackup(content.strokes, engines);
+    const { strokes, ...objects } = content;
+    const strokeJson = await withPinnedExportTargets(engines, (targets) => serializeLegacyStrokes(strokes, targets, options.signal));
+    zip.file('manifest.json', manifestWithStrokes({ ...fields, ...objects, pageFrames }, strokeJson));
+  } else {
+    zip.file('manifest.json', JSON.stringify({ ...fields, ...content, pageFrames }));
+  }
   for (const [hash, path] of sourcePaths(workspace)) {
     const bytes = sources.get(hash);
     if (!bytes) throw new Error('备份缺少原始文档文件');
     zip.file(path, bytes);
   }
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }) as Promise<Uint8Array<ArrayBuffer>>;
+}
+
+/** Store immutable chunk files in ZIP entries without retaining their JS input buffers. */
+class ChunkArchiveZip {
+  private readonly files: Blob[] = [];
+  private readonly directory: Blob[] = [];
+  private offset = 0;
+  private directoryBytes = 0;
+  private needsZip64 = false;
+
+  add(path: string, bytes: Uint8Array): void {
+    const name = new TextEncoder().encode(path);
+    if (name.length > 0xffff) throw new RangeError('ZIP entry name is too long');
+    const longOffset = this.offset >= 0xffffffff;
+    const largeEntry = bytes.length >= 0xffffffff;
+    const zip64 = longOffset || largeEntry;
+    this.needsZip64 ||= zip64;
+    const checksum = crc32(bytes);
+    const localExtra = largeEntry ? 20 : 0;
+    const local = new Uint8Array(30 + name.length + localExtra);
+    const header = new DataView(local.buffer);
+    header.setUint32(0, 0x04034b50, true);
+    header.setUint16(4, zip64 ? 45 : 20, true);
+    header.setUint16(6, 0x0800, true); // UTF-8 names
+    header.setUint16(12, 33, true); // 1980-01-01
+    header.setUint32(14, checksum, true);
+    header.setUint32(18, largeEntry ? 0xffffffff : bytes.length, true);
+    header.setUint32(22, largeEntry ? 0xffffffff : bytes.length, true);
+    header.setUint16(26, name.length, true);
+    header.setUint16(28, localExtra, true);
+    local.set(name, 30);
+    if (largeEntry) {
+      const extra = 30 + name.length;
+      header.setUint16(extra, 1, true);
+      header.setUint16(extra + 2, 16, true);
+      header.setBigUint64(extra + 4, BigInt(bytes.length), true);
+      header.setBigUint64(extra + 12, BigInt(bytes.length), true);
+    }
+
+    const entryExtra = zip64 ? 4 + (largeEntry ? 16 : 0) + (longOffset ? 8 : 0) : 0;
+    const entry = new Uint8Array(46 + name.length + entryExtra);
+    const entryHeader = new DataView(entry.buffer);
+    entryHeader.setUint32(0, 0x02014b50, true);
+    entryHeader.setUint16(4, zip64 ? 45 : 20, true);
+    entry.set(local.subarray(4, 30), 6);
+    entryHeader.setUint16(30, entryExtra, true);
+    entryHeader.setUint32(42, longOffset ? 0xffffffff : this.offset, true);
+    entry.set(name, 46);
+    if (zip64) {
+      const extra = 46 + name.length;
+      entryHeader.setUint16(extra, 1, true);
+      entryHeader.setUint16(extra + 2, entryExtra - 4, true);
+      if (largeEntry) {
+        entryHeader.setBigUint64(extra + 4, BigInt(bytes.length), true);
+        entryHeader.setBigUint64(extra + 12, BigInt(bytes.length), true);
+      }
+      if (longOffset) entryHeader.setBigUint64(extra + 4 + (largeEntry ? 16 : 0), BigInt(this.offset), true);
+    }
+    // A Blob snapshots the entry so the storage read buffer can be collected.
+    this.files.push(new Blob([local, bytes as Uint8Array<ArrayBuffer>]));
+    this.directory.push(new Blob([entry]));
+    this.offset += local.length + bytes.length;
+    this.directoryBytes += entry.length;
+  }
+
+  finish(): Blob {
+    const entryCount = this.directory.length;
+    const needsZip64 = this.needsZip64 || entryCount >= 0xffff || this.offset >= 0xffffffff || this.directoryBytes >= 0xffffffff;
+    const end = new Uint8Array(22);
+    const footer = new DataView(end.buffer);
+    footer.setUint32(0, 0x06054b50, true);
+    footer.setUint16(8, needsZip64 ? 0xffff : entryCount, true);
+    footer.setUint16(10, needsZip64 ? 0xffff : entryCount, true);
+    footer.setUint32(12, needsZip64 ? 0xffffffff : this.directoryBytes, true);
+    footer.setUint32(16, needsZip64 ? 0xffffffff : this.offset, true);
+    const parts: BlobPart[] = [...this.files, ...this.directory];
+    if (needsZip64) {
+      const records = new Uint8Array(76);
+      const archiveEnd = new DataView(records.buffer);
+      archiveEnd.setUint32(0, 0x06064b50, true);
+      archiveEnd.setBigUint64(4, 44n, true);
+      archiveEnd.setUint16(12, 45, true);
+      archiveEnd.setUint16(14, 45, true);
+      archiveEnd.setBigUint64(24, BigInt(entryCount), true);
+      archiveEnd.setBigUint64(32, BigInt(entryCount), true);
+      archiveEnd.setBigUint64(40, BigInt(this.directoryBytes), true);
+      archiveEnd.setBigUint64(48, BigInt(this.offset), true);
+      archiveEnd.setUint32(56, 0x07064b50, true);
+      archiveEnd.setBigUint64(64, BigInt(this.offset + this.directoryBytes), true);
+      archiveEnd.setUint32(72, 1, true);
+      parts.push(records);
+    }
+    parts.push(end);
+    return new Blob(parts, { type: 'application/zip' });
+  }
+}
+
+export async function makeChunkedWorkspacePackage(workspace: WorkspaceTransfer, sources: ReadonlyMap<string, Uint8Array<ArrayBuffer>>,
+  engines: readonly ChunkExportEngine[], signal?: AbortSignal): Promise<Blob> {
+  validateWorkspace(workspace);
+  const { document: rootDoc, childDocs, content, spatialLinks } = workspace;
+  return withPinnedExportTargets(engines, async (targets) => {
+    const zip = new ChunkArchiveZip();
+    const chunkTargets = [...targets.values()].map(({ pin }) => pin.manifest);
+    zip.add('manifest.json', new TextEncoder().encode(JSON.stringify({ schemaVersion: '1.1', rootDoc, childDocs, spatialLinks,
+      ...content, strokes: content.strokes.filter(({ targetId }) => !targets.has(targetId)),
+      pageFrames: content.pageFrames.map(normalizePageFrame), chunkTargets })));
+    for (const [index, { engine, pin }] of [...targets.values()].entries()) {
+      for await (const { chunkKey, bytes } of engine.iterateChunkBlobs({ pin })) {
+        signal?.throwIfAborted();
+        zip.add(`chunks/${index}/${chunkKey}.fchk`, bytes);
+      }
+    }
+    for (const [hash, path] of sourcePaths(workspace)) {
+      signal?.throwIfAborted();
+      const bytes = sources.get(hash);
+      if (!bytes) throw new Error('备份缺少原始文档文件');
+      zip.add(path, bytes);
+    }
+    return zip.finish();
+  });
 }
 
 export interface BackupReadProgress {
@@ -314,6 +519,9 @@ export async function readInkOSPackage(input: BackupInput, { onProgress }: ReadI
   onProgress?.({ stage: 'reading', percent: 25 });
   const manifest: unknown = JSON.parse(await entry.async('string'));
   if (isRecord(manifest) && manifest.schemaVersion === '2.0') return readWorkspacePackage(zip, manifest, onProgress);
+  if (isRecord(manifest) && manifest.schemaVersion === '1.1') {
+    throw new Error('当前版本不支持导入 v1.1 分块归档。\nThis version cannot import v1.1 chunked archives.');
+  }
   if (!isRecord(manifest) || manifest.schemaVersion !== '1.0' || !isDocument(manifest.document)
     || !isLayers(manifest.layers) || (manifest.paper !== undefined && !isPaper(manifest.paper))
     || !Array.isArray(manifest.frames) || !Array.isArray(manifest.clusters) || manifest.sourceSha256 !== manifest.document.sourceSha256) {

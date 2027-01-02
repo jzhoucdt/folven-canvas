@@ -1,3 +1,4 @@
+import type { ChunkManifest } from '../boardStore/chunkStoreEngine';
 import type { MathResultFormat } from '../engine/mathNotes';
 import type { DockLayoutPreset, DockNode } from '../store/dockLayout';
 
@@ -615,6 +616,7 @@ export interface WorkspaceSnapshotPayload {
   rootDoc: Partial<InkDocument>;
   childDocs: InkDocument[];
   strokesByTarget: Record<string, Stroke[]>;
+  chunkManifestsByTarget?: Record<string, ChunkManifest>;
   notesByTarget: Record<string, MarkdownNote[]>;
   clipsByTarget: Record<string, PdfClipCard[]>;
   docRefsByTarget?: Record<string, DocRefCard[]>;

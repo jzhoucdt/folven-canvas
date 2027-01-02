@@ -2,6 +2,7 @@ import Dexie, { type Table } from 'dexie';
 import type { CanvasImage, CanvasPageFrame, DocRefCard, Folder, InkDocument, MarkdownNote, PdfClipCard, SpatialLink, StoredWorkspaceSnapshotEntry, Stroke, ToolSet } from '../types/ink';
 import type { SyncOperation, SyncVersion } from '../sync/syncClient';
 import type { IndexedFtsEntry } from './ftsIndex';
+import type { ChunkFtsRecord, ChunkFtsTerm } from '../boardStore/chunkFtsIndex';
 import { registerSyncOpsDirtyTracking } from './syncOpsDirty';
 import type { BoardMetaV13, ChunkBlobRow, ChunkDirectoryRow } from '../boardStore/migration';
 
@@ -54,6 +55,8 @@ export class InkOSDB extends Dexie {
   syncOps!: Table<SyncOperation, string>;
   syncVersions!: Table<SyncVersion, string>;
   ftsEntries!: Table<IndexedFtsEntry, string>;
+  chunkFts!: Table<ChunkFtsRecord, [string, string, string]>;
+  chunkFtsTerms!: Table<ChunkFtsTerm, [string, string, string, string]>;
   spatialLinks!: Table<SpatialLink, string>;
   workspaceSnapshots!: Table<StoredWorkspaceSnapshotEntry, string>;
   toolSets!: Table<ToolSet, string>;
@@ -115,6 +118,10 @@ export class InkOSDB extends Dexie {
       chunkBlobs: 'contentHash, createdAt',
       tileIndex: '[targetId+layerId+level+tx+ty], [targetId+layerId+level], lastAccessedAt',
       syncOpsV2: 'opId, documentId, [collection+entityId], [targetId+lsn]',
+    });
+    this.version(15).stores({
+      chunkFts: '[targetId+chunkKey+entryKey], [targetId+chunkKey], [targetId+clusterId], [targetId+kind], kind, docId',
+      chunkFtsTerms: '[term+targetId+chunkKey+entryKey], [targetId+chunkKey], docId',
     });
     this.syncOps = this.table('syncOpsV2');
     registerSyncOpsDirtyTracking(this);

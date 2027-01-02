@@ -36,6 +36,12 @@ export class OversizedIndex {
   get size(): number { return this.items.length; }
   get byteLength(): number { return estimatedBytes(this.items); }
 
+  snapshot(): OversizedIndex {
+    const index = new OversizedIndex();
+    index.items = this.items;
+    return index;
+  }
+
   replace(entries: OversizedEntry[]): void {
     const unique = new Map(entries.map((entry) => [entry.strokeId, { ...entry, bbox: { ...entry.bbox } }]));
     this.items = compact([...unique.values()]);

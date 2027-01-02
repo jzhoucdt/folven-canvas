@@ -4,6 +4,7 @@ import { escapeHtml, renderMarkdownAsync } from './markdown';
 import { isDarkPaper, renderPaper } from './paperRenderer';
 import { readBlobBytes, validateSelectionPng } from './selectionPngValidation';
 import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
+import type { ExportStrokeSource } from '../boardStore/chunkStreamingExport';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
@@ -55,6 +56,7 @@ export interface CopyOptions {
 }
 
 export interface SelectionRenderOptions extends CopyOptions {
+  strokeSource?: ExportStrokeSource;
   bounds?: BBox;
   scale?: number;
   strictSize?: boolean;
@@ -368,8 +370,16 @@ async function renderTiledPng(
           maxX: (colX + curW) / scale - x,
           maxY: (stripY + curH) / scale - y,
         };
-        for (const _ of drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale, tileWorldBox)) {
-          // Advance the generator to completion for each tile.
+        for (const pass of drawPreparedSelection(context, groups, prepared.assets, dark, options, coverScale, tileWorldBox,
+          undefined, options.strokeSource)) {
+          if (!pass || !options.strokeSource) continue;
+          for await (const strokes of options.strokeSource.batches(pass.layerId, pass.mask, tileWorldBox)) {
+            signal?.throwIfAborted();
+            for (const stroke of strokes) {
+              if (options.drawStroke) options.drawStroke(context, stroke, dark);
+              else drawStroke(context, stroke, dark, true, undefined, pass.opacity, false, false, options.previewLegacyWithV2);
+            }
+          }
         }
         context.restore();
 
@@ -432,13 +442,13 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
   const maxDim = Math.max(1, Math.floor(options.maxSingleCanvasDim ?? DEFAULT_MAX_SINGLE_CANVAS_DIM));
   const maxPixels = Math.max(1, Math.floor(options.maxSingleCanvasPixels ?? DEFAULT_MAX_SINGLE_CANVAS_PIXELS));
   const dark = options.darkPaper ?? (options.paper ? isDarkPaper(options.paper) : false);
-  const groups = options.layers ? groupLayerContent(selection, options.layers) : [{ content: selection, opacity: options.opacity ?? 1 }];
+  const groups = options.layers ? groupLayerContent(selection, options.layers, Boolean(options.strokeSource)) : [{ content: selection, opacity: options.opacity ?? 1 }];
 
   const targetWidth = Math.max(1, Math.ceil(width * requestedScale));
   const targetHeight = Math.max(1, Math.ceil(height * requestedScale));
   const exceedsSingleCanvas = targetWidth > maxDim || targetHeight > maxDim || targetWidth * targetHeight > maxPixels;
 
-  if (exceedsSingleCanvas && !options.fitSingleCanvas) {
+  if (options.strokeSource || (exceedsSingleCanvas && !options.fitSingleCanvas)) {
     return renderTiledPng(groups, bounds, padding, requestedScale, targetWidth, targetHeight, dark, options, coverScale);
   }
 
@@ -539,7 +549,7 @@ export function getSelectionRenderBounds(selection: InkSelection, layers?: reado
   return getSelectionBounds({ ...visible, notes: visible.notes.map((note) => note.collapsed ? { ...note, height: 32 } : note) });
 }
 
-type PaintGroup = { content: InkSelection; opacity: number };
+type PaintGroup = { content: InkSelection; opacity: number; layerId?: string };
 
 type PaintAssets = {
   images: (HTMLImageElement | null)[];
@@ -605,6 +615,7 @@ function* drawPreparedSelection(
   coverScale?: number,
   clipWorldBox?: BBox,
   shouldYield?: () => boolean,
+  strokeSource?: ExportStrokeSource,
 ) {
   const colors = dark ? { surface: '#17181B', header: '#1D1E22', text: '#ECEDEF', border: '#34363D' }
     : { surface: '#FFFFFF', header: '#F6F6F8', text: '#16171A', border: '#D5D7DE' };
@@ -758,7 +769,7 @@ function* drawPreparedSelection(
     overview?.flush();
   }
 
-  for (const [groupIndex, { content, opacity }] of groups.entries()) {
+  for (const [groupIndex, { content, opacity, layerId }] of groups.entries()) {
     const objects = [...content.images, ...content.clips];
     for (const [index, object] of objects.entries()) {
       if (shouldYield?.()) yield;
@@ -772,6 +783,7 @@ function* drawPreparedSelection(
       drawCard(card, assets[groupIndex].covers[index], opacity);
     }
     yield* drawStrokes(content.strokes, opacity, false);
+    if (strokeSource && layerId !== undefined) yield { layerId, opacity, mask: false };
     for (const [index, note] of content.notes.entries()) {
       if (shouldYield?.()) yield;
       const noteHeight = note.collapsed ? 32 : note.height;
@@ -780,8 +792,9 @@ function* drawPreparedSelection(
     }
   }
 
-  for (const { content, opacity } of groups) {
+  for (const { content, opacity, layerId } of groups) {
     yield* drawStrokes(content.strokes, opacity, true);
+    if (strokeSource && layerId !== undefined) yield { layerId, opacity, mask: true };
   }
 }
 function textFromSelection(selection: InkSelection) {

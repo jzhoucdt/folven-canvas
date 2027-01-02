@@ -1,5 +1,15 @@
 import Dexie, { type Table } from 'dexie';
-import { inkDb, type InkOSDB } from '../db/inkDb';
+import { type ClientChunkStoreEngine, enqueueChunkTargetOperation, getChunkStoreEngineForTarget, listChunkStoreEngines } from '../boardStore/chunkClientBridge';
+import { ChunkStoreEngine, type ChunkManifest } from '../boardStore/chunkStoreEngine';
+import {
+  captureChunkSnapshot, chunkSnapshotEntriesInBounds, type ChunkSnapshotBlobStore, readChunkSnapshotTile, restoreChunkSnapshot,
+  workspaceChunkSnapshotBlobPrefix,
+} from '../boardStore/chunkTimeMachine';
+import type { ChunkViewportSource } from '../boardStore/chunkViewportRenderer';
+import { FCHK_CHUNK_SIZE } from '../boardStore/fchkCodec';
+import type { TileDependencyHash } from '../boardStore/merkleMipmap';
+import { accountCacheBlocked, isAccountRecordVisible } from '../db/accountSessionGuard';
+import { inkDb, type InkOSDB, personalInkDb } from '../db/inkDb';
 import { deferDuringWritingFreeze } from '../runtime/writingFreeze';
 import { useCollabStore } from './collabStore';
 import { createSyncClient, createSyncOperation, documentIdForTarget, type SyncConfig, type SyncOperation } from '../sync/syncClient';
@@ -21,7 +31,7 @@ import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { readEntitySyncTimestamps } from '../sync/entitySyncTimestamps';
 import { cloudDocumentSources, isLocalOnlyDocument, isTrashedDocument } from '../sync/workspaceBlobReferences';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
-import { readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { readTargetRows, readTargetStrokes, workspaceContainsTarget, workspaceContentScope } from '../db/workspaceContent';
 import { toPlainStroke } from '../engine/compactStrokeStore';
 
 export const AUTO_SNAPSHOT_MAX_COUNT = 40;
@@ -67,35 +77,91 @@ async function rowsForWorkspace<T extends TargetEntity>(
 
 function groupByTarget<T extends TargetEntity>(rows: readonly T[]): Record<string, T[]> {
   const groups: Record<string, T[]> = {};
-  for (const row of rows) (groups[row.targetId] ??= []).push(row);
+  for (const row of rows) {
+    const group = groups[row.targetId] ??= [];
+    group.push(row);
+  }
   return groups;
 }
 
-async function workspacePayload(root: InkDocument, exactLiveRows = false, db: InkOSDB = inkDb): Promise<WorkspaceSnapshotPayload> {
-  const childDocs = (await db.documents.where('parentWorkspaceId').equals(root.id).toArray())
-    .filter(({ id }) => id !== root.id);
+async function readSnapshotChildren(db: InkOSDB, workspaceId: string): Promise<InkDocument[]> {
+  return (await db.documents.where('parentWorkspaceId').equals(workspaceId).toArray()).filter(({ id }) => id !== workspaceId);
+}
+
+async function workspacePayload(root: InkDocument, exactLiveRows = false, db: InkOSDB = inkDb, engines = listChunkStoreEngines()) {
+  const childDocs = await readSnapshotChildren(db, root.id);
   const docIds = new Set([root.id, ...childDocs.map(({ id }) => id)]);
   const canvasTargets = snapshotCanvasTargets(root);
   const contentScope = workspaceContentScope(root.id, [root, ...childDocs], root);
+  const chunkEngines = engines.filter(({ targetId }) => workspaceContainsTarget(contentScope, targetId));
+  const legacyScope = chunkEngines.length
+    ? { ...contentScope, excludeTargets: new Set(chunkEngines.map(({ targetId }) => targetId)) }
+    : contentScope;
   const [strokes, notes, clips, images, docRefs, pageFrames, spatialLinks] = await Promise.all([
-    exactLiveRows ? readTargetRows(db.strokes, contentScope) : readTargetStrokes(db, contentScope),
+    exactLiveRows ? readTargetRows(db.strokes, legacyScope) : readTargetStrokes(db, legacyScope),
     rowsForWorkspace(db.notes, root.id, docIds, canvasTargets),
     rowsForWorkspace(db.clips, root.id, docIds, canvasTargets), rowsForWorkspace(db.images, root.id, docIds, canvasTargets),
     rowsForWorkspace(db.docRefs, root.id, docIds, canvasTargets),
     rowsForWorkspace(db.pageFrames, root.id, docIds, canvasTargets),
     db.spatialLinks.where('workspaceId').equals(root.id).toArray(),
   ]);
-  return {
+  const payload: WorkspaceSnapshotPayload = {
     rootDoc: { id: root.id, ...rootSnapshotFields(root) }, childDocs,
     strokesByTarget: groupByTarget(strokes), notesByTarget: groupByTarget(notes),
     clipsByTarget: groupByTarget(clips), imagesByTarget: groupByTarget(images), docRefsByTarget: groupByTarget(docRefs),
     pageFramesByTarget: groupByTarget(pageFrames), spatialLinks,
   };
+  return { payload, chunkEngines };
+}
+
+async function assertChunkWorkspaceAccess(db: InkOSDB, workspaceId: string): Promise<void> {
+  assertActiveSnapshotDb(db);
+  const root = await getRoot(workspaceId, db);
+  if (db === personalInkDb && (accountCacheBlocked() || !isAccountRecordVisible(root, useInkStore.getState().workspaceSettings))) {
+    throw new Error('The snapshot workspace is unavailable to the active account');
+  }
+}
+
+function snapshotChunkBlobStore(db: InkOSDB, workspaceId: string): ChunkSnapshotBlobStore {
+  const prefix = workspaceChunkSnapshotBlobPrefix(workspaceId);
+  return {
+    has: async (hash) => (await db.chunkBlobs.where(':id').equals(prefix + hash).count()) > 0,
+    read: async (hash) => {
+      return db.transaction('r', db.documents, db.chunkBlobs, async () => {
+        await assertChunkWorkspaceAccess(db, workspaceId);
+        const row = await db.chunkBlobs.get(prefix + hash);
+        return row && new Uint8Array(row.data);
+      });
+    },
+    write: (hash, bytes) => db.transaction('rw', db.documents, db.chunkBlobs, async () => {
+      await assertChunkWorkspaceAccess(db, workspaceId);
+      await db.chunkBlobs.put({ contentHash: prefix + hash, data: new Uint8Array(bytes).buffer, createdAt: Date.now() });
+    }),
+  };
+}
+
+async function captureWorkspaceChunkManifests(db: InkOSDB, workspaceId: string, engines: readonly ClientChunkStoreEngine[]) {
+  const manifests: Record<string, ChunkManifest> = {};
+  if (!engines.length) return manifests;
+  await assertChunkWorkspaceAccess(db, workspaceId);
+  const blobStore = snapshotChunkBlobStore(db, workspaceId);
+  for (const engine of engines) {
+    assertActiveSnapshotDb(db);
+    if (getChunkStoreEngineForTarget(engine.targetId) !== engine) throw new Error(`Chunk target changed during snapshot: ${engine.targetId}`);
+    manifests[engine.targetId] = await captureChunkSnapshot(engine, blobStore);
+  }
+  return manifests;
+}
+
+async function addChunkManifests(db: InkOSDB, workspaceId: string, { payload, chunkEngines }: Awaited<ReturnType<typeof workspacePayload>>) {
+  if (!chunkEngines.length) return payload;
+  return { ...payload, chunkManifestsByTarget: await captureWorkspaceChunkManifests(db, workspaceId, chunkEngines) };
 }
 
 function summarize(payload: WorkspaceSnapshotPayload, previous?: SnapshotSummary): SnapshotSummary {
   const count = (items: Record<string, readonly TargetEntity[]>) => Object.values(items).reduce((total, rows) => total + rows.length, 0);
-  const totalStrokes = count(payload.strokesByTarget);
+  const totalStrokes = count(payload.strokesByTarget) + Object.values(payload.chunkManifestsByTarget ?? {})
+    .reduce((sum, manifest) => sum + manifest.totalStrokes, 0);
   const totalNotes = count(payload.notesByTarget);
   const totalClips = count(payload.clipsByTarget);
   const totalDocRefs = count(payload.docRefsByTarget ?? {});
@@ -237,7 +303,7 @@ async function saveSnapshot(workspaceId: string, kind: SnapshotKind, payload: Wo
   return snapshot;
 }
 
-async function getRoot(workspaceId: string, db: InkOSDB = inkDb): Promise<InkDocument> {
+async function getRoot(workspaceId: string, db: InkOSDB = inkDb) {
   const root = await db.documents.get(workspaceId);
   if (!root || root.parentWorkspaceId) throw new Error('工作区不存在');
   return root;
@@ -314,10 +380,12 @@ async function encodeAndCommitSnapshot(
 
   for (;;) {
     assertActiveSnapshotDb(db);
-    const outcome = await db.transaction('rw', historyTables(db), async (): Promise<
+    const tables = payload.chunkManifestsByTarget ? [...historyTables(db), db.documents] : historyTables(db);
+    const outcome = await db.transaction('rw', tables, async (): Promise<
       PreparedCommitOutcome | { status: 'needs-latest-hash'; latest: SnapshotMetadataRow }
     > => {
       assertActiveSnapshotDb(db);
+      if (payload.chunkManifestsByTarget) await assertChunkWorkspaceAccess(db, workspaceId);
       const currentExisting = await readWorkspaceSnapshotMetadata(workspaceId, db);
       const latest = currentExisting[0];
       if (minIntervalMs !== undefined && latest && Date.now() - latest.createdAt < minIntervalMs) {
@@ -360,14 +428,15 @@ async function encodeAndCommitSnapshot(
 export async function captureWorkspaceSnapshot(workspaceId: string, kind: SnapshotKind, label?: string): Promise<WorkspaceSnapshot> {
   await flushWorkspaceWrites();
   const db = inkDb;
-  const { payload, existing } = await db.transaction('r', snapshotTables(db), async () => {
+  const { workspaceData, existing } = await db.transaction('r', snapshotTables(db), async () => {
     const root = await getRoot(workspaceId, db);
     const [workspaceData, snapshots] = await Promise.all([
       workspacePayload(root, false, db),
       readWorkspaceSnapshotMetadata(workspaceId, db),
     ]);
-    return { payload: workspaceData, existing: snapshots };
+    return { workspaceData, existing: snapshots };
   });
+  const payload = await addChunkManifests(db, workspaceId, workspaceData);
   const outcome = await encodeAndCommitSnapshot(db, workspaceId, kind, payload, existing, label);
   const snapshot = outcome.status === 'committed'
     ? outcome.snapshot
@@ -506,6 +575,8 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
       const current = await db.workspaceSnapshots.get(stored.id);
       if (!current || current.cloudOnly || current.kind === 'auto') return;
       const decoded = await decodeStoredWorkspaceSnapshot(current);
+      // The disk snapshot protocol transfers JSON and does not transfer chunk blobs.
+      if (Object.keys(decoded.payload.chunkManifestsByTarget ?? {}).length) return;
       const payload = await dehydrateSnapshotPayload(decoded.payload);
       const next = { ...decoded, payload: stripSnapshotPayload(payload) };
       const encoded = await encodeStoredWorkspaceSnapshot(next, JSON.stringify(next.payload));
@@ -594,6 +665,76 @@ export async function loadWorkspaceSnapshot(snapshot: WorkspaceSnapshotEntry): P
 
 export async function previewWorkspaceSnapshot(snapshot: WorkspaceSnapshotEntry): Promise<WorkspaceSnapshot> {
   return rehydrateWorkspaceSnapshot(await loadWorkspaceSnapshot(snapshot));
+}
+
+interface ChunkPreviewOptions {
+  workspaceId: string;
+  live?: ClientChunkStoreEngine;
+  knownLayers: ReadonlySet<string>;
+  resolveLayer(stroke: Stroke): string;
+  strokeVisible(stroke: Stroke): boolean;
+  strokeOpacity(stroke: Stroke): number;
+  addedColor: string;
+  removedColor: string;
+}
+
+export function createTimeMachineChunkViewport(snapshot: ChunkManifest, options: ChunkPreviewOptions): ChunkViewportSource {
+  const { live, knownLayers, resolveLayer, strokeVisible, strokeOpacity, addedColor, removedColor } = options;
+  const blobStore = snapshotChunkBlobStore(inkDb, options.workspaceId);
+  let current: ChunkManifest | undefined;
+  const getLiveManifest = () => {
+    if (live && current?.committedRev !== live.currentLsn) current = live.getChunkManifest();
+    return current;
+  };
+  const sourceLayers = (manifest: ChunkManifest, layers?: readonly string[]) => layers &&
+    Object.keys(manifest.layerCounts).filter((id) => layers.includes(id) || !knownLayers.has(id));
+  const tint = (stroke: Stroke, color: string, opacity: number): Stroke => ({ ...stroke, brush: { ...stroke.brush, color, opacity } });
+  const present = (rows: Stroke[], layers?: readonly string[]) => rows.flatMap((stroke) => {
+    const layer = resolveLayer(stroke);
+    if (!strokeVisible(stroke) || (layers && !layers.includes(layer))) return [];
+    const opacity = strokeOpacity(stroke);
+    return [layer === stroke.layerId && opacity === 1 ? stroke : {
+      ...stroke, layerId: layer, brush: { ...stroke.brush, opacity: stroke.brush.opacity * opacity },
+    }];
+  });
+  return {
+    targetId: snapshot.targetId,
+    get strokeCount() { return Math.max(snapshot.totalStrokes, live?.strokeCount ?? 0); },
+    get currentLsn() { return live?.currentLsn ?? snapshot.committedRev; },
+    subscribeTileChanges: (listener) => live?.subscribeTileChanges(listener) ?? (() => {}),
+    getTileDependencies(bounds, layerId) {
+      const chunkContentHashes: TileDependencyHash[] = [];
+      const oversizedFragmentHashes: TileDependencyHash[] = [];
+      for (const [, entry] of chunkSnapshotEntriesInBounds(snapshot, bounds, sourceLayers(snapshot, [layerId]))) {
+        chunkContentHashes.push(entry.contentHash);
+      }
+      const liveManifest = getLiveManifest();
+      if (live && liveManifest) {
+        for (const id of sourceLayers(liveManifest, [layerId]) ?? []) {
+          const deps = live.getTileDependencies(bounds, id);
+          for (const hash of deps.chunkContentHashes) chunkContentHashes.push(hash);
+          for (const hash of deps.oversizedFragmentHashes) oversizedFragmentHashes.push(hash);
+        }
+      }
+      return { chunkContentHashes, oversizedFragmentHashes };
+    },
+    async queryTileDrawList(bounds, layers) {
+      const oldLayers = sourceLayers(snapshot, layers);
+      const liveManifest = getLiveManifest();
+      if (!live || !liveManifest) return present(await readChunkSnapshotTile(snapshot, bounds, blobStore, oldLayers), layers);
+      const isChanged = (key: string) => snapshot.chunks[key]?.contentHash !== liveManifest.chunks[key]?.contentHash;
+      const isChangedStroke = ({ points }: Stroke) => {
+        const cx = Math.floor((points[0]?.x ?? 0) / FCHK_CHUNK_SIZE);
+        const cy = Math.floor((points[0]?.y ?? 0) / FCHK_CHUNK_SIZE);
+        return isChanged(`${cx},${cy}`);
+      };
+      const saved = await readChunkSnapshotTile(snapshot, bounds, blobStore, oldLayers, isChanged);
+      const currentRows = await live.queryTileDrawList(bounds, sourceLayers(liveManifest, layers));
+      const { addedIds, removedStrokes } = computeTargetStrokeDiff(currentRows.filter(isChangedStroke), saved);
+      return present([...removedStrokes.map((stroke) => tint(stroke, removedColor, 0.72)),
+        ...currentRows.map((stroke) => addedIds.has(stroke.id) ? tint(stroke, addedColor, 0.45) : stroke)], layers);
+    },
+  };
 }
 
 type Entity = { id: string };
@@ -747,15 +888,28 @@ async function restoreSnapshotInBatches(
   if (!requestedStored || requestedStored.workspaceId !== workspaceId) throw new Error('工作区快照不存在');
   const requested = requestedStored.cloudOnly ? requestedStored : await decodeStoredWorkspaceSnapshot(requestedStored);
   checkRestoreActive();
-  if (requested.cloudOnly) await loadWorkspaceSnapshot(requested);
+  const requestedSnapshot = requested.cloudOnly ? await loadWorkspaceSnapshot(requested) : requested;
   checkRestoreActive();
-  const { safetySnapshot, plans } = await db.transaction('rw', [...snapshotTables(db), db.syncOps, db.syncVersions], async () => {
+  const registered = listChunkStoreEngines();
+  const chunkEngines = registered.length ? await db.transaction('r', db.documents, async () => {
+    const root = await getRoot(workspaceId, db);
+    const liveScope = workspaceContentScope(workspaceId, [root, ...await readSnapshotChildren(db, workspaceId)], root);
+    const saved = requestedSnapshot.payload;
+    const savedIds = new Set([workspaceId, ...saved.childDocs.filter((row) => row.parentWorkspaceId === workspaceId).map(({ id }) => id)]);
+    const savedCanvasTargets = snapshotCanvasTargets(saved.rootDoc);
+    return registered.filter(({ targetId }) => workspaceContainsTarget(liveScope, targetId) ||
+      savedCanvasTargets.has(targetId) || targetBelongsToWorkspace(targetId, workspaceId, savedIds));
+  }) : [];
+  const liveManifests = await captureWorkspaceChunkManifests(db, workspaceId, chunkEngines);
+  const blobStore = snapshotChunkBlobStore(db, workspaceId);
+  const { safetySnapshot, plans, chunkPlans } = await db.transaction('rw', [...snapshotTables(db), db.syncOps, db.syncVersions], async () => {
     checkRestoreActive();
     const [stored, root] = await Promise.all([db.workspaceSnapshots.get(snapshotId), getRoot(workspaceId)]);
     const snapshot = stored && !stored.cloudOnly ? await decodeStoredWorkspaceSnapshot(stored) : stored;
     if (!snapshot || snapshot.cloudOnly || snapshot.workspaceId !== workspaceId) throw new Error('工作区快照不存在');
     checkRestoreActive();
-    const live = await workspacePayload(root, true);
+    const { payload: live } = await workspacePayload(root, true, db, chunkEngines);
+    if (chunkEngines.length) live.chunkManifestsByTarget = liveManifests;
     checkRestoreActive();
     const saved = stripSnapshotPayload(await rehydrateSnapshotPayload(snapshot.payload));
     const restoredChildren = [...new Map(saved.childDocs.map((row) => [row.id, row])).values()]
@@ -768,6 +922,25 @@ async function restoreSnapshotInBatches(
       (!liveCanvasTargets.has(pageTargetId) && !targetBelongsToWorkspace(pageTargetId, workspaceId, liveIds)))) {
       throw new Error('页面不属于此工作区');
     }
+    const inScope = (targetId: CanvasTargetId) => scope === 'page' ? targetId === pageTargetId
+      : liveCanvasTargets.has(targetId) || savedCanvasTargets.has(targetId)
+      || targetBelongsToWorkspace(targetId, workspaceId, liveIds) || targetBelongsToWorkspace(targetId, workspaceId, savedIds);
+    const savedManifests = saved.chunkManifestsByTarget ?? {};
+    const chunkTargets = new Set(chunkEngines.map(({ targetId }) => targetId));
+    for (const manifest of Object.values(savedManifests)) {
+      if (inScope(manifest.targetId) && !chunkTargets.has(manifest.targetId)) {
+        throw new Error(`Load the chunked canvas before restoring its snapshot: ${manifest.targetId}`);
+      }
+    }
+    const chunkPlans = chunkEngines.filter(({ targetId }) => inScope(targetId)).map((engine) => {
+      const { targetId } = engine;
+      const before = liveManifests[targetId];
+      const after = savedManifests[targetId];
+      if (!after && saved.strokesByTarget[targetId]?.length) {
+        throw new Error(`The legacy snapshot cannot be restored while the chunked canvas is active: ${targetId}`);
+      }
+      return { engine, before, after: after ?? new ChunkStoreEngine({ targetId }).getChunkManifest() };
+    });
     checkRestoreActive();
     const safety = await saveSnapshot(workspaceId, 'safety', live);
     const timestamp = [...live.childDocs, ...restoredChildren].reduce((latest, doc) => Math.max(latest, doc.updatedAt + 1),
@@ -785,7 +958,8 @@ async function restoreSnapshotInBatches(
     const contentDocument = (row: TargetEntity) => documentIdForTarget(row.targetId);
     const annotations = await Promise.all([
       planAnnotationRestore(db, 'strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument, toPlainStroke),
+        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets).filter(({ targetId }) => !chunkTargets.has(targetId)),
+        timestamp, contentDocument, toPlainStroke),
       planAnnotationRestore(db, 'notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
         scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
       planAnnotationRestore(db, 'clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),
@@ -805,10 +979,27 @@ async function restoreSnapshotInBatches(
         (row) => ({ ...row, updatedAt: timestamp, syncState: root.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const, syncError: undefined }))] : []),
       ...annotations,
     ];
-    return { safetySnapshot: safety, plans };
+    return { safetySnapshot: safety, plans, chunkPlans };
   });
 
   const committed: { batch: RestoreBatch; table: Table }[] = [];
+  const committedChunks: { engine: ClientChunkStoreEngine; before: ChunkManifest; revision: number }[] = [];
+  async function applyChunkPlan(engine: ClientChunkStoreEngine, manifest: ChunkManifest, expectedRev: number, abortable = true) {
+    const revision = await enqueueChunkTargetOperation(engine.targetId, async (current) => {
+      if (current !== engine) throw new Error(`Chunk target changed during restore: ${engine.targetId}`);
+      if (abortable) checkRestoreActive();
+      else assertActiveSnapshotDb(db);
+      await restoreChunkSnapshot(engine, manifest, {
+        read: (hash) => {
+          if (abortable) checkRestoreActive();
+          return blobStore.read(hash);
+        },
+      }, expectedRev);
+      return engine.currentLsn;
+    }, false);
+    if (revision === undefined) throw new Error(`Chunk target was closed during restore: ${engine.targetId}`);
+    return revision;
+  }
   try {
     for (const { collection, table, total, batches } of plans) {
       let processed = 0;
@@ -820,6 +1011,11 @@ async function restoreSnapshotInBatches(
         onProgress?.({ collection, processed, total });
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
+    }
+    for (const { engine, before, after } of chunkPlans) {
+      checkRestoreActive();
+      const revision = await applyChunkPlan(engine, after, before.committedRev);
+      if (revision !== before.committedRev) committedChunks.push({ engine, before, revision });
     }
     checkRestoreActive();
     if (committed.length) {
@@ -837,6 +1033,14 @@ async function restoreSnapshotInBatches(
   } catch (cause) {
     let rollback: 'restored' | 'failed' = 'restored';
     let rollbackProblem: unknown;
+    for (const { engine, before, revision } of committedChunks.reverse()) {
+      try {
+        await applyChunkPlan(engine, before, revision, false);
+      } catch (problem) {
+        rollback = 'failed';
+        rollbackProblem = problem;
+      }
+    }
     if (committed.length) {
       try {
         const tables = [...new Set(committed.map(({ table }) => table))];
@@ -854,7 +1058,7 @@ async function restoreSnapshotInBatches(
       scheduleWorkspaceDiskSnapshotSync(workspaceId);
       await refreshRestoredWorkspace(workspaceId, false).catch(() => undefined);
     }
-    if (!committed.length) throw cause;
+    if (!committed.length && !committedChunks.length) throw cause;
     throw new SnapshotRestoreError(cause, rollback, signal?.aborted ?? false, rollbackProblem);
   }
 
@@ -953,8 +1157,8 @@ async function captureAutomatically(workspaceId: string, state: AutoSnapshotStat
       if (!root || root.parentWorkspaceId || root.trashedAt !== null) {
         return { status: 'remove' as const };
       }
-      const payload = await workspacePayload(root, false, db);
-      return { status: 'ready' as const, payload, existing };
+      const workspaceData = await workspacePayload(root, false, db);
+      return { status: 'ready' as const, workspaceData, existing };
     });
     if (readResult.status === 'remove') {
       autoSnapshots.delete(workspaceId);
@@ -964,8 +1168,9 @@ async function captureAutomatically(workspaceId: string, state: AutoSnapshotStat
       state.nextCheckAt = readResult.nextCheckAt;
       return;
     }
+    const payload = await addChunkManifests(db, workspaceId, readResult.workspaceData);
     const outcome = await encodeAndCommitSnapshot(
-      db, workspaceId, 'auto', readResult.payload, readResult.existing, labels.auto, AUTO_SNAPSHOT_MIN_INTERVAL_MS,
+      db, workspaceId, 'auto', payload, readResult.existing, labels.auto, AUTO_SNAPSHOT_MIN_INTERVAL_MS,
     );
     if (outcome.status === 'throttled') {
       state.nextCheckAt = outcome.nextCheckAt;

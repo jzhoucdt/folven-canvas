@@ -97,8 +97,8 @@ export async function purgeLegacyPdfTextFts(): Promise<void> {
 
 /** Clear all FTS rows and PDF index markers from the local cache. */
 export async function clearPdfTextFtsCache(): Promise<void> {
-  await inkDb.transaction('rw', [inkDb.ftsEntries, inkDb.kv], async () => {
-    await inkDb.ftsEntries.clear();
+  await inkDb.transaction('rw', [inkDb.ftsEntries, inkDb.chunkFts, inkDb.chunkFtsTerms, inkDb.kv], async () => {
+    await Promise.all([inkDb.ftsEntries.clear(), inkDb.chunkFts.clear(), inkDb.chunkFtsTerms.clear()]);
     await inkDb.kv.where('key').startsWith('pdf-fts:').delete();
     await inkDb.kv.delete('fts-pdf-v2-cleaned');
   });

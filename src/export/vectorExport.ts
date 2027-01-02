@@ -1,4 +1,5 @@
 import { getSelectionBounds } from '../canvas/geometry';
+import type { ExportStrokeSource } from '../boardStore/chunkStreamingExport';
 import { groupLayerContent } from '../canvas/layerContent';
 import { escapeHtml } from '../canvas/markdown';
 import { isDarkPaper, resolvePaperBackground, resolvePaperLineColor } from '../canvas/paperRenderer';
@@ -288,12 +289,30 @@ export async function generateSvg(
   previewLegacyWithV2 = false,
   options: SvgExportOptions = {},
 ): Promise<string> {
+  const parts: string[] = [];
+  for await (const part of iterateSvg(content, bounds, paper, scale, layers, documentCover, pageFramePreview,
+    previewLegacyWithV2, options)) parts.push(part);
+  return parts.join('');
+}
+
+export async function* iterateSvg(
+  content: InkSelection,
+  bounds: BBox,
+  paper?: PaperConfig,
+  scale = 1,
+  layers?: readonly LayerMeta[],
+  documentCover?: (docId: string) => string | undefined,
+  pageFramePreview?: PageFramePreview,
+  previewLegacyWithV2 = false,
+  options: SvgExportOptions = {},
+  strokeSource?: ExportStrokeSource,
+): AsyncGenerator<string> {
   const { signal, onProgress, resolveImageSource } = options;
   signal?.throwIfAborted();
 
   const { width, height } = area(bounds);
   const dark = paper ? isDarkPaper(paper) : false;
-  const groups = groupLayerContent(content, layers);
+  const groups = groupLayerContent(content, layers, Boolean(strokeSource));
 
   // Resolve all media assets to self-contained base64 data:image/... URIs (zero blob: URLs).
   const totalMedia = groups.reduce(
@@ -307,7 +326,7 @@ export async function generateSvg(
     if (totalMedia > 0) onProgress?.((resolvedMedia / totalMedia) * 0.6);
   };
 
-  const resolvedGroups = await Promise.all(groups.map(async ({ content: groupContent, opacity }) => {
+  const resolvedGroups = await Promise.all(groups.map(async ({ content: groupContent, opacity, layerId }) => {
     signal?.throwIfAborted();
     const imagesAndClips = [...groupContent.images, ...groupContent.clips];
     const imageUris = await Promise.all(imagesAndClips.map(async (item) => {
@@ -336,7 +355,7 @@ export async function generateSvg(
       bumpMediaProgress();
       return uri;
     }));
-    return { content: groupContent, opacity, imageUris, docRefCovers, pageFrameUris };
+    return { content: groupContent, opacity, layerId, imageUris, docRefCovers, pageFrameUris };
   }));
 
   signal?.throwIfAborted();
@@ -346,6 +365,15 @@ export async function generateSvg(
   let clipIndex = 0;
   let docRefIndex = 0;
   const withOpacity = (svg: string, opacity: number) => (svg && opacity < 1 ? `<g opacity="${opacity}">${svg}</g>` : svg);
+  let renderedStrokes = 0;
+  const renderStrokes = (strokes: readonly Stroke[], opacity: number) => {
+    const markup = strokes.map((stroke) => svgStroke(stroke, opacity, dark, strokeIndex++, previewLegacyWithV2)).join('');
+    renderedStrokes += strokes.length;
+    if (strokeSource?.totalStrokes) onProgress?.(Math.min(0.99, 0.6 + 0.39 * renderedStrokes / strokeSource.totalStrokes));
+    return markup;
+  };
+
+  yield `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width * scale}" height="${height * scale}" viewBox="${bounds.minX} ${bounds.minY} ${width} ${height}">${paper ? svgPaper(paper, bounds) : ''}`;
 
   // 1. Page frames sorted globally by z (matching canvas/PNG z-order)
   const frameEntries = resolvedGroups.flatMap((group, groupIndex) =>
@@ -357,31 +385,35 @@ export async function generateSvg(
     })),
   );
   frameEntries.sort((a, b) => a.frame.z - b.frame.z || a.groupIndex - b.groupIndex);
-  const pageFramesSvg = frameEntries
+  yield frameEntries
     .map(({ frame, preview, opacity }) => withOpacity(svgPageFrame(frame, preview), opacity))
     .join('');
 
   // 2. Per-layer content: images/clips -> docRefs -> non-mask strokes -> notes (matching canvas/PNG z-order)
-  const layerArtwork = resolvedGroups.map(({ content: groupContent, opacity, imageUris, docRefCovers }) => {
+  for (const { content: groupContent, opacity, layerId, imageUris, docRefCovers } of resolvedGroups) {
     signal?.throwIfAborted();
     const imagesAndClips = [...groupContent.images, ...groupContent.clips];
     const normalStrokes = groupContent.strokes.filter((stroke) => !stroke.shape?.maskReveal);
-    return [
+    yield [
       ...imagesAndClips.map((image, index) => withOpacity(svgImage(image, imageUris[index], dark, clipIndex++), opacity)),
       ...(groupContent.docRefs ?? []).map((card, index) => withOpacity(svgDocRef(card, dark, docRefCovers[index], docRefIndex++), opacity)),
-      ...normalStrokes.map((stroke) => svgStroke(stroke, opacity, dark, strokeIndex++, previewLegacyWithV2)),
-      ...groupContent.notes.map((note) => withOpacity(svgNote(note, noteIndex++, dark), opacity)),
     ].join('');
-  }).join('');
+    yield renderStrokes(normalStrokes, opacity);
+    if (strokeSource) {
+      for await (const strokes of strokeSource.batches(layerId, false)) yield renderStrokes(strokes, opacity);
+    }
+    yield groupContent.notes.map((note) => withOpacity(svgNote(note, noteIndex++, dark), opacity)).join('');
+  }
 
   // 3. Mask-reveal strokes on top (matching canvas/PNG z-order)
-  const maskArtwork = resolvedGroups.map(({ content: groupContent, opacity }) =>
-    groupContent.strokes
-      .filter((stroke) => Boolean(stroke.shape?.maskReveal))
-      .map((stroke) => svgStroke(stroke, opacity, dark, strokeIndex++, previewLegacyWithV2))
-      .join(''),
-  ).join('');
+  for (const { content: groupContent, opacity, layerId } of resolvedGroups) {
+    yield renderStrokes(groupContent.strokes.filter((stroke) => Boolean(stroke.shape?.maskReveal)), opacity);
+    if (strokeSource) {
+      for await (const strokes of strokeSource.batches(layerId, true)) yield renderStrokes(strokes, opacity);
+    }
+  }
 
+  signal?.throwIfAborted();
   onProgress?.(1);
-  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width * scale}" height="${height * scale}" viewBox="${bounds.minX} ${bounds.minY} ${width} ${height}">${paper ? svgPaper(paper, bounds) : ''}${pageFramesSvg}${layerArtwork}${maskArtwork}</svg>`;
+  yield '</svg>';
 }

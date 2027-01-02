@@ -1,4 +1,8 @@
 import { useEffect } from 'react';
+import {
+  type ClientChunkStoreEngine, getChunkStoreEngineForTarget, listChunkStoreEngines, subscribeChunkStoreRegistrations,
+} from '../boardStore/chunkClientBridge';
+import { synchronizeChunkFts } from '../boardStore/chunkFtsIndex';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { type FtsEntry, handwritingFtsEntries, markdownFtsEntry, replaceTargetFts } from './ftsIndex';
 import { inkDb } from './inkDb';
@@ -10,7 +14,7 @@ import { enqueueLegacyStrokeIdsForCleanup } from './legacyStrokeCleanup';
 export const FTS_INDEX_DEBOUNCE_MS = 2500;
 export const FTS_INDEX_MAX_WAIT_MS = 15_000;
 
-type FtsSource = 'markdown' | 'handwriting';
+type FtsSource = 'markdown' | 'handwriting' | 'chunk-handwriting';
 
 interface PendingIndex {
   key: string;
@@ -21,6 +25,8 @@ interface PendingIndex {
   cancelDeferred?: () => void;
   running: boolean;
   pendingRerun: boolean;
+  initializeChunks?: boolean;
+  chunkKeys?: Set<string>;
 }
 
 export function useWorkspaceIndex(ready: boolean): void {
@@ -28,6 +34,7 @@ export function useWorkspaceIndex(ready: boolean): void {
     if (!ready) return;
     let disposed = false;
     const pending = new Map<string, PendingIndex>();
+    const chunkSubscriptions = new Map<CanvasTargetId, () => void>();
 
     const maybeDelete = (state: PendingIndex) => {
       if (state.running || state.pendingRerun || state.debounceTimer || state.maxWaitTimer || state.cancelDeferred) return;
@@ -49,11 +56,38 @@ export function useWorkspaceIndex(ready: boolean): void {
         return disposed || state.pendingRerun;
       };
       void (async () => {
+        if (state.source === 'chunk-handwriting') {
+          const engine = getChunkStoreEngineForTarget(state.targetId);
+          if (!engine) return;
+          const { initializeChunks, chunkKeys } = state;
+          state.initializeChunks = false;
+          state.chunkKeys = undefined;
+          let committed = false;
+          try {
+            committed = await synchronizeChunkFts(engine, {
+              keys: initializeChunks ? undefined : chunkKeys,
+              shouldContinue: () => !interrupted() && getChunkStoreEngineForTarget(state.targetId) === engine,
+            });
+            if (!committed && getChunkStoreEngineForTarget(state.targetId) === engine) state.pendingRerun = true;
+          } finally {
+            if (!committed) {
+              state.initializeChunks ||= initializeChunks;
+              if (chunkKeys) {
+                state.chunkKeys ??= new Set();
+                for (const key of chunkKeys) state.chunkKeys.add(key);
+              }
+            }
+          }
+          return;
+        }
+        const shouldContinue = () => !interrupted() &&
+          (state.source !== 'handwriting' || !getChunkStoreEngineForTarget(state.targetId));
+        if (!shouldContinue()) return;
         const current = useInkStore.getState();
         let entries: FtsEntry[];
         if (state.source === 'markdown') {
           const notes = current.notesByTarget[state.targetId] ?? await inkDb.notes.where('targetId').equals(state.targetId).toArray();
-          if (interrupted()) return;
+          if (!shouldContinue()) return;
           entries = notes.map(markdownFtsEntry);
         } else {
           let strokes = current.strokesByTarget[state.targetId];
@@ -64,13 +98,13 @@ export function useWorkspaceIndex(ready: boolean): void {
               if (hasLegacyTranscriptionStrokeIds(stroke)) legacyIds.push(stroke.id);
               streamed.push(stripLegacyTranscriptionStrokeIds(stroke));
             });
-            if (interrupted()) return;
+            if (!shouldContinue()) return;
             if (legacyIds.length) enqueueLegacyStrokeIdsForCleanup(inkDb, legacyIds);
             strokes = streamed;
           }
           entries = handwritingFtsEntries(state.targetId, strokes);
         }
-        if (!interrupted()) await replaceTargetFts(state.targetId, state.source, entries, inkDb, () => !interrupted());
+        if (shouldContinue()) await replaceTargetFts(state.targetId, state.source, entries, inkDb, shouldContinue);
       })().catch(console.error).finally(() => {
         state.running = false;
         if (disposed) return;
@@ -142,6 +176,21 @@ export function useWorkspaceIndex(ready: boolean): void {
         }, FTS_INDEX_DEBOUNCE_MS);
         state.debounceTimer = debounceTimer;
       }
+      return state;
+    };
+
+    const watchChunkEngine = (targetId: CanvasTargetId, engine?: ClientChunkStoreEngine) => {
+      chunkSubscriptions.get(targetId)?.();
+      chunkSubscriptions.delete(targetId);
+      if (!engine) return;
+      const initial = schedule(targetId, 'chunk-handwriting');
+      if (initial) initial.initializeChunks = true;
+      chunkSubscriptions.set(targetId, engine.subscribeChunkChanges((keys) => {
+        const state = schedule(targetId, 'chunk-handwriting');
+        if (!state) return;
+        state.chunkKeys ??= new Set();
+        for (const key of keys) state.chunkKeys.add(key);
+      }));
     };
 
     const update: Parameters<typeof useInkStore.subscribe>[0] = (state, previous) => {
@@ -157,6 +206,7 @@ export function useWorkspaceIndex(ready: boolean): void {
       }
       if (state.strokesByTarget !== previous.strokesByTarget) {
         for (const id of refresh([...Object.keys(state.strokesByTarget), ...Object.keys(previous.strokesByTarget)])) {
+          if (getChunkStoreEngineForTarget(id)) continue;
           if (state.strokesByTarget[id] === previous.strokesByTarget[id]) continue;
           if (evicted && !state.strokesByTarget[id]) continue;
           const before = previous.strokesByTarget[id] ?? [];
@@ -171,9 +221,14 @@ export function useWorkspaceIndex(ready: boolean): void {
       }
     };
     const unsubscribe = useInkStore.subscribe(update);
+    const unsubscribeChunks = subscribeChunkStoreRegistrations(watchChunkEngine);
+    for (const engine of listChunkStoreEngines()) watchChunkEngine(engine.targetId, engine);
     return () => {
       disposed = true;
       unsubscribe();
+      unsubscribeChunks();
+      for (const disconnect of chunkSubscriptions.values()) disconnect();
+      chunkSubscriptions.clear();
       for (const state of pending.values()) {
         if (state.debounceTimer) clearTimeout(state.debounceTimer);
         if (state.maxWaitTimer) clearTimeout(state.maxWaitTimer);

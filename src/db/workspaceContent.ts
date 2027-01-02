@@ -59,10 +59,12 @@ export function workspaceContentScope(workspaceId: string, documents: readonly I
   return { docIds, exactTargets, prefixes };
 }
 
-export type WorkspaceContentScope = ReturnType<typeof workspaceContentScope>;
+export type WorkspaceContentScope = ReturnType<typeof workspaceContentScope> & {
+  excludeTargets?: ReadonlySet<CanvasTargetId>;
+};
 
 export function workspaceContainsTarget(scope: WorkspaceContentScope, targetId: CanvasTargetId): boolean {
-  return scope.exactTargets.has(targetId) || scope.docIds.has(documentIdForTarget(targetId));
+  return !scope.excludeTargets?.has(targetId) && (scope.exactTargets.has(targetId) || scope.docIds.has(documentIdForTarget(targetId)));
 }
 
 const QUERY_CONCURRENCY = 12;
@@ -137,7 +139,10 @@ export async function forEachTargetRow<T extends { targetId: CanvasTargetId }>(
   const accept = (row: T) => {
     if (workspaceContainsTarget(scope, row.targetId)) visit(row);
   };
-  const exactTargets = [...scope.exactTargets].filter((target) => !prefixes.some((prefix) => target.startsWith(prefix)));
+  const excludedTargetSet: ReadonlySet<string> = scope.excludeTargets ?? new Set();
+  const excludedTargets = [...excludedTargetSet].sort();
+  const exactTargets = [...scope.exactTargets].filter((target) =>
+    !scope.excludeTargets?.has(target) && !prefixes.some((prefix) => target.startsWith(prefix)));
   if (!exactTargets.length && !prefixes.length) return;
 
   const activeTransaction = Dexie.currentTransaction;
@@ -146,7 +151,17 @@ export async function forEachTargetRow<T extends { targetId: CanvasTargetId }>(
     : table.db?.backendDB?.()?.transaction([table.name], 'readonly');
   if (transaction && typeof IDBKeyRange !== 'undefined') {
     const ranges = exactTargets.sort().map((target) => IDBKeyRange.only(target));
-    for (const prefix of prefixes) ranges.push(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    for (const prefix of prefixes) {
+      const end = `${prefix}\uffff`;
+      let start = prefix;
+      for (const target of excludedTargets) {
+        if (target < prefix) continue;
+        if (target >= end) break;
+        if (start < target) ranges.push(IDBKeyRange.bound(start, target, excludedTargetSet.has(start), true));
+        start = target;
+      }
+      if (start < end) ranges.push(IDBKeyRange.bound(start, end, excludedTargetSet.has(start), excludedTargetSet.has(end)));
+    }
     await visitIndexedTargetRows(transaction.objectStore(table.name).index('targetId'), ranges, accept);
     return;
   }
@@ -183,9 +198,29 @@ export async function readTargetStrokes(db: InkOSDB, scope: WorkspaceContentScop
   return [...rows.values()];
 }
 
-function readContent(scope: WorkspaceContentScope, db: typeof inkDb) {
+/** Count from the target index without deserializing any stroke geometry. */
+export async function countTargetStrokes(db: InkOSDB, scope: WorkspaceContentScope,
+  include: (row: { targetId: CanvasTargetId }) => boolean): Promise<number> {
+  const counts = await Promise.all([...scope.exactTargets].map(async (targetId) => {
+    if (scope.prefixes.some((prefix) => targetId.startsWith(prefix))
+      || !workspaceContainsTarget(scope, targetId) || !include({ targetId })) return 0;
+    return db.strokes.where('targetId').equals(targetId).count();
+  }));
+  let total = counts.reduce((sum, count) => sum + count, 0);
+  const prefixes = scope.prefixes.filter((prefix, i) => !scope.prefixes.some((other, j) => j !== i
+    && prefix.startsWith(other) && (prefix !== other || j < i)));
+  for (const prefix of prefixes) {
+    await db.strokes.where('targetId').startsWith(prefix).eachKey((key) => {
+      const targetId = key as CanvasTargetId;
+      if (workspaceContainsTarget(scope, targetId) && include({ targetId })) total++;
+    });
+  }
+  return total;
+}
+
+function readContent(scope: WorkspaceContentScope, db: typeof inkDb, excludedStrokeTargets?: ReadonlySet<CanvasTargetId>) {
   return Promise.all([
-    readTargetStrokes(db, scope),
+    readTargetStrokes(db, excludedStrokeTargets ? { ...scope, excludeTargets: excludedStrokeTargets } : scope),
     readTargetRows(db.notes, scope),
     readTargetRows(db.clips, scope),
     readTargetRows(db.images, scope),
@@ -194,11 +229,12 @@ function readContent(scope: WorkspaceContentScope, db: typeof inkDb) {
   ]);
 }
 
-export async function readWorkspaceContent(workspaceId: string, db = inkDb, knownDocuments?: readonly InkDocument[]) {
+export async function readWorkspaceContent(workspaceId: string, db = inkDb, knownDocuments?: readonly InkDocument[],
+  excludedStrokeTargets?: ReadonlySet<CanvasTargetId>) {
   const contentTables = [db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames, db.spatialLinks];
   async function readScopedContent(scope: WorkspaceContentScope) {
     const [[strokes, notes, clips, images, docRefs, pageFrames], spatialLinks] = await Promise.all([
-      readContent(scope, db),
+      readContent(scope, db, excludedStrokeTargets),
       db.spatialLinks.where('workspaceId').equals(workspaceId).toArray(),
     ]);
     return { scope, strokes, notes, clips, images, docRefs, pageFrames, spatialLinks };
@@ -215,11 +251,11 @@ export async function readWorkspaceContent(workspaceId: string, db = inkDb, know
   });
 }
 
-export function readDocumentContent(documentId: string, db = inkDb) {
+export function readDocumentContent(documentId: string, db = inkDb, excludedStrokeTargets?: ReadonlySet<CanvasTargetId>) {
   return db.transaction('r', [db.documents, db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames], async () => {
     const root = await db.documents.get(documentId);
     const scope = workspaceContentScope(documentId, [], root);
-    const [strokes, notes, clips, images, docRefs, pageFrames] = await readContent(scope, db);
+    const [strokes, notes, clips, images, docRefs, pageFrames] = await readContent(scope, db, excludedStrokeTargets);
     return { scope, strokes, notes, clips, images, docRefs, pageFrames };
   });
 }

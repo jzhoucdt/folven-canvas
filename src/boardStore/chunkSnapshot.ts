@@ -1,5 +1,7 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex } from '@noble/hashes/utils';
 import type { Stroke } from '../types/ink';
-import { type EncodedFchkChunk, type EncodeFchkOptions, encodeFchkChunk, openFchkChunk } from './fchkCodec';
+import { type EncodedFchkChunk, type EncodeFchkOptions, crc32c, encodeFchkChunk, openFchkChunk } from './fchkCodec';
 
 const TOMBSTONE_MAGIC = 0x46435453;
 const HEADER_BYTES = 12;
@@ -12,6 +14,35 @@ export interface ChunkTombstone {
 export interface ChunkSnapshot {
   live: EncodedFchkChunk;
   tombstones?: { chunk: EncodedFchkChunk; deletedAt: Float64Array };
+}
+
+/** Storage revision and write time are outside the content address. */
+export function getChunkSnapshotContentHash({ live, tombstones }: ChunkSnapshot): string {
+  const hasher = blake3.create({ dkLen: 16 });
+  // Point coordinates can be relative to the home cell. Bind its coordinates
+  // and encoding flags from the header as well as the validated FCHK payload.
+  hasher.update(new Uint8Array(live.buffer, 0, 32)).update(live.header.hash);
+  if (tombstones) {
+    hasher.update(new Uint8Array(tombstones.chunk.buffer, 0, 32)).update(tombstones.chunk.header.hash);
+    hasher.update(new Uint8Array(tombstones.deletedAt.buffer));
+  }
+  return bytesToHex(hasher.digest());
+}
+
+/** Rebase validated snapshot bytes while preserving the original FCHK rows. */
+export function rebaseChunkSnapshot(bytes: Uint8Array, lsn: number): Uint8Array {
+  const rebased = bytes.slice();
+  const view = new DataView(rebased.buffer, rebased.byteOffset, rebased.byteLength);
+  const rebaseFchk = (offset: number) => {
+    const crcOffset = offset + view.getUint32(offset + 124, true);
+    view.setBigUint64(offset + 32, BigInt(lsn), true);
+    view.setUint32(crcOffset, crc32c(rebased.subarray(offset, crcOffset)), true);
+  };
+  if (view.getUint32(0, true) === TOMBSTONE_MAGIC) {
+    rebaseFchk(HEADER_BYTES);
+    rebaseFchk(HEADER_BYTES + view.getUint32(4, true));
+  } else rebaseFchk(0);
+  return rebased;
 }
 
 /**

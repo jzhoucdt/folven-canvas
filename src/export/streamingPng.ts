@@ -144,7 +144,7 @@ export class StreamingPngEncoder {
         offset += piece.length;
       }
     }
-    this.parts.push(makePngChunk(TYPE_IDAT, payload));
+    this.parts.push(new Blob([makePngChunk(TYPE_IDAT, payload)]));
     this.pendingIdat = [];
     this.pendingIdatBytes = 0;
   }

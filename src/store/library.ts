@@ -1,10 +1,12 @@
 import Dexie, { type Transaction } from 'dexie';
+import { workspaceChunkSnapshotBlobPrefix } from '../boardStore/chunkTimeMachine';
 import { inkDb, personalInkDb, type CachedDocument, type CachedFolder, type InkOSDB, type SourceBlob } from '../db/inkDb';
 import { accountCacheBlocked, accountSessionGeneration, authenticatedAccountId, filterAccountDocuments, filterAccountFolders, hasForeignAccountCache,
   isAccountRecordVisible, prepareAccountCache } from '../db/accountSessionGuard';
 import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
-import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { countTargetStrokes, readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes,
+  workspaceContentScope } from '../db/workspaceContent';
 import { toPlainStroke } from '../engine/compactStrokeStore';
 import { generateSamplePdfBytes } from '../engine/samplePdf';
 import type { InkOSBackup } from '../export/backupFormat';
@@ -1771,7 +1773,7 @@ async function assertDocumentReadable(id?: string) {
   }
 }
 
-export async function documentContent(id: string): Promise<InkSelection> {
+export async function documentContent(id: string, excludedStrokeTargets?: ReadonlySet<CanvasTargetId>): Promise<InkSelection> {
   await store.getState().flushPersistence();
   await assertDocumentReadable(id);
   const { workspaceSettings, documents } = store.getState();
@@ -1781,7 +1783,7 @@ export async function documentContent(id: string): Promise<InkSelection> {
     const { ensureWorkspaceSynced } = await import('../sync/workspaceSync');
     await ensureWorkspaceSynced({ serverUrl, authToken, accountId }, doc?.parentWorkspaceId ?? id);
   }
-  const { strokes, notes, clips, images, docRefs, pageFrames } = await readDocumentContent(id);
+  const { strokes, notes, clips, images, docRefs, pageFrames } = await readDocumentContent(id, inkDb, excludedStrokeTargets);
   return { strokes, notes, clips, images, docRefs, pageFrames };
 }
 export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: (active: boolean) => void) {
@@ -1824,7 +1826,10 @@ export async function documentSourceForExport(doc: InkDocument, onPdfDownload?: 
 }
 
 /** Read persisted state in one transaction, even if the workspace was never opened locally. */
-export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (active: boolean) => void):
+export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (active: boolean) => void, options?: {
+  excludedStrokeTargets?: ReadonlySet<CanvasTargetId>;
+  beforeReadContent?: (document: InkDocument, childDocs: readonly InkDocument[], countLegacyStrokes: () => Promise<number>) => void | Promise<void>;
+}):
   Promise<WorkspaceTransfer & { sources: Map<string, Blob> }> {
   await store.getState().flushPersistence();
   await flushLibrary();
@@ -1843,8 +1848,14 @@ export async function workspaceTransfer(workspaceId: string, onPdfDownload?: (ac
     const config = resolveStudyWorkspace(root, documents);
     const document = { ...root, workspace: config };
     const childDocs = documents.filter((doc) => doc.parentWorkspaceId === workspaceId && doc.trashedAt === null);
-    const { strokes, images, notes, clips, docRefs, pageFrames, spatialLinks } = await readWorkspaceContent(workspaceId, inkDb, [document, ...childDocs]);
     const visible = workspaceTargetFilter(config);
+    if (options?.beforeReadContent) {
+      await options.beforeReadContent(document, childDocs, () => countTargetStrokes(inkDb, {
+        ...workspaceContentScope(workspaceId, [document, ...childDocs]), excludeTargets: options.excludedStrokeTargets,
+      }, visible));
+    }
+    const { strokes, images, notes, clips, docRefs, pageFrames, spatialLinks } = await readWorkspaceContent(workspaceId, inkDb, [document, ...childDocs],
+      options?.excludedStrokeTargets);
     const content = {
       strokes: strokes.filter(visible), images: images.filter(visible), notes: notes.filter(visible),
       clips: clips.filter(visible), docRefs: docRefs.filter(visible), pageFrames: pageFrames.filter(visible),
@@ -1992,7 +2003,7 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
   await flushLibrary();
   const documentsBeforeDelete = store.getState().documents;
   const tables = [inkDb.documents, inkDb.blobs, inkDb.blob_chunks, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.syncOps,
-    inkDb.syncVersions, inkDb.ftsEntries, inkDb.kv, inkDb.spatialLinks, inkDb.workspaceSnapshots];
+    inkDb.syncVersions, inkDb.ftsEntries, inkDb.chunkFts, inkDb.chunkFtsTerms, inkDb.kv, inkDb.spatialLinks, inkDb.workspaceSnapshots, inkDb.chunkBlobs];
   const deletedWorkspaces: string[] = [];
   await enqueue(() => inkDb.transaction('rw', tables, async () => {
     const docs = await inkDb.documents.toArray();
@@ -2019,6 +2030,8 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
       ]);
       await inkDb.spatialLinks.bulkDelete(links.map(({ id }) => id));
       await removeWorkspaceSnapshotIds(snapshots as string[]);
+      const chunkBlobKeys = await inkDb.chunkBlobs.where(':id').startsWith(workspaceChunkSnapshotBlobPrefix(root.id)).primaryKeys();
+      await inkDb.chunkBlobs.bulkDelete(chunkBlobKeys);
       deletedWorkspaces.push(root.id);
       queueDeletes(root.id, links.map((link) => createDelete('spatialLinks', root.id, link)));
     }
@@ -2041,6 +2054,8 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
       queueDeletes(doc.id, docRefLinks.map((link) => createDelete('spatialLinks', link.workspaceId, link)));
       await inkDb.documents.delete(doc.id);
       await inkDb.ftsEntries.where('docId').equals(doc.id).delete();
+      await inkDb.chunkFts.where('docId').equals(doc.id).delete();
+      await inkDb.chunkFtsTerms.where('docId').equals(doc.id).delete();
       await inkDb.kv.delete(`pdf-fts:${doc.id}`);
       queueDeletes(doc.id, [createDelete('documents', doc.id, doc)]);
       const hashes = allDocumentBlobHashes(doc);

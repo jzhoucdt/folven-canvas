@@ -1,4 +1,8 @@
 import JSZip from 'jszip';
+import { getChunkStoreEngineForTarget, listChunkStoreEngines, waitForChunkTarget } from '../boardStore/chunkClientBridge';
+import { createChunkExportSource, getChunkExportBounds, mergeExportBounds, type PinnedExportTarget, streamChunkedSvg,
+  streamChunkedTileExport, withPinnedExportTargets } from '../boardStore/chunkStreamingExport';
+import type { PinnedChunkManifest } from '../boardStore/chunkStoreEngine';
 import { dataUrl, renderBoardCoverPng, selectionPng } from '../canvas/clipboard';
 import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
@@ -8,16 +12,17 @@ import { isInteractionActive, subscribeInteractionActivity } from '../runtime/in
 import { normalizeLayers } from '../store/layers';
 import { documentContent as readDocumentContent, documentSourceForExport, workspaceTransfer } from '../store/library';
 import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
-import { resolveBoardCanvasTarget } from '../store/workspaceModel';
+import { resolveBoardCanvasTarget, workspaceTargetFilter } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
-import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
+import type { BBox, CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
 import { downloadBlob } from '../utils/downloadBlob';
-import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
+import { assertLegacyInkosV1StrokeLimit, belongsToDocument, makeChunkedWorkspacePackage, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
 import { area, computeContentBounds, generateSvg } from './vectorExport';
 
-export { makeInkOSPackage, readInkOSPackage } from './backupFormat';
+export { LEGACY_INKOS_V1_STROKE_CEILING, LegacyInkosV1StrokeLimitError, makeChunkedWorkspacePackage,
+  makeInkOSPackage, readInkOSPackage } from './backupFormat';
 export type { InkOSBackup } from './backupFormat';
 export { generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
 export { computeContentBounds, generateSvg } from './vectorExport';
@@ -41,6 +46,8 @@ export interface ExportOptions {
   scratchpad: boolean;
   range: string;
   selection?: InkSelection;
+  /** Request the v1.1 archive for chunk-backed workspaces. */
+  backupFormat?: 'chunked';
   selectedPages?: number[];
   /** Runtime focus information supplied by the workspace shell. */
   targetId?: CanvasTargetId;
@@ -97,7 +104,7 @@ const hasContent = ({ strokes, notes, images, clips, docRefs, pageFrames }: InkS
 export function getTargetContent(targetId: CanvasTargetId, includeHidden = false, layers?: readonly LayerMeta[]): InkSelection {
   const state = useInkStore.getState();
   const content = {
-    strokes: state.strokesByTarget[targetId] ?? [],
+    strokes: getChunkStoreEngineForTarget(targetId) ? [] : state.strokesByTarget[targetId] ?? [],
     notes: state.notesByTarget[targetId] ?? [],
     clips: state.clipsByTarget[targetId] ?? [],
     images: state.imagesByTarget[targetId] ?? [],
@@ -105,6 +112,16 @@ export function getTargetContent(targetId: CanvasTargetId, includeHidden = false
     pageFrames: state.pageFramesByTarget[targetId] ?? [],
   };
   return includeHidden ? content : visibleLayerContent(content, layers ? normalizeLayers(layers) : selectDocumentLayers(state, documentIdForTarget(targetId)));
+}
+
+function exportBounds(content: InkSelection, padding: number, pin: PinnedChunkManifest | undefined,
+  layers: readonly LayerMeta[]): BBox | null {
+  const strokeBounds = pin && getChunkExportBounds(pin.manifest, layers);
+  const inset = Number.isFinite(padding) ? Math.max(0, padding) : 0;
+  return mergeExportBounds(computeContentBounds(content, padding), strokeBounds ? {
+    minX: strokeBounds.minX - inset, minY: strokeBounds.minY - inset,
+    maxX: strokeBounds.maxX + inset, maxY: strokeBounds.maxY + inset,
+  } : null);
 }
 
 export async function captureBoardCover(document: InkDocument, externalSignal?: AbortSignal): Promise<string | null> {
@@ -122,16 +139,23 @@ export async function captureBoardCover(document: InkDocument, externalSignal?: 
     const layers = normalizeLayers(owner.layers ?? state.layers);
     const content = getTargetContent(targetId, false, layers);
     const artboard = targetId.startsWith('board:') ? getArtboardBounds(owner.artboard) : null;
-    const bounds = artboard ?? computeContentBounds(content, 24);
-    if (!bounds || controller.signal.aborted) return null;
-    const { width, height } = area(bounds);
-    const scale = 320 / Math.max(width, height);
-    const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, controller.signal);
-    if (controller.signal.aborted) return null;
-    const blob = await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview, signal: controller.signal });
-    if (controller.signal.aborted) return null;
-    const cover = await dataUrl(blob);
-    return controller.signal.aborted ? null : cover;
+    const engine = getChunkStoreEngineForTarget(targetId);
+    if (engine) await waitForChunkTarget(targetId);
+    return await withPinnedExportTargets(engine ? [engine] : [], async (targets) => {
+      const pin = targets.get(targetId)?.pin;
+      const bounds = artboard ?? exportBounds(content, 24, pin, layers);
+      if (!bounds || controller.signal.aborted) return null;
+      const { width, height } = area(bounds);
+      const scale = 320 / Math.max(width, height);
+      const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, controller.signal);
+      if (controller.signal.aborted) return null;
+      const renderOptions = { bounds, scale, paper, layers, pageFramePreview, signal: controller.signal };
+      const blob = engine && pin ? await streamChunkedTileExport(engine, content, { ...renderOptions, padding: 0 }, pin)
+        : await renderBoardCoverPng(content, renderOptions);
+      if (controller.signal.aborted) return null;
+      const cover = await dataUrl(blob);
+      return controller.signal.aborted ? null : cover;
+    });
   } catch {
     return null;
   } finally {
@@ -169,7 +193,8 @@ function pageOrder(document: InkDocument) {
   return document.kind === 'pdf' ? listPdfPages(document.pageCount, document.virtualPages, document.hiddenPages) : listPdfPages(document.pageCount);
 }
 
-function getPages(document: InkDocument, options: ExportOptions, order: ReturnType<typeof pageOrder>, layers: readonly LayerMeta[], contentForTarget: ContentForTarget): number[] {
+function getPages(document: InkDocument, options: ExportOptions, order: ReturnType<typeof pageOrder>, layers: readonly LayerMeta[],
+  contentForTarget: ContentForTarget, hasChunkStrokes?: (targetId: CanvasTargetId) => boolean): number[] {
   switch (options.pageScope) {
     case 'selected': return [...new Set(options.selectedPages)].filter((page) => page >= 1 && page <= order.length).sort((a, b) => a - b);
     case 'range': return parsePageRange(options.range, order.length);
@@ -179,13 +204,13 @@ function getPages(document: InkDocument, options: ExportOptions, order: ReturnTy
     }
     case 'annotated': return order.flatMap(({ id }, index) => {
       const target: CanvasTargetId = `${document.kind === 'docx' ? 'docx' : 'pdf'}-page:${document.id}:${id}`;
-      return hasContent(visibleLayerContent(contentForTarget(target), layers)) ? [index + 1] : [];
+      return hasContent(visibleLayerContent(contentForTarget(target), layers)) || hasChunkStrokes?.(target) ? [index + 1] : [];
     });
     default: return order.map((_, index) => index + 1);
   }
 }
 
-function pageContent(document: InkDocument, options: ExportOptions, order: ReturnType<typeof pageOrder>, pages: number[], contentForTarget: ContentForTarget): InkSelection {
+function pageTargets(document: InkDocument, options: ExportOptions, order: ReturnType<typeof pageOrder>, pages: number[]): CanvasTargetId[] {
   const type = document.kind === 'docx' ? 'docx-page' : 'pdf-page';
   const targets = pages.flatMap<CanvasTargetId>((page) => {
     const id = order[page - 1].id;
@@ -193,7 +218,11 @@ function pageContent(document: InkDocument, options: ExportOptions, order: Retur
     return options.scratchpad ? [pageTarget, `pdf-scratch-page:${document.id}:${id}`] : [pageTarget];
   });
   if (options.scratchpad) targets.push(`pdf-scratch-doc:${document.id}`);
-  return targets.reduce<InkSelection>((content, target) => {
+  return targets;
+}
+
+function pageContent(document: InkDocument, options: ExportOptions, order: ReturnType<typeof pageOrder>, pages: number[], contentForTarget: ContentForTarget): InkSelection {
+  return pageTargets(document, options, order, pages).reduce<InkSelection>((content, target) => {
     const { strokes, images, clips, notes, docRefs, pageFrames } = contentForTarget(target);
     content.strokes.push(...strokes);
     content.images.push(...images);
@@ -207,7 +236,8 @@ function pageContent(document: InkDocument, options: ExportOptions, order: Retur
 
 const markdownText = (text: string) => text.replace(/[\r\n]/g, ' ').replace(/[\\`*_{}\[\]<>]/g, '\\$&');
 
-function markdownZip(document: InkDocument, selection: InkSelection, layers: readonly LayerMeta[], documents: InkDocument[], title = document.title) {
+function markdownZip(document: InkDocument, selection: InkSelection, layers: readonly LayerMeta[], documents: InkDocument[],
+  title = document.title, chunkStrokeCount = 0) {
   const zip = new JSZip();
   const groups = groupLayerContent(selection, layers);
   const notes = groups.flatMap(({ content }) => content.notes).map(({ targetId, content }, index) => `## ${index + 1} · ${targetId}\n\n${content}`);
@@ -220,7 +250,7 @@ function markdownZip(document: InkDocument, selection: InkSelection, layers: rea
     zip.file(path, image[2], { base64: true });
     return [`![${kind}](${path})`];
   });
-  const strokeCount = groups.reduce((count, { content }) => count + content.strokes.length, 0);
+  const strokeCount = groups.reduce((count, { content }) => count + content.strokes.length, chunkStrokeCount);
   const summary = `笔迹 ${strokeCount} · 笔记 ${notes.length} · 附件 ${attachments.length}`;
   const refs = groups.flatMap(({ content }) => content.docRefs ?? []).map(({ titleSnapshot }) => `- ${markdownText(titleSnapshot)}`);
   const pdfTitles = new Map(documents.filter(({ kind, trashedAt }) => kind === 'pdf' && trashedAt == null).map(({ id, title }) => [id, title]));
@@ -236,9 +266,20 @@ async function exportCanvas(document: InkDocument, options: ExportOptions, layer
   contentForTarget: ContentForTarget, docRefCover: (docId: string) => string | undefined,
   focused?: Pick<FocusedExportContext, 'targetId' | 'resource' | 'ownerDoc'>,
 ): Promise<ExportFile> {
+  const targetId = focused?.targetId ?? options.targetId ?? resolveBoardCanvasTarget(document);
+  const engine = options.canvasScope === 'selection' ? undefined : getChunkStoreEngineForTarget(targetId);
+  if (!engine) return renderCanvasExport(document, targetId, options, layers, contentForTarget, docRefCover, focused);
+  await waitForChunkTarget(targetId);
+  return withPinnedExportTargets([engine], (targets) =>
+    renderCanvasExport(document, targetId, options, layers, contentForTarget, docRefCover, focused, targets.get(targetId)));
+}
+
+async function renderCanvasExport(document: InkDocument, targetId: CanvasTargetId, options: ExportOptions, layers: readonly LayerMeta[],
+  contentForTarget: ContentForTarget, docRefCover: (docId: string) => string | undefined,
+  focused?: Pick<FocusedExportContext, 'targetId' | 'resource' | 'ownerDoc'>, target?: PinnedExportTarget,
+): Promise<ExportFile> {
   const { signal, onProgress } = options;
   signal?.throwIfAborted();
-  const targetId = focused?.targetId ?? options.targetId ?? resolveBoardCanvasTarget(document);
   const state = useInkStore.getState();
   const owner = focused?.ownerDoc ?? state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
   const scratch = targetId.startsWith('pdf-scratch-');
@@ -250,31 +291,49 @@ async function exportCanvas(document: InkDocument, options: ExportOptions, layer
   const artboard = getArtboardBounds(resourceArtboard ?? legacyRootArtboard);
   if (options.canvasScope === 'selection' && !hasContent(content)) throw new Error('请先选中要导出的内容');
   if (options.canvasScope === 'artboard' && !artboard) throw new Error('当前工作区未启用画板');
-  const bounds = options.canvasScope === 'artboard' ? artboard! : computeContentBounds(content, options.padding) ?? fallbackBounds;
+  const bounds = options.canvasScope === 'artboard' ? artboard! : exportBounds(content, options.padding, target?.pin, layers) ?? fallbackBounds;
   const defaultPaper = scratch && focused?.resource?.kind !== 'canvas' ? resolveScratchpadPaper(state, owner)
     : resolveBoardPaper(state, targetId.startsWith('board:') ? owner : undefined);
   const paper = options.paper ? focused?.resource?.paperOverride ?? defaultPaper : undefined;
   const label = focused?.resource?.label ?? document.title;
   if (options.mode === 'markdown') {
-    const blob = await markdownZip(document, content, layers, state.documents, label).generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    const blob = await markdownZip(document, content, layers, state.documents, label,
+      chunkStrokeCount(target?.pin, layers)).generateAsync({ type: 'blob', compression: 'DEFLATE' });
     return { name: `${safeName(label)}-markdown.zip`, blob };
   }
   const scale = options.scale === 300 ? 300 / 96 : options.scale;
   const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, signal);
   const format = options.mode === 'annotated-pdf' ? 'pdf' : options.format;
   const previewLegacyWithV2 = state.stylusSettings.previewLegacyWithV2 ?? false;
+  const renderOptions = { bounds, scale, paper, layers, docRefCover, pageFramePreview, previewLegacyWithV2, signal, onProgress };
   let blob: Blob;
-  if (format === 'svg') blob = new Blob([await generateSvg(content, bounds, paper, scale, layers, docRefCover,
-    pageFramePreview, previewLegacyWithV2, { signal, onProgress })], { type: 'image/svg+xml' });
-  else if (format === 'pdf') blob = toBlob(await generateCanvasPdf(content, bounds, {
-    paper, scale: options.scale === 300 ? 1 : scale, imageScale: scale, layers, docRefCover, pageFramePreview,
-    previewLegacyWithV2, signal, onProgress,
-  }), 'application/pdf');
-  else {
-    blob = await selectionPng(content, { bounds, padding: 0, scale, paper, layers, docRefCover,
-      pageFramePreview, previewLegacyWithV2, dpi: options.scale === 300 ? 300 : undefined, signal, onProgress });
+  if (format === 'svg') {
+    if (target) {
+      const parts: Blob[] = [];
+      for await (const markup of streamChunkedSvg(target.engine, content, renderOptions, target.pin)) {
+        if (markup) parts.push(new Blob([markup]));
+      }
+      blob = new Blob(parts, { type: 'image/svg+xml' });
+    } else {
+      blob = new Blob([await generateSvg(content, bounds, paper, scale, layers, docRefCover,
+        pageFramePreview, previewLegacyWithV2, { signal, onProgress })], { type: 'image/svg+xml' });
+    }
+  } else if (format === 'pdf') {
+    blob = toBlob(await generateCanvasPdf(content, bounds, {
+      ...renderOptions, scale: options.scale === 300 ? 1 : scale, imageScale: scale,
+      strokeSource: target ? createChunkExportSource(target.engine, target.pin, layers, signal) : undefined,
+    }), 'application/pdf');
+  } else {
+    const pngOptions = { ...renderOptions, padding: 0, dpi: options.scale === 300 ? 300 : undefined };
+    blob = target ? await streamChunkedTileExport(target.engine, content, pngOptions, target.pin) : await selectionPng(content, pngOptions);
   }
   return { name: `${safeName(label)}.${format}`, blob };
+}
+
+function chunkStrokeCount(pin: PinnedChunkManifest | undefined, layers: readonly LayerMeta[]): number {
+  if (!pin) return 0;
+  const visibility = new Map(layers.map(({ id, visible, opacity }) => [id, visible && opacity > 0]));
+  return Object.entries(pin.manifest.layerCounts).reduce((count, [id, strokes]) => count + (visibility.get(id) !== false ? strokes : 0), 0);
 }
 
 async function sourceBytes(document: InkDocument, options: ExportOptions): Promise<Uint8Array<ArrayBuffer> | undefined> {
@@ -284,22 +343,39 @@ async function sourceBytes(document: InkDocument, options: ExportOptions): Promi
 }
 
 async function exportDocument(document: InkDocument, options: ExportOptions, focused?: FocusedExportContext): Promise<ExportFile> {
-  const { signal, onProgress } = options;
+  const { signal } = options;
   signal?.throwIfAborted();
   const title = safeName(focused?.resource?.label ?? document.title);
+  const engines = listChunkStoreEngines();
+  const excludedStrokeTargets = engines.length ? new Set(engines.map(({ targetId }) => targetId)) : undefined;
   if (options.mode === 'inkos') {
     const root = focused?.rootDoc ?? document;
-    const transfer = await workspaceTransfer(root.parentWorkspaceId ?? root.id, options.onPdfDownload);
+    let chunkEngines: typeof engines = [];
+    const transfer = await workspaceTransfer(root.parentWorkspaceId ?? root.id, options.onPdfDownload, engines.length ? {
+      excludedStrokeTargets,
+      async beforeReadContent(rootDoc, childDocs, countLegacyStrokes) {
+        const docs = [rootDoc, ...childDocs];
+        const visible = workspaceTargetFilter(rootDoc.workspace!);
+        chunkEngines = engines.filter(({ targetId }) => visible({ targetId }) && docs.some((doc) => belongsToDocument(targetId, doc)));
+        if (options.backupFormat !== 'chunked' && chunkEngines.length) {
+          const count = chunkEngines.reduce((total, engine) => total + engine.getTotalLiveStrokeCount(), 0);
+          assertLegacyInkosV1StrokeLimit(count);
+          assertLegacyInkosV1StrokeLimit(count + await countLegacyStrokes());
+        }
+      },
+    } : undefined);
     signal?.throwIfAborted();
     const sources = new Map<string, Uint8Array<ArrayBuffer>>();
     for (const [hash, blob] of transfer.sources) sources.set(hash, new Uint8Array(await blob.arrayBuffer()));
-    const bytes = await makeWorkspacePackage(transfer, sources);
-    return { name: `${safeName(transfer.document.title)}.inkos`, blob: toBlob(bytes, 'application/zip') };
+    const blob = options.backupFormat === 'chunked' && chunkEngines.length
+      ? await makeChunkedWorkspacePackage(transfer, sources, chunkEngines, signal)
+      : toBlob(await makeWorkspacePackage(transfer, sources, { chunkEngines, signal }), 'application/zip');
+    return { name: `${safeName(transfer.document.title)}.inkos`, blob };
   }
   const state = useInkStore.getState();
   const layers = normalizeLayers(document.layers ?? state.layers);
   const selectionOnly = document.kind === 'board' && options.canvasScope === 'selection';
-  const content = selectionOnly ? emptySelection : await readDocumentContent(document.id);
+  const content = selectionOnly ? emptySelection : await readDocumentContent(document.id, excludedStrokeTargets);
   signal?.throwIfAborted();
   const documentContent = () => {
     const belongs = ({ targetId }: { targetId: CanvasTargetId }) => belongsToDocument(targetId, document);
@@ -313,6 +389,25 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
     return exportCanvas(document, options, layers, contentForTarget, docRefCover, focused);
   }
   if (document.kind === 'board' && options.mode !== 'markdown') return exportCanvas(document, options, layers, contentForTarget, docRefCover, focused);
+  const documentEngines = options.canvasScope === 'selection' && document.kind === 'board' ? []
+    : engines.filter(({ targetId }) => belongsToDocument(targetId, document));
+  return withPinnedExportTargets(documentEngines, (targets) => renderDocumentExport({ document, options, focused, title, layers,
+    contentForTarget, documentContent, docRefCover, targets, state }));
+}
+
+async function renderDocumentExport({ document, options, focused, title, layers, contentForTarget, documentContent, docRefCover, targets, state }: {
+  document: InkDocument;
+  options: ExportOptions;
+  focused?: FocusedExportContext;
+  title: string;
+  layers: readonly LayerMeta[];
+  contentForTarget: ContentForTarget;
+  documentContent: () => InkSelection;
+  docRefCover: (id: string) => string | undefined;
+  targets: ReadonlyMap<CanvasTargetId, PinnedExportTarget>;
+  state: ReturnType<typeof useInkStore.getState>;
+}): Promise<ExportFile> {
+  const { signal, onProgress } = options;
   // Shelf exports can include files that have never been opened in a reader.
   const source = options.mode === 'annotated-pdf' ? await sourceBytes(document, options) : undefined;
   signal?.throwIfAborted();
@@ -325,11 +420,18 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
     document = { ...document, pageCount: pdf.getPageCount() };
   }
   const order = pageOrder(document);
-  const pages = getPages(document, focused ? { ...options, livePage: focused.livePage ?? options.livePage } : options, order, layers, contentForTarget);
+  const getStrokeBounds = (targetId: CanvasTargetId) => {
+    const pin = targets.get(targetId)?.pin;
+    return pin ? getChunkExportBounds(pin.manifest, layers) : null;
+  };
+  const pages = getPages(document, focused ? { ...options, livePage: focused.livePage ?? options.livePage } : options, order, layers,
+    contentForTarget, (targetId) => Boolean(getStrokeBounds(targetId)));
   if (options.mode === 'markdown') {
     const content = document.kind === 'board' ? options.canvasScope === 'selection' ? options.selection ?? emptySelection : documentContent()
       : pageContent(document, options, order, pages, contentForTarget);
-    const blob = await markdownZip(document, content, layers, state.documents, focused?.resource?.label ?? document.title)
+    const targetIds = document.kind === 'board' ? [...targets.keys()] : pageTargets(document, options, order, pages);
+    const count = targetIds.reduce((total, targetId) => total + chunkStrokeCount(targets.get(targetId)?.pin, layers), 0);
+    const blob = await markdownZip(document, content, layers, state.documents, focused?.resource?.label ?? document.title, count)
       .generateAsync({ type: 'blob', compression: 'DEFLATE' });
     return { name: `${title}-markdown.zip`, blob };
   }
@@ -337,8 +439,12 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
   if (!source) throw new Error(`《${document.title}》缺少原始文件`);
   const exportedContent = visibleLayerContent(pageContent(document, options, order, pages, contentForTarget), layers);
   const pageFramePreview = await loadPageFramePreviews(exportedContent.pageFrames, 2, signal);
+  const getStrokeSource = (targetId: CanvasTargetId) => {
+    const target = targets.get(targetId);
+    return target ? createChunkExportSource(target.engine, target.pin, layers, signal) : undefined;
+  };
   const annotation = { docId: document.id, pages, getContent: contentForTarget, includeScratchpad: options.scratchpad,
-    scratchpadPaper: resolveScratchpadPaper(state, document), layers, docRefCover, pageFramePreview,
+    scratchpadPaper: resolveScratchpadPaper(state, document), layers, docRefCover, pageFramePreview, getStrokeBounds, getStrokeSource,
     previewLegacyWithV2: state.stylusSettings.previewLegacyWithV2 ?? false, signal, onProgress };
   if (document.kind === 'pdf') {
     const { virtualPages, hiddenPages } = document;
@@ -353,7 +459,9 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
 }
 
 async function exportWorkspaceZip(root: InkDocument, options: ExportOptions): Promise<ExportFile> {
-  const { document, childDocs, content } = await workspaceTransfer(root.id, options.onPdfDownload);
+  const engines = listChunkStoreEngines();
+  const { document, childDocs, content } = await workspaceTransfer(root.id, options.onPdfDownload,
+    engines.length ? { excludedStrokeTargets: new Set(engines.map(({ targetId }) => targetId)) } : undefined);
   const { signal, onProgress } = options;
   signal?.throwIfAborted();
   const config = document.workspace!;

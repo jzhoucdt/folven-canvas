@@ -45,6 +45,9 @@ export interface ChunkViewportRendererOptions {
   readonly governor?: CanvasMemoryGovernor;
 }
 
+export type ChunkViewportSource = Pick<ClientChunkStoreEngine,
+  'targetId' | 'strokeCount' | 'currentLsn' | 'getTileDependencies' | 'queryTileDrawList' | 'subscribeTileChanges'>;
+
 export type ChunkViewportTileState = 'unloaded' | 'empty' | 'ready' | 'stale';
 
 interface LayerView {
@@ -151,7 +154,7 @@ export class ChunkViewportRenderer {
   private rasterizedTiles = 0;
   private coarseTilesBuilt = 0;
 
-  constructor(private readonly engine: ClientChunkStoreEngine, private readonly options: ChunkViewportRendererOptions = {}) {
+  constructor(private readonly engine: ChunkViewportSource, private readonly options: ChunkViewportRendererOptions = {}) {
     this.governor = options.governor ?? canvasMemoryGovernor;
     const getDependencies = (tile: TileCoordinate, bounds: BBox) => engine.getTileDependencies(bounds, tile.layerId);
     const rasterize = (key: TileKey, bounds: BBox, isCurrent: () => boolean) => this.rasterize(key, bounds, isCurrent);
