@@ -204,6 +204,28 @@ button.collab-presence-row[aria-pressed='true'] {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--collab-color) 16%, transparent);
 }
 
+.collab-follow-pill button[data-mode] { flex: none; }
+
+.collab-presenting-host {
+  max-width: calc(100vw - 24px);
+  flex-wrap: wrap;
+}
+
+.collab-presenting-host select {
+  pointer-events: auto;
+  min-height: 24px;
+  padding-inline: 5px;
+  border-radius: 7px;
+  color: inherit;
+  background: var(--lg-well-bg);
+  font: inherit;
+}
+
+.collab-small-screen-hint {
+  color: var(--ink-text-secondary);
+  font-weight: 400;
+}
+
 .collab-follow-pill[data-paused='true'] .collab-follow-dot {
   background: transparent;
   border: 2px solid var(--collab-color);

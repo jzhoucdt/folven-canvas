@@ -17,13 +17,13 @@ import re
 import secrets
 from threading import Lock
 import time
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from anyio import CancelScope
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.errors import ServerErrorMiddleware
 
@@ -598,6 +598,32 @@ class Point(BaseModel):
     t: FiniteFloat | None = None
 
 
+class WorldRect(BaseModel):
+    minX: FiniteFloat
+    minY: FiniteFloat
+    maxX: FiniteFloat
+    maxY: FiniteFloat
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> Self:
+        if self.maxX <= self.minX or self.maxY <= self.minY:
+            raise ValueError("World rectangle must have positive width and height")
+        return self
+
+
+class FocusPoint(BaseModel):
+    x: FiniteFloat
+    y: FiniteFloat
+
+
+class DirectorPaneInfo(BaseModel):
+    paneId: Id
+    tabId: Id | None = None
+    docId: Id | None = None
+    kind: Id
+    title: str = Field(default="", max_length=120)
+
+
 class Viewport(BaseModel):
     x: FiniteFloat
     y: FiniteFloat
@@ -612,6 +638,19 @@ class Viewport(BaseModel):
     visiblePageWidth: FiniteFloat | None = Field(default=None, gt=0)
     visiblePageHeight: FiniteFloat | None = Field(default=None, gt=0)
     paneId: Id | None = None
+    visibleWorldRect: WorldRect | None = None
+    focusPoint: FocusPoint | None = None
+    activePane: DirectorPaneInfo | None = None
+    openPanes: list[DirectorPaneInfo] | None = Field(default=None, max_length=16)
+    stagePinnedPaneId: Id | None = None
+    signalTier: Literal["strong", "medium", "weak"] | None = None
+
+    def relay_payload(self) -> dict[str, Any]:
+        payload = self.model_dump(exclude_none=True)
+        # An explicit null is the signal to release a stage pin.
+        if "stagePinnedPaneId" in self.model_fields_set:
+            payload["stagePinnedPaneId"] = self.stagePinnedPaneId
+        return payload
 
 
 class Hello(BaseModel):
@@ -684,6 +723,8 @@ class Spotlight(BaseModel):
 class FollowState(BaseModel):
     type: Literal["follow_state"]
     followingClientId: Id | None
+    effectiveScale: FiniteFloat | None = Field(default=None, gt=0, le=10)
+    viewportAspect: FiniteFloat | None = Field(default=None, gt=0.1, le=10)
 
 
 class PresentationState(BaseModel):
@@ -1017,7 +1058,10 @@ class _Room:
         if self.hub is not None:
             self.hub.publish_viewport_request(self.share["id"], requester.client_id, target_id)
 
-    def set_following(self, peer: _Participant, target_id: str | None) -> None:
+    def set_following(
+        self, peer: _Participant, target_id: str | None, *,
+        effective_scale: float | None = None, viewport_aspect: float | None = None,
+    ) -> None:
         remote_map = self._remote_peers()
         target = self.peers.get(target_id) if target_id else None
         remote_target = remote_map.get(target_id) if (target_id and target is None) else None
@@ -1040,7 +1084,12 @@ class _Room:
         peer.following_client_id = target_id
         if self.hub is not None and peer.client_id in self.peers and not peer.closing:
             self.hub.publish_peer_upsert(self.share["id"], peer)
-        self.broadcast({"type": "follow_state", "clientId": peer.client_id, "followingClientId": target_id})
+        event: dict[str, Any] = {"type": "follow_state", "clientId": peer.client_id, "followingClientId": target_id}
+        if effective_scale is not None:
+            event["effectiveScale"] = effective_scale
+        if viewport_aspect is not None:
+            event["viewportAspect"] = viewport_aspect
+        self.broadcast(event)
 
     def presence(self) -> None:
         participants = self.participants()
@@ -2425,7 +2474,9 @@ class ShareService:
             room.request_viewport(peer, parsed.targetClientId)
             return
         if isinstance(parsed, FollowState):
-            room.set_following(peer, parsed.followingClientId)
+            room.set_following(
+                peer, parsed.followingClientId, effective_scale=parsed.effectiveScale, viewport_aspect=parsed.viewportAspect,
+            )
             return
         if isinstance(parsed, PresentationState):
             if parsed.active:
@@ -2490,7 +2541,7 @@ class ShareService:
             if parsed.viewport and peer.active_target_id:
                 peer.viewport = {
                     "type": "viewport", **peer.identity(), "activeTargetId": peer.active_target_id,
-                    "viewport": parsed.viewport.model_dump(exclude_none=True), "ts": int(time.time() * 1000),
+                    "viewport": parsed.viewport.relay_payload(), "ts": int(time.time() * 1000),
                 }
                 if peer.page is not None:
                     peer.viewport["page"] = peer.page
@@ -2500,7 +2551,12 @@ class ShareService:
             if isinstance(self.hub, ShareRoomHub):
                 self.hub.publish_peer_upsert(room.share["id"], peer)
         else:
-            broadcast = {**parsed.model_dump(exclude_none=True), **peer.identity()}
+            if isinstance(parsed, ViewportUpdate):
+                payload = parsed.model_dump(exclude={"viewport"}, exclude_none=True)
+                payload["viewport"] = parsed.viewport.relay_payload()
+            else:
+                payload = parsed.model_dump(exclude_none=True)
+            broadcast = {**payload, **peer.identity()}
             frame = _encode_frame(broadcast)
             if not frame.fits:
                 self._socket_error(peer, "invalid-message", "Message exceeds the room frame size limit")

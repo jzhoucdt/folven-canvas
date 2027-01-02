@@ -17,9 +17,13 @@ class RoomSocket {
   onclose?: (event: { code: number }) => void;
   onmessage?: (event: { data: string }) => void;
   readonly frames: Array<Record<string, unknown>> = [];
+  lastSent?: string;
 
   constructor(readonly url: URL) { RoomSocket.instances.push(this); }
-  send(message: string) { this.frames.push(JSON.parse(message)); }
+  send(message: string) {
+    this.lastSent = message;
+    this.frames.push(JSON.parse(message));
+  }
   close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
   receive(data: object) { this.onmessage?.({ data: JSON.stringify(data) }); }
   open() { this.readyState = RoomSocket.OPEN; this.onopen?.(); }
@@ -466,6 +470,21 @@ describe('room socket', () => {
 });
 
 describe('room state', () => {
+  it('sends optional follow metrics and preserves the exact legacy follow frame', () => {
+    const { client, socket } = joinedRoom();
+
+    client.sendFollowState('peer');
+    expect(socket.lastSent).toBe('{"type":"follow_state","followingClientId":"peer"}');
+    client.sendFollowState('peer', { effectiveScale: 0.38, viewportAspect: 0.46 });
+    expect(socket.frames.at(-1)).toEqual({
+      type: 'follow_state', followingClientId: 'peer', effectiveScale: 0.38, viewportAspect: 0.46,
+    });
+    client.sendFollowState('peer', { viewportAspect: 0.46 });
+    expect(socket.frames.at(-1)).toEqual({ type: 'follow_state', followingClientId: 'peer', viewportAspect: 0.46 });
+    client.sendFollowState(null);
+    expect(socket.lastSent).toBe('{"type":"follow_state","followingClientId":null}');
+  });
+
   it('updates room participants on presence and clears them on disconnect', () => {
     const { client, socket } = joinedRoom();
     cleanup = bindCollabRoom(client, serverUrl, { mode: 'guest', share, token: 'public-token', participants: [] });

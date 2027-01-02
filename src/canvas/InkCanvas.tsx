@@ -60,8 +60,10 @@ import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneA
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
+import { SafeFrameOverlay } from './SafeFrameOverlay';
 import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
 import { canvasViewport, fitCanvasViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useFollowCamera } from './collabViewport';
+import type { DirectorSignalTier, FocusPoint } from './collabViewportSync';
 import { applyMatrix, applyStrokeBrushPatch, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, invertMatrix, multiplyMatrix, objectCorners,
   pointInPolygon, rotateAround, scaleAround, screen, snapRotationRadians, strokeBounds, strokeDisplayBounds, transformSelection, translate, world } from './geometry';
 import type { Camera, Matrix, Point } from './geometry';
@@ -168,6 +170,20 @@ interface Props {
   onPaperSettings?: () => void;
   onSpatialAnchorPreview?: (transforms?: readonly SpatialAnchorTransform[]) => void;
   onCaptureSubstrateRegion?: (region: BBox, signal: AbortSignal) => Promise<SelectionSubstrate | null>;
+}
+
+function minimumReportedAspect(aspects: Record<string, number>): number | undefined {
+  const reported = Object.values(aspects);
+  return reported.length ? Math.min(...reported) : undefined;
+}
+
+function latestFromPeer<T extends { clientId: string; receivedAt: number }>(items: Readonly<Record<string, T>> | undefined,
+  clientId: string): T | undefined {
+  let latest: T | undefined;
+  for (const item of Object.values(items ?? {})) {
+    if (item.clientId === clientId && (!latest || item.receivedAt >= latest.receivedAt)) latest = item;
+  }
+  return latest;
 }
 
 type Gesture =
@@ -477,10 +493,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const room = useCollabStore.getState();
     return workspaceId && room.workspaceId === workspaceId && room.connectionStatus === 'connected' ? getCollabRoomClient() : null;
   }, [workspaceId]);
+  const localFocusPoint = useRef<FocusPoint | undefined>(undefined);
+  const publishFocusPoint = useRef<(point: FocusPoint, tier: DirectorSignalTier) => void>(() => undefined);
   const sendLiveInk = useCallback((stroke: Stroke, phase: 'start' | 'move' | 'end' | 'cancel', points: readonly StrokePoint[] = []) => {
     const { kind, color, size, opacity } = stroke.brush;
     liveRoom()?.sendStrokeLive({ strokeId: stroke.id, targetId, layerId: stroke.layerId, phase, tool: stroke.shape ? 'shape' : kind, strokeColor: color, size, opacity,
       points: points.map(({ x, y, pressure, timestamp }) => ({ x, y, p: pressure, t: timestamp })) });
+    const point = points.at(-1);
+    if (point) publishFocusPoint.current(point, 'strong');
   }, [liveRoom, targetId]);
   const linkingDraft = useInkStore((s) => !finite && s.linkingDraft?.workspaceId === workspaceId ? s.linkingDraft : null);
   const reboxMode = useInkStore((s) => !finite && s.reboxingLink?.targetId === targetId);
@@ -1465,34 +1485,104 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [finite, settleCameraFrame]);
 
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
+  const presenting = useCollabStore((state) => Boolean(state.presentationMode && state.selfClientId && state.presenterClientId === state.selfClientId));
+  const stagePinnedPaneId = useCollabStore((state) => state.stagePinnedPaneId);
+  const safeFrameEnabled = useCollabStore((state) => state.safeFrameEnabled);
+  const safeFrameAspect = useCollabStore((state) => state.safeFrameAspect);
+  const minViewerAspect = useCollabStore((state) => presenting && safeFrameAspect === 'auto-min-aspect'
+    ? minimumReportedAspect(state.followerAspectsByClient) : undefined);
+  const onBroadcastStage = Boolean(presenting && (stagePinnedPaneId ? stagePinnedPaneId === paneId : collabFocused));
   useLayoutEffect(() => { roomConnectedRef.current = roomConnected; }, [roomConnected]);
   proxyBlocked.current = finite || hasSelection || Boolean(noteId || crop || pickingLinkTarget ||
     gesture.current?.kind === 'transform' || gesture.current?.kind === 'selection-outside');
   const followCamera = useCollabStore((state) => !finite && state.workspaceId === workspaceId &&
     state.followedViewport?.activeTargetId === targetId ? state.followedViewport : null);
+  const followCameraMode = useCollabStore((state) => state.followCameraMode);
+  const liveFocusPoint = useCollabStore((state) => {
+    const clientId = followCamera?.clientId;
+    if (!clientId || followCameraMode !== 'smart-focus') return undefined;
+    const laser = latestFromPeer(state.remoteLasersByTarget[targetId], clientId)?.points.at(-1);
+    const stroke = latestFromPeer(state.remoteLiveStrokesByTarget[targetId], clientId);
+    const cursor = state.remoteCursorsByTarget[targetId]?.[clientId];
+    return laser ?? (stroke?.phase !== 'cancel' ? stroke?.tail.at(-1) : undefined) ?? (cursor?.active ? cursor : undefined);
+  });
   const measuredViewport = viewport.width > 0 && viewport.height > 0;
-  const needsMeasurement = Boolean(followCamera?.viewport.visibleWidth && followCamera?.viewport.visibleHeight && !measuredViewport);
-  const followTarget = followCamera && !offscreen && !needsMeasurement ? fitCanvasViewport(followCamera.viewport, viewport) : null;
+  const needsMeasurement = Boolean(!measuredViewport && (followCamera?.viewport.visibleWorldRect ||
+    (followCamera?.viewport.visibleWidth && followCamera.viewport.visibleHeight)));
+  const followTarget = followCamera && !offscreen && !needsMeasurement
+    ? fitCanvasViewport(followCamera.viewport, viewport, { mode: followCameraMode, focusPoint: liveFocusPoint }) : null;
   useFollowCamera(followTarget ? followCamera?.clientId : undefined, followTarget, () => liveCamera.current,
     (next) => {
       cameraMotionRef.current?.cancel();
       updateCamera(next, false, Math.min(.1, followTarget?.zoom ?? .1), true);
-    }, () => Boolean(gesture.current), false, targetId);
+    }, () => Boolean(gesture.current), Boolean(followCamera?.viewport.stagePinnedPaneId), targetId);
+
+  const followPeer = roomConnected && measuredViewport && followTarget ? followCamera?.clientId : undefined;
+  const presenterZoom = followCamera?.viewport.zoom ?? 0;
+  const relativeScale = followTarget && presenterZoom > 0 ? followTarget.zoom / presenterZoom : undefined;
+  const effectiveScale = relativeScale && Math.min(10, relativeScale < .5
+    ? Math.min(.49, Math.max(.01, Math.round(relativeScale * 100) / 100)) : Math.round(relativeScale * 100) / 100);
+  const viewportAspect = measuredViewport ? Math.min(10, Math.max(.11, Math.round(viewport.width / viewport.height * 100) / 100)) : undefined;
+  const lastFollowMetrics = useRef<{ clientId: string; effectiveScale?: number; viewportAspect?: number } | null>(null);
+  useEffect(() => {
+    if (!followPeer) { lastFollowMetrics.current = null; return; }
+    const previous = lastFollowMetrics.current;
+    if (previous?.clientId === followPeer && previous.effectiveScale === effectiveScale && previous.viewportAspect === viewportAspect) return;
+    const report = () => {
+      const room = useCollabStore.getState();
+      if (room.followPaused || room.followingClientId !== followPeer || room.followedViewport?.activeTargetId !== targetId) return;
+      const client = getCollabRoomClient();
+      if (!client) return;
+      lastFollowMetrics.current = { clientId: followPeer, effectiveScale, viewportAspect };
+      client.sendFollowState(followPeer, { effectiveScale, viewportAspect });
+    };
+    if (previous?.clientId !== followPeer) { report(); return; }
+    const timer = setTimeout(report, 250);
+    return () => clearTimeout(timer);
+  }, [effectiveScale, followPeer, targetId, viewportAspect]);
+
+  const captureCanvasViewport = useCallback((signalTier?: DirectorSignalTier) => {
+    const room = useCollabStore.getState();
+    const safeFrame = room.safeFrameEnabled && room.presentationMode && room.presenterClientId === room.selfClientId
+      ? { aspect: room.safeFrameAspect, minViewerAspect: minimumReportedAspect(room.followerAspectsByClient) } : undefined;
+    return { ...canvasViewport(liveCamera.current, viewport, {
+      safeFrame, focusPoint: localFocusPoint.current, signalTier,
+    }), paneId };
+  }, [paneId, viewport]);
+
+  useLayoutEffect(() => {
+    let lastSentAt = -Infinity;
+    let lastTier: DirectorSignalTier | undefined;
+    publishFocusPoint.current = ({ x, y }, tier) => {
+      localFocusPoint.current = { x, y };
+      const room = useCollabStore.getState();
+      if (finite || !measuredViewport || !roomConnected || !room.presentationMode || room.presenterClientId !== room.selfClientId ||
+        (room.stagePinnedPaneId ? room.stagePinnedPaneId !== paneId : !collabFocused)) return;
+      const now = performance.now();
+      if (now - lastSentAt < 150 && (tier !== 'strong' || lastTier === 'strong')) return;
+      lastSentAt = now;
+      lastTier = tier;
+      publishRoomViewport(workspaceId, targetId, captureCanvasViewport(tier));
+    };
+  }, [captureCanvasViewport, collabFocused, finite, measuredViewport, paneId, roomConnected, targetId, workspaceId]);
 
   useEffect(() => {
-    if (!finite && collabFocused && roomConnected && viewport.width > 0 && viewport.height > 0) {
-      publishRoomViewport(workspaceId, targetId, { ...canvasViewport(liveCamera.current, viewport), paneId });
+    if (!finite && (presenting ? onBroadcastStage : collabFocused) && roomConnected && measuredViewport) {
+      const kind = gesture.current?.kind;
+      const signalTier = kind === 'draw' || kind === 'shape' || kind === 'laser' ? 'strong' : 'medium';
+      publishRoomViewport(workspaceId, targetId, captureCanvasViewport(presenting ? signalTier : undefined));
     }
-  }, [camera.x, camera.y, zoom, viewport.width, viewport.height, finite, collabFocused, roomConnected, workspaceId, targetId, paneId]);
+  }, [camera.x, camera.y, zoom, captureCanvasViewport, finite, collabFocused, measuredViewport, minViewerAspect, onBroadcastStage,
+    presenting, roomConnected, safeFrameAspect, safeFrameEnabled, workspaceId, targetId]);
 
   useEffect(() => {
     if (finite || !workspaceId) return;
-    return registerLiveViewportCapturer(() => {
+    return registerLiveViewportCapturer((requestedPaneId) => {
       const room = useCollabStore.getState();
-      if (room.workspaceId !== workspaceId || viewport.width <= 0 || viewport.height <= 0) return null;
-      return { activeTargetId: targetId, viewport: { ...canvasViewport(liveCamera.current, viewport), paneId } };
+      if (room.workspaceId !== workspaceId || !measuredViewport || (requestedPaneId ? paneId !== requestedPaneId : !collabFocused)) return null;
+      return { activeTargetId: targetId, viewport: captureCanvasViewport() };
     });
-  }, [finite, paneId, targetId, viewport, workspaceId]);
+  }, [captureCanvasViewport, collabFocused, finite, measuredViewport, paneId, targetId, workspaceId]);
 
   const focus = searchFocus?.bbox ? searchFocus : undefined;
   const appliedFocus = useRef<number | undefined>(undefined);
@@ -2948,6 +3038,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const first = points.findIndex(({ timestamp }) => timestamp > current.lastPublishedAt);
     if (first < 0) return;
     current.lastPublishedAt = now;
+    const tip = points.at(-1);
+    if (tip) publishFocusPoint.current(tip, 'strong');
     liveRoom()?.sendLaser({ trailId: crypto.randomUUID(), targetId, strokeColor: config.color, size: config.size,
       points: points.slice(Math.max(0, first - 1)).map(({ x, y, timestamp }) => ({ x, y, t: timestamp })) });
   }
@@ -3427,6 +3519,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (!suppressesCursor && isValidCoalescedPoint(e.nativeEvent)) {
       const cursor = world(local(e), liveCamera.current);
       liveRoom()?.sendCursor({ targetId, ...cursor, tool, active: Boolean(activeGesture || touches.has(e.pointerId)), page: collabPage });
+      if (!touches.has(e.pointerId) && activeGesture?.kind !== 'pan') publishFocusPoint.current(cursor, 'weak');
     }
     if (touches.has(e.pointerId)) {
       if (!isValidCoalescedPoint(e.nativeEvent)) return;
@@ -4253,6 +4346,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest}
           worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget || !worldOverscanBounds} pinnedBounds={focus?.bbox} />
       </div>}
+    {roomConnected && onBroadcastStage && safeFrameEnabled && !finite && <SafeFrameOverlay
+      width={viewport.width} height={viewport.height} aspect={safeFrameAspect} minViewerAspect={minViewerAspect} darkPaper={darkPaper} />}
     {roomConnected && <CollabOverlay targetId={targetId} camera={camera} darkPaper={darkPaper} />}
     {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
       className="ink-palm-rejection-hint" role="status" data-palm-rejection-hint="true"

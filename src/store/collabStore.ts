@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { DirectorPaneInfo, DirectorSignalTier, FollowCameraMode, SafeFrameAspect } from '../canvas/collabViewportSync';
 import {
   type CollabConnectionStatus, type CollabParticipant, type CollabRoomClient, type CursorEvent, type LaserEvent,
   type RemoteViewportEvent, type ShareBootstrap, type SharePermission, type ShareSummary,
@@ -149,6 +150,15 @@ interface RoomState {
   presenterClientId: string | null;
   presentationDetached: boolean;
   followStatesByClient: Record<string, string>;
+  safeFrameEnabled: boolean;
+  safeFrameAspect: SafeFrameAspect;
+  stagePinnedPaneId: string | null;
+  followCameraMode: FollowCameraMode;
+  compactDirectorMode: boolean | null;
+  followerScalesByClient: Record<string, number>;
+  followerAspectsByClient: Record<string, number>;
+  presenterOpenPanes: DirectorPaneInfo[];
+  presenterActivePane: DirectorPaneInfo | null;
   mathServiceNotice: { message: string; retryAt: number } | null;
   operationNotice: string | null;
   hydration: { phase: 'idle' | 'loading' | 'hydrating' | 'synced'; percent: number; loadedBytes: number;
@@ -171,6 +181,20 @@ interface CollabStore extends RoomState {
   stopPresentation(): void;
   detachPresentation(): void;
   rejoinPresentation(): void;
+  setSafeFrameEnabled(enabled: boolean): void;
+  setSafeFrameAspect(aspect: SafeFrameAspect): void;
+  setStagePinnedPaneId(paneId: string | null): void;
+  setFollowCameraMode(mode: FollowCameraMode): void;
+  setCompactDirectorMode(mode: boolean | null): void;
+  setLocalWorkspacePanes(activePane: DirectorPaneInfo | null, openPanes: DirectorPaneInfo[]): void;
+}
+
+function emptyPresentationControls() {
+  return {
+    safeFrameEnabled: true, safeFrameAspect: '16:10' as const, stagePinnedPaneId: null,
+    followCameraMode: 'contain' as const, compactDirectorMode: null,
+    followerScalesByClient: {}, followerAspectsByClient: {}, presenterOpenPanes: [], presenterActivePane: null,
+  };
 }
 
 function emptyRoom(): RoomState {
@@ -182,6 +206,7 @@ function emptyRoom(): RoomState {
     committedStrokeIdsByTarget: {}, targetDocumentIds: {}, followingClientId: null, followedViewport: null,
     followPaused: false, followers: [], spotlight: null,
     presentationMode: false, presenterClientId: null, presentationDetached: false, followStatesByClient: {},
+    ...emptyPresentationControls(),
     mathServiceNotice: null, operationNotice: null, lastBlobSource: null,
     hydration: { phase: 'idle', percent: 0, loadedBytes: 0, totalBytes: 0, loadedTargets: 0, totalTargets: 0 },
     hydrationPriorityTargetId: null,
@@ -227,14 +252,25 @@ export const useCollabStore = create<CollabStore>()((set, get) => ({
     const isOwner = mode === 'owner' || participants.some((peer) => peer.clientId === selfClientId && peer.role === 'owner');
     if (!isOwner && permission !== 'edit') return;
     if (presentationMode && presenterClientId && presenterClientId !== selfClientId && !isOwner) return;
-    captureLiveViewport();
-    currentClient?.sendPresentationState(true);
+    if (get().followingClientId) get().setFollowingClientId(null);
     set({ presentationMode: true, presenterClientId: selfClientId, presentationDetached: false });
+    captureLiveViewport('strong');
+    currentClient?.sendPresentationState(true);
   },
   stopPresentation: () => {
     currentClient?.sendPresentationState(false);
-    set({ presentationMode: false, presenterClientId: null, presentationDetached: false });
+    set({ presentationMode: false, presenterClientId: null, presentationDetached: false, stagePinnedPaneId: null });
   },
+  setSafeFrameEnabled: (safeFrameEnabled) => set({ safeFrameEnabled }),
+  setSafeFrameAspect: (safeFrameAspect) => set({ safeFrameAspect }),
+  setStagePinnedPaneId: (stagePinnedPaneId) => {
+    if (stagePinnedPaneId === get().stagePinnedPaneId) return;
+    set({ stagePinnedPaneId });
+    if (isSelfPresenting(get())) captureLiveViewport('strong');
+  },
+  setFollowCameraMode: (followCameraMode) => set({ followCameraMode }),
+  setCompactDirectorMode: (compactDirectorMode) => set({ compactDirectorMode }),
+  setLocalWorkspacePanes: (presenterActivePane, presenterOpenPanes) => set({ presenterActivePane, presenterOpenPanes }),
   detachPresentation: () => {
     if (!get().presentationMode) return;
     currentClient?.sendFollowState(null);
@@ -269,22 +305,68 @@ const lastViewports = new Map<string, RemoteViewportEvent>();
 let desiredFollowingClientId: string | null = null;
 let staleFollowClearBudget = 0;
 type LiveViewportCapture = Omit<RemoteViewportEvent, 'type' | 'clientId' | 'ts'>;
-const liveViewportCapturers = new Set<() => LiveViewportCapture | null | undefined>();
+type LiveViewportCapturer = (paneId?: string) => LiveViewportCapture | null | undefined;
+const liveViewportCapturers = new Set<LiveViewportCapturer>();
+const fallbackViewportCapturers = new Set<LiveViewportCapturer>();
 
-export function registerLiveViewportCapturer(capturer: () => LiveViewportCapture | null | undefined): () => void {
-  liveViewportCapturers.add(capturer);
-  return () => liveViewportCapturers.delete(capturer);
+export function registerLiveViewportCapturer(capturer: LiveViewportCapturer, fallback = false): () => void {
+  const capturers = fallback ? fallbackViewportCapturers : liveViewportCapturers;
+  capturers.add(capturer);
+  return () => capturers.delete(capturer);
 }
 
-function captureLiveViewport(): void {
+function isSelfPresenting(room: RoomState): boolean {
+  return Boolean(room.presentationMode && room.selfClientId && room.presenterClientId === room.selfClientId);
+}
+
+export function enrichPresenterViewport(viewport: RemoteViewportEvent['viewport']): RemoteViewportEvent['viewport'] | null {
+  const room = useCollabStore.getState();
+  if (!isSelfPresenting(room)) return viewport;
+  const pinned = room.stagePinnedPaneId;
+  if (pinned && viewport.paneId !== undefined && viewport.paneId !== pinned) return null;
+  const activePane = pinned ? room.presenterOpenPanes.find((pane) => pane.paneId === pinned) : room.presenterActivePane;
+  const openPanes = room.presenterOpenPanes.length > 16 && activePane
+    ? [activePane, ...room.presenterOpenPanes.filter((pane) => pane.paneId !== activePane.paneId)].slice(0, 16)
+    : room.presenterOpenPanes.slice(0, 16);
+  return {
+    ...viewport,
+    activePane: viewport.activePane ?? activePane ?? undefined,
+    openPanes: viewport.openPanes ?? openPanes,
+    stagePinnedPaneId: viewport.stagePinnedPaneId === undefined ? pinned : viewport.stagePinnedPaneId,
+  };
+}
+
+function captureLiveViewport(signalTier?: DirectorSignalTier): void {
   if (!currentClient) return;
-  for (const capturer of liveViewportCapturers) {
-    const viewport = capturer();
-    if (viewport) currentClient.sendViewport(viewport);
+  const room = useCollabStore.getState();
+  const presenting = isSelfPresenting(room);
+  const paneId = presenting ? room.stagePinnedPaneId ?? room.presenterActivePane?.paneId : undefined;
+  const capturers = presenting ? [...liveViewportCapturers, ...fallbackViewportCapturers] : liveViewportCapturers;
+  for (const capturer of capturers) {
+    const capture = capturer(paneId);
+    if (!capture || (paneId && capture.viewport.paneId !== paneId)) continue;
+    const viewport = enrichPresenterViewport(signalTier ? { ...capture.viewport, signalTier } : capture.viewport);
+    if (!viewport) continue;
+    if (signalTier === 'strong') {
+      currentClient.rememberViewport({ ...capture, viewport });
+      currentClient.refreshViewport();
+    } else currentClient.sendViewport({ ...capture, viewport });
+    if (presenting) return;
   }
 }
 
-export function captureCurrentViewport(): void { captureLiveViewport(); }
+export function captureCurrentViewport(signalTier?: DirectorSignalTier): void {
+  captureLiveViewport(signalTier);
+}
+
+function withFollowerMetric(metrics: Record<string, number>, clientId: string, followingSelf: boolean, value?: number) {
+  if (followingSelf && (value === undefined || !Number.isFinite(value) || value <= 0 || value > 10)) return metrics;
+  if (!followingSelf && !Object.hasOwn(metrics, clientId)) return metrics;
+  if (followingSelf && value !== undefined) return metrics[clientId] === value ? metrics : { ...metrics, [clientId]: value };
+  const next = { ...metrics };
+  delete next[clientId];
+  return next;
+}
 
 export function getCollabRoomClient(): CollabRoomClient | undefined { return currentClient; }
 
@@ -355,6 +437,8 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     const followStatesByClient = { ...current.followStatesByClient };
     for (const clientId of Object.keys(followStatesByClient)) if (!connected.has(clientId)) delete followStatesByClient[clientId];
     state.setState({ participants, followStatesByClient,
+      followerScalesByClient: Object.fromEntries(Object.entries(current.followerScalesByClient).filter(([id]) => connected.has(id))),
+      followerAspectsByClient: Object.fromEntries(Object.entries(current.followerAspectsByClient).filter(([id]) => connected.has(id))),
       followers: current.followers.filter((id) => connected.has(id)),
       spotlight: current.spotlight && keep(current.spotlight) ? current.spotlight : null,
       ...(following ? {} : { followingClientId: null, followPaused: false, followedViewport: null,
@@ -433,10 +517,13 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
     client.on('presence', ({ participants }) => setRoomPresence(participants)),
     client.on('status', ({ status, reason }) => {
       state.setState({ connectionStatus: status, closedReason: reason ?? null });
-      if (status === 'closed' || status === 'disconnected') setRoomPresence([]);
+      if (status === 'closed' || status === 'disconnected') {
+        setRoomPresence([]);
+        state.setState(emptyPresentationControls());
+      }
       else if (status === 'connecting') {
         cursors.retain(() => false); strokes.retain(() => false); lasers.retain(() => false); scheduleFrame();
-        state.setState({ participants: [], followers: [], spotlight: null });
+        state.setState({ participants: [], followers: [], spotlight: null, followerScalesByClient: {}, followerAspectsByClient: {} });
       }
     }),
     client.on('room-config', ({ permission, allowMathOcr, expiresAt, allow_fork_export, protect_owner_layer }) => {
@@ -577,7 +664,7 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
       if (event.viewport?.clientId === event.clientId) receiveViewport(event.viewport);
       if (current.followPaused || current.followingClientId !== event.clientId) state.setState({ spotlight: event });
     }),
-    client.on('follow_state', ({ clientId, followingClientId }) => {
+    client.on('follow_state', ({ clientId, followingClientId, effectiveScale, viewportAspect }) => {
       const current = state.getState();
       state.setState({ followStatesByClient: { ...current.followStatesByClient, [clientId]: followingClientId ?? '' } });
       if (clientId === current.selfClientId) {
@@ -591,11 +678,15 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
         return;
       }
       const followers = current.followers.filter((id) => id !== clientId);
-      if (followingClientId && followingClientId === current.selfClientId) {
+      const followingSelf = Boolean(followingClientId && followingClientId === current.selfClientId);
+      if (followingSelf) {
         followers.push(clientId);
         if (current.followingClientId === clientId && !current.followPaused) current.setFollowingClientId(null);
       }
-      state.setState({ followers });
+      state.setState({ followers,
+        followerScalesByClient: withFollowerMetric(current.followerScalesByClient, clientId, followingSelf, effectiveScale),
+        followerAspectsByClient: withFollowerMetric(current.followerAspectsByClient, clientId, followingSelf, viewportAspect),
+      });
     }),
     client.on('presentation_state', (event) => {
       const current = state.getState();
@@ -605,13 +696,13 @@ export function bindCollabRoom(client: CollabRoomClient, serverUrl: string, room
           state.setState({ presentationMode: true, presenterClientId: presenterClientId ?? current.selfClientId, presentationDetached: false });
           return;
         }
-        state.setState({ presentationMode: true, presenterClientId, presentationDetached: false, followPaused: false });
+        state.setState({ presentationMode: true, presenterClientId, presentationDetached: false, followPaused: false, stagePinnedPaneId: null });
         current.setFollowingClientId(presenterClientId);
         if (event.viewport) receiveViewport(event.viewport);
         else client.requestViewport(presenterClientId);
       } else {
         const wasPresenter = current.presenterClientId;
-        state.setState({ presentationMode: false, presenterClientId: null, presentationDetached: false });
+        state.setState({ presentationMode: false, presenterClientId: null, presentationDetached: false, stagePinnedPaneId: null });
         if (wasPresenter && current.followingClientId === wasPresenter) state.getState().setFollowingClientId(null);
       }
     }),

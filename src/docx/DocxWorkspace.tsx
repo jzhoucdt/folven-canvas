@@ -127,6 +127,8 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
   const reboxing = useInkStore((state) => !readOnly && state.reboxingLink?.targetId);
   const targetPrefix = `docx-page:${source.id}:`;
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
+  const broadcastFocused = useCollabStore((state) => state.presentationMode && state.selfClientId && state.presenterClientId === state.selfClientId &&
+    state.stagePinnedPaneId ? state.stagePinnedPaneId === paneId : isFocusedPane);
   const follow = useCollabStore((state) => state.workspaceId === workspaceId &&
     state.followedViewport?.activeTargetId.startsWith(targetPrefix) ? state.followedViewport : null);
   const workspace = useRef<HTMLDivElement>(null);
@@ -290,23 +292,25 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
 
   useEffect(() => {
     const element = pane.current;
-    if (!element || !isFocusedPane || !roomConnected || follow || element.clientWidth <= 0 || visible.height <= 0) return;
+    if (!element || !broadcastFocused || !roomConnected || follow || element.clientWidth <= 0 || visible.height <= 0) return;
     const { top, left, height } = visible;
     const page = Math.max(1, Math.min(count, Math.floor((top + height / 2 - pageGap / 2) / view.step) + 1));
     const frame = { top: pageGap + (page - 1) * view.step, height: view.height, width: view.width };
     publishRoomViewport(workspaceId, `docx-page:${source.id}:${page}`, {
       paneId,
+      signalTier: 'medium',
       ...documentViewport(left, top, element.clientWidth, height, zoom,
         frame, Math.max(element.clientWidth, view.width + sideInset * 2)),
     }, page);
-  }, [count, follow, isFocusedPane, paneId, roomConnected, source.id, view.height, view.step, view.width, visible, workspaceId, zoom]);
+  }, [broadcastFocused, count, follow, paneId, roomConnected, source.id, view.height, view.step, view.width, visible, workspaceId, zoom]);
 
   useEffect(() => {
     if (!workspaceId) return;
-    return registerLiveViewportCapturer(() => {
+    return registerLiveViewportCapturer((requestedPaneId) => {
       const element = pane.current;
       const room = useCollabStore.getState();
-      if (!element || !isFocusedPane || room.workspaceId !== workspaceId || element.clientWidth <= 0 || element.clientHeight <= 0) return null;
+      if (!element || (requestedPaneId ? paneId !== requestedPaneId : !isFocusedPane) || room.workspaceId !== workspaceId ||
+        element.clientWidth <= 0 || element.clientHeight <= 0) return null;
       const top = element.scrollTop;
       const left = element.scrollLeft;
       const height = element.clientHeight;

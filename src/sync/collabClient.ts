@@ -1,7 +1,10 @@
+import type { DirectorPaneInfo, DirectorSignalTier, FocusPoint, WorldRect } from '../canvas/collabViewportSync';
 import type { CanvasTargetId, InkDocument, InkSelection, SpatialLink } from '../types/ink';
 import { decodeRoomOperation, serializeRoomOperation } from './collabStrokeCodec';
 import { withRequestTimeout } from './requestTimeout';
 import { normalizeSyncUrl, type RemoteOperation, type SyncConfig, type SyncEntityVersionMeta, type SyncOperation } from './syncClient';
+
+export type { DirectorPaneInfo, DirectorSignalTier, FocusPoint, WorldRect } from '../canvas/collabViewportSync';
 
 export const SHARE_BOOTSTRAP_TIMEOUT_MS = 60_000;
 
@@ -347,6 +350,12 @@ export interface RemoteViewportEvent extends Omit<LiveIdentity, 'nickname' | 'co
     pageCenterXRatio?: number;
     visiblePageWidth?: number;
     visiblePageHeight?: number;
+    visibleWorldRect?: WorldRect;
+    focusPoint?: FocusPoint;
+    activePane?: DirectorPaneInfo;
+    openPanes?: DirectorPaneInfo[];
+    stagePinnedPaneId?: string | null;
+    signalTier?: DirectorSignalTier;
   };
 }
 
@@ -358,6 +367,8 @@ export interface SpotlightEvent {
   timestamp: number;
   viewport?: RemoteViewportEvent;
 }
+
+type FollowMetrics = { effectiveScale?: number; viewportAspect?: number };
 
 export interface CollabEvents {
   welcome: ShareConfig & { type: 'welcome'; clientId: string; role: 'owner' | 'guest'; nickname: string; color: string;
@@ -375,7 +386,7 @@ export interface CollabEvents {
   viewport: RemoteViewportEvent;
   viewport_request: { type: 'viewport_request'; clientId: string; targetClientId?: string };
   spotlight: SpotlightEvent;
-  follow_state: { type: 'follow_state'; clientId: string; followingClientId: string | null };
+  follow_state: { type: 'follow_state'; clientId: string; followingClientId: string | null } & FollowMetrics;
   presentation_state: { type: 'presentation_state'; active: boolean; presenterClientId: string | null; presenterName?: string;
     presenterColor?: string; presenterAvatarUrl?: string; viewport?: RemoteViewportEvent };
   'room-config': ShareConfig & { type: 'room-config' };
@@ -655,10 +666,13 @@ export class CollabRoomClient {
     }
   }
 
-  sendFollowState(followingClientId: string | null): void {
+  sendFollowState(followingClientId: string | null, metrics?: FollowMetrics): void {
     this.following = Boolean(followingClientId);
     if (this.following) clearTimeout(this.viewportClock.timer);
-    if (this.joined) this.send({ type: 'follow_state', followingClientId });
+    if (this.joined) this.send({
+      type: 'follow_state', followingClientId,
+      effectiveScale: metrics?.effectiveScale, viewportAspect: metrics?.viewportAspect,
+    });
   }
 
   sendSpotlight(): void {

@@ -1,11 +1,18 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
-import { getCollabRoomClient, useCollabStore, type RemoteViewportEvent } from '../store/collabStore';
+import { enrichPresenterViewport, getCollabRoomClient, useCollabStore, type RemoteViewportEvent } from '../store/collabStore';
 import type { CanvasTargetId } from '../types/ink';
 import { prefersReducedMotion, stepExponentialCamera } from './cameraMotion';
+import {
+  computeSafeFrameWorldRect, fitSmartFocusCamera, fitWorldRectContain, isValidWorldRect,
+  type FocusPoint, type FollowCameraMode, type SafeFrameAspect,
+} from './collabViewportSync';
 import type { Camera } from './geometry';
 
 type Viewport = RemoteViewportEvent['viewport'];
 type Size = { width: number; height: number };
+type CanvasViewportOptions = Pick<Viewport, 'focusPoint' | 'activePane' | 'openPanes' | 'stagePinnedPaneId' | 'signalTier'> & {
+  safeFrame?: { aspect?: SafeFrameAspect; minViewerAspect?: number };
+};
 export type PageFrame = { top: number; height: number; width?: number };
 
 export function isPresentationLocked(): boolean {
@@ -27,20 +34,37 @@ export function publishRoomViewport(workspaceId: string | undefined, activeTarge
   viewport: Viewport, page?: number): void {
   const room = useCollabStore.getState();
   if (!workspaceId || room.workspaceId !== workspaceId) return;
+  const enrichedViewport = enrichPresenterViewport(viewport);
+  if (!enrichedViewport) return;
   const client = getCollabRoomClient();
-  const event = { activeTargetId, viewport, page };
+  const event = { activeTargetId, viewport: enrichedViewport, page };
   // Keep a local snapshot for a presenter handoff, even when the camera is stationary on exit.
   if (isFollowingCameraUpdate || (room.followingClientId && !room.followPaused)) client?.rememberViewport(event);
   else client?.sendViewport(event);
 }
 
-export function canvasViewport({ x, y, zoom }: Camera, { width, height }: Size): Viewport {
-  if (!width || !height) return { x, y, zoom };
-  return { x, y, zoom, centerX: (width / 2 - x) / zoom, centerY: (height / 2 - y) / zoom,
+export function canvasViewport(camera: Camera, { width, height }: Size, options: CanvasViewportOptions = {}): Viewport {
+  const { x, y, zoom } = camera;
+  const { safeFrame, ...metadata } = options;
+  if (!width || !height) return { x, y, zoom, ...metadata };
+  const visibleWorldRect = safeFrame
+    ? computeSafeFrameWorldRect(camera, width, height, safeFrame.aspect, safeFrame.minViewerAspect)
+    : { minX: -x / zoom, minY: -y / zoom, maxX: (width - x) / zoom, maxY: (height - y) / zoom };
+  return { x, y, zoom, ...metadata, ...(isValidWorldRect(visibleWorldRect) ? { visibleWorldRect } : {}),
+    centerX: (width / 2 - x) / zoom, centerY: (height / 2 - y) / zoom,
     visibleWidth: width / zoom, visibleHeight: height / zoom };
 }
 
-export function fitCanvasViewport(view: Viewport, { width, height }: Size): Camera {
+export function fitCanvasViewport(view: Viewport, { width, height }: Size,
+  options?: { mode?: FollowCameraMode; focusPoint?: FocusPoint }): Camera {
+  const focusPoint = options?.focusPoint ?? view.focusPoint;
+  if (options?.mode === 'smart-focus' && focusPoint) {
+    const fitted = fitSmartFocusCamera(focusPoint, view.visibleWorldRect, width, height, { presenterZoom: view.zoom });
+    if (fitted) return fitted;
+  }
+  if (isValidWorldRect(view.visibleWorldRect) && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    return fitWorldRectContain(view.visibleWorldRect, width, height);
+  }
   const { centerX, centerY, visibleWidth, visibleHeight } = view;
   if (!width || !height || !visibleWidth || !visibleHeight || visibleWidth <= 0 || visibleHeight <= 0 ||
     centerX === undefined || centerY === undefined || ![centerX, centerY, visibleWidth, visibleHeight].every(Number.isFinite)) {
