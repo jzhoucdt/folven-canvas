@@ -491,6 +491,8 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   saveLocalTranscriptionsBatch(targetId: CanvasTargetId, updates: readonly LocalTranscriptionUpdate[]): boolean;
   eraseStrokeIds(targetId: CanvasTargetId, ids: Iterable<string>): void;
   replaceStrokeWithSlices(targetId: CanvasTargetId, strokeId: string, slices: Stroke[]): void;
+  replaceMathAnswer(targetId: CanvasTargetId, output: { strokes: readonly Stroke[]; note?: MarkdownNote },
+    previous?: { strokeIds: readonly string[]; noteId?: string }): boolean;
   addNote(note: MarkdownNote, explicitLayerId?: LayerId): boolean;
   updateNote(targetId: CanvasTargetId, noteId: string, patch: NotePatch): void;
   deleteNote(targetId: CanvasTargetId, noteId: string): void;
@@ -555,7 +557,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   refreshContent(): Promise<void>;
 }
 
-export const CURRENT_SETTINGS_VERSION = 12;
+export const CURRENT_SETTINGS_VERSION = 13;
 export const MAX_HYDRATED_WORKSPACES = 1;
 export const BACKGROUND_WORKSPACE_EVICT_GRACE_MS = 30_000;
 export { MAX_PDF_MARGIN_PX } from '../pdf/margin';
@@ -670,6 +672,8 @@ const defaultPreferences: InkPreferences = {
     allowMouseAndTouchDraw: true,
     ...defaultStylusButtonActions,
     tailEraser: 'eraser',
+    stylusQuickWheelButton: 'none',
+    quickWheelShortcutKey: 'KeyQ',
     holdToSnapEnabled: true,
     holdToSnapDelayMs: 400,
     previewLegacyWithV2: false,
@@ -860,9 +864,16 @@ export function migrateStoredPreferences(stored: Partial<InkPreferences> | undef
       if (paper?.tone === 'kokuyo' && paper.pattern === 'dot-ruled' && paper.spacing === 28 && paper.opacity === 0.85
         && paper.customBgColor === undefined && paper.customLineColor === undefined) result[key] = defaultPreferences[key];
     }
+    result.layers = normalizeLayers(stored.layers);
+    result.layerMode = stored.layerMode ?? 'auto';
   }
-  result.layers = normalizeLayers(stored.layers);
-  result.layerMode = stored.layerMode ?? 'auto';
+  const { stylusSettings } = result;
+  result.stylusSettings = {
+    ...defaultPreferences.stylusSettings,
+    ...stylusSettings,
+    stylusQuickWheelButton: stylusSettings?.stylusQuickWheelButton ?? defaultPreferences.stylusSettings.stylusQuickWheelButton,
+    quickWheelShortcutKey: stylusSettings?.quickWheelShortcutKey ?? defaultPreferences.stylusSettings.quickWheelShortcutKey,
+  };
   return result;
 }
 
@@ -4499,6 +4510,41 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         removed: [{ entity: original, index }],
         inserted: slices.map((entity, offset) => ({ entity: entity.layerId === original.layerId ? entity : { ...entity, layerId: original.layerId }, index: index + offset })),
       });
+    },
+    replaceMathAnswer: (targetId, { strokes, note }, previous) => {
+      if (!canEditWorkspaceContent()) return false;
+      const state = get();
+      const currentStrokes = state.strokesByTarget[targetId] ?? [];
+      const currentNotes = state.notesByTarget[targetId] ?? [];
+      const previousStrokeIds = new Set(previous?.strokeIds);
+      const removedStrokes = currentStrokes.flatMap((entity, index) => previousStrokeIds.has(entity.id) ? [{ entity, index }] : []);
+      const priorNoteIndex = previous?.noteId ? currentNotes.findIndex(({ id }) => id === previous.noteId) : -1;
+      const priorNote = currentNotes[priorNoteIndex];
+      if (removedStrokes.length !== previousStrokeIds.size ||
+        removedStrokes.some(({ entity }) => !layerWritable(targetId, entity)) ||
+        (previous?.noteId && (!priorNote || !layerWritable(targetId, priorNote)))) return false;
+
+      const strokeIds = new Set<string>();
+      for (const stroke of strokes) {
+        if (stroke.targetId !== targetId || strokeIds.has(stroke.id) || hasStrokeId(currentStrokes, stroke.id) ||
+          !layerWritable(targetId, stroke)) return false;
+        strokeIds.add(stroke.id);
+      }
+      const nextNote = note && note.targetId === targetId && !currentNotes.some(({ id }) => id === note.id)
+        ? routeEntityInsertion(note, 'ai-notes') : null;
+      if (note && (!nextNote || !layerWritable(targetId, nextNote))) return false;
+
+      const strokeIndex = removedStrokes[0]?.index ?? currentStrokes.length;
+      commit(targetId, {
+        collection: 'strokesByTarget',
+        removed: removedStrokes,
+        inserted: strokes.map((entity, index) => ({ entity, index: strokeIndex + index })),
+      }, {
+        collection: 'notesByTarget',
+        removed: priorNote ? [{ entity: priorNote, index: priorNoteIndex }] : [],
+        inserted: nextNote ? [{ entity: nextNote, index: priorNote ? priorNoteIndex : currentNotes.length }] : [],
+      });
+      return true;
     },
     addNote: (note, explicitId) => insertEntity('notesByTarget', note, note.layerId === 'ai-notes' ? 'ai-notes' : 'tool:text', explicitId),
     updateNote: (targetId, noteId, patch) => changeSingle(

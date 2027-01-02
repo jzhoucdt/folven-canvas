@@ -9,6 +9,7 @@ import { CanvasInteractionProvider } from '../../canvas/canvasInteraction';
 import { CanvasPaneOffscreenContext } from '../../canvas/canvasPaneVisibility';
 import { inkDb } from '../../db/inkDb';
 import { loadPdf } from '../../pdf/pdfLoader';
+import { PDF_TAB_IDLE_HIBERNATE_MS, resetPdfTabHibernationForTests } from '../../pdf/pdfTabHibernation';
 import { listAllGroups } from '../../store/dockLayout';
 import { useCollabStore } from '../../store/collabStore';
 import * as library from '../../store/library';
@@ -89,7 +90,9 @@ describe('Wave 6 docking UI', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await act(() => root.unmount());
+    resetPdfTabHibernationForTests();
     useCollabStore.setState(useCollabStore.getInitialState(), true);
     await flushLibrary();
     await useInkStore.getState().flushPersistence();
@@ -198,7 +201,7 @@ describe('Wave 6 docking UI', () => {
     expect(paneVisibility.get(globalTarget)).toBe(true);
   });
 
-  it('reloads PDF bytes from local storage after the PDF tab becomes hidden', async () => {
+  it('reuses warm PDF bytes within the grace window and reloads from local storage after hibernation', async () => {
     const sha256 = 'local-reader-source';
     const readBytes = vi.fn(async () => new ArrayBuffer(8));
     vi.spyOn(inkDb.blobs, 'get').mockResolvedValue({ sha256, blob: { arrayBuffer: readBytes } as unknown as Blob });
@@ -214,7 +217,19 @@ describe('Wave 6 docking UI', () => {
     await waitFor(() => expect(inkDb.blobs.get).toHaveBeenCalledWith(sha256));
     await waitFor(() => expect(readBytes).toHaveBeenCalledTimes(1));
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await openFromMenu(topicId);
+    await act(async () => {
+      groups()[0].querySelector<HTMLButtonElement>('[data-dock-tab-kind="pdf"] [role="tab"]')!.click();
+      await flushLibrary();
+    });
+    expect(readBytes).toHaveBeenCalledTimes(1);
+
+    await openFromMenu(topicId);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PDF_TAB_IDLE_HIBERNATE_MS);
+    });
+    vi.useRealTimers();
     await act(async () => {
       groups()[0].querySelector<HTMLButtonElement>('[data-dock-tab-kind="pdf"] [role="tab"]')!.click();
       await flushLibrary();

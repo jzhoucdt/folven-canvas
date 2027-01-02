@@ -1,5 +1,6 @@
 import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, Minus, Plus, X } from 'lucide-react';
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands, useWritingState } from '../canvas/canvasInteraction';
 import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
@@ -11,6 +12,7 @@ import { insertImportedPageFrames } from '../pdf/canvasPageFrameImport';
 import type { ImportPageSize } from '../pdf/pageFrameImport';
 import type { PdfSource } from '../pdf/PdfWorkspace';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { acquirePdfActivityLock, pdfTabHibernation, PDF_TAB_IDLE_HIBERNATE_MS } from '../pdf/pdfTabHibernation';
 import { popOutDockTab, poppedOutTabOwnsAnchor, recallPoppedOutTab, routeAnchorToPopout, usePoppedOutTabs } from '../runtime/popoutTabs';
 import { focusMainWindow, focusPopoutWindow } from '../runtime/windowManager';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
@@ -140,15 +142,33 @@ export interface StudyWorkspaceCallbacks {
   registerFit(fit: (() => void) | null): void;
 }
 
-type BytesSource = PdfSource & { bytes?: Uint8Array };
-type RangeSource = Omit<PdfSource, 'bytes'> & { rangeTransport: NonNullable<PdfSource['rangeTransport']> };
-
 interface ResourceBlob {
-  source: BytesSource | RangeSource | null;
+  source: PdfSource | null;
   loading: boolean;
   downloading?: boolean;
   progress?: BlobDownloadProgress;
   error?: string;
+}
+
+function pdfDockTabKey(paneId: string, tabId: string, docId: string) {
+  return JSON.stringify([paneId, tabId, docId]);
+}
+
+function PdfDockTab({ active, children }: { active: boolean; children: ReactNode }) {
+  const [host] = useState(() => {
+    const element = document.createElement('div');
+    element.style.display = 'contents';
+    return element;
+  });
+  const attach = useCallback((slot: HTMLDivElement | null) => {
+    if (slot && active) slot.appendChild(host);
+    else host.remove();
+  }, [active, host]);
+  // Detach hidden tabs from pane queries and keyboard navigation without unmounting the reader.
+  return <>
+    <div ref={attach} hidden={!active} style={{ display: active ? 'contents' : 'none' }} />
+    {createPortal(children, host)}
+  </>;
 }
 
 type PptxToastState =
@@ -224,6 +244,8 @@ interface PaneContentProps {
   resource?: WorkspaceResource;
   doc?: InkDocument;
   blob?: ResourceBlob;
+  isActiveTab?: boolean;
+  onPdfHibernate?: (tabKey: string) => void;
   canvasTarget?: CanvasTargetId;
   videoNavigation?: VideoNavigation;
   onVideoAutoplayHandled?: () => void;
@@ -271,7 +293,8 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
   </StudyPaneSurface>;
 });
 
-const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
+const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, isActiveTab = true, onPdfHibernate,
+  canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
   organizerOpen, onOrganizerToggle, onRetryBlob, onClosePane, registerFit, onExportPages, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
   resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
@@ -293,6 +316,23 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   const saveCover = useCallback((coverDataUrl: string) => void updateDocument(docId, { coverDataUrl }, false), [docId]);
   const changeVirtualPages = useCallback((virtualPages: NonNullable<InkDocument['virtualPages']>) => void updateDocument(docId, { virtualPages }), [docId]);
   const retry = useCallback(() => onRetryBlob(docId), [docId, onRetryBlob]);
+  const releasePdfSource = useCallback(() => {
+    if (tabId) onPdfHibernate?.(pdfDockTabKey(paneId, tabId, docId));
+  }, [docId, onPdfHibernate, paneId, tabId]);
+  const lastOrganizerOpen = useRef(organizerOpen);
+  const hasOpenedPdfSource = useRef(false);
+  const hiddenSince = useRef<number>(undefined);
+  useLayoutEffect(() => {
+    if (isActiveTab) {
+      lastOrganizerOpen.current = organizerOpen;
+      hiddenSince.current = undefined;
+    } else {
+      hiddenSince.current ??= Date.now();
+    }
+  }, [isActiveTab, organizerOpen]);
+  useLayoutEffect(() => {
+    if (resource?.kind === 'pdf' && blob?.source) hasOpenedPdfSource.current = true;
+  }, [resource?.kind, blob?.source]);
   const closePane = useMemo(() => onClosePane ? () => onClosePane(paneId, tabId) : undefined, [onClosePane, paneId, tabId]);
   const exportPages = useCallback((pages: number[]) => onExportPages?.(docId, pages), [docId, onExportPages]);
   const showImportCanvas = useCallback(async () => { await onShowImportCanvas?.(paneId); }, [onShowImportCanvas, paneId]);
@@ -319,20 +359,26 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
     if (!doc?.sourceSha256) {
       return <div className="study-pane-content study-pane-status" role="alert">找不到文档源文件</div>;
     }
-    if (!blob?.source) {
+    const source = blob?.source;
+    const sourceStatus = !source ? <PaneDocumentStatus kindLabel={kindLabel} blob={blob} onRetry={retry} /> : undefined;
+    if (!source && (resource.kind === 'docx' || !onPdfHibernate || !hasOpenedPdfSource.current)) {
       return <div className="study-pane-content">
-        <PaneDocumentStatus kindLabel={kindLabel} blob={blob} onRetry={retry} />
+        {sourceStatus}
       </div>;
     }
     return <StudyPaneSurface isFocused={isFocused} onPointerDownCapture={previewing && !isFocused ? onFocus : undefined}
       onPointerDown={!previewing && resource.kind === 'docx' ? onFocus : undefined}>
       <PaneErrorBoundary resetKey={docId} kindLabel={kindLabel} onClosePane={closePane}>
-        <Suspense fallback={<div className="study-pane-status">正在加载…</div>}>
-          {resource.kind === 'pdf' ? <PdfWorkspace key={docId} source={blob.source}
+        <Suspense fallback={sourceStatus ?? <div className="study-pane-status">正在加载…</div>}>
+          {resource.kind === 'pdf' ? <PdfWorkspace key={docId} source={source ?? null}
+            isActiveTab={isActiveTab} hibernationDocumentId={docId} onHibernate={releasePdfSource} sourceStatus={sourceStatus}
+            sourceUnavailable={Boolean(blob?.error)}
+            hibernationDelayMs={hiddenSince.current === undefined || hasOpenedPdfSource.current ? undefined
+              : Math.max(0, PDF_TAB_IDLE_HIBERNATE_MS - (Date.now() - hiddenSince.current))}
             readOnly={readOnly || previewing} paneId={paneId}
             zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
             registerFit={fit} onOpen={noop}
-            embeddedInMultiPane isFocusedPane={isFocused} organizerOpen={organizerOpen}
+            embeddedInMultiPane isFocusedPane={isFocused} organizerOpen={isActiveTab ? organizerOpen : lastOrganizerOpen.current}
             onOrganizerChange={onOrganizerToggle} docLabel={resource.label}
             onFocusPane={onFocus} onPageChange={changePage} onOpenPageNotes={onOpenPageNotes}
             readingState={doc.readingState} onReadingStateChange={reading}
@@ -342,7 +388,7 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
             onClipSource={onClipSource} virtualPages={doc.virtualPages} hiddenPages={doc.hiddenPages}
             onVirtualPagesChange={readOnly ? undefined : changeVirtualPages} resolveClipTarget={resolveClipTarget}
             thumbnailConcurrency={thumbnailConcurrency} />
-            : <DocxWorkspace key={docId} source={'bytes' in blob.source && blob.source.bytes ? { ...blob.source, bytes: blob.source.bytes } as PdfSource & { bytes: Uint8Array } : null} zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
+            : <DocxWorkspace key={docId} source={source && 'bytes' in source && source.bytes ? { ...source, bytes: source.bytes } as PdfSource & { bytes: Uint8Array } : null} zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
                readOnly={readOnly || previewing} paneId={paneId} embeddedInMultiPane isFocusedPane={isFocused} onPageChange={changePage}
               registerFit={fit} readingState={doc.readingState} onReadingStateChange={reading}
                onPageCount={readOnly ? undefined : changePageCount}
@@ -654,6 +700,41 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const externalTabs = usePoppedOutTabs(doc.id);
   const poppedOutTabs = allowedResourceIds == null ? externalTabs : externalTabs.filter(({ tab }) => resourceForDockTab(tab, config));
   const visiblePanes = useMemo(() => getVisiblePanes(config), [config]);
+  const visibilityOwner = useId();
+  useLayoutEffect(() => {
+    const ids = new Set(visiblePanes.flatMap(({ resourceId }) => {
+      const resource = config.resources.find(({ id }) => id === resourceId);
+      return resource?.kind === 'pdf' ? [resource.docId ?? resource.id] : [];
+    }));
+    pdfTabHibernation.setVisiblePdfDocs(ids, visibilityOwner);
+  }, [config.resources, visibilityOwner, visiblePanes]);
+  useLayoutEffect(() => () => pdfTabHibernation.setVisiblePdfDocs(new Set(), visibilityOwner), [visibilityOwner]);
+  const pdfTabs = useMemo(() => {
+    if (config.mode === 'quick-pdf' || popout) return [];
+    return listAllGroups(config.dockRoot).flatMap(({ id, activeTabId, tabs }) => tabs.flatMap((tab) => {
+      const resource = tab.kind === 'pdf' && resourceForDockTab(tab, config);
+      if (!resource) return [];
+      const docId = resource.docId ?? resource.id;
+      return [{ key: pdfDockTabKey(id, tab.id, docId), docId, active: tab.id === activeTabId }];
+    }));
+  }, [config, popout]);
+  const [visitedPdfTabs, setVisitedPdfTabs] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  useLayoutEffect(() => {
+    setVisitedPdfTabs((previous) => {
+      const next = new Map<string, boolean>();
+      for (const { key, active } of pdfTabs) {
+        if (active) next.set(key, false);
+        else if (previous.has(key)) next.set(key, previous.get(key)!);
+      }
+      return next.size === previous.size && [...next].every(([key, sleeping]) => previous.get(key) === sleeping) ? previous : next;
+    });
+  }, [pdfTabs]);
+  const handlePdfHibernate = useCallback((key: string) => {
+    setVisitedPdfTabs((previous) => previous.get(key) === false ? new Map(previous).set(key, true) : previous);
+  }, []);
+  const retainedPdfDocIds = useMemo(() => new Set(pdfTabs.flatMap(({ key, docId, active }) =>
+    active || visitedPdfTabs.get(key) === false ? [docId] : [])), [pdfTabs, visitedPdfTabs]);
+  const retainedPdfKey = JSON.stringify([...retainedPdfDocIds]);
 
   const [organizerPanes, setOrganizerPanes] = useState<Set<string>>(() => new Set());
   const [externalDriveOpen, setExternalDriveOpen] = useState(false);
@@ -707,14 +788,22 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       return docId === preloadedSource?.id ? [] : [[docId, resource] as const];
     }));
     const requests = blobRequests.current;
+    const keepBlob = (docId: string) => visibleDocuments.has(docId) || retainedPdfDocIds.has(docId);
     for (const [docId, request] of requests) {
-      if (visibleDocuments.has(docId)) continue;
+      if (keepBlob(docId)) continue;
       request.abort(new Error('已关闭文档'));
       requests.delete(docId);
     }
+    for (const [docId, { source }] of blobsRef.current) {
+      if (keepBlob(docId) || !source || !documents.some((entry) => entry.id === docId && entry.kind === 'pdf')) continue;
+      // A previous React render can still reference this cache entry after it is removed from the map.
+      source.bytes = undefined;
+      source.rangeTransport = undefined;
+      source.fallbackDownload = undefined;
+    }
     setBlobs((prev) => {
-      if ([...prev.keys()].every((docId) => visibleDocuments.has(docId))) return prev;
-      return new Map([...prev].filter(([docId]) => visibleDocuments.has(docId)));
+      const retained = new Map([...prev].filter(([docId]) => keepBlob(docId)));
+      return retained.size === prev.size ? prev : retained;
     });
     for (const [docId, resource] of visibleDocuments) {
       const known = blobsRef.current.get(docId);
@@ -725,6 +814,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       const source = { id: docId, name: sourceDoc.title, sha256: hash };
       const request = new AbortController();
       const { signal } = request;
+      const release = resource.kind === 'pdf' ? acquirePdfActivityLock(docId, 'range-download') : undefined;
       requests.set(docId, request);
       updateBlob(docId, { source: null, loading: true });
       void (async () => {
@@ -735,6 +825,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
         if (blob) {
           if (resource.kind === 'pdf' && typeof globalThis.Blob === 'function' && blob instanceof globalThis.Blob) {
             const { createLocalPdfRangeSource } = await import('../sync/pdfBlobSource');
+            signal.throwIfAborted();
             const localRange = createLocalPdfRangeSource(blob);
             if (localRange) {
               updateBlob(docId, { source: { ...source, rangeTransport: localRange.rangeTransport,
@@ -807,10 +898,11 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           error: expired ? authExpiredMessage : err instanceof Error ? err.message : String(err) });
       }).finally(() => {
         if (requests.get(docId) === request) requests.delete(docId);
+        release?.();
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleResourceKey, documents, blobNonce, preloadedSource?.id, updateBlob]);
+  }, [visibleResourceKey, retainedPdfKey, documents, blobNonce, preloadedSource?.id, updateBlob]);
 
   const retryBlob = useCallback((docId: string) => {
     if (blobsRef.current.get(docId)?.error === authExpiredMessage) onAuthExpired?.();
@@ -1309,13 +1401,19 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     </> : active?.kind === 'canvas' && !readOnly ? <div className="study-pane-paper-tools">
       <PaperSettingsPopover target="board" document={doc} resourceId={resource?.id} align="end" showLabel={false} />
     </div> : undefined;
-    const content = <PaneContent key={active?.id} workspaceId={doc.id} resource={resource} doc={paneDoc}
-      blob={paneDoc && (paneDoc.id === preloadedSource?.id ? preloadedBlob : blobs.get(paneDoc.id))} canvasTarget={canvasTarget}
-      videoNavigation={active && neighbors ? { previous: neighbors.previous.video, next: neighbors.next.video,
+    const renderPaneContent = (tab: DockTab | undefined, tabResource: WorkspaceResource | undefined,
+      tabDoc: InkDocument | undefined, isActiveTab: boolean, managePdf = false) => {
+      const tabKey = tabDoc && tab && pdfDockTabKey(group.id, tab.id, tabDoc.id);
+      const asleep = tabKey && !isActiveTab && visitedPdfTabs.get(tabKey);
+      const blob = tabDoc && !asleep ? (tabDoc.id === preloadedSource?.id ? preloadedBlob : blobs.get(tabDoc.id)) : undefined;
+      return <PaneContent key={tab?.id} workspaceId={doc.id} resource={tabResource} doc={tabDoc} blob={blob}
+      canvasTarget={isActiveTab ? canvasTarget : undefined} isActiveTab={isActiveTab}
+      onPdfHibernate={managePdf ? handlePdfHibernate : undefined}
+      videoNavigation={isActiveTab && active && neighbors ? { previous: neighbors.previous.video, next: neighbors.next.video,
         nextPending: Boolean(neighbors.next.pending),
         select: (entry) => selectVideo(group.id, active, entry) } : undefined}
-      onVideoAutoplayHandled={clearAutoplay}
-      isFocused={focused} paneId={group.id} tabId={active?.id} readOnly={readOnly || restoring || Boolean(guest && active?.resourceId)}
+      onVideoAutoplayHandled={isActiveTab ? clearAutoplay : undefined}
+      isFocused={isActiveTab && focused} paneId={group.id} tabId={tab?.id} readOnly={readOnly || restoring || Boolean(guest && tab?.resourceId)}
       previewing={previewing} restoring={restoring}
       onCanvasZoom={previewing ? reportPreviewCanvasZoom : onCanvasZoom}
       onPageChange={handlePageChange} onClipSource={handleClipSource}
@@ -1326,6 +1424,8 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
       organizerOpen={organizerOpen} onOrganizerToggle={actions.toggleOrganizer} />;
+    };
+    const content = renderPaneContent(active, resource, paneDoc, true);
     if (config.mode === 'quick-pdf' && !popout) return <div className="study-quick-pdf">
       {content}
       {!organizerOpen && <div className="study-quick-pdf-tools"><LiquidSurface tier="control" bucket="lg-refract-pill-sm"
@@ -1336,6 +1436,19 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       const page = reader ? currentPageByDoc[reader.id] ?? reader.readingState.page ?? 1 : 1;
       return <>{popout.renderHeader(page, toolbar)}<div className="ink-popout-pane">{content}</div></>;
     }
+    const pdfContents = group.tabs.flatMap((tab) => {
+      if (tab.kind !== 'pdf') return [];
+      const entry = resourceForDockTab(tab, config);
+      if (!entry) return [];
+      const docId = entry.docId ?? entry.id;
+      const key = pdfDockTabKey(group.id, tab.id, docId);
+      const isActive = tab === active;
+      if (!isActive && !visitedPdfTabs.has(key)) return [];
+      const tabDoc = documents.find(({ id }) => id === docId);
+      return [<PdfDockTab key={key} active={isActive}>
+        {renderPaneContent(tab, entry, tabDoc, isActive, true)}
+      </PdfDockTab>];
+    });
     return <DockGroup group={group} workspaceId={doc.id} resources={dockResources} focused={focused} browseOnly={browseOnly} isLowerPane={isLowerPane}
       tabDetails={group.tabs.map((tab) => {
         const entry = resourceForDockTab(tab, config);
@@ -1374,7 +1487,10 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
             }}>聚焦独立窗口</button>
             <button className="ink-control" type="button" onClick={() => recallPoppedOutTab(entry)}><ArrowDownLeft size={14} aria-hidden="true" /> 收回主窗口</button>
           </div>)}
-        </div> : content}
+        </div> : <>
+          {pdfContents}
+          {active?.kind !== 'pdf' || !resource ? content : null}
+        </>}
     </DockGroup>;
   };
 

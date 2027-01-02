@@ -1,7 +1,7 @@
 import { ArrowRight, BookOpen, FileUp, Grid2X2, LoaderCircle } from 'lucide-react';
 import { ClipModeBanner, addDocumentClip } from '../components/DocumentClip';
 import type { PDFDataRangeTransport, PDFDocumentProxy } from 'pdfjs-dist';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
@@ -22,7 +22,9 @@ import type { BBox, CanvasTargetId, PaperConfig, PaperPattern, ReadingState, Vir
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { PdfPageFrame, type PageFrame, type PageSize } from './PdfPageFrame';
 import { effectiveMarginPx } from './margin';
-import { PdfRasterPriority } from './pdfRasterPool';
+import { pdfRasterPool, PdfRasterPriority } from './pdfRasterPool';
+import { registerPdfClipCaptureDocument } from './pdfClipCapture';
+import { acquirePdfActivityLock, pdfTabHibernation, type HibernatedPdfSnapshot } from './pdfTabHibernation';
 import { prepareRasterSource, registerPdfRasterSource } from './pdfRasterBackend';
 import { createReadingPositionWriter, readingFocusPosition, readingOffsetRatio, restoreReadingScrollTop } from './readingPosition';
 import { pageRenderWindow } from './pageRenderWindow';
@@ -48,6 +50,13 @@ export interface PdfSource {
 
 interface PdfWorkspaceProps extends PdfDocumentOptions {
   source: PdfSource | null;
+  isActiveTab?: boolean;
+  hibernationDocumentId?: string;
+  hibernatedPreview?: HibernatedPdfSnapshot | null;
+  hibernationDelayMs?: number;
+  onHibernate?: () => void;
+  sourceStatus?: ReactNode;
+  sourceUnavailable?: boolean;
   zoom: number;
   setZoom: (zoom: number) => void;
   registerFit: (fit: (() => void) | null) => void;
@@ -114,6 +123,73 @@ function destroyPdfTask(resource: PdfLoadTask) {
   resource.range?.abort();
   resource.releaseRaster?.();
   return resource.task.destroy().catch(() => undefined);
+}
+
+// PDF.js can reject new loading tasks while its shared worker port is being torn down.
+const hibernationTeardowns = new Set<ReturnType<typeof destroyPdfTask>>();
+
+function guardRangeDownloads(range: InkPdfRangeTransport, docId: string) {
+  const pending = new Map<number, Array<() => void>>();
+  const request = range.requestDataRange.bind(range);
+  const deliver = range.onDataRange.bind(range);
+  const abort = range.abort.bind(range);
+  let aborted = false;
+  range.onDataRange = (begin, chunk) => {
+    const releases = pending.get(begin);
+    const release = releases?.shift();
+    if (!releases?.length) pending.delete(begin);
+    try {
+      deliver(begin, chunk);
+    } finally {
+      if (release) queueMicrotask(release);
+    }
+  };
+  range.requestDataRange = (begin, end) => {
+    if (aborted) return;
+    const releases = pending.get(begin) ?? [];
+    releases.push(acquirePdfActivityLock(docId, 'range-download'));
+    pending.set(begin, releases);
+    request(begin, end);
+  };
+  range.abort = () => {
+    aborted = true;
+    abort();
+    // A failed range can hand off to the full download before releasing the failed requests.
+    for (const releases of pending.values()) for (const release of releases) queueMicrotask(release);
+    pending.clear();
+  };
+  return range;
+}
+
+function capturePagePreview(canvas?: HTMLCanvasElement | null): string | undefined {
+  if (!canvas?.width || !canvas.height) return;
+  const scale = Math.min(1, 480 / Math.max(canvas.width, canvas.height));
+  const preview = document.createElement('canvas');
+  try {
+    preview.width = Math.max(1, Math.round(canvas.width * scale));
+    preview.height = Math.max(1, Math.round(canvas.height * scale));
+    const context = preview.getContext('2d');
+    if (!context) return;
+    context.drawImage(canvas, 0, 0, preview.width, preview.height);
+    const dataUrl = preview.toDataURL('image/webp', 0.72);
+    if (dataUrl.startsWith('data:image/') && dataUrl.length <= 180_000) return dataUrl;
+  } catch {
+    // Tainted or unavailable canvases can use the stored document cover instead.
+  } finally {
+    preview.width = 0;
+    preview.height = 0;
+  }
+}
+
+function PdfWakePreview({ snapshot }: { snapshot: HibernatedPdfSnapshot }) {
+  const width = snapshot.previewPageWidth || 595;
+  const height = snapshot.previewPageHeight || 842;
+  return <div className="pdf-hibernated-preview" data-pdf-hibernating="waking" role="status">
+    <div className="pdf-waking-skeleton" style={{ aspectRatio: width / height, width: `min(80cqw, 480px, ${60 * width / height}cqh)` }} aria-hidden="true">
+      {snapshot.previewDataUrl && <img src={snapshot.previewDataUrl} alt="" />}
+    </div>
+    <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-waking-indicator">正在恢复第 {snapshot.page} 页…</LiquidSurface>
+  </div>;
 }
 
 function requiresPdfPassword(error: unknown) {
@@ -199,6 +275,7 @@ export function createLayout(pages: readonly OrderedPdfPage[], defaultSize: Page
 
 export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, registerFit, onOpen,
   embeddedInMultiPane, isFocusedPane = true, docLabel, onFocusPane, onPageChange, organizerOpen, onOrganizerChange,
+  isActiveTab = true, hibernationDocumentId, hibernatedPreview, hibernationDelayMs, onHibernate, sourceStatus, sourceUnavailable,
   resolveClipTarget, onSpatialLinkJump, onPdfLinkRegion, readOnly = false, ...options }: PdfWorkspaceProps) {
   const [load, setLoad] = useState<{
     source: PdfSource; loaded?: LoadedPdf; error?: string; recoverable?: boolean; streamError?: string;
@@ -207,12 +284,83 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
   const handleReconnect = useCallback(() => setRetryNonce((n) => n + 1), []);
   const activeTask = useRef<PdfLoadTask | null>(null);
   const activeTaskSource = useRef<PdfSource | null>(null);
+  const activeLoading = useRef<AbortController | null>(null);
   const loadedForFocus = useRef<LoadedPdf | null>(null);
+  const instanceId = useId();
+  const docId = source?.id ?? hibernationDocumentId ?? hibernatedPreview?.docId;
+  const tabKey = docId && `${instanceId}:${docId}`;
+  const captureViewport = useRef<(() => HibernatedPdfSnapshot) | null>(null);
+  const [sleepingTab, setSleepingTab] = useState<string>();
+  const [wakeSnapshot, setWakeSnapshot] = useState<HibernatedPdfSnapshot | null>(null);
+  const appliedPreview = useRef<HibernatedPdfSnapshot | null>(null);
+  const sleeping = tabKey !== undefined && sleepingTab === tabKey;
+  const waking = isActiveTab && wakeSnapshot?.docId === docId ? wakeSnapshot : null;
+  const lastUsed = useRef({ zoom, setZoom, onHibernate, readingState: options.readingState });
+  useLayoutEffect(() => {
+    lastUsed.current = { zoom, setZoom, onHibernate, readingState: options.readingState };
+  });
+  useLayoutEffect(() => {
+    if (tabKey) return () => pdfTabHibernation.clearTab(tabKey);
+  }, [tabKey]);
+  useLayoutEffect(() => {
+    if (!tabKey || !docId) return;
+    if (isActiveTab) {
+      const supplied = hibernatedPreview?.docId === docId && hibernatedPreview !== appliedPreview.current
+        ? hibernatedPreview : null;
+      if (supplied) appliedPreview.current = supplied;
+      const saved = pdfTabHibernation.markActive(tabKey, docId) ?? supplied;
+      if (sleeping) setSleepingTab(undefined);
+      if (saved?.docId === docId) {
+        setWakeSnapshot(saved);
+        if (lastUsed.current.zoom !== saved.zoom) lastUsed.current.setZoom(saved.zoom);
+      }
+      return;
+    }
+    if (sleeping) return;
+    pdfTabHibernation.markBackground(tabKey, {
+      captureSnapshot: () => {
+        if (captureViewport.current) return captureViewport.current();
+        const saved = pdfTabHibernation.getSnapshot(tabKey);
+        if (saved) return { ...saved, hibernatedAt: Date.now() };
+        const reading = lastUsed.current.readingState;
+        const document = useInkStore.getState().documents.find(({ id }) => id === docId);
+        return {
+          docId, page: reading?.page ?? 1, scrollTop: reading?.scrollY ?? 0, offsetRatio: reading?.offsetRatio,
+          zoom: lastUsed.current.zoom, marginPx: effectiveMarginPx(reading, useInkStore.getState().pdfMarginPx),
+          pageCount: document?.pageCount, previewDataUrl: document?.coverDataUrl, hibernatedAt: Date.now(),
+        };
+      },
+      hibernate: () => {
+        activeLoading.current?.abort();
+        activeLoading.current = null;
+        const active = activeTask.current;
+        activeTask.current = null;
+        activeTaskSource.current = null;
+        loadedForFocus.current = null;
+        setLoad(null);
+        setWakeSnapshot(null);
+        setSleepingTab(tabKey);
+        lastUsed.current.onHibernate?.();
+        if (active) {
+          const teardown = destroyPdfTask(active);
+          hibernationTeardowns.add(teardown);
+          return teardown.then(() => { hibernationTeardowns.delete(teardown); });
+        }
+      },
+    }, hibernationDelayMs, docId);
+  }, [tabKey, docId, isActiveTab, sleeping, hibernationDelayMs, hibernatedPreview]);
+  useLayoutEffect(() => {
+    if (sleeping) pdfRasterPool.evictToBytes(0);
+  }, [sleeping]);
+  const finishWake = useCallback(() => {
+    if (tabKey) pdfTabHibernation.clearSnapshot(tabKey);
+    setWakeSnapshot(null);
+  }, [tabKey]);
   useEffect(() => {
-    if (!source || (embeddedInMultiPane && !isFocusedPane)) return;
+    if (!source || !isActiveTab || (embeddedInMultiPane && !isFocusedPane)) return;
     const state = useInkStore.getState();
     if (state.activePdfDocId !== source.id) state.setActivePdf(source.name, source.id, loadedForFocus.current?.pdf.numPages);
-  }, [source, embeddedInMultiPane, isFocusedPane]);
+  }, [source, embeddedInMultiPane, isFocusedPane, isActiveTab]);
   useEffect(() => () => {
     const active = activeTask.current;
     activeTask.current = null;
@@ -225,9 +373,11 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       activeTask.current = null;
       activeTaskSource.current = null;
     }
-    if (!source) return;
+    if (!source || sleeping) return;
     const controller = new AbortController();
-    const range = source.rangeTransport instanceof InkPdfRangeTransport ? source.rangeTransport.fork() : source.rangeTransport;
+    activeLoading.current = controller;
+    const range = source.rangeTransport instanceof InkPdfRangeTransport
+      ? guardRangeDownloads(source.rangeTransport.fork(), source.id) : source.rangeTransport;
     const isRangeSource = range instanceof InkPdfRangeTransport;
     let opened = false;
     let pendingTask: PdfLoadTask | undefined;
@@ -237,6 +387,10 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       if (pending) return destroyPdfTask(pending);
     };
     async function loadSource(input: Uint8Array | PDFDataRangeTransport, start: typeof loadPdf) {
+      while (hibernationTeardowns.size) {
+        await Promise.all(hibernationTeardowns);
+        controller.signal.throwIfAborted();
+      }
       controller.signal.throwIfAborted();
       // pdf.js transfers the input buffer to its worker. Sibling panes reuse the original.
       const resource: PdfLoadTask = {
@@ -254,13 +408,18 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     }
     const fallback = async (error: unknown, start: typeof loadPdf) => {
       if (!range || !source.fallbackDownload || controller.signal.aborted || requiresPdfPassword(error)) throw error;
-      if (!opened) {
-        range.abort();
-        await destroyPendingTask();
+      const release = acquirePdfActivityLock(source.id, 'range-download');
+      try {
+        if (!opened) {
+          range.abort();
+          await destroyPendingTask();
+        }
+        controller.signal.throwIfAborted();
+        const bytes = await source.fallbackDownload(controller.signal);
+        await show(await loadSource(bytes, start));
+      } finally {
+        release();
       }
-      controller.signal.throwIfAborted();
-      const bytes = await source.fallbackDownload(controller.signal);
-      return loadSource(bytes, start);
     };
     const show = async ({ pdf, firstPage, resource }: Awaited<ReturnType<typeof loadSource>>) => {
       if (controller.signal.aborted) return;
@@ -277,6 +436,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       activeTaskSource.current = source;
       pendingTask = undefined;
       const transport = resource.range instanceof InkPdfRangeTransport ? resource.range : undefined;
+      registerPdfClipCaptureDocument(pdf, source.id);
       setLoad({ source, loaded: { pdf, range: transport, firstPageSize: { width, height }, measured, sizeKey } });
       if (previous) void destroyPdfTask(previous);
     };
@@ -285,19 +445,28 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       if (!input) throw new Error('Missing PDF source');
       const { loadPdf } = await import('./pdfLoader');
       controller.signal.throwIfAborted();
-      const opening = loadSource(input, loadPdf);
       if (isRangeSource) {
-        const result = await Promise.race([opening.then((pdf) => ({ pdf })), range.failure.then((error) => ({ error }))])
-          .catch((error: unknown) => ({ error }));
-        if ('error' in result) {
-          await show(await fallback(result.error, loadPdf));
-        } else {
+        const release = acquirePdfActivityLock(source.id, 'range-download');
+        try {
+          const opening = loadSource(input, loadPdf);
+          const result = await Promise.race([opening.then((pdf) => ({ pdf })), range.failure.then((error) => ({ error }))])
+            .catch((error: unknown) => ({ error }));
+          if ('error' in result) {
+            await fallback(result.error, loadPdf);
+            return;
+          }
           await show(result.pdf);
           opened = true;
-          await show(await fallback(await range.failure, loadPdf));
+        } finally {
+          release();
         }
+        await fallback(await range.failure, loadPdf);
       } else {
-        await show(await opening.catch((error: unknown) => fallback(error, loadPdf)));
+        try {
+          await show(await loadSource(input, loadPdf));
+        } catch (error) {
+          await fallback(error, loadPdf);
+        }
       }
     })().catch((error: unknown) => {
       if (controller.signal.aborted) return;
@@ -315,16 +484,17 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       });
     });
     return () => {
+      if (activeLoading.current === controller) activeLoading.current = null;
       controller.abort(new Error('已关闭文档'));
       if (!opened && activeTask.current?.range !== range) range?.abort();
       void destroyPendingTask();
     };
   // retryNonce deliberately restarts this effect with the same source.
-  }, [source, retryNonce]);
+  }, [source, retryNonce, sleeping]);
 
   const current = load?.source === source ? load : null;
   useLayoutEffect(() => {
-    if (!isFocusedPane || !current) return;
+    if (!isActiveTab || !isFocusedPane || !current) return;
     const message = current.error ?? current.streamError;
     if (!message) return;
     const pdfOpenError = { documentId: current.source.id, sha256: current.source.sha256, message };
@@ -332,22 +502,29 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     return () => {
       if (useTransferStore.getState().pdfOpenError === pdfOpenError) useTransferStore.setState({ pdfOpenError: null });
     };
-  }, [current, isFocusedPane]);
-  const loaded = current?.loaded;
+  }, [current, isFocusedPane, isActiveTab]);
+  const loaded = sleeping ? undefined : current?.loaded;
   loadedForFocus.current = loaded ?? null;
   const loadedPdf = loaded?.pdf;
   const sourceId = source?.id;
   useEffect(() => {
     if (!loadedPdf || !sourceId || readOnly) return;
     const controller = new AbortController();
-    void upgradeLegacyClips(loadedPdf, sourceId, controller.signal);
+    const release = acquirePdfActivityLock(sourceId, 'clip-capture');
+    void upgradeLegacyClips(loadedPdf, sourceId, controller.signal).finally(release);
     return () => controller.abort();
   }, [loadedPdf, readOnly, sourceId]);
-  if (source && loaded) return <PdfDocumentViewport key={source.id} {...{ source, loaded, zoom, setZoom, registerFit }} {...options}
+  if (sleeping && !isActiveTab) return null;
+  const preview = waking && <PdfWakePreview snapshot={waking} />;
+  if (source && loaded) return <PdfDocumentViewport key={source.id} {...{ source, loaded, setZoom, registerFit }} {...options}
+    zoom={waking?.zoom ?? zoom} captureViewport={captureViewport} isActiveTab={isActiveTab}
+    wakeSnapshot={waking} onWakeReady={finishWake} wakePreview={preview}
     readOnly={readOnly} streamError={current?.streamError} onReconnect={handleReconnect}
-    embeddedInMultiPane={embeddedInMultiPane} isFocusedPane={isFocusedPane} docLabel={docLabel} onFocusPane={onFocusPane} onPageChange={onPageChange}
+    embeddedInMultiPane={embeddedInMultiPane} isFocusedPane={isActiveTab && isFocusedPane} docLabel={docLabel} onFocusPane={onFocusPane} onPageChange={onPageChange}
     organizerOpen={organizerOpen} onOrganizerChange={onOrganizerChange}
     resolveClipTarget={resolveClipTarget} onSpatialLinkJump={onSpatialLinkJump} onPdfLinkRegion={onPdfLinkRegion} />;
+  if (preview && !current?.error && !sourceUnavailable) return <div className="pdf-workspace">{preview}</div>;
+  if (!source && sourceStatus) return sourceStatus;
   const loading = Boolean(source && !current?.error);
   return <div className="pdf-empty">
     {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label="正在打开 PDF"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface> : <div className="pdf-empty-body">
@@ -370,15 +547,26 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   thumbnailConcurrency = 3, readOnly = false, paneId,
   embeddedInMultiPane = false, isFocusedPane = true, docLabel, onFocusPane, onPageChange, onOpenPageNotes, organizerOpen: externalOrganizerOpen,
   onOrganizerChange, resolveClipTarget, onSpatialLinkJump: _onSpatialLinkJump, onPdfLinkRegion: _onPdfLinkRegion,
-  streamError, onReconnect }:
+  streamError, onReconnect, captureViewport, isActiveTab, wakeSnapshot, onWakeReady, wakePreview }:
   Pick<PdfWorkspaceProps, 'zoom' | 'setZoom' | 'registerFit'> & PdfDocumentOptions & { source: PdfSource; loaded: LoadedPdf } & {
     docLabel?: string; onFocusPane?: () => void;
     streamError?: string; onReconnect: () => void;
+    captureViewport: { current: (() => HibernatedPdfSnapshot) | null };
+    isActiveTab: boolean;
+    wakeSnapshot: HibernatedPdfSnapshot | null;
+    onWakeReady: () => void;
+    wakePreview: ReactNode;
     resolveClipTarget?: (sourceDocId: string, sourcePageId: number) => CanvasTargetId;
     onSpatialLinkJump?: (link: import('../types/ink').SpatialLink, remoteAnchor: import('../types/ink').SpatialAnchor) => void;
     onPdfLinkRegion?: (anchor: import('../types/ink').SpatialAnchor) => void;
   }) {
-  const marginPx = useInkStore((state) => effectiveMarginPx(readingState, state.pdfMarginPx));
+  const preferredMargin = useInkStore((state) => effectiveMarginPx(readingState, state.pdfMarginPx));
+  const [restoredMargin, setRestoredMargin] = useState(wakeSnapshot?.marginPx);
+  const wakeMarginPreference = useRef(preferredMargin);
+  const marginPx = preferredMargin === wakeMarginPreference.current ? restoredMargin ?? preferredMargin : preferredMargin;
+  useLayoutEffect(() => {
+    if (preferredMargin !== wakeMarginPreference.current) setRestoredMargin(undefined);
+  }, [preferredMargin]);
   const wheelZoomSensitivity = useInkStore((state) => state.workspaceSettings.wheelZoomSensitivity);
   const scratchpadOpen = useInkStore((state) => !embeddedInMultiPane && state.scratchpadOpen);
   const pinnedPageId = useInkStore((state) => embeddedInMultiPane ? null : state.scratchpadPinnedPageId);
@@ -391,7 +579,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const hiddenPages = (!readOnly && document ? document.hiddenPages : localHiddenPages ?? suppliedHiddenPages) ?? emptyHiddenPages;
   const canEditPages = !readOnly && Boolean(document || onPdfPagesChange || onVirtualPagesChange);
   const pages = useMemo(() => listPdfPages(loaded.pdf.numPages, virtualPages, hiddenPages), [loaded.pdf.numPages, virtualPages, hiddenPages]);
-  const [embeddedPage, setEmbeddedPage] = useState(readingState?.page ?? 1);
+  const [embeddedPage, setEmbeddedPage] = useState(wakeSnapshot?.page ?? readingState?.page ?? 1);
   const requestedPage = useRef(standalonePage ?? embeddedPage);
   requestedPage.current = standalonePage ?? embeddedPage;
   const currentPage = Math.max(1, Math.min(requestedPage.current, pages.length));
@@ -434,6 +622,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const readingWriter = useRef<ReturnType<typeof createReadingPositionWriter> | null>(null);
   if (!readingWriter.current) readingWriter.current = createReadingPositionWriter((patch) => callbacks.current.onReadingStateChange?.(patch));
   const changePageReadingState = useCallback((patch: Partial<ReadingState>) => {
+    if (patch.marginPx !== undefined) setRestoredMargin(undefined);
     const write = callbacks.current.onReadingStateChange;
     if (write) write(patch);
     else if (patch.marginPx !== undefined) useInkStore.getState().setPdfMarginPx(patch.marginPx);
@@ -445,7 +634,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const workspaceId = linkContext?.workspaceId;
   const targetPrefix = `pdf-page:${source.id}:`;
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
-  const follow = useCollabStore((state) => state.workspaceId === workspaceId &&
+  const follow = useCollabStore((state) => isActiveTab && state.workspaceId === workspaceId &&
     state.followedViewport?.activeTargetId.startsWith(targetPrefix) ? state.followedViewport : null);
   const focused = useRef(isFocusedPane);
   focused.current = isFocusedPane;
@@ -498,6 +687,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const anchor = useRef<ScrollAnchor | null>(null);
   const initialJump = useRef(jump?.nonce);
   const initialPosition = useRef(readingState);
+  const initialWake = useRef(wakeSnapshot);
   const [cameraMemory] = useState(createScratchpadCameraMemory);
   const savedPageCameras = useRef(readingState?.pageScratchpadCameras);
   savedPageCameras.current = readingState?.pageScratchpadCameras;
@@ -513,13 +703,41 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const layout = useMemo(() => createLayout(pages, loaded.firstPageSize, measured, zoom, margin, firstPageTop), [loaded, measured, pages, zoom, margin, firstPageTop]);
   const currentView = useRef({ layout, margin, zoom, pages });
   const pendingZoom = useRef(zoom);
+  const tabVisible = useRef(isActiveTab);
+  const lastVisibleScroll = useRef({ top: wakeSnapshot?.scrollTop ?? readingState?.scrollY ?? 0, left: readingState?.cameraX ?? 0 });
+  const visibleReading = useRef({ page: currentPage, zoom, marginPx: effectiveLiveMarginPx, frame: layout.frames[currentPage - 1] });
+  useLayoutEffect(() => {
+    tabVisible.current = isActiveTab;
+    if (!isActiveTab) {
+      readingWriter.current?.flush();
+      return;
+    }
+    visibleReading.current = { page: currentPage, zoom, marginPx: effectiveLiveMarginPx, frame: layout.frames[currentPage - 1] };
+  }, [isActiveTab, currentPage, zoom, effectiveLiveMarginPx, layout]);
+  useLayoutEffect(() => {
+    captureViewport.current = () => {
+      const { page, zoom, marginPx, frame } = visibleReading.current;
+      const scrollTop = lastVisibleScroll.current.top;
+      const canvas = pane.current?.querySelector<HTMLCanvasElement>(`.pdf-page-frame[data-page="${page}"] .pdf-raster-host canvas`);
+      const cover = useInkStore.getState().documents.find(({ id }) => id === source.id)?.coverDataUrl;
+      return {
+        docId: source.id, page, scrollTop, offsetRatio: frame && readingOffsetRatio(scrollTop, frame),
+        zoom, marginPx, pageCount: loaded.pdf.numPages,
+        previewDataUrl: capturePagePreview(canvas) ?? cover,
+        previewPageWidth: frame && frame.contentWidth / zoom,
+        previewPageHeight: frame && frame.height / zoom,
+        hibernatedAt: Date.now(),
+      };
+    };
+    return () => { captureViewport.current = null; };
+  }, [captureViewport, loaded.pdf.numPages, source.id]);
   useLayoutEffect(() => {
     callbacks.current.onPageCount?.(loaded.pdf.numPages);
   }, [loaded.pdf.numPages]);
 
   useLayoutEffect(() => {
-    if (!embeddedInMultiPane || isFocusedPane) useInkStore.getState().setPdfPageCount(pages.length);
-  }, [embeddedInMultiPane, isFocusedPane, pages.length]);
+    if (isActiveTab && (!embeddedInMultiPane || isFocusedPane)) useInkStore.getState().setPdfPageCount(pages.length);
+  }, [embeddedInMultiPane, isFocusedPane, isActiveTab, pages.length]);
 
   useLayoutEffect(() => {
     const state = useInkStore.getState();
@@ -540,11 +758,12 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   useEffect(() => {
     if (!callbacks.current.onCover) return;
     const controller = new AbortController();
+    const release = acquirePdfActivityLock(source.id, 'thumbnail-backfill');
     void loadPdfThumbnail(loaded.pdf, source.sha256, 1, controller.signal).then((cover) => {
       if (!controller.signal.aborted) callbacks.current.onCover?.(cover);
-    }).catch(() => undefined);
+    }).catch(() => undefined).finally(release);
     return () => controller.abort();
-  }, [loaded.pdf, readOnly, source.sha256]);
+  }, [loaded.pdf, readOnly, source.id, source.sha256]);
 
   const saveAnchor = useCallback((x?: number, y?: number, index?: number) => {
     const element = pane.current;
@@ -620,9 +839,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
 
   const updateScroll = useCallback((activatedPage?: number) => {
     const element = pane.current;
-    if (!element) return;
+    if (!element || !tabVisible.current) return;
     const next = { top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight,
       zoom: currentView.current.zoom };
+    lastVisibleScroll.current = next;
     setScroll((previous) => previous.top === next.top && previous.left === next.left && previous.width === next.width &&
       previous.height === next.height && previous.zoom === next.zoom ? previous : next);
     if (liveMarginRef.current !== null) return;
@@ -633,6 +853,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       const page = activatedPage ?? lockedPage ?? resolveActivePdfPage(current.layout.frames, next.top, next.height, element.scrollHeight);
       const frame = current.layout.frames[page - 1];
       if (!frame) return;
+      visibleReading.current.page = page;
+      visibleReading.current.frame = frame;
       const state = useInkStore.getState();
       if (embeddedInMultiPane) setEmbeddedPage(page);
       if (!embeddedInMultiPane || (focused.current && state.activePdfDocId === source.id)) {
@@ -705,6 +927,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   }, [updateScroll]);
 
   const handleScroll = useCallback(() => {
+    if (!tabVisible.current) return;
+    if (pane.current) lastVisibleScroll.current = { top: pane.current.scrollTop, left: pane.current.scrollLeft };
     setIsScrolling(true);
     clearTimeout(scrollIdleTimer.current);
     scrollIdleTimer.current = setTimeout(() => setIsScrolling(false), scrollIdleMs);
@@ -728,9 +952,20 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     },
   });
 
+  const wasHidden = useRef(!isActiveTab);
   useLayoutEffect(() => {
     const element = pane.current;
     if (!element) return;
+    if (!isActiveTab) {
+      wasHidden.current = true;
+      interruptNavigation();
+      return;
+    }
+    if (wasHidden.current) {
+      wasHidden.current = false;
+      element.scrollTop = lastVisibleScroll.current.top;
+      element.scrollLeft = lastVisibleScroll.current.left;
+    }
     const previousView = currentView.current;
     if (previousView.pages !== pages) {
       pageLock.current = null;
@@ -745,6 +980,15 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     if (!restored.current) {
       restored.current = true;
       if (initialJump.current !== undefined) return;
+      const wake = initialWake.current;
+      if (wake) {
+        element.scrollTop = wake.scrollTop;
+        element.scrollLeft = initialPosition.current?.cameraX ?? 0;
+        const page = Math.max(1, Math.min(layout.frames.length, wake.page));
+        pageLock.current = { page, until: performance.now() + pageLockMs };
+        updateScroll(page);
+        return;
+      }
       const position = initialPosition.current;
       if (position) {
         const index = Math.max(0, Math.min(layout.frames.length - 1, position.page - 1));
@@ -788,7 +1032,28 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       }
     }
     updateScroll();
-  }, [layout, margin, pages, zoom, saveAnchor, updateScroll]);
+  }, [layout, margin, pages, zoom, isActiveTab, interruptNavigation, saveAnchor, updateScroll]);
+
+  useLayoutEffect(() => {
+    const element = pane.current;
+    if (!wakeSnapshot || !element || !isActiveTab) return;
+    const ready = () => {
+      const activePage = reportedPage.current ?? wakeSnapshot.page;
+      const frame = element.querySelector(`.pdf-page-frame[data-page="${activePage}"]`);
+      if (!frame) return;
+      const status = frame.querySelector('.pdf-page-status');
+      if (frame.querySelector('.pdf-raster-host canvas, .pdf-raster-substrate[hidden]') ||
+        (status && !status.querySelector('.pdf-spinner')) ||
+        (!frame.querySelector('.pdf-raster-host') && !status)) {
+        observer.disconnect();
+        onWakeReady();
+      }
+    };
+    const observer = new MutationObserver(ready);
+    observer.observe(element, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    ready();
+    return () => observer.disconnect();
+  }, [wakeSnapshot, isActiveTab, onWakeReady]);
 
   const followedFrame = useMemo(() => {
     if (!follow) return;
@@ -1128,7 +1393,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
 
   useLayoutEffect(() => {
     const element = pane.current;
-    if (!jump || !element || (jump.docId && jump.docId !== source.id)) return;
+    if (!isActiveTab || !jump || !element || (jump.docId && jump.docId !== source.id)) return;
     pauseFollowingViewport();
     if (isPanning.current) {
       useInkStore.getState().clearPdfJumpRequest(jump.nonce);
@@ -1169,7 +1434,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         { onSettle: moveToPage },
       );
     }
-  }, [activatePage, jump, source.id, updateScroll]);
+  }, [activatePage, isActiveTab, jump, source.id, updateScroll]);
 
   const linkRegion = useCallback((pageId: number, pageNumber: number, rect: BBox) => {
     if (!linkContext) return;
@@ -1181,31 +1446,36 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     if (readOnly) return;
     const state = useInkStore.getState();
     if (state.activePdfDocId !== source.id) return;
-    const alreadyOpen = state.scratchpadOpen;
-    const destPageId = state.scratchpadPinnedPageId ?? sourcePageId;
-    const targetId = clipTarget.current?.(source.id, sourcePageId) ?? scratchpadTargetId(source.id, destPageId);
-    const center = embeddedInMultiPane || alreadyOpen ? getCanvasCenter(targetId) : undefined;
-    const added = addDocumentClip(source.id, sourcePageId, targetId, rect, imageDataUrl, center);
-    if (!added) {
-      const notice = useInkStore.getState().layerNotice;
-      if (notice?.targetId === targetId && !getCanvasCamera(targetId)) {
-        useInkStore.setState({ layerNotice: null });
-        notify(notice.text);
+    const release = acquirePdfActivityLock(source.id, 'clip-capture');
+    try {
+      const alreadyOpen = state.scratchpadOpen;
+      const destPageId = state.scratchpadPinnedPageId ?? sourcePageId;
+      const targetId = clipTarget.current?.(source.id, sourcePageId) ?? scratchpadTargetId(source.id, destPageId);
+      const center = embeddedInMultiPane || alreadyOpen ? getCanvasCenter(targetId) : undefined;
+      const added = addDocumentClip(source.id, sourcePageId, targetId, rect, imageDataUrl, center);
+      if (!added) {
+        const notice = useInkStore.getState().layerNotice;
+        if (notice?.targetId === targetId && !getCanvasCamera(targetId)) {
+          useInkStore.setState({ layerNotice: null });
+          notify(notice.text);
+        }
+        return;
       }
-      return;
+      if (embeddedInMultiPane) return;
+      if (!savedPageCameras.current?.[destPageId]) {
+        const camera = getCanvasCamera(targetId) ?? cameraMemory.cameraFor();
+        savedPageCameras.current = { ...savedPageCameras.current, [destPageId]: camera };
+        callbacks.current.onReadingStateChange?.({ pageScratchpadCameras: { [destPageId]: camera } });
+      }
+      if (!alreadyOpen) {
+        state.setScratchpadOpen(true);
+        callbacks.current.onReadingStateChange?.({ scratchpadOpen: true });
+      }
+      const index = currentView.current.pages.findIndex((entry) => entry.id === sourcePageId);
+      if (index >= 0) updateScroll(index + 1);
+    } finally {
+      release();
     }
-    if (embeddedInMultiPane) return;
-    if (!savedPageCameras.current?.[destPageId]) {
-      const camera = getCanvasCamera(targetId) ?? cameraMemory.cameraFor();
-      savedPageCameras.current = { ...savedPageCameras.current, [destPageId]: camera };
-      callbacks.current.onReadingStateChange?.({ pageScratchpadCameras: { [destPageId]: camera } });
-    }
-    if (!alreadyOpen) {
-      state.setScratchpadOpen(true);
-      callbacks.current.onReadingStateChange?.({ scratchpadOpen: true });
-    }
-    const index = currentView.current.pages.findIndex((entry) => entry.id === sourcePageId);
-    if (index >= 0) updateScroll(index + 1);
   }, [cameraMemory, embeddedInMultiPane, getCanvasCamera, getCanvasCenter, notify, readOnly, source.id, updateScroll]);
 
   const clearPulse = useCallback((nonce: number) => {
@@ -1304,7 +1574,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
             const visible = scroll.height > 0
               ? viewportFrame.top + viewportFrame.height > scroll.top && viewportFrame.top < scroll.top + scroll.height
               : isActive;
-            const rasterPriority = !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
+            const rasterPriority = !isActiveTab ? PdfRasterPriority.Background
+              : !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
               : isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.FocusedPane;
             return <PdfPageFrame key={orderedPage.id} pdf={loaded.pdf} docId={source.id} sourceSha={source.sha256} pageNumber={pageNumber} orderedPage={orderedPage} frame={frame}
               scrollViewport={scroll} layoutWidth={layout.width}
@@ -1368,7 +1639,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       pageScratchpadCameras={readingState?.pageScratchpadCameras}
       onCameraChange={onReadingStateChange}
       onClose={() => onReadingStateChange?.({ scratchpadOpen: false })} />}
-    {organizerOpen && <PdfThumbnailGrid pdf={loaded.pdf} sha256={source.sha256} pages={pages} currentPage={currentPage}
+    {organizerOpen && <PdfThumbnailGrid pdf={loaded.pdf} docId={source.id} sha256={source.sha256} pages={pages} currentPage={currentPage}
       thumbnailPacks={document?.thumbnailPacks}
       measuredPageSizes={measured}
       annotated={annotated} concurrency={thumbnailConcurrency} onClose={() => {
@@ -1394,5 +1665,6 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         endDrag: clearPageFrameDrag,
         showCanvas: onShowImportCanvas,
       } : undefined} />}
+    {wakePreview}
   </div>;
 }

@@ -7,6 +7,7 @@ import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
 import { LiquidPillButton, LiquidSelect, LiquidSlider, LiquidSurface, LiquidSwitch } from '../ui/glass';
 import { formatPageRange, mergePageSelections, needsImportConfirm, parsePageRange } from './pageFrameImport';
 import { retainPdfPage } from './pdfPageLifetime';
+import { acquirePdfActivityLock } from './pdfTabHibernation';
 import { loadPdfThumbnail } from './pdfThumbnail';
 import { createThumbnailPackReader } from './thumbnailPackReader';
 import type { InkDocument } from '../types/ink';
@@ -15,6 +16,7 @@ import './pdfThumbnailGrid.css';
 
 interface PdfThumbnailGridProps {
   pdf: PDFDocumentProxy;
+  docId?: string;
   sha256?: string;
   thumbnailPacks?: InkDocument['thumbnailPacks'];
   pages: readonly OrderedPdfPage[];
@@ -78,7 +80,7 @@ function clampThumbSize(size: number) {
   return Math.max(minThumbSize, Math.min(maxThumbSize, size));
 }
 
-function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, concurrency: number,
+function useThumbnailQueue(pdf: PDFDocumentProxy, docId: string | undefined, sha256: string | undefined, concurrency: number,
   packs: InkDocument['thumbnailPacks']) {
   const readPack = useMemo(() => createThumbnailPackReader(sha256, packs, pdf.numPages), [sha256, packs, pdf]);
   const [images, setImages] = useState<ReadonlyMap<number, { image: string | null; highQuality: boolean }>>(() => new Map());
@@ -119,6 +121,7 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
       const controller = new AbortController();
       queue.active.set(page, controller);
       const options = highQuality ? { maxWidth: 640, maxHeight: 640, readPack } : { readPack };
+      const releaseActivity = docId === undefined ? undefined : acquirePdfActivityLock(docId, 'thumbnail-backfill');
       void loadPdfThumbnail(pdf, sha256, page, controller.signal, options).catch(() => null).then((image) => {
         if (controller.signal.aborted) return;
         const previous = queue.completed.get(page);
@@ -131,10 +134,15 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
         setImages(new Map(queue.completed));
       }).finally(() => {
         queue.active.delete(page);
-        queue.pump?.();
+        try {
+          // Hand off to the next job before the last activity lock can release.
+          queue.pump?.();
+        } finally {
+          releaseActivity?.();
+        }
       });
     }
-  }, [concurrency, evictThumbnails, pdf, sha256, readPack]);
+  }, [concurrency, docId, evictThumbnails, pdf, sha256, readPack]);
 
   const setWanted = useCallback((entries: readonly GridEntry[], highQuality: boolean) => {
     const queue = session.current;
@@ -181,7 +189,7 @@ function useThumbnailQueue(pdf: PDFDocumentProxy, sha256: string | undefined, co
   return { images, setWanted };
 }
 
-export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPageSizes, annotated, concurrency, onClose,
+export function PdfThumbnailGrid({ pdf, docId, sha256, pages, currentPage, measuredPageSizes, annotated, concurrency, onClose,
   onJump, onInsert, onDeleteVirtualPage, onDeletePages, onExport, canUndo = false, canRedo = false, onUndo, onRedo, toast,
   canvasImport, thumbnailPacks }: PdfThumbnailGridProps) {
   const [onlyAnnotated, setOnlyAnnotated] = useState(false);
@@ -219,7 +227,7 @@ export function PdfThumbnailGrid({ pdf, sha256, pages, currentPage, measuredPage
   const currentEntries = useRef(entries);
   currentEntries.current = entries;
   const initialPage = useRef(currentPage);
-  const { images, setWanted } = useThumbnailQueue(pdf, sha256,
+  const { images, setWanted } = useThumbnailQueue(pdf, docId, sha256,
     Math.max(1, Math.min(maxConcurrentThumbnails, Math.floor(concurrency) || maxConcurrentThumbnails)), thumbnailPacks);
 
   const readViewport = useCallback(() => {

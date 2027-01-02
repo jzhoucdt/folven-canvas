@@ -200,6 +200,7 @@ export interface PaperConfig {
 }
 
 export type StylusButtonAction = 'eraser' | 'pan' | 'lasso' | 'highlighter' | 'undo' | 'none';
+export type StylusQuickWheelButton = 'none' | 'barrel1' | 'barrel2';
 
 export interface StylusSettings {
   pressureGamma: number;
@@ -209,6 +210,8 @@ export interface StylusSettings {
   sideButton1: StylusButtonAction;
   sideButton2: StylusButtonAction;
   tailEraser: StylusButtonAction;
+  stylusQuickWheelButton?: StylusQuickWheelButton;
+  quickWheelShortcutKey?: string;
   holdToSnapEnabled: boolean;
   holdToSnapDelayMs: number;
   previewLegacyWithV2?: boolean;

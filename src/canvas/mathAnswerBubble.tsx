@@ -1,5 +1,5 @@
-import { Check, Pencil } from 'lucide-react';
-import { useEffect, useSyncExternalStore } from 'react';
+import { Check, Pencil, Sparkles, Undo2 } from 'lucide-react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { buildAnswerStrokes } from '../engine/handwrittenMath';
 import { getCachedPersonalGlyphBank } from '../engine/personalGlyphBank';
 import { formatMathResultForDisplay, resolveMathResultFormat } from '../engine/mathNotes';
@@ -19,7 +19,13 @@ export type MathAnswerContext = {
   expressionStrokes?: readonly Stroke[];
 };
 type MathEvaluation = MathNoteResult & { displayFormat: MathResultFormat; result: string };
-export type ResolvedMathAnswer = MathAnswerContext & MathEvaluation & { kind: 'resolved'; strokes: Stroke[]; bounds: BBox };
+export type MathAnswerOutputIds = { strokeIds: readonly string[]; noteId?: string };
+export type ResolvedMathAnswer = MathAnswerContext & MathEvaluation & {
+  kind: 'resolved';
+  strokes: Stroke[];
+  bounds: BBox;
+  committed?: MathAnswerOutputIds;
+};
 type ComplexMathFallback = MathAnswerContext & { kind: 'complex-fallback'; message: string; recognizedExpression?: string; evalStatus?: string; evalError?: string | null; source?: 'auto' | 'manual' };
 export type MathAnswer = ResolvedMathAnswer | ComplexMathFallback;
 
@@ -60,6 +66,7 @@ interface MathBubblePositionInput {
   viewport: { width: number; height?: number };
   bubbleWidth: number;
   bubbleHeight?: number;
+  anchorToAnswer?: boolean;
 }
 
 function screenBounds(bounds: BBox, camera: Camera): BBox {
@@ -69,7 +76,7 @@ function screenBounds(bounds: BBox, camera: Camera): BBox {
 }
 
 export function computeMathBubblePosition({ kind, expressionBounds, equalsBounds, answerBounds, camera, viewport,
-  bubbleWidth, bubbleHeight = 40 }: MathBubblePositionInput): { left: number; top: number; placement: 'right' | 'above' | 'below' } {
+  bubbleWidth, bubbleHeight = 40, anchorToAnswer }: MathBubblePositionInput): { left: number; top: number; placement: 'right' | 'above' | 'below' } {
   const expression = screenBounds(expressionBounds, camera);
   const equals = screenBounds(equalsBounds, camera);
   const right = equals.maxX + 12;
@@ -78,7 +85,8 @@ export function computeMathBubblePosition({ kind, expressionBounds, equalsBounds
   }
 
   const answer = kind === 'resolved' && answerBounds ? screenBounds(answerBounds, camera) : expression;
-  const left = Math.max(8, Math.min(equals.maxX + 8, viewport.width - bubbleWidth - 8));
+  const anchorX = anchorToAnswer ? answer.maxX : equals.maxX;
+  const left = Math.max(8, Math.min(anchorX + 8, viewport.width - bubbleWidth - 8));
   const above = Math.min(expression.minY, answer.minY) - 10;
   if (above >= bubbleHeight + 8) return { left, top: above, placement: 'above' };
   const below = Math.max(expression.maxY, answer.maxY) + 10;
@@ -110,6 +118,55 @@ export function toggleMathAnswerPreview(answer: ResolvedMathAnswer, targetId: Ca
 
 export function DismissMathAnswerButton({ onDismiss }: { onDismiss(): void }) {
   return <button type="button" className="ink-math-dismiss" aria-label="忽略答案" title="忽略答案" onClick={onDismiss}>×</button>;
+}
+
+export function MathAnswerMicroTrigger({ position, onAccept, onPreviewChange }: {
+  position: ReturnType<typeof computeMathBubblePosition>;
+  onAccept(): void;
+  onPreviewChange(visible: boolean): void;
+}) {
+  const hovered = useRef(false);
+  const focused = useRef(false);
+  function updatePreview() {
+    onPreviewChange(hovered.current || focused.current);
+  }
+  return <button type="button"
+    className="lg-control ink-canvas-pill ink-math-answer ink-math-micro-trigger ink-math-accept"
+    aria-label="填入结果" title="填入结果" data-math-state="trigger" data-placement={position.placement}
+    style={{ left: position.left, top: position.top }} onClick={onAccept}
+    onPointerDown={(event) => event.stopPropagation()}
+    onPointerEnter={(event) => { hovered.current = event.pointerType !== 'touch'; updatePreview(); }}
+    onPointerLeave={() => { hovered.current = false; updatePreview(); }}
+    onFocus={() => { focused.current = true; updatePreview(); }}
+    onBlur={() => { focused.current = false; updatePreview(); }}>
+    <span aria-hidden="true">=</span><Sparkles size={10} strokeWidth={1.5} aria-hidden="true" />
+  </button>;
+}
+
+export function MathAnswerPostCommit({ answer, onUndo, onToggle, onEdit, onDismiss }: {
+  answer: ResolvedMathAnswer;
+  onUndo(): void;
+  onToggle(): void;
+  onEdit(): void;
+  onDismiss(): void;
+}) {
+  return <>
+    <button type="button" className="ink-math-undo" aria-label="撤销填入结果" title="撤销填入结果" onClick={onUndo}>
+      <Undo2 size={13} strokeWidth={1.5} aria-hidden="true" />
+    </button>
+    {answer.hasAlternateFormat && mathAnswerFormatButton(answer, onToggle)}
+    <button type="button" className="ink-math-edit" aria-label="编辑算式" title="编辑算式" onClick={onEdit}>
+      <Pencil size={12} strokeWidth={1.5} aria-hidden="true" />
+    </button>
+    <DismissMathAnswerButton onDismiss={onDismiss} />
+  </>;
+}
+
+function mathAnswerFormatButton(answer: ResolvedMathAnswer, onToggle: () => void) {
+  return <button type="button" className="ink-math-sd"
+    aria-label="切换分数与小数格式" aria-pressed={answer.displayFormat === 'decimal'}
+    title={answer.displayFormat === 'exact' ? '切换为小数 (S⇔D)' : '切换为精确分数 (S⇔D)'}
+    onClick={onToggle}>S⇔D</button>;
 }
 
 const katexOptions = { throwOnError: false, trust: false };
@@ -155,10 +212,7 @@ export function MathAnswerConfirmation({ answer, onToggle, onAccept, onEdit, onD
         <span className="ink-math-fallback-status">{answer.message}</span>
       </> : !resolved ? answer.message : null}
     </span>}
-    {resolved && answer.hasAlternateFormat && <button type="button" className="ink-math-sd"
-      aria-label="切换分数与小数格式" aria-pressed={answer.displayFormat === 'decimal'}
-      title={answer.displayFormat === 'exact' ? '切换为小数 (S⇔D)' : '切换为精确分数 (S⇔D)'}
-      onClick={onToggle}>S⇔D</button>}
+    {resolved && answer.hasAlternateFormat && mathAnswerFormatButton(answer, onToggle)}
     {resolved && <button type="button" className="ink-math-accept" aria-label="接受答案" title="接受答案"
       onClick={() => onAccept(answer)}><Check size={15} strokeWidth={1.5} aria-hidden="true" /></button>}
     <button type="button" className="ink-math-edit" onClick={onEdit}>
