@@ -45,7 +45,8 @@ import { useAppNavigation } from './runtime/useAppNavigation';
 import { parsePathname, routeToPathname } from './runtime/urlRouter';
 import type { parseInkOsLink } from './runtime/deepLink';
 import { restoreHandwritingFont } from './runtime/handwritingFont';
-import { deferDuringWritingFreeze, isWritingFrozen } from './runtime/writingFreeze';
+import { isInteractionActive, subscribeInteractionActivity } from './runtime/interactionActivity';
+import { PerformanceSatinPrompt } from './components/PerformanceSatinPrompt';
 import { subscribeMainPopoutLifecycle } from './runtime/popoutTabs';
 import { useDesktopUpdater } from './runtime/useDesktopUpdater';
 import { parsePopoutParams } from './runtime/windowManager';
@@ -147,41 +148,58 @@ function BoardCoverSubscription({ board }: { board: InkDocument }) {
   const pageFrames = useInkStore((state) => state.pageFramesByTarget[targetId]);
   const current = useRef(board);
   current.current = board;
-  const captureRevision = useRef(0);
-  const dirty = useRef(false);
-  const captureBusy = useRef(false);
-  const capture = useCallback(() => {
-    const active = current.current;
-    if (captureBusy.current) return;
-    captureBusy.current = true;
-    const revision = ++captureRevision.current;
-    dirty.current = false;
-    const { id } = active;
-    void import('./export/exportEngine').then(({ captureBoardCover }) => captureBoardCover(active))
-      .then((coverDataUrl) => {
-        if (revision === captureRevision.current) return updateDocument(id, { coverDataUrl }, false);
-      }).catch(() => undefined).finally(() => { captureBusy.current = false; });
-  }, []);
+  const inputs = useMemo(() => ({ targetId, strokes, notes, images, clips, docRefs, pageFrames, artboard: board.artboard, paper, layers }),
+    [targetId, strokes, notes, images, clips, docRefs, pageFrames, board.artboard, paper, layers]);
+  // App mounts this subscription after hydration, so an existing cover is the baseline.
+  const captured = useRef(board.coverDataUrl ? inputs : undefined);
   useEffect(() => {
-    dirty.current = true;
+    if (captured.current === inputs) return;
+    let disposed = false;
+    let waiting = false;
     let idle: number | undefined;
-    let cancelCapture: (() => void) | undefined;
-    const captureWhenWritable = () => {
-      cancelCapture = deferDuringWritingFreeze(`board-cover:${board.id}`, capture);
+    let capture: AbortController | undefined;
+    const attempt = async () => {
+      idle = undefined;
+      if (disposed || capture) return;
+      waiting = isInteractionActive();
+      if (waiting) return;
+      const controller = new AbortController();
+      capture = controller;
+      try {
+        const { captureBoardCover } = await import('./export/exportEngine');
+        const coverDataUrl = await captureBoardCover(current.current, controller.signal);
+        if (disposed || controller.signal.aborted) return;
+        captured.current = inputs;
+        if (coverDataUrl) await updateDocument(board.id, { coverDataUrl }, false);
+      } catch {
+        // Leave the existing cover in place if a capture fails.
+      } finally {
+        capture = undefined;
+        if (!disposed && waiting && !isInteractionActive()) scheduleIdle();
+      }
     };
-    const timer = setTimeout(() => {
-      if ('requestIdleCallback' in window) idle = window.requestIdleCallback(captureWhenWritable, { timeout: 1000 });
-      else captureWhenWritable();
-    }, 5000);
+    const scheduleIdle = () => {
+      if (idle !== undefined) return;
+      if ('requestIdleCallback' in window) idle = window.requestIdleCallback(() => void attempt(), { timeout: 1000 });
+      else void attempt();
+    };
+    const unsubscribe = subscribeInteractionActivity(() => {
+      if (isInteractionActive()) {
+        if (capture) {
+          waiting = true;
+          capture.abort();
+        }
+      } else if (waiting && !capture) scheduleIdle();
+    });
+    const timer = setTimeout(scheduleIdle, 15_000);
     return () => {
+      disposed = true;
       clearTimeout(timer);
-      cancelCapture?.();
+      unsubscribe();
+      capture?.abort();
       if (idle !== undefined && 'cancelIdleCallback' in window) window.cancelIdleCallback(idle);
     };
-  }, [targetId, strokes, notes, images, clips, docRefs, pageFrames, board.id, board.artboard, paper, layers, capture]);
-  useEffect(() => () => {
-    if (dirty.current && !isWritingFrozen()) capture();
-  }, [capture]);
+  }, [board.id, inputs]);
   return null;
 }
 
@@ -1840,6 +1858,7 @@ function PersonalApp({ initialPathname, switchLoginServer, setSwitchLoginServer 
       onJoinLink={navigation.join} collaborationTabs={collaborationTabs}
       switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer}
       startupError={startupError} onRetryStartup={retryStartup} />}
+    <PerformanceSatinPrompt />
     {joinOpen && <JoinCollabModal onClose={() => setJoinOpen(false)} onJoin={navigation.join} />}
     {activeBackupImport && <Dialog title={t('app.backupImport.title')} className="ink-compact-dialog" onClose={() => setBackupImport(null)}
       subtitle={<div className="truncate">{activeBackupImport.files.length === 1 ? activeBackupImport.files[0].name : t('app.backupImport.count', { count: activeBackupImport.files.length })}</div>}>

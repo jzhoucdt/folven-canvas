@@ -6,6 +6,8 @@ type NibSample = { x: number; y: number; radius: number; isCornerPin?: boolean }
 
 interface NibOutlineOptions {
   variant?: GeometryVariant;
+  /** Index of the first sample in the full stroke. Capsule indices remain absolute. */
+  sampleOffset?: number;
   startCapsuleIndex?: number;
   endCapsuleIndex?: number;
 }
@@ -94,7 +96,8 @@ function isValidSample({ x, y, radius }: NibSample): boolean {
 export function buildEllipticalNibOutline(
   samples: readonly NibSample[],
   profile: Pick<V2BrushProfile, 'aspect' | 'nibAngleDeg'>,
-  { variant, startCapsuleIndex = 0, endCapsuleIndex = samples.length - 1 }: NibOutlineOptions = {},
+  { variant, sampleOffset = 0, startCapsuleIndex = sampleOffset,
+    endCapsuleIndex = sampleOffset + samples.length - 1 }: NibOutlineOptions = {},
 ): V2OutlineResult {
   const outlineSubpaths: number[][][] = [];
   const aspect = profile.aspect;
@@ -119,15 +122,15 @@ export function buildEllipticalNibOutline(
     if (worldRing) outlineSubpaths.push(worldRing);
   };
 
-  const firstCapsule = Math.max(1, startCapsuleIndex + 1);
-  const lastCapsule = Math.min(samples.length - 1, endCapsuleIndex);
+  const firstCapsule = Math.max(1, startCapsuleIndex - sampleOffset + 1);
+  const lastCapsule = Math.min(samples.length - 1, endCapsuleIndex - sampleOffset);
   for (let index = firstCapsule; index <= lastCapsule; index++) {
     const start = samples[index - 1];
     const end = samples[index];
     if (!isValidSample(start) || !isValidSample(end)) continue;
     const x = end.x - start.x;
     const y = end.y - start.y;
-    if (index > 1 && Math.hypot(x, y) <= degenerateDistance && start.radius === end.radius) continue;
+    if (index + sampleOffset > 1 && Math.hypot(x, y) <= degenerateDistance && start.radius === end.radius) continue;
     const dx = cosine * x + sine * y;
     const dy = (-sine * x + cosine * y) / aspect;
     appendRing(capsulePolygon(dx, dy, start.radius, end.radius, scale, maxStep), start);
