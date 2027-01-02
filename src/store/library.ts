@@ -1564,6 +1564,34 @@ export async function hashSource(bytes: ArrayBuffer): Promise<string> {
   return sha256Bytes(bytes);
 }
 
+/**
+ * Replaces the underlying binary source for an existing PDF or DOCX document
+ * while preserving its document ID, dock tabs, reading state, and annotations.
+ */
+export async function relinkDocumentSource(docId: string, file: Blob): Promise<string> {
+  if (!canEditWorkspaceContent()) throw new Error('当前为只读模式，无法重新关联文件');
+  const db = inkDb;
+  const generation = accountSessionGeneration();
+  const assertCurrentSession = () => {
+    if (db !== inkDb || (db === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration()))) {
+      throw new DOMException('账号会话已切换', 'AbortError');
+    }
+  };
+  await flushLibrary();
+  const hash = await hashImportContent(file);
+  await assertDocumentReadable(docId);
+  assertCurrentSession();
+  if (!store.getState().documents.some((doc) => doc.id === docId)) throw new Error('找不到目标文档');
+  await enqueue(async () => {
+    const exists = await db.blobs.get(hash);
+    assertCurrentSession();
+    if (!exists) await db.blobs.put({ sha256: hash, blob: file });
+  });
+  assertCurrentSession();
+  await updateDocument(docId, { sourceSha256: hash });
+  return hash;
+}
+
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,
   sourceType: 'pdf' | 'docx' | 'pptx' = kind, originalSourceSha256?: string,
   options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string } = {}): Promise<InkDocument> {

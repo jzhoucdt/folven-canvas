@@ -197,19 +197,17 @@ it.each([true, false])(
 		await act(() => failRange(mockLoadPdf.mock.calls[0][0]));
 
 		expect(fallback).toHaveBeenCalledOnce();
-		expect(mount.querySelector('.pdf-empty [role="alert"]')?.textContent).toBe(
+		expect(mount.querySelector('.pdf-empty [role="alert"] p')?.textContent).toBe(
 			"云端 PDF 连接中断，请重试连接。",
 		);
 		expect(mount.textContent).not.toContain(openError);
-		const reconnect = mount.querySelector<HTMLButtonElement>(
-			".pdf-empty button.pdf-open-button",
-		);
-		expect(reconnect?.textContent).toBe("重新连接");
-		const open = [...mount.querySelectorAll(".pdf-empty button")].find(
+		const buttons = [...mount.querySelectorAll<HTMLButtonElement>(".pdf-empty button")];
+		const reconnect = buttons.find((button) => button.textContent?.trim() === "重新连接");
+		expect(reconnect).toBeDefined();
+		const open = buttons.find(
 			(button) => button.textContent?.trim() === "打开 PDF",
 		);
 		expect(Boolean(open)).toBe(!readOnly);
-		expect(open?.classList.contains("pdf-open-button")).not.toBe(true);
 
 		await act(() => reconnect?.click());
 		expect(

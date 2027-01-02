@@ -1,6 +1,15 @@
 import type { MessageKey } from './zh-CN';
 
 export const enUS: Record<MessageKey, string> = {
+  'auth.oidc.sessionStorageUnavailable': 'Browser session storage is unavailable. Enable cookies and site storage, or exit private browsing, then try signing in again.',
+  'settings.mcp.copyEndpoint': 'Copy endpoint',
+  'settings.mcp.copyToken': 'Copy token',
+  'settings.mcp.endpointCopied': 'Endpoint copied',
+  'settings.mcp.tokenCopied': 'Token copied',
+  'settings.mcp.clipboardUnavailable': 'Copy failed. Check your browser’s clipboard permissions.',
+  'share.copyInviteLink': 'Copy invitation link',
+  'share.copyLinkSelected': 'Link selected. Use your system’s copy shortcut.',
+  'share.linkCopied': 'Link copied',
   // App shell & metadata
   'app.title': 'Folven Canvas',
   'app.shortName': 'Canvas',
@@ -48,6 +57,27 @@ export const enUS: Record<MessageKey, string> = {
   'app.waitingForDatabase': 'Waiting for other Folven Canvas tabs to close so the local library can finish updating…',
   'app.closeOtherTabs': 'Close the other Folven Canvas tabs to continue.',
   'app.loadingLibrary': 'Loading the library and local workspace…',
+  'reader.recovery.pdfTitle': 'PDF Reader',
+  'reader.recovery.docxTitle': 'DOCX Reader',
+  'reader.recovery.missingSource': 'The document source file could not be found.',
+  'reader.recovery.pdfOpenFailed': 'Unable to open the PDF. Please select the file again.',
+  'reader.recovery.pdfConnectionFailed': 'The cloud PDF connection was interrupted. Please reconnect.',
+  'reader.recovery.reconnectPdf': 'Reconnect',
+  'reader.recovery.docxOpenFailed': 'Unable to open the DOCX. Please select the file again.',
+  'reader.recovery.pdfPasswordRequired': 'This PDF requires a password. Unlock it to continue reading.',
+  'reader.recovery.passwordIncorrect': 'Incorrect password. Please try again.',
+  'reader.recovery.passwordPlaceholder': 'Enter PDF password',
+  'reader.recovery.unlockPdf': 'Unlock PDF',
+  'reader.recovery.relink': 'Relink file',
+  'reader.recovery.relinkHint': 'Relinking preserves existing annotations and reading progress.',
+  'reader.recovery.retry': 'Try again',
+  'reader.recovery.openPdf': 'Open PDF',
+  'reader.recovery.openDocx': 'Open a DOCX to start reading.',
+  'reader.recovery.loadingPdf': 'Opening PDF',
+  'reader.recovery.loadingDocx': 'Opening DOCX',
+  'reader.recovery.choosePdf': 'Choose a .pdf file',
+  'reader.recovery.chooseDocx': 'Choose a .docx file',
+  'reader.recovery.relinkFailed': 'Unable to relink the file. Please try again.',
 
   // Suite switcher & account controls
   'suite.switcherAria': 'Folven app switcher',
