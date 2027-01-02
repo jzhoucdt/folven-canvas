@@ -1,5 +1,6 @@
 import { preparePolygon, type Point } from '../canvas/geometry';
 import { materializeStrokePoints } from '../engine/compactStrokeStore';
+import { MAIN_CHUNK_GEOMETRY_MAX_BYTES, WORKER_CHUNK_GEOMETRY_MAX_BYTES } from '../runtime/canvasMemoryGovernor';
 import type { BBox, Stroke } from '../types/ink';
 import {
   type ChunkAwareSelection, hitTestChunkSegment, polygonEnclosesBbox, polygonMayHitBbox,
@@ -12,6 +13,7 @@ import {
   type ChunkUndoCommand, ChunkUndoManager, invertChunkTransform,
 } from './chunkUndoManager';
 import { decodeFchkRow, FCHK_CHUNK_SIZE } from './fchkCodec';
+import type { BaseTileDependencies } from './merkleMipmap';
 import { type OversizedEntry, OversizedIndex } from './oversizedIndex';
 import type { ChunkStorageAdapter } from './storageAdapter';
 
@@ -27,18 +29,27 @@ export interface ChunkStoreEngineOptions {
   shardId?: number;
   undoByteCap?: number;
   maxResidentChunks?: number;
+  maxResidentBytes?: number;
+  residency?: 'main' | 'worker';
 }
 
 export interface ChunkHeader {
   cx: number;
   cy: number;
   layerHist: Readonly<Record<string, number>>;
+  layerBounds: ReadonlyMap<string, BBox>;
+  layerContentHashes: ReadonlyMap<string, Uint8Array>;
   tightBbox: BBox | null;
   liveCount: number;
   tombstoneCount: number;
   dirtyLsn: number;
   oversizedCount: number;
   hasEmptyRows: boolean;
+}
+
+export interface ChunkTileChange {
+  readonly layerId: string;
+  readonly bounds: BBox;
 }
 
 interface Location { key: string; row: number; deleted: boolean }
@@ -60,17 +71,24 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
   readonly dirShards = new Map<string, readonly string[]>();
   readonly headers = new Map<string, ChunkHeader>();
   readonly undoManager: ChunkUndoManager;
+  readonly residency: NonNullable<ChunkStoreEngineOptions['residency']>;
 
   private readonly adapter?: ChunkStorageAdapter;
   private readonly shardId: number;
   private readonly maxResidentChunks: number;
+  private readonly maxResidentBytes: number;
   private readonly locations = new Map<string, Location>();
   private readonly oversizedHomes = new Set<string>();
   private readonly resident = new Map<string, ChunkSnapshot>();
+  private readonly pinnedChunks = new Map<string, number>();
+  private readonly tileChangeListeners = new Set<(changes: readonly ChunkTileChange[]) => void>();
+  private readonly residencyListeners = new Set<(incomingBytes: number) => boolean>();
   // Synchronous backing for standalone Phase 1A callers. Adapter-backed engines
   // do not retain backing bytes once a chunk leaves the resident cache.
   private readonly memoryStorage = new Map<string, Uint8Array>();
   private lsn = 0;
+  private liveStrokes = 0;
+  private residentBytes = 0;
   private evictionEpoch = 0;
   private tail = Promise.resolve();
 
@@ -80,19 +98,41 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     this.shardId = options.shardId ?? 0;
     this.maxResidentChunks = options.maxResidentChunks ?? DEFAULT_RESIDENT_CHUNKS;
     if (!Number.isSafeInteger(this.maxResidentChunks) || this.maxResidentChunks < 0) throw new RangeError('Invalid resident chunk cap');
+    this.residency = options.residency ?? 'main';
+    const byteCap = this.residency === 'worker' ? WORKER_CHUNK_GEOMETRY_MAX_BYTES : MAIN_CHUNK_GEOMETRY_MAX_BYTES;
+    const requestedBytes = options.maxResidentBytes ?? byteCap;
+    if (!Number.isSafeInteger(requestedBytes) || requestedBytes < 0) throw new RangeError('Invalid resident chunk byte cap');
+    this.maxResidentBytes = Math.min(requestedBytes, byteCap);
     this.undoManager = new ChunkUndoManager(options.undoByteCap);
   }
 
   get residentChunkCount(): number { return this.resident.size; }
+  get residentChunkBytes(): number { return this.residentBytes; }
+  get currentLsn(): number { return this.lsn; }
+  get strokeCount(): number { return this.liveStrokes; }
+
+  subscribeTileChanges(listener: (changes: readonly ChunkTileChange[]) => void): () => void {
+    this.tileChangeListeners.add(listener);
+    return () => { this.tileChangeListeners.delete(listener); };
+  }
+
+  subscribeChunkResidency(listener: (incomingBytes: number) => boolean): () => void {
+    this.residencyListeners.add(listener);
+    return () => { this.residencyListeners.delete(listener); };
+  }
+
+  evictResidentBytes(targetReductionBytes: number, deadlineMs = Infinity): number {
+    this.evictionEpoch += 1;
+    return this.trimResident(targetReductionBytes, this.maxResidentChunks, deadlineMs);
+  }
 
   evictChunk(key: string): void {
     this.evictionEpoch += 1;
-    this.resident.delete(key);
+    if (!this.pinnedChunks.has(key)) this.removeResident(key);
   }
 
   evictAllResident(): void {
-    this.evictionEpoch += 1;
-    this.resident.clear();
+    this.evictResidentBytes(Infinity);
   }
 
   evictAllBuffers(): void { this.evictAllResident(); }
@@ -214,6 +254,39 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
 
   queryTileDrawList(bbox: BBox, layerIds?: readonly string[]): EngineRead<O, Stroke[]> {
     return this.queryRect(bbox, layerIds);
+  }
+
+  getTileDependencies(bbox: BBox, layerId: string): BaseTileDependencies {
+    const oversizedKeys = new Set<string>();
+    const keys = this.candidateKeys(bbox, [layerId], oversizedKeys);
+    const chunkContentHashes: Uint8Array[] = [];
+    const oversizedFragmentHashes: Uint8Array[] = [];
+    for (const key of keys) {
+      const hash = this.headers.get(key)?.layerContentHashes.get(layerId);
+      if (!hash) continue;
+      (oversizedKeys.has(key) ? oversizedFragmentHashes : chunkContentHashes).push(hash);
+    }
+    return { chunkContentHashes, oversizedFragmentHashes };
+  }
+
+  /** Keep both sides of the transform resident until old and new tile coverage is acknowledged. */
+  pinSelectionChunks(oldStrokes: readonly Stroke[], newStrokes: readonly Stroke[]): () => void {
+    const keys = new Set<string>();
+    for (const stroke of [...oldStrokes, ...newStrokes]) {
+      keys.add(homeKey(stroke));
+      for (const key of this.candidateKeys(stroke.bbox, [stroke.layerId])) keys.add(key);
+    }
+    for (const key of keys) this.pinnedChunks.set(key, (this.pinnedChunks.get(key) ?? 0) + 1);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      for (const key of keys) {
+        const count = this.pinnedChunks.get(key) ?? 0;
+        if (count <= 1) this.pinnedChunks.delete(key);
+        else this.pinnedChunks.set(key, count - 1);
+      }
+    };
   }
 
   queryLassoPolygon(polygon: readonly Point[], bbox: BBox, layerIds?: readonly string[]): EngineRead<O, ChunkAwareSelection> {
@@ -418,10 +491,17 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
         rows.tombstones.set(before.id, deleted);
       }
     }
-    await this.publish(updates);
+    await this.publish(updates, changes.flatMap(({ before, after }): ChunkTileChange[] => {
+      if (!before) return after ? [{ layerId: after.layerId, bounds: { ...after.bbox } }] : [];
+      if (!after) return [{ layerId: before.layerId, bounds: { ...before.bbox } }];
+      if (before.layerId === after.layerId && intersects(before.bbox, after.bbox)) {
+        return [{ layerId: before.layerId, bounds: union(before.bbox, after.bbox) }];
+      }
+      return [{ layerId: before.layerId, bounds: { ...before.bbox } }, { layerId: after.layerId, bounds: { ...after.bbox } }];
+    }));
   }
 
-  private async publish(updates: Map<string, ChunkRows>): Promise<void> {
+  private async publish(updates: Map<string, ChunkRows>, changes: readonly ChunkTileChange[] = []): Promise<void> {
     if (!updates.size) return;
     const nextLsn = this.lsn + 1;
     const evictionEpoch = this.evictionEpoch;
@@ -433,20 +513,26 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
       if (current) obsolete.push(this.storageKey(key, current.dirtyLsn));
       const [cx, cy] = key.split(',').map(Number);
       const layerHist: Record<string, number> = Object.create(null);
+      const layerBounds = new Map<string, BBox>();
       const entries: OversizedEntry[] = [];
       let tightBbox: BBox | null = null;
       let hasEmptyRows = false;
       for (const stroke of live.values()) {
         layerHist[stroke.layerId] = (layerHist[stroke.layerId] ?? 0) + 1;
+        const prior = layerBounds.get(stroke.layerId);
+        layerBounds.set(stroke.layerId, prior ? union(prior, stroke.bbox) : { ...stroke.bbox });
         tightBbox = tightBbox ? union(tightBbox, stroke.bbox) : { ...stroke.bbox };
         hasEmptyRows ||= stroke.points.length === 0;
         if (isOversized(stroke.bbox, cx, cy)) entries.push(indexEntry(stroke, key));
       }
       if (entries.length || current?.oversizedCount) oversized.set(key, entries);
       if (!live.size && !tombstones.size) continue;
-      const { snapshot, bytes } = writeChunkSnapshot([...live.values()], [...tombstones.values()], { cx, cy, shardId: this.shardId, lsn: nextLsn });
+      const { snapshot, bytes } = writeChunkSnapshot([...live.values()], [...tombstones.values()], {
+        cx, cy, shardId: this.shardId, lsn: nextLsn, hashLayers: true, preferV2Points: true,
+      });
       const header = {
-        cx, cy, layerHist, tightBbox, liveCount: live.size, tombstoneCount: tombstones.size,
+        cx, cy, layerHist, layerBounds, layerContentHashes: snapshot.live.layerContentHashes!,
+        tightBbox, liveCount: live.size, tombstoneCount: tombstones.size,
         dirtyLsn: nextLsn, oversizedCount: entries.length, hasEmptyRows,
       };
       pending.set(key, { header, snapshot, bytes });
@@ -477,10 +563,11 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     this.lsn = nextLsn;
     for (const [key, { live, tombstones }] of updates) {
       const next = pending.get(key);
+      this.liveStrokes += live.size - (this.headers.get(key)?.liveCount ?? 0);
       if (!next) {
         this.headers.delete(key);
         this.dirShards.delete(key);
-        this.resident.delete(key);
+        this.removeResident(key);
         this.oversizedHomes.delete(key);
         continue;
       }
@@ -490,12 +577,16 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
       for (const id of tombstones.keys()) this.locations.set(id, { key, row: row++, deleted: true });
       this.headers.set(key, next.header);
       this.dirShards.set(key, ids);
-      if (this.evictionEpoch === evictionEpoch) this.cache(key, next.snapshot);
-      else this.resident.delete(key);
+      if (this.evictionEpoch === evictionEpoch || this.pinnedChunks.has(key)) this.cache(key, next.snapshot);
+      else this.removeResident(key);
       if (next.header.oversizedCount) this.oversizedHomes.add(key);
       else this.oversizedHomes.delete(key);
     }
     if (!this.oversizedHomes.size) this.oversizedIndex.replace([]);
+    for (const listener of this.tileChangeListeners) {
+      try { listener(changes); }
+      catch (error) { console.error('Chunk tile change listener failed', error); }
+    }
     await this.removeObsolete(obsolete);
   }
 
@@ -522,13 +613,19 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     });
   }
 
-  private candidateKeys(bbox: BBox, layerIds?: readonly string[]): Set<string> {
+  private candidateKeys(bbox: BBox, layerIds?: readonly string[], oversizedKeys?: Set<string>): Set<string> {
     const keys = new Set<string>();
     if (![bbox.minX, bbox.minY, bbox.maxX, bbox.maxY].every(Number.isFinite)
       || bbox.minX > bbox.maxX || bbox.minY > bbox.maxY || layerIds?.length === 0) return keys;
-    const add = (key: string, header = this.headers.get(key)) => {
+    const add = (key: string, header = this.headers.get(key), oversized = false) => {
       if (header?.tightBbox && intersects(header.tightBbox, bbox)
-        && (!layerIds || layerIds.some((layer) => Object.hasOwn(header.layerHist, layer)))) keys.add(key);
+        && (!layerIds || layerIds.some((layer) => {
+          const bounds = header.layerBounds.get(layer);
+          return bounds && intersects(bounds, bbox);
+        }))) {
+        if (oversized && !keys.has(key)) oversizedKeys?.add(key);
+        keys.add(key);
+      }
     };
     const minX = Math.max(-0x80000000, Math.ceil((bbox.minX - HALO) / CELL) - 1);
     const minY = Math.max(-0x80000000, Math.ceil((bbox.minY - HALO) / CELL) - 1);
@@ -548,13 +645,13 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     const overflowLayers = new Set<string>();
     for (const item of this.oversizedIndex.query(bbox)) {
       if (layerIds && item.layerId !== '*' && !layerIds.includes(item.layerId)) continue;
-      if (item.chunkKey !== '*') add(item.chunkKey);
+      if (item.chunkKey !== '*') add(item.chunkKey, undefined, true);
       else overflowLayers.add(item.layerId);
     }
     if (overflowLayers.size) {
       for (const key of this.oversizedHomes) {
         const header = this.headers.get(key)!;
-        if (overflowLayers.has('*') || Object.keys(header.layerHist).some((layer) => overflowLayers.has(layer))) add(key, header);
+        if (overflowLayers.has('*') || Object.keys(header.layerHist).some((layer) => overflowLayers.has(layer))) add(key, header, true);
       }
     }
     return keys;
@@ -637,7 +734,7 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
     const bytes = await this.adapter.read(this.storageKey(key, header.dirtyLsn));
     if (!bytes) throw new Error(`Missing stored chunk ${key}`);
     const chunk = readChunkSnapshot(bytes);
-    if (epoch === this.evictionEpoch) this.cache(key, chunk);
+    if (epoch === this.evictionEpoch || this.pinnedChunks.has(key)) this.cache(key, chunk);
     return chunk;
   }
 
@@ -655,20 +752,49 @@ export class ChunkStoreEngine<O extends ChunkStoreEngineOptions = Pick<ChunkStor
 
   private fromCache(key: string): ChunkSnapshot | undefined {
     const value = this.resident.get(key);
-    if (value) this.cache(key, value);
+    if (value) {
+      this.resident.delete(key);
+      this.resident.set(key, value);
+    }
     return value;
   }
 
   private cache(key: string, chunk: ChunkSnapshot): void {
-    if (!this.maxResidentChunks) return;
-    this.resident.delete(key);
+    this.removeResident(key);
+    const bytes = snapshotBytes(chunk);
+    if (!this.maxResidentChunks || bytes > this.maxResidentBytes) return;
+    this.trimResident(this.residentBytes + bytes - this.maxResidentBytes, this.maxResidentChunks - 1, Infinity);
+    if (this.resident.size >= this.maxResidentChunks || this.residentBytes + bytes > this.maxResidentBytes) return;
+    for (const admit of this.residencyListeners) if (!admit(bytes)) return;
     this.resident.set(key, chunk);
-    if (this.resident.size > this.maxResidentChunks) this.resident.delete(this.resident.keys().next().value!);
+    this.residentBytes += bytes;
+  }
+
+  private trimResident(targetReductionBytes: number, targetCount: number, deadlineMs: number): number {
+    let freed = 0;
+    for (const key of this.resident.keys()) {
+      if ((freed >= targetReductionBytes && this.resident.size <= targetCount) || performance.now() >= deadlineMs) break;
+      if (!this.pinnedChunks.has(key)) freed += this.removeResident(key);
+    }
+    return freed;
+  }
+
+  private removeResident(key: string): number {
+    const previous = this.resident.get(key);
+    if (!previous) return 0;
+    const bytes = snapshotBytes(previous);
+    this.resident.delete(key);
+    this.residentBytes -= bytes;
+    return bytes;
   }
 
   private storageKey(key: string, lsn: number): string {
     return `chunk-${encodeURIComponent(this.targetId)}-${key}-${lsn}`;
   }
+}
+
+function snapshotBytes({ live, tombstones }: ChunkSnapshot): number {
+  return live.buffer.byteLength + (tombstones ? tombstones.chunk.buffer.byteLength + tombstones.deletedAt.byteLength : 0);
 }
 
 function homeKey(stroke: Stroke): string {

@@ -261,6 +261,43 @@ function smoothTailWindow(
   return realSmoothed.slice(tailStart, firstChanged).concat(suffixSmoothed);
 }
 
+/** A committed stroke remains live until its static viewport coverage has been presented. */
+export class ChunkLiveInkHandoff {
+  private readonly pending = new Map<Stroke, { lsn?: number }>();
+
+  get strokes(): Stroke[] {
+    return [...this.pending.keys()];
+  }
+
+  retain(stroke: Stroke): (lsn: number | undefined) => void {
+    const entry: { lsn?: number } = {};
+    this.pending.set(stroke, entry);
+    return (lsn) => {
+      if (this.pending.get(stroke) !== entry) return;
+      if (lsn === undefined) this.pending.delete(stroke);
+      else entry.lsn = lsn;
+    };
+  }
+
+  getCommitLsn(stroke: Stroke): number | undefined {
+    return this.pending.get(stroke)?.lsn;
+  }
+
+  acknowledge(acknowledges: (stroke: Stroke, lsn: number) => boolean): boolean {
+    let changed = false;
+    for (const [stroke, { lsn }] of this.pending) {
+      if (lsn === undefined || !acknowledges(stroke, lsn)) continue;
+      this.pending.delete(stroke);
+      changed = true;
+    }
+    return changed;
+  }
+
+  clear(): void {
+    this.pending.clear();
+  }
+}
+
 export class LiveInkLayer {
   private previous?: LiveFrame;
   private realCache?: RealPointCache;
@@ -466,7 +503,7 @@ export class LiveInkLayer {
   }
 
   paint(canvas: HTMLCanvasElement, real: Stroke, predicted: readonly StrokePoint[], camera: Camera, dpr: number,
-    darkPaper: boolean, opacity: number, final: boolean, previewLegacyWithV2 = false): boolean {
+    darkPaper: boolean, opacity: number, final: boolean, previewLegacyWithV2 = false, retainFrozenPrefix = false): boolean {
     const context = getLowLatency2DContext(canvas);
     if (!context) return false;
     const before = this.previous;
@@ -594,7 +631,7 @@ export class LiveInkLayer {
             return true;
           }
         } else {
-          this.v2PrefixCache = undefined;
+          if (!retainFrozenPrefix) this.v2PrefixCache = undefined;
           modelSamples = final ? active.modeler.finish() : active.modeler.getPreviewSamples();
         }
       } else {
@@ -603,7 +640,7 @@ export class LiveInkLayer {
       }
       const geometry = liveGeometry ?? prepareStrokeGeometry(useV2 ? real : stroke, geometryZoom,
         { isFinal: final, previewLegacyWithV2, modelSamples });
-      if (final) this.v2PrefixCache = undefined;
+      if (final && !retainFrozenPrefix) this.v2PrefixCache = undefined;
       if (final) this.v2Modeler = undefined;
       const bounds = expandBoundsWithOutline(strokeBounds(stroke), geometry);
       const pixels = pixelBounds(transform, bounds);
@@ -616,7 +653,11 @@ export class LiveInkLayer {
       this.previous = next;
       canvas.style.mixBlendMode = stroke.brush.kind === 'highlighter' ? (darkPaper ? 'screen' : 'multiply') : '';
       let damage = pixels;
-      if ((!final || useV2) && sameView && !before.baked) {
+      const frozen = this.v2PrefixCache;
+      if (final && retainFrozenPrefix && useV2 && sameView && before.baked &&
+        frozen?.width === canvas.width && frozen.height === canvas.height) {
+        damage = pixelBounds(transform, combineBounds(before.tailBounds, tailBounds));
+      } else if ((!final || useV2) && sameView && !before.baked) {
         const changed = overlayDamage(before, next);
         if (!changed) return true;
         damage = pixelBounds(transform, useV2

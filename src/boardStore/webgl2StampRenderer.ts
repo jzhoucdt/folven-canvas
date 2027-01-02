@@ -1,5 +1,6 @@
 import { adaptStrokeColorForSurface, drawStroke } from '../canvas/strokeRenderer';
 import type { BrushPreset, Stroke } from '../types/ink';
+import { prepareStrokeGeometry } from '../workers/inkGeometry';
 
 const ATLAS_SIDE = 64;
 const ATLAS_VARIANTS = 64;
@@ -28,11 +29,13 @@ export interface StampViewport {
   originX?: number;
   originY?: number;
   darkPaper?: boolean;
+  previewLegacyWithV2?: boolean;
 }
 
 export interface StampRendererTelemetry {
   webglInitialized: boolean;
   atlasAllocatedBytes: number;
+  targetAllocatedBytes: number;
   contextLossCount: number;
   contextRestoreCount: number;
   retryCount: number;
@@ -48,6 +51,7 @@ type Rgba = readonly [number, number, number, number];
 export interface StampRendererOptions {
   createCanvas?: (width: number, height: number) => StampCanvas;
   recoveryBackoffMs?: number | ((retry: number) => number);
+  onRecovered?: () => void;
 }
 
 const brushProfiles = {
@@ -60,6 +64,10 @@ function textureKind(stroke: StampStroke): TexturedBrushKind | undefined {
   const { kind } = stroke.brush;
   if (kind === 'watercolor' || kind === 'charcoal') return kind;
   if (kind === 'pencil' && !stroke.shape && !stroke.snappedShape) return kind;
+}
+
+export function usesTexturedStamps(stroke: StampStroke): boolean {
+  return textureKind(stroke) !== undefined;
 }
 
 function isLegacyStroke(stroke: StampStroke): stroke is Stroke {
@@ -380,7 +388,7 @@ function setWorldTransform(ctx: OutputContext, { scale, originX = 0, originY = 0
 /** Worker-safe tile painter. The output context is separate because a canvas can only own one context mode. */
 export class WebGL2StampRenderer {
   private readonly stats: StampRendererTelemetry = {
-    webglInitialized: false, atlasAllocatedBytes: 0, contextLossCount: 0, contextRestoreCount: 0,
+    webglInitialized: false, atlasAllocatedBytes: 0, targetAllocatedBytes: 0, contextLossCount: 0, contextRestoreCount: 0,
     retryCount: 0, drawCallCount: 0, fallbackDrawCount: 0, activeBackend: 'idle',
   };
   private canvas?: StampCanvas;
@@ -396,6 +404,7 @@ export class WebGL2StampRenderer {
   constructor(private readonly options: StampRendererOptions = {}) {}
 
   get telemetry(): Readonly<StampRendererTelemetry> { return { ...this.stats }; }
+  get byteLength(): number { return this.stats.atlasAllocatedBytes + this.stats.targetAllocatedBytes; }
 
   /** Paint into the existing tile in stroke order with the viewport's world-to-tile transform. */
   renderStrokes(strokes: readonly StampStroke[], viewport: StampViewport, output: OutputContext): void {
@@ -410,7 +419,8 @@ export class WebGL2StampRenderer {
         const stroke = strokes[start];
         const kind = textureKind(stroke);
         if (!kind && isLegacyStroke(stroke)) {
-          drawStroke(output, stroke, viewport.darkPaper);
+          const geometry = prepareStrokeGeometry(stroke, viewport.scale, { previewLegacyWithV2: viewport.previewLegacyWithV2 });
+          drawStroke(output, stroke, viewport.darkPaper, false, geometry);
           start++;
         } else if (kind && viewport.level < 0) {
           drawCanvasTexture(output, stroke, kind, viewport);
@@ -448,6 +458,7 @@ export class WebGL2StampRenderer {
     }
     this.canvas = this.gl = this.resources = undefined;
     this.stats.atlasAllocatedBytes = 0;
+    this.stats.targetAllocatedBytes = 0;
     this.stats.activeBackend = 'idle';
   }
 
@@ -470,6 +481,7 @@ export class WebGL2StampRenderer {
         if (!drawn) {
           if (canvas.width !== width) canvas.width = width;
           if (canvas.height !== height) canvas.height = height;
+          this.stats.targetAllocatedBytes = width * height * 4;
           gl.viewport(0, 0, width, height);
           gl.uniform2f(resources.dimensions, width, height);
           gl.clear(gl.COLOR_BUFFER_BIT);
@@ -501,6 +513,7 @@ export class WebGL2StampRenderer {
   }
 
   private initialize(width: number, height: number): boolean {
+    const recovering = this.stats.activeBackend === 'webgl2-recovering';
     try {
       if (!this.canvas) {
         this.canvas = (this.options.createCanvas ?? defaultCanvas)(width, height);
@@ -521,11 +534,13 @@ export class WebGL2StampRenderer {
       this.resources = createResources(gl);
       this.stats.webglInitialized = true;
       this.stats.atlasAllocatedBytes = STAMP_ATLAS_BYTES;
+      this.stats.targetAllocatedBytes = this.canvas.width * this.canvas.height * 4;
       this.stats.activeBackend = 'webgl2';
       if (this.lost) this.stats.contextRestoreCount++;
       this.lost = false;
       this.attempts = 0;
       this.cancelRetry();
+      if (recovering) this.options.onRecovered?.();
       return true;
     } catch {
       if (!this.gl || !this.checkContextLost(this.gl)) this.beginRecovery(false, width, height);
@@ -561,6 +576,7 @@ export class WebGL2StampRenderer {
     }
     this.resources = undefined;
     this.stats.atlasAllocatedBytes = 0;
+    this.stats.targetAllocatedBytes = 0;
     this.stats.activeBackend = 'webgl2-recovering';
     if (this.attempts >= MAX_RECOVERY_RETRIES) {
       // Rendering can revisit a stalled context without starting another timer loop.

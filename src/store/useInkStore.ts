@@ -491,7 +491,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
     persist?: boolean;
   }): boolean;
 
-  addStroke(stroke: Stroke, explicitLayerId?: LayerId): boolean;
+  addStroke(stroke: Stroke, explicitLayerId?: LayerId, onChunkCommit?: (lsn: number | undefined) => void): boolean;
   toggleShapeMaskReveal(targetId: CanvasTargetId, strokeId: string): void;
   saveLocalTranscription(strokes: readonly Stroke[], transcription: InkTranscription): boolean;
   saveLocalTranscriptionsBatch(targetId: CanvasTargetId, updates: readonly LocalTranscriptionUpdate[]): boolean;
@@ -516,7 +516,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   addImagesBatch(targetId: CanvasTargetId, images: readonly CanvasImage[]): boolean;
   updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>): void;
   transformSelection(targetId: CanvasTargetId, selection: InkSelection, linkTransforms?: SpatialAnchorTransform[],
-    chunkTransform?: { ids: readonly string[]; matrix: Matrix; scaleStrokeWidth?: boolean }): void;
+    chunkTransform?: { ids: readonly string[]; matrix: Matrix; scaleStrokeWidth?: boolean; onCommit?: (lsn: number | undefined) => void }): void;
   updateSelectedStrokesBrush(targetId: CanvasTargetId, strokeIds: Iterable<string>, patch: Partial<BrushPreset>): void;
   recolorStrokes(targetId: CanvasTargetId, ids: Iterable<string>, color: string): void;
   duplicateSelection(targetId: CanvasTargetId, selection: InkSelection, routeToActiveLayer?: boolean): string[];
@@ -1718,12 +1718,18 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   const chunkHistorySeq = new WeakMap<object, number>();
 
   function runChunkOperation(targetId: CanvasTargetId, operation: (engine: ClientChunkStoreEngine) => void | Promise<void>,
-    recordHistory = true): void {
+    recordHistory = true, onCommit?: (lsn: number | undefined) => void): void {
     const seq = recordHistory ? ++historySeq : 0;
+    let reported = false;
     void enqueueChunkTargetOperation(targetId, async (engine) => {
       if (!canEditWorkspaceContent()) return;
       const previous = engine.undoManager.undoTop;
+      const previousLsn = onCommit ? engine.currentLsn : undefined;
       await operation(engine);
+      if (onCommit) {
+        reported = true;
+        onCommit(engine.currentLsn !== previousLsn ? engine.currentLsn : undefined);
+      }
       const next = engine.undoManager.undoTop;
       if (recordHistory && next && next !== previous) {
         chunkHistorySeq.set(next, seq);
@@ -1735,7 +1741,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         deleteHistoryKey(workspaceRedoById, workspaceId);
         set({ redoByTarget, workspaceRedoById });
       } else set({});
-    }).catch((error: unknown) => set({ persistenceError: errorMessage(error) }));
+    }).then(() => { if (!reported) onCommit?.(undefined); }, (error: unknown) => {
+      set({ persistenceError: errorMessage(error) });
+      if (!reported) onCommit?.(undefined);
+    });
   }
 
   async function editableChunkStrokes(engine: ClientChunkStoreEngine, ids: Iterable<string>): Promise<Stroke[]> {
@@ -4543,7 +4552,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       else set({ laserConfig: next });
     },
 
-    addStroke: (stroke, explicitId) => {
+    addStroke: (stroke, explicitId, onChunkCommit) => {
       if (!getChunkStoreEngineForTarget(stroke.targetId)) {
         return insertEntity('strokesByTarget', stroke, autoLayerIdForStroke(stroke), explicitId);
       }
@@ -4554,7 +4563,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const previous = await engine.getStroke(routed.id);
         if (previous && !layerWritable(stroke.targetId, previous)) return;
         await engine.editStrokes([], [toPlainStroke(stripLegacyTranscriptionStrokeIds(routed))]);
-      });
+      }, true, onChunkCommit);
       return true;
     },
     toggleShapeMaskReveal: (targetId, strokeId) => {
@@ -4812,7 +4821,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           } else {
             await engine.editStrokes([], transformed.strokes.filter((stroke) => editable.has(stroke.id) && layerWritable(targetId, stroke)).map(toPlainStroke));
           }
-        });
+        }, true, chunkTransform?.onCommit);
         commit(targetId, ...selectionBatch(targetId, { ...transformed, strokes: [] }, false), anchorEdits(targetId, linkTransforms));
         return;
       }

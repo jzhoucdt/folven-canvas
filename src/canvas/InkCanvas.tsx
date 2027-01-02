@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { enqueueChunkTargetOperation, getChunkStoreEngineForTarget, getChunkTargetRevision } from "../boardStore/chunkClientBridge";
+import { type ChunkTileAcknowledgement, ChunkViewportRenderer } from "../boardStore/chunkViewportRenderer";
 import { useChunkViewport } from "./useChunkViewport";
 import {
 	BlockQuoteLayer,
@@ -224,6 +225,7 @@ import {
 	strokeBounds,
 	strokeDisplayBounds,
 	transformSelection,
+	transformSelectionStroke,
 	translate,
 	world,
 } from "./geometry";
@@ -237,7 +239,7 @@ import {
 	type LaserTrail,
 	paintLaserTrails,
 } from "./laserTrail";
-import { LiveInkLayer } from "./liveInk";
+import { ChunkLiveInkHandoff, LiveInkLayer } from "./liveInk";
 import { handwrittenMathOptions, MathAnswerEditor } from "./MathAnswerEditor";
 import type {
 	MathAnswer,
@@ -1387,6 +1389,15 @@ function InkCanvasTarget({
 	} | null>(null);
 	const motion = useRef<PointerMotionSample<PointerEvent> | null>(null);
 	const pendingStrokes = useRef<Stroke[]>([]);
+	const [chunkLiveInk] = useState(() => new ChunkLiveInkHandoff());
+	const chunkRenderer = useRef<ChunkViewportRenderer | null>(null);
+	const chunkPresentedBands = useRef(new Set<string>());
+	const chunkTransientBands = useRef(new Set<string>());
+	const chunkSelectionHandoffs = useRef(new Set<{
+		coverage: Array<{ bounds: BBox; layerId: LayerId }>;
+		lsn?: number;
+		release: () => void;
+	}>());
 	const selectionRequest = useRef(0);
 	useEffect(() => () => { selectionRequest.current++; }, [targetId]);
 	const laserTrails = useRef<LaserTrail[]>([]);
@@ -2273,6 +2284,28 @@ function InkCanvasTarget({
 		});
 	}, []);
 	useLayoutEffect(() => {
+		if (!chunkEngine || offscreen) return;
+		const renderer = new ChunkViewportRenderer(chunkEngine, { onChange: tilesReady });
+		chunkRenderer.current = renderer;
+		const presented = chunkPresentedBands.current;
+		const transient = chunkTransientBands.current;
+		return () => {
+			chunkRenderer.current = null;
+			renderer.dispose();
+			presented.clear();
+			transient.clear();
+		};
+	}, [chunkEngine, offscreen, tilesReady]);
+	useLayoutEffect(() => {
+		if (!chunkEngine) return;
+		const handoffs = chunkSelectionHandoffs.current;
+		return () => {
+			for (const handoff of handoffs) handoff.release();
+			handoffs.clear();
+			chunkLiveInk.clear();
+		};
+	}, [chunkEngine, chunkLiveInk]);
+	useLayoutEffect(() => {
 		const activeIds = new Set<string>();
 		for (const entry of stack) {
 			if (entry.kind !== "ink") continue;
@@ -2881,6 +2914,11 @@ function InkCanvasTarget({
 		}),
 		[tileContent],
 	);
+	const chunkNeedsLayerRouting = useMemo(() => chunkStrokes.some((stroke) =>
+		resolveLayer(stroke) !== stroke.layerId), [chunkStrokes, resolveLayer]);
+	const canonicalChunkView = Boolean(chunkEngine) && !previewing &&
+		!chunkNeedsLayerRouting && !hiddenAuthorIds.length && !highlightedAuthorId &&
+		sync?.state.phase !== "CATCHING_UP" && !fade;
 	const paintWithMaskPeeks = useCallback(
 		(ids: ReadonlySet<LayerId>, paint: (peeking: boolean) => void) => {
 			const active: ShapeStrokeData[] = [];
@@ -2948,6 +2986,7 @@ function InkCanvasTarget({
 						(layerOpacity.get(layer) ?? 1) * authorOpacity(stroke),
 						final,
 						previewLegacyWithV2,
+						final && Boolean(chunkRenderer.current),
 					)
 				)
 					return noStrokes;
@@ -2972,6 +3011,91 @@ function InkCanvasTarget({
 		],
 	);
 
+	const paintChunkCoverage = useCallback(
+		(live: readonly Stroke[], camera: Camera) => {
+			const chunkBands = new Set<string>();
+			const renderer = canonicalChunkView ? chunkRenderer.current : null;
+			renderer?.setVisibleLayers(visibleLayers);
+			const handoffs = chunkSelectionHandoffs.current;
+			const pending = chunkLiveInk.strokes;
+			const guard: ChunkTileAcknowledgement[] = [];
+			for (const stroke of pending) {
+				const lsn = chunkLiveInk.getCommitLsn(stroke);
+				guard.push({
+					layerId: resolveLayer(stroke), bounds: stroke.bbox,
+					lsn: live.length > 1 && !canvasStrokes.getCommitted(stroke.id) ? Infinity : (lsn ?? Infinity),
+				});
+			}
+			for (const handoff of handoffs) {
+				for (const item of handoff.coverage) guard.push({ ...item, lsn: handoff.lsn ?? Infinity });
+			}
+			const erasePreview = renderer && useInkStore.getState().getPublishedErasePreview(targetId);
+			if (renderer && !erasePreview) {
+				for (const entry of stack) {
+					if (entry.kind !== "ink") continue;
+					if ([...maskPeeks.current.values()].some(({ layer }) => entry.ids.has(layer))) continue;
+					const ctx = staticCanvases.current.get(entry.id)?.getContext("2d");
+					if (!ctx) continue;
+					if (hasSelection && !handoffs.size) continue;
+					const transient = chunkTransientBands.current.has(entry.id);
+					const presentWhen = guard.filter(({ layerId }) => entry.ids.has(layerId));
+					if (transient) {
+						// A transient frame can contain dimmed or edited pixels across the whole band.
+						const { width, height } = ctx.canvas;
+						const bounds = computePointsBBox([
+							world({ x: 0, y: 0 }, camera),
+							world({ x: width / viewport.dpr, y: height / viewport.dpr }, camera),
+						]);
+						for (const layerId of entry.ids) presentWhen.push({ bounds, layerId, lsn: chunkEngine?.currentLsn ?? 0 });
+					}
+					const presented = renderer.render(ctx, {
+						camera,
+						dpr: viewport.dpr,
+						darkPaper,
+						previewLegacyWithV2,
+						replaceSurface: transient,
+						layers: [...entry.ids].map((id) => ({
+							id,
+							visible: visibleLayers.has(id) && (layerOpacity.get(id) ?? 1) > 0,
+							// Single-layer canvases composite against the DOM paper and object stack.
+							opacity: entry.singleLayerId !== undefined ? 1 : (layerOpacity.get(id) ?? 1),
+							...(id === "tool:highlighter" && entry.singleLayerId === undefined
+								? { blendMode: darkPaper ? "screen" as const : "multiply" as const }
+								: {}),
+						})),
+						presentWhen,
+					});
+					if (presented) {
+						chunkPresentedBands.current.add(entry.id);
+						chunkTransientBands.current.delete(entry.id);
+					}
+					if (!hasSelection && (presented || (!transient && !handoffs.size))) chunkBands.add(entry.id);
+				}
+			}
+			const acknowledges = (bounds: BBox, layer: LayerId, lsn: number) =>
+				!visibleLayers.has(layer) || (layerOpacity.get(layer) ?? 1) === 0 ||
+				(Boolean(renderer?.acknowledges(bounds, layer, lsn)) &&
+					stack.some((entry) => entry.kind === "ink" && entry.ids.has(layer) && chunkPresentedBands.current.has(entry.id)));
+			const cleared = chunkLiveInk.acknowledge((stroke, lsn) => canonicalChunkView
+				? (live.length <= 1 || Boolean(canvasStrokes.getCommitted(stroke.id))) &&
+					acknowledges(stroke.bbox, resolveLayer(stroke), lsn)
+				: Boolean(canvasStrokes.getCommitted(stroke.id)));
+			if (cleared) {
+				const retained = new Set(chunkLiveInk.strokes);
+				live = live.filter((stroke) => !pending.includes(stroke) || retained.has(stroke));
+			}
+			for (const handoff of handoffs) {
+				const { lsn } = handoff;
+				if (lsn === undefined || !handoff.coverage.every(({ bounds, layerId }) =>
+					canonicalChunkView ? acknowledges(bounds, layerId, lsn) : (chunkEngine?.currentLsn ?? 0) >= lsn)) continue;
+				handoff.release();
+				handoffs.delete(handoff);
+			}
+			return { chunkBands, live };
+		}, [canonicalChunkView, canvasStrokes, chunkEngine, chunkLiveInk, darkPaper,
+			hasSelection, layerOpacity, previewLegacyWithV2, resolveLayer, stack, targetId, viewport.dpr, visibleLayers],
+	);
+
 	const paintStatic = useCallback(
 		(
 			live: readonly Stroke[],
@@ -2979,7 +3103,10 @@ function InkCanvasTarget({
 			cameraOverride = liveCamera.current,
 		) => {
 			if (offscreenRef.current) return;
+			const chunk = chunkEngine && !maskOnly ? paintChunkCoverage(live, cameraOverride) : undefined;
+			live = chunk?.live ?? live;
 			const overlay = paintForeground(live, cameraOverride);
+			const hiddenPending = chunkEngine ? new Set(chunkLiveInk.strokes.map(({ id }) => id)) : noHiddenStrokes;
 			const current = gesture.current;
 			const liveStroke = current?.kind === "draw" ? current.stroke : undefined;
 			for (const entry of stack) {
@@ -2995,12 +3122,20 @@ function InkCanvasTarget({
 					entry.ids.has(layer),
 				);
 				if (maskOnly && !affected.length) continue;
+				const bandOverlay = overlay.filter((stroke) => entry.ids.has(resolveLayer(stroke)));
+				if (chunk?.chunkBands.has(entry.id) && !bandOverlay.length) continue;
+				if (chunkEngine) {
+					if (chunkPresentedBands.current.delete(entry.id)) entry.cache.adoptExternalPresentation();
+					chunkTransientBands.current.add(entry.id);
+				}
+				const content = chunkEngine ? { ...bandContent(entry), hidden: hiddenPending.size ? hiddenPending : noHiddenStrokes } : undefined;
+				if (content) entry.cache.setContent(content);
 				const invalidate = affected.filter(
 					({ invalidateTiles }) => invalidateTiles,
 				);
 				if (invalidate.length) {
 					// Worker bitmaps cannot represent ephemeral mask opacity. Evict just the affected tiles.
-					entry.cache.setContent(bandContent(entry), {
+					entry.cache.setContent(content ?? bandContent(entry), {
 						removed: [],
 						inserted: invalidate.map(({ stroke }) => stroke),
 					});
@@ -3013,13 +3148,14 @@ function InkCanvasTarget({
 						viewport.dpr,
 						peeking ? -1 : rasterZoom.current,
 						tilesReady,
-						overlay.filter((stroke) => entry.ids.has(resolveLayer(stroke))),
+						bandOverlay,
 						hasSelection ? selectedIds : undefined,
 						liveStroke,
 						[
 							...affected.map(({ stroke }) => stroke.bbox),
 							...(tileContent.fade?.bounds ?? []),
 						],
+						chunkEngine ? noHiddenStrokes : undefined,
 					);
 				});
 			}
@@ -3029,6 +3165,9 @@ function InkCanvasTarget({
 			}
 		},
 		[
+			chunkEngine,
+			chunkLiveInk,
+			paintChunkCoverage,
 			viewport.dpr,
 			stack,
 			tilesReady,
@@ -3049,6 +3188,10 @@ function InkCanvasTarget({
 			const overlay = paintForeground(live);
 			paintedLive.current = live.length > 0;
 			if (!overlay.length && !overlayVisible.current) return;
+			if (chunkRenderer.current) {
+				paintStatic(live);
+				return;
+			}
 			overlayVisible.current = overlay.length > 0;
 			const current = gesture.current;
 			const liveStroke = current?.kind === "draw" ? current.stroke : undefined;
@@ -3068,7 +3211,7 @@ function InkCanvasTarget({
 				else entry.cache.paintOverlay(ctx, overlay, liveStroke);
 			}
 		},
-		[stack, visibleLayers, paintWithMaskPeeks, paintForeground],
+		[stack, visibleLayers, paintWithMaskPeeks, paintForeground, paintStatic],
 	);
 
 	const paintSelection = useCallback(() => {
@@ -3468,9 +3611,9 @@ function InkCanvasTarget({
 
 	const liveStrokes = useCallback((): Stroke[] => {
 		const current = gesture.current;
-		const pending = hiddenAuthorIds.length
-			? pendingStrokes.current.filter(authorVisible)
-			: pendingStrokes.current;
+		const pending = chunkEngine
+			? chunkLiveInk.strokes.filter((stroke) => visibleLayers.has(resolveLayer(stroke)) && authorVisible(stroke))
+			: hiddenAuthorIds.length ? pendingStrokes.current.filter(authorVisible) : pendingStrokes.current;
 		const pointer = lastCanvasPointer.current;
 		const pendingMaskTap = pointer?.maskId && !pointer.moved;
 		return current?.kind === "draw" &&
@@ -3479,7 +3622,7 @@ function InkCanvasTarget({
 			canEdit(resolveLayer(current.stroke))
 			? [...pending, current.stroke]
 			: pending;
-	}, [authorVisible, canEdit, hiddenAuthorIds, resolveLayer]);
+	}, [authorVisible, canEdit, chunkEngine, chunkLiveInk, hiddenAuthorIds, resolveLayer, visibleLayers]);
 
 	const renderActive = useCallback(() => {
 		if (offscreenRef.current) return;
@@ -3669,11 +3812,12 @@ function InkCanvasTarget({
 	}, [paper, artboard, camera.x, camera.y, zoom, viewport, offscreen]);
 
 	useLayoutEffect(() => {
+		if (chunkEngine) return;
 		for (const entry of stack)
 			if (entry.kind === "ink") {
 				entry.cache.setContent(bandContent(entry));
 			}
-	}, [stack, bandContent]);
+	}, [stack, bandContent, chunkEngine]);
 
 	useLayoutEffect(() => {
 		if (pendingCamera.current) return;
@@ -3726,10 +3870,7 @@ function InkCanvasTarget({
 	useLayoutEffect(() => {
 		// Both canvases update in this layout pass so a released stroke is painted once.
 		if (
-			chunkEngine && pendingStrokes.current.length
-		) {
-			pendingStrokes.current = pendingStrokes.current.filter((stroke) => !canvasStrokes.getCommitted(stroke.id));
-		} else if (
+			!chunkEngine &&
 			pendingStrokes.current.length &&
 			storedStrokes ===
 				(useInkStore.getState().strokesByTarget[targetId] ?? noStrokes)
@@ -3757,7 +3898,6 @@ function InkCanvasTarget({
 		)
 			renderActive();
 	}, [
-		canvasStrokes,
 		chunkEngine,
 		camera.x,
 		camera.y,
@@ -3796,18 +3936,24 @@ function InkCanvasTarget({
 			const camera = liveCamera.current;
 			const live = paintForeground(liveStrokes(), camera);
 			const current = gesture.current;
+			const hidden = chunkEngine ? new Set(chunkLiveInk.strokes.map(({ id }) => id)) : noHiddenStrokes;
 			for (const entry of stack) {
 				if (entry.kind !== "ink") continue;
-				const dirty = entry.cache.setContent(bandContent(entry), delta);
+				const content = bandContent(entry);
+				const dirty = entry.cache.setContent(hidden.size ? { ...content, hidden } : content, delta);
 				const ctx =
 					sourceIsCurrent &&
-					dirty.length &&
+					(dirty.length || chunkPresentedBands.current.has(entry.id)) &&
 					!offscreenRef.current &&
 					(entry.singleLayerId === undefined ||
 						visibleLayers.has(entry.singleLayerId))
 						? staticCanvases.current.get(entry.id)?.getContext("2d")
 						: null;
 				if (!ctx) continue;
+				if (chunkEngine) {
+					if (chunkPresentedBands.current.delete(entry.id)) entry.cache.adoptExternalPresentation();
+					chunkTransientBands.current.add(entry.id);
+				}
 				paintWithMaskPeeks(entry.ids, (peeking) => {
 					entry.cache.paint(
 						ctx,
@@ -3819,6 +3965,7 @@ function InkCanvasTarget({
 						hasSelection ? selectedIds : undefined,
 						current?.kind === "draw" ? current.stroke : undefined,
 						dirty,
+						chunkEngine ? noHiddenStrokes : undefined,
 					);
 				});
 			}
@@ -3834,6 +3981,7 @@ function InkCanvasTarget({
 		bandContent,
 		canvasStrokes,
 		chunkEngine,
+		chunkLiveInk,
 		hasSelection,
 		liveStrokes,
 		paintForeground,
@@ -3941,6 +4089,38 @@ function InkCanvasTarget({
 		targetId,
 		setNibVisible,
 	]);
+	const protectChunkSelection = useCallback((ids: readonly string[], matrix: Matrix, scaleStrokeWidth: boolean) => {
+		const engine = getChunkStoreEngineForTarget(targetId);
+		if (!engine) return;
+		const old = ids.flatMap((id) => {
+			const stroke = index.get(id);
+			return stroke ? [stroke] : [];
+		});
+		const next = old.map((stroke) => transformSelectionStroke(stroke, matrix, { scaleStrokeWidth }));
+		const coverage = [...old, ...next].map((stroke) => ({
+			bounds: strokeDisplayBounds(stroke, previewLegacyWithV2),
+			layerId: resolveLayer(stroke),
+		}));
+		const unpinChunks = engine.pinSelectionChunks(old, next);
+		const unpinTiles = chunkRenderer.current?.pinCoverage(coverage);
+		const handoffs = chunkSelectionHandoffs.current;
+		const handoff = { coverage, lsn: undefined as number | undefined, release: () => {
+			unpinTiles?.();
+			unpinChunks();
+		} };
+		handoffs.add(handoff);
+		const finishPreview = previewChunkTransform(ids, matrix, scaleStrokeWidth);
+		return (lsn: number | undefined) => {
+			finishPreview?.(lsn);
+			if (!handoffs.has(handoff)) return;
+			if (lsn === undefined) {
+				handoff.release();
+				handoffs.delete(handoff);
+			} else handoff.lsn = lsn;
+			tilesReady();
+		};
+	}, [index, previewChunkTransform, previewLegacyWithV2, resolveLayer, targetId, tilesReady]);
+
 	const commitTransform = useCallback(
 		(ids: readonly string[], next: SelectionTransform) => {
 			if (editsBlockedRef.current) return;
@@ -3958,15 +4138,15 @@ function InkCanvasTarget({
 			const state = useInkStore.getState();
 			const scaleStrokeWidth = !state.selectionLockStrokeWidth && next.scale !== null && next.scale !== 1;
 			const chunk = getChunkStoreEngineForTarget(targetId);
-			if (chunk) previewChunkTransform(ids, matrix, scaleStrokeWidth);
+			const onCommit = chunk ? protectChunkSelection(ids, matrix, scaleStrokeWidth) : undefined;
 			state.transformSelection(
 				targetId,
 				transformSelection(readSelection(targetId, ids), matrix, { scaleStrokeWidth }),
 				transformSpatialSelection(readSelectedAnchors(targetId, ids), matrix),
-				chunk ? { ids, matrix, scaleStrokeWidth } : undefined,
+				chunk ? { ids, matrix, scaleStrokeWidth, onCommit } : undefined,
 			);
 		},
-		[previewChunkTransform, targetId],
+		[protectChunkSelection, targetId],
 	);
 
 	const flushWheelTransform = useCallback(
@@ -5202,6 +5382,19 @@ function InkCanvasTarget({
 		}
 		if (!current) return;
 		const state = useInkStore.getState();
+		const commitStroke = (stroke: Stroke) => {
+			const retain = chunkEngine ? chunkLiveInk.retain(stroke) : undefined;
+			const accepted = state.addStroke(stroke, stroke.layerId, retain && ((lsn) => {
+				retain(lsn);
+				tilesReady();
+			}));
+			if (accepted === false) {
+				retain?.(undefined);
+				return false;
+			}
+			if (!retain) pendingStrokes.current.push(stroke);
+			return true;
+		};
 		if (current.kind === "draw") {
 			setWriting(false);
 			if (!cancel) {
@@ -5222,10 +5415,9 @@ function InkCanvasTarget({
 					bbox = clampFiniteStrokeBBox(bbox, pageBounds, pad);
 				}
 				const stroke = { ...current.stroke, bbox };
-				if (state.addStroke(stroke, stroke.layerId) !== false) {
+				if (commitStroke(stroke)) {
 					observeStylusStroke(stroke.pointerType ?? "");
 					sync?.machine.recordLocalStroke(stroke.id);
-					pendingStrokes.current.push(stroke);
 					onUserInteract?.(liveCamera.current);
 					if (strokeComplete) queueMathAnswer(stroke);
 				}
@@ -5235,11 +5427,10 @@ function InkCanvasTarget({
 			if (
 				strokeComplete &&
 				current.distance >= 3 &&
-				state.addStroke(current.stroke, current.stroke.layerId) !== false
+				commitStroke(current.stroke)
 			) {
 				observeStylusStroke(current.stroke.pointerType ?? "");
 				sync?.machine.recordLocalStroke(current.stroke.id);
-				pendingStrokes.current.push(current.stroke);
 				onUserInteract?.(liveCamera.current);
 			}
 		} else if (current.kind === "erase") {
@@ -6852,14 +7043,14 @@ function InkCanvasTarget({
 		const bounds = chunkEngine ? box : getSpatialSelectionBounds(selected, anchors);
 		if (bounds) {
 			const matrix = flipMatrix(center(bounds), axis);
-			if (chunkEngine) previewChunkTransform(selectionIds, matrix);
+			const onCommit = chunkEngine ? protectChunkSelection(selectionIds, matrix, false) : undefined;
 			useInkStore
 				.getState()
 				.transformSelection(
 					targetId,
 					transformSelection(selected, matrix),
 					transformSpatialSelection(anchors, matrix),
-					chunkEngine ? { ids: selectionIds, matrix } : undefined,
+					chunkEngine ? { ids: selectionIds, matrix, onCommit } : undefined,
 				);
 		}
 	}

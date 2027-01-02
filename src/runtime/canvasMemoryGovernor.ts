@@ -3,6 +3,8 @@ import { getHostMemoryBudgets, subscribeHostMemoryTier } from './hostMemoryTier'
 
 // Chromium can retain both a Canvas backing store and a GPU copy of its pixels.
 export const GPU_CANVAS_MEMORY_MULTIPLIER = 2;
+export const MAIN_CHUNK_GEOMETRY_MAX_BYTES = 32 * 1024 * 1024;
+export const WORKER_CHUNK_GEOMETRY_MAX_BYTES = 16 * 1024 * 1024;
 
 export type MemoryPressureLevel = 'normal' | 'moderate' | 'high' | 'critical';
 
@@ -421,6 +423,73 @@ export class CanvasMemoryGovernor {
 
     return totalFreed;
   }
+}
+
+interface ChunkGeometryResidency {
+  readonly residency: 'main' | 'worker';
+  readonly residentChunkBytes: number;
+  evictResidentBytes(targetReductionBytes: number, deadlineMs?: number): number;
+  subscribeChunkResidency(listener: (incomingBytes: number) => boolean): () => void;
+}
+
+type ChunkGeometryGroup = { readonly caches: Set<ChunkGeometryResidency>; readonly unregister: () => void };
+const chunkGeometryGroups = new WeakMap<CanvasMemoryGovernor, Map<ChunkGeometryResidency['residency'], ChunkGeometryGroup>>();
+
+/** Share each realm's byte cap across registered chunk targets. */
+export function registerChunkGeometryMemory(governor: CanvasMemoryGovernor, cache: ChunkGeometryResidency): () => void {
+  let groups = chunkGeometryGroups.get(governor);
+  if (!groups) {
+    groups = new Map();
+    chunkGeometryGroups.set(governor, groups);
+  }
+  const { residency } = cache;
+  let group = groups.get(residency);
+  if (!group) {
+    const caches = new Set<ChunkGeometryResidency>();
+    const bytes = () => {
+      let total = 0;
+      for (const member of caches) total += member.residentChunkBytes;
+      return total;
+    };
+    const evict = (target: number, deadline: number) => {
+      let freed = 0;
+      for (const member of caches) {
+        if (freed >= target || performance.now() >= deadline) break;
+        freed += member.evictResidentBytes(target - freed, deadline);
+      }
+      return freed;
+    };
+    group = {
+      caches,
+      unregister: governor.register({ id: `ink-chunk-geometry-${residency}`, tier: 1, getBytes: bytes,
+        evict: (target, _pressure, deadline) => evict(target, deadline) }),
+    };
+    groups.set(residency, group);
+  }
+  const { caches, unregister } = group;
+  const limit = residency === 'worker' ? WORKER_CHUNK_GEOMETRY_MAX_BYTES : MAIN_CHUNK_GEOMETRY_MAX_BYTES;
+  const trim = (incomingBytes: number) => {
+    // Keep the most recently populated cache last in the cross-target eviction order.
+    caches.delete(cache);
+    caches.add(cache);
+    let remaining = incomingBytes - limit;
+    for (const member of caches) remaining += member.residentChunkBytes;
+    for (const member of caches) {
+      if (remaining <= 0) break;
+      remaining -= member.evictResidentBytes(remaining);
+    }
+    return remaining <= 0;
+  };
+  const stopReporting = cache.subscribeChunkResidency(trim);
+  trim(0);
+  return () => {
+    stopReporting();
+    caches.delete(cache);
+    if (!caches.size) {
+      unregister();
+      groups.delete(residency);
+    }
+  };
 }
 
 export const canvasMemoryGovernor = new CanvasMemoryGovernor();

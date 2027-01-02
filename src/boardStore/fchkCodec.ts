@@ -1,4 +1,5 @@
 import { blake3 } from '@noble/hashes/blake3';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { BBox, Stroke, StrokePoint } from '../types/ink';
 import { walCrc32c } from './storageAdapter';
 
@@ -41,9 +42,15 @@ export interface EncodeFchkOptions {
   shardId?: number;
   lsn?: bigint | number;
   chunkEpochMs?: number;
+  hashLayers?: boolean;
+  preferV2Points?: boolean;
 }
 
-export interface EncodedFchkChunk { buffer: ArrayBuffer; header: FchkHeader; }
+export interface EncodedFchkChunk {
+  buffer: ArrayBuffer;
+  header: FchkHeader;
+  layerContentHashes?: ReadonlyMap<string, Uint8Array>;
+}
 export interface DecodedFchkChunk extends EncodedFchkChunk { strokes: Stroke[]; }
 export interface FchkRegionQuery { strokes: Stroke[]; rowsVisited: number; }
 
@@ -54,7 +61,7 @@ export function crc32c(bytes: Uint8Array): number {
   return walCrc32c(bytes);
 }
 
-function pointMode(stroke: Stroke, cx: number, cy: number): PointMode {
+function pointMode(stroke: Stroke, cx: number, cy: number, preferV2Points: boolean): PointMode {
   const first = stroke.points[0];
   if (!first) return 0;
   if (!stroke.points.every((point) => {
@@ -65,12 +72,13 @@ function pointMode(stroke: Stroke, cx: number, cy: number): PointMode {
       && fitsFixed(point.pressure, 1000, 1000);
   })) return 2;
 
-  const preferCentipixel = stroke.engineVersion === 2
+  const needsCentipixel = stroke.engineVersion === 2
     || stroke.points.some((point) => !Object.is(point.tiltX, 0) || !Object.is(point.tiltY, 0));
-  if (preferCentipixel) {
-    return stroke.points.every((point) => fitsFixed(point.x, 100, 2147483647)
+  if (needsCentipixel || (preferV2Points && shouldUseInkEngineV2(stroke))) {
+    if (stroke.points.every((point) => fitsFixed(point.x, 100, 2147483647)
       && fitsFixed(point.y, 100, 2147483647)
-      && fitsFixed(point.tiltX, 10, 32767) && fitsFixed(point.tiltY, 10, 32767)) ? 1 : 2;
+      && fitsFixed(point.tiltX, 10, 32767) && fitsFixed(point.tiltY, 10, 32767))) return 1;
+    if (needsCentipixel) return 2;
   }
 
   const localX = first.x - cx * FCHK_CHUNK_SIZE;
@@ -102,7 +110,7 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
     throw new RangeError('FCHK chunk coordinates must fit signed 32-bit integers');
   }
   const chunkEpochMs = options.chunkEpochMs ?? Date.now();
-  const modes = strokes.map((stroke) => pointMode(stroke, cx, cy));
+  const modes = strokes.map((stroke) => pointMode(stroke, cx, cy, options.preferV2Points ?? false));
   const rowOff = FCHK_HEADER_BYTES;
   const ptOff = rowOff + strokes.length * FCHK_ROW_BYTES;
   const microOff = ptOff + strokes.reduce((size, stroke, index) => size + stroke.points.length * (modes[index] === 0 ? 8 : modes[index] === 1 ? 16 : 48), 0);
@@ -135,6 +143,11 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
   const view = new DataView(buffer);
   const layerHist = Array(8).fill(0) as number[];
   const layerSlots = new Map([...new Set(strokes.map((stroke) => stroke.layerId).sort())].map((layerId, index) => [layerId, Math.min(index, 7)]));
+  const layerHashers = options.hashLayers ? new Map<string, ReturnType<typeof blake3.create>>() : undefined;
+  const cell = layerHashers && new DataView(new ArrayBuffer(8));
+  cell?.setInt32(0, cx, true);
+  cell?.setInt32(4, cy, true);
+  const rowLengths = layerHashers && new DataView(new ArrayBuffer(12));
   let pointCursor = ptOff;
   let microCursor = microOff;
   let idCursor = idPoolOff;
@@ -179,6 +192,7 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
     // Keep the original v2 packed field readable. New readers use the full pointer above.
     view.setUint16(rowByte + 56, microCount ? microCursor & 0xffff : 0, true);
     view.setUint16(rowByte + 58, microCount, true);
+    const pointStart = pointCursor;
     for (const point of stroke.points) {
       if (mode === 0) {
         view.setInt16(pointCursor, clampInt16(Math.round((point.x - firstPoint.x) * 8)), true);
@@ -197,6 +211,20 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
       } else {
         for (const n of [point.x, point.y, point.pressure, point.tiltX, point.tiltY, point.timestamp]) { view.setFloat64(pointCursor, n, true); pointCursor += 8; }
       }
+    }
+    if (layerHashers && cell && rowLengths) {
+      let hasher = layerHashers.get(stroke.layerId);
+      if (!hasher) {
+        hasher = blake3.create({ dkLen: 16 }).update(new Uint8Array(cell.buffer));
+        layerHashers.set(stroke.layerId, hasher);
+      }
+      // Hash row content independently of layer slots and offsets in the chunk container.
+      const id = encoder.encode(stroke.id);
+      rowLengths.setUint32(0, id.length, true);
+      rowLengths.setUint32(4, extra.length, true);
+      rowLengths.setUint32(8, pointCursor - pointStart, true);
+      hasher.update(new Uint8Array(rowLengths.buffer)).update(id).update(extra).update(bytes.subarray(rowByte + 18, rowByte + 36))
+        .update(bytes.subarray(pointStart, pointCursor));
     }
     if (microCount) {
       for (let start = 0; start < stroke.points.length; start += MICRO_BLOCK_SIZE) {
@@ -226,7 +254,8 @@ export function encodeFchkChunk(strokes: Stroke[], options: EncodeFchkOptions = 
   const hash = hashPayload(bytes.subarray(FCHK_HEADER_BYTES, crcOffset));
   bytes.set(hash, 40);
   view.setUint32(crcOffset, crc32c(bytes.subarray(0, crcOffset)), true);
-  return { buffer, header: { version: FCHK_VERSION, flags: EXACT_ROWS, cx, cy, shardId: options.shardId ?? 0, rowCount: strokes.length, ptCount: strokes.reduce((n, stroke) => n + stroke.points.length, 0), hilNodeCount: nodes.length, lsn: BigInt(options.lsn ?? 0), hash, chunkEpochMs, layerHist, tightBbox: box, rowOff, ptOff, hilOff, microOff, paletteOff: 0, extrasOff: extrasPoolOff } };
+  const layerContentHashes = layerHashers && new Map([...layerHashers].map(([layer, hasher]) => [layer, hasher.digest()]));
+  return { buffer, ...(layerContentHashes && { layerContentHashes }), header: { version: FCHK_VERSION, flags: EXACT_ROWS, cx, cy, shardId: options.shardId ?? 0, rowCount: strokes.length, ptCount: strokes.reduce((n, stroke) => n + stroke.points.length, 0), hilNodeCount: nodes.length, lsn: BigInt(options.lsn ?? 0), hash, chunkEpochMs, layerHist, tightBbox: box, rowOff, ptOff, hilOff, microOff, paletteOff: 0, extrasOff: extrasPoolOff } };
 }
 
 export function openFchkChunk(input: ArrayBuffer | Uint8Array): EncodedFchkChunk {

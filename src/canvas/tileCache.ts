@@ -722,9 +722,9 @@ function sameBandLayerOpacity(
   return true;
 }
 
-function contentShown(content: Content, stroke: Stroke): boolean {
+function contentShown(content: Content, stroke: Stroke, hidden = content.hidden): boolean {
   const layer = layerId(content, stroke);
-  return content.layers.has(layer) && (content.layerOpacity?.get(layer) ?? 1) > 0 && !content.hidden.has(stroke.id);
+  return content.layers.has(layer) && (content.layerOpacity?.get(layer) ?? 1) > 0 && !hidden.has(stroke.id);
 }
 
 function queryStrokes(content: Content, bounds: BBox): { strokes: Stroke[]; scanned: number; hit: number } {
@@ -812,6 +812,7 @@ export class InkTileCache {
   private contentRevision = 0;
   private contentDirty?: BBox[];
   private frame?: PaintedFrame;
+  private replaceExternalFrame = false;
   private zoomBackdrop?: ZoomBackdrop;
   private zoomBackdropTimer?: ReturnType<typeof setTimeout>;
   private live: LiveInk[] = [];
@@ -844,6 +845,13 @@ export class InkTileCache {
     this.live = [];
     this.contentDirty = undefined;
     this.frameStats = emptyFrameStats();
+    this.replaceExternalFrame = false;
+  }
+
+  /** Rebuild an externally painted band synchronously before applying a transient edit. */
+  adoptExternalPresentation(): void {
+    this.invalidateSurface();
+    this.replaceExternalFrame = true;
   }
 
   isStrokeInViewport(id: string): boolean {
@@ -996,11 +1004,14 @@ export class InkTileCache {
   }
 
   paint(ctx: CanvasRenderingContext2D, camera: Camera, dpr: number, rasterZoom: number, onReady: () => void,
-    overlay: readonly Stroke[] = [], focusedStrokes?: ReadonlySet<string>, liveStroke?: Stroke, dirty?: readonly BBox[]): void {
+    overlay: readonly Stroke[] = [], focusedStrokes?: ReadonlySet<string>, liveStroke?: Stroke, dirty?: readonly BBox[],
+    overlayHidden?: ReadonlySet<string>): void {
     const content = this.content;
     this.frameStats = emptyFrameStats();
     ctx.resetTransform();
     const { width, height } = ctx.canvas;
+    const replaceExternalFrame = this.replaceExternalFrame;
+    this.replaceExternalFrame = false;
     const oldFrame = this.frame;
     const exitingFocus = Boolean(oldFrame?.focused) && !focusedStrokes;
     const contentChangedThisPaint = Boolean(oldFrame && oldFrame.revision !== this.contentRevision);
@@ -1112,7 +1123,7 @@ export class InkTileCache {
         indexScanned += tile.scanned;
         indexHit += tile.hit;
         if (!tile.strokes.length) continue;
-        if ((exitingFocus || editedVisibleContent) && !tile.bitmap) tile.needsImmediateFallback = true;
+        if ((exitingFocus || editedVisibleContent || replaceExternalFrame) && !tile.bitmap) tile.needsImmediateFallback = true;
         const placement = tilePlacement(tile, screenScale, offsetX, offsetY);
         if (!placement.width || !placement.height) continue;
         visible.push({ tile, placement });
@@ -1145,7 +1156,7 @@ export class InkTileCache {
     };
     this.frame = frame;
     touchMountedCache(this);
-    this.live = this.prepareOverlay(frame, overlay, liveStroke, oldFrame?.zoom === zoom ? oldLive : []);
+    this.live = this.prepareOverlay(frame, overlay, liveStroke, oldFrame?.zoom === zoom ? oldLive : [], overlayHidden);
     const zoomSettledNow = partial && zoomSettled && oldFrame.rasterZoom !== rasterZoom;
     const zoomTransition = rasterZoom > 0 && oldFrame && oldFrame.revision === this.contentRevision &&
       oldFrame.width === width && oldFrame.height === height && !oldFrame.focused && !focusedStrokes &&
@@ -1297,7 +1308,7 @@ export class InkTileCache {
       clearTimeout(this.zoomBackdropTimer);
       this.zoomBackdropTimer = setTimeout(() => this.releaseZoomBackdrop(), zoomBackdropIdleMs);
     }
-    const fallbackBudget = !zoomSettled || zoomPlaceholder ? { remaining: maxZoomFallbackStrokes } : undefined;
+    const fallbackBudget = !replaceExternalFrame && (!zoomSettled || zoomPlaceholder) ? { remaining: maxZoomFallbackStrokes } : undefined;
     for (const region of regions) this.paintRegion(ctx, frame, region, this.live, fallbackBudget, zoomPlaceholder, backdrop);
     if (zoomSettled && !zoomPlaceholder) this.releaseZoomBackdrop();
     if (sliceRaster && frame.deferred.size && this.mainThreadRasterTimer === undefined) {
@@ -1574,9 +1585,9 @@ export class InkTileCache {
   }
 
   private prepareOverlay(frame: PaintedFrame, strokes: readonly Stroke[], liveStroke: Stroke | undefined,
-    previous: readonly LiveInk[]): LiveInk[] {
+    previous: readonly LiveInk[], hidden?: ReadonlySet<string>): LiveInk[] {
     const content = this.content!;
-    return strokes.filter((stroke) => contentShown(content, stroke)).flatMap((stroke) => {
+    return strokes.filter((stroke) => contentShown(content, stroke, hidden)).flatMap((stroke) => {
       const { points, snappedShape, rulerSnap } = stroke;
       const final = stroke !== liveStroke;
       const before = previous.find((ink) => ink.stroke === stroke);

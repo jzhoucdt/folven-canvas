@@ -67,7 +67,7 @@ describe('lasso evenodd preview and modifier selection', () => {
         beginPath: noop, moveTo: noop, lineTo: noop, arc: noop, fill, stroke: noop,
         setLineDash: noop, closePath: noop, globalAlpha: 1,
       } as unknown as CanvasRenderingContext2D : null;
-    } as HTMLCanvasElement['getContext']);
+    } as unknown as HTMLCanvasElement['getContext']);
     mount = document.body.appendChild(document.createElement('div'));
     root = createRoot(mount);
   });
@@ -105,7 +105,57 @@ describe('lasso evenodd preview and modifier selection', () => {
     });
   }
 
+  function flushFrames() {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    for (const callback of callbacks) callback(16);
+  }
+
   const selected = () => useInkStore.getState().selectionByTarget[targetId] ?? [];
+
+  it('paints a registered chunk tile and changes DOM layer opacity without querying its draw list again', async () => {
+    const layerId = 'tool:highlighter';
+    const marker: Stroke = { ...stroke, id: 'chunk-marker', layerId, brush: { ...stroke.brush, kind: 'highlighter' } };
+    const engine = new ChunkStoreEngine({ targetId });
+    await engine.createStroke(marker);
+    const drawList = vi.spyOn(engine, 'queryTileDrawList');
+    const drawTile = vi.fn();
+    const rasterStroke = vi.fn();
+    vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(200);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(200);
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+      return {
+        canvas: this, resetTransform: noop, clearRect: noop, setTransform: noop, save: noop, restore: noop,
+        beginPath: noop, rect: noop, clip: noop, moveTo: noop, lineTo: noop, arc: noop, closePath: noop,
+        fill: rasterStroke, stroke: rasterStroke, fillRect: noop, setLineDash: noop,
+        drawImage: this.classList.contains('ink-static-canvas') ? drawTile : noop,
+      } as unknown as CanvasRenderingContext2D;
+    } as unknown as HTMLCanvasElement['getContext']);
+    setChunkedBoardEngineEnabledForTests(true);
+    const unregister = registerChunkStoreEngine(engine);
+    try {
+      await render('gel', true);
+      await act(async () => { flushFrames(); });
+      expect(drawList).toHaveBeenCalledWith(expect.objectContaining({ maxX: 2048, maxY: 2048 }), [layerId]);
+      expect(rasterStroke).toHaveBeenCalled();
+      expect(drawTile).toHaveBeenCalled();
+      const markerCanvas = mount.querySelector<HTMLCanvasElement>(`.ink-static-canvas[data-layer-id="${layerId}"]`)!;
+      expect(markerCanvas.style.opacity).toBe('1');
+      expect(markerCanvas.style.mixBlendMode).toBe('multiply');
+      drawList.mockClear();
+      rasterStroke.mockClear();
+
+      await act(async () => useInkStore.getState().setLayerOpacity(layerId, 0.35));
+      await act(async () => { flushFrames(); });
+      expect(markerCanvas.style.opacity).toBe('0.35');
+      expect(drawList).not.toHaveBeenCalled();
+      expect(rasterStroke).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { unregister(); });
+      setChunkedBoardEngineEnabledForTests(undefined);
+    }
+  });
 
   it('selects registered chunk ink through the mounted lasso and moves the selected rows', async () => {
     setChunkedBoardEngineEnabledForTests(true);
@@ -154,9 +204,7 @@ describe('lasso evenodd preview and modifier selection', () => {
       pointer(canvas, 'pointermove', 50, 40);
       pointer(canvas, 'pointermove', 20, 40);
       pointer(canvas, 'pointermove', 20, 20);
-      const callbacks = [...frames.values()];
-      frames.clear();
-      callbacks.forEach((callback) => callback(16));
+      flushFrames();
     });
     expect(fill).toHaveBeenCalledWith('evenodd');
     act(() => pointer(canvas, 'pointerup', 20, 20));
