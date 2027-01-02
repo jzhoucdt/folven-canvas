@@ -163,7 +163,7 @@ describe('Help keyboard shortcut', () => {
       fireEvent.change(search, { target: { value: 'help' } });
       expect(screen.getByText('Help & Shortcuts', { selector: '.ink-spotlight-option span' })).toBeDefined();
       fireEvent.change(search, { target: { value: '快捷键' } });
-      fireEvent.click(within(screen.getByRole('option', { name: /Help & Shortcuts/ })).getByRole('button'));
+      fireEvent.click(screen.getByRole('option', { name: /Help & Shortcuts/ }));
       expect(screen.getByRole('tabpanel', { name: 'Keyboard Shortcuts' })).toBeDefined();
     } finally {
       app.unmount();
