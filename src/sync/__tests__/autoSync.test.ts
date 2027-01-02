@@ -19,6 +19,7 @@ describe('auto sync scheduler', () => {
   afterEach(() => {
     resetWritingFreezeForTest();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     globalThis.document = originalDocument;
     globalThis.window = originalWindow;
   });
@@ -143,6 +144,59 @@ describe('auto sync scheduler', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(run).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
+    scheduler.close();
+  });
+
+  it('pauses scheduled and edit-triggered syncs offline and flushes on reconnect', async () => {
+    let online = true;
+    vi.stubGlobal('navigator', { get onLine() { return online; } });
+    let attempts = 0;
+    const run = vi.fn().mockResolvedValue(undefined);
+    const onOnline = vi.fn(() => { attempts = 0; });
+    const scheduler = installAutoSync({
+      run, attempts: () => attempts, changed: () => false, hasConflicts: async () => false, onOnline,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(run).toHaveBeenCalledOnce();
+
+    scheduler.queueChanged(true, 1);
+    online = false;
+    window.dispatchEvent(new Event('offline'));
+    expect(vi.getTimerCount()).toBe(0);
+    attempts = 5;
+    scheduler.queueChanged(true, 2);
+    await scheduler.sync();
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(run).toHaveBeenCalledOnce();
+    expect(attempts).toBe(5);
+
+    online = true;
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onOnline).toHaveBeenCalledOnce();
+    expect(attempts).toBe(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    scheduler.close();
+  });
+
+  it('keeps the retry schedule during edits and continues probes past eight failures', async () => {
+    let attempts = 8;
+    const run = vi.fn(async () => {
+      attempts++;
+      return 'network timeout';
+    });
+    const scheduler = installAutoSync({
+      run, attempts: () => attempts, changed: () => false, hasConflicts: async () => false,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(run).toHaveBeenCalledOnce();
+    scheduler.queueChanged(true, 1);
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(run).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(run).toHaveBeenCalledTimes(3);
     scheduler.close();
   });
 });

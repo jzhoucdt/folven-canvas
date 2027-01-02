@@ -47,12 +47,14 @@ export function restoreFocusElement(element: HTMLElement | null): void {
 export interface UseNativeDialogFocusOptions {
   /** Whether the dialog is open (defaults to true for conditionally mounted dialogs). */
   open?: boolean;
+  /** Use a native non-modal dialog when another workspace layer must remain interactive. */
+  modal?: boolean;
   /** Optional callback for Escape fallback when native showModal is unavailable (e.g. jsdom). */
   onFallbackEscape?: () => void;
 }
 
 /**
- * Manages the native `<dialog>` modal lifecycle:
+ * Manages the native `<dialog>` lifecycle:
  * - Captures the triggering element before opening
  * - Opens via `showModal()` (with an `open` attribute fallback in non-browser test DOMs)
  * - Ensures initial focus enters the dialog
@@ -62,7 +64,7 @@ export function useNativeDialogFocus(
   dialogRef: RefObject<HTMLDialogElement | null>,
   options: UseNativeDialogFocusOptions = {},
 ): void {
-  const { open = true, onFallbackEscape } = options;
+  const { open = true, modal = true, onFallbackEscape } = options;
   const fallbackEscapeRef = useRef(onFallbackEscape);
   fallbackEscapeRef.current = onFallbackEscape;
 
@@ -72,12 +74,15 @@ export function useNativeDialogFocus(
     if (!element) return;
 
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const hasNativeDialog = typeof element.showModal === 'function' && typeof element.close === 'function';
+    const canShowDialog = typeof element.show === 'function' && typeof element.close === 'function';
+    const hasNativeDialog = modal && typeof element.showModal === 'function' && typeof element.close === 'function';
     const isAlreadyOpen = hasNativeDialog ? element.open : element.hasAttribute('open');
 
     if (!isAlreadyOpen) {
       if (hasNativeDialog) {
         element.showModal();
+      } else if (canShowDialog) {
+        element.show();
       } else {
         element.setAttribute('open', '');
       }
@@ -91,7 +96,7 @@ export function useNativeDialogFocus(
     let removeFallbackEscape: (() => void) | undefined;
     if (!hasNativeDialog) {
       const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key !== 'Escape' || event.isComposing) return;
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
         if (!fallbackEscapeRef.current) return;
         event.preventDefault();
         fallbackEscapeRef.current();

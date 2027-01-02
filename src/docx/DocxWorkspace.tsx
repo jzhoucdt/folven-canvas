@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { InkCanvas } from '../canvas/InkCanvas';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
-import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
+import { documentViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta } from '../canvas/wheelRouter';
 import { CompanionScratchpad, ScratchpadExpandTab } from '../components/CompanionScratchpad';
@@ -135,7 +135,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
   const isPanning = useRef(false);
   const [cameraMemory] = useState(createScratchpadCameraMemory);
   const publishedScroll = useRef<Pick<ReadingState, 'page' | 'scrollY' | 'cameraX' | 'offsetRatio'> | undefined>(undefined);
-  const [visible, setVisible] = useState({ top: 0, left: 0, height: 0, page: readingState?.page ?? 1 });
+  const [visible, setVisible] = useState({ top: 0, left: 0, width: 0, height: 0, page: readingState?.page ?? 1 });
   const initialJump = useRef(jump?.nonce);
   const initialPosition = useRef(readingState);
   const restored = useRef(false);
@@ -193,12 +193,13 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     const element = pane.current;
     if (!element) return;
     const top = element.scrollTop;
+    const width = element.clientWidth;
     const height = element.clientHeight;
     const detected = Math.floor((top + Math.min(height / 3, 180) - pageGap / 2) / rendered.current.step) + 1;
     const page = forcePage ?? Math.max(1, Math.min(count, detected));
     const left = element.scrollLeft;
-    setVisible((previous) => previous.top === top && previous.left === left && previous.height === height && previous.page === page
-      ? previous : { top, left, height, page });
+    setVisible((previous) => previous.top === top && previous.left === left && previous.width === width && previous.height === height && previous.page === page
+      ? previous : { top, left, width, height, page });
     if (isPanning.current) return;
     const state = useInkStore.getState();
     if (isFocusedPane) {
@@ -285,9 +286,10 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
 
   const followedPage = follow && Math.max(1, Math.min(count, follow.page ?? Number(follow.activeTargetId.slice(targetPrefix.length))));
   const followedFrame = followedPage ? { top: pageGap + (followedPage - 1) * view.step, height: view.height, width: view.width } : undefined;
-  const docxContentWidth = Math.max(pane.current?.clientWidth ?? 0, view.width + sideInset * 2);
+  const paneWidth = visible.width || (pane.current?.clientWidth ?? 0);
+  const docxContentWidth = Math.max(paneWidth, view.width + sideInset * 2);
   const checkManualScroll = useDocumentFollow(follow, pane, followedFrame, visible.height, zoom, setZoom, isWriting,
-    pane.current?.clientWidth ?? 0, docxContentWidth);
+    paneWidth, docxContentWidth);
 
   useEffect(() => {
     const element = pane.current;
@@ -328,6 +330,10 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
   useLayoutEffect(() => {
     const element = pane.current;
     if (!element || !jump) return;
+    if (isPresentationLocked()) {
+      useInkStore.getState().clearPdfJumpRequest(jump.nonce);
+      return;
+    }
     pauseFollowingViewport();
     if (isPanning.current) {
       useInkStore.getState().clearPdfJumpRequest(jump.nonce);
@@ -364,6 +370,10 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     const stopResize = observeResize(element, scheduleUpdate);
     function wheel(event: WheelEvent) {
       if (event.defaultPrevented) return;
+      if (isPresentationLocked()) {
+        event.preventDefault();
+        return;
+      }
       cancelMotion();
       pauseFollowingViewport();
       if (!(event.ctrlKey || event.metaKey) || !element) return;
@@ -393,6 +403,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
 
   useEffect(() => {
     registerFit(() => {
+      if (isPresentationLocked()) return;
       pauseFollowingViewport();
       cancelMotion();
       const element = pane.current;
@@ -405,7 +416,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
   }, [cancelMotion, marginPx, registerFit]);
 
   const pan = useCallback((dx: number, dy: number) => {
-    if (!pane.current) return;
+    if (!pane.current || isPresentationLocked()) return;
     cancelMotion();
     pauseFollowingViewport();
     pane.current.scrollLeft -= dx;
@@ -426,6 +437,10 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
       <div className="pdf-scroll docx-viewport" ref={pane} onScroll={() => { checkManualScroll(); scheduleUpdate(); }} {...scrollPan} aria-label="DOCX 阅读区" tabIndex={0}
         onKeyDown={(event) => {
           if (event.target === event.currentTarget && ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) {
+            if (isPresentationLocked()) {
+              event.preventDefault();
+              return;
+            }
             cancelMotion();
             pauseFollowingViewport();
           }
