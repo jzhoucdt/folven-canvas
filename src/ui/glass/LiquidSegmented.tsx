@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { mountSpringLens } from './glassEngine';
+import { useRovingTabindex } from './useRovingTabindex';
 
 export interface LiquidSegmentOption<T> {
   value: T;
@@ -27,6 +28,13 @@ export function LiquidSegmented<T>({ options, value, onChange, compact = false, 
   const optionsRef = useRef(options);
   changeRef.current = onChange;
   optionsRef.current = options;
+  const roving = useRovingTabindex({
+    count: options.length,
+    activeIndex: options.findIndex((option) => Object.is(option.value, value)),
+    isDisabled: (index) => Boolean(options[index]?.disabled),
+    orientation: 'both',
+    onActivate: (index) => { const option = options[index]; if (option) onChange(option.value); },
+  });
 
   useEffect(() => {
     const root = rootRef.current;
@@ -43,20 +51,6 @@ export function LiquidSegmented<T>({ options, value, onChange, compact = false, 
     return () => lens?.destroy();
   }, []);
 
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    event.preventDefault();
-    const direction = event.key === 'ArrowRight' ? 1 : -1;
-    for (let offset = 1; offset <= options.length; offset++) {
-      const next = (index + direction * offset + options.length) % options.length;
-      if (!options[next]?.disabled) {
-        onChange(options[next].value);
-        rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
-        return;
-      }
-    }
-  };
-
   return (
     <div ref={rootRef} className={['lg-segmented', className, compact && 'is-compact', stretch && 'is-stretch'].filter(Boolean).join(' ')} role="radiogroup" aria-label={ariaLabel}>
       <span className="lg-sel-lens lg-segmented-lens" aria-hidden="true" />
@@ -70,9 +64,11 @@ export function LiquidSegmented<T>({ options, value, onChange, compact = false, 
           title={option.title}
           disabled={option.disabled}
           data-option-index={index}
+          ref={roving.setItemRef(index)}
+          tabIndex={roving.getTabIndex(index)}
           {...option.dataProps}
           onClick={() => onChange(option.value)}
-          onKeyDown={(event) => onKeyDown(event, index)}
+          onKeyDown={(event) => roving.onKeyDown(event, index)}
         >
           {option.label}
         </button>

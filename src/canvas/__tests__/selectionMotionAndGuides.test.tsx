@@ -24,6 +24,11 @@ vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
 vi.mock('../clipboard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../clipboard')>()),
   renderSelectionCopyPng: renderCopyPng,
+  validateSelectionPng: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('../selectionLift', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../selectionLift')>()),
+  isTrustedSelectionLiftPointer: () => true,
 }));
 vi.mock('../selectionNativeDrag', () => ({
   startSelectionNativeDrag: nativeDrag,
@@ -180,7 +185,7 @@ describe('SelectionBox motion, compositor handles, and snap guides', () => {
   });
 });
 
-describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', () => {
+describe('InkCanvas magnetic drag snap guides and lift-ghost lifecycle', () => {
   let mount: HTMLDivElement;
   let root: Root;
 
@@ -275,7 +280,7 @@ describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', ()
     });
     // Flush rAF transform preview
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
 
     const vGuide = mount.querySelector<SVGLineElement>('.ink-snap-guide-line[data-snap-axis="vertical"]');
@@ -289,7 +294,7 @@ describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', ()
     expect(mount.querySelectorAll('.ink-snap-guide-line')).toHaveLength(0);
   });
 
-  it('revokes lift-ghost object URL after drop-settle exit animation and respects prefers-reduced-motion', async () => {
+  it('removes the ghost and revokes its object URL on release and blur', async () => {
     vi.useFakeTimers();
     const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
     let nextUrl = 1;
@@ -302,9 +307,6 @@ describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', ()
       activeTool: 'select-rect',
       strokesByTarget: { [targetId]: [stroke] },
     }, true);
-
-    let finishNative!: (result: 'dropped') => void;
-    nativeDrag.mockImplementation(() => new Promise((resolve) => { finishNative = resolve; }));
 
     await act(() => root.render(
       <CanvasInteractionProvider onOpenPdf={() => undefined}>
@@ -325,33 +327,21 @@ describe('InkCanvas magnetic drag snap guides and lift-ghost exit lifecycle', ()
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
     Object.assign(interior, { setPointerCapture: () => undefined, hasPointerCapture: () => false, releasePointerCapture: () => undefined });
 
-    // Start lift
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    Object.assign(interior, { hasPointerCapture: () => true });
     act(() => pointer(interior, 'pointerdown', 100, 100));
-    await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); });
+    await act(async () => { vi.advanceTimersByTime(380); });
+    const ghost = mount.querySelector<HTMLDivElement>('.ink-lift-ghost');
+    expect(ghost?.style.transform).toContain('translate3d(100px, 100px, 0)');
 
-    const ghost = mount.querySelector<HTMLDivElement>('.ink-lift-ghost')!;
-    expect(ghost).not.toBeNull();
-    expect(ghost.classList.contains('is-exiting')).toBe(false);
-
-    // Finish drag -> enters exiting state, blob URL not yet revoked
-    await act(async () => { finishNative('dropped'); await Promise.resolve(); });
-    expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
-    expect(revokeSpy).not.toHaveBeenCalled();
-
-    // Animation ends -> ghost removed and blob URL revoked
-    act(() => {
-      mount.querySelector('.ink-lift-ghost')!.dispatchEvent(new Event('animationend', { bubbles: true }));
-    });
+    act(() => pointer(canvas, 'pointerup', 100, 100));
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
     expect(revokeSpy).toHaveBeenCalledWith('blob:test-ghost-1');
 
-    // Now test prefers-reduced-motion: reduce -> immediate removal with no exiting delay
-    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }));
     act(() => pointer(interior, 'pointerdown', 100, 100));
-    await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); });
+    await act(async () => { vi.advanceTimersByTime(380); });
     expect(mount.querySelector('.ink-lift-ghost')).not.toBeNull();
-
-    await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    act(() => window.dispatchEvent(new Event('blur')));
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
     expect(revokeSpy).toHaveBeenCalledWith('blob:test-ghost-2');
   });

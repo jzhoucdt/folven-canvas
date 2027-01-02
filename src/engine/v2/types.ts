@@ -1,4 +1,5 @@
 import type { BrushPreset, Stroke, StrokePoint } from "../../types/ink";
+import type { GeometryVariant } from "../lod";
 
 /** A modeled point in ink-space CSS pixels, with time in milliseconds. */
 export interface ModeledSample extends StrokePoint {
@@ -7,8 +8,10 @@ export interface ModeledSample extends StrokePoint {
 	/** Confirmed contact anchor used to catch up the display-only preview tip. */
 	rawX?: number;
 	rawY?: number;
+	/** Raw pressure at an actual contact, or null at a synthetic subdivision. */
+	contactPressure?: number | null;
 	isCornerPin?: boolean;
-	/** True for ModelEndOfStroke catch-up samples emitted after the last contact timestamp. */
+	/** True for the shared preview and finish extension after the last contact. */
 	isEndCatchUp?: boolean;
 }
 
@@ -31,8 +34,6 @@ export interface V2BrushProfile {
 	entryWidths: number;
 	entryAccent: number;
 	liftFlickGain: number;
-	fairingStrength: number;
-	fairingRadiusPx: number;
 	vStop: number;
 	vFlick: number;
 	minExitWidths: number;
@@ -54,12 +55,13 @@ export interface V2BuildOptions {
 	pointerType?: Stroke["pointerType"];
 	simulatePressure?: boolean;
 	isFinal?: boolean;
-	/** Receives canonical contact samples and returns modeled contact geometry. */
-	modelSamples?: (
+	geometryVariant?: GeometryVariant;
+	/** A streaming snapshot, or a function that models canonical contact samples. */
+	modelSamples?: readonly ModeledSample[] | ((
 		points: readonly StrokePoint[],
 		brush: BrushPreset,
 		options: Readonly<V2BuildOptions>,
-	) => readonly ModeledSample[];
+	) => readonly ModeledSample[]);
 }
 
 /** Platform-independent nib description aligned with AndroidX Ink's BrushTip. */

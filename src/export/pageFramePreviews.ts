@@ -34,7 +34,12 @@ async function renderPreview(page: PDFPageProxy, frames: readonly CanvasPageFram
   }
 }
 
-export async function loadPageFramePreviews(frames: readonly CanvasPageFrame[], scale: number): Promise<PageFramePreview> {
+export async function loadPageFramePreviews(
+  frames: readonly CanvasPageFrame[],
+  scale: number,
+  externalSignal?: AbortSignal,
+): Promise<PageFramePreview> {
+  externalSignal?.throwIfAborted();
   const byDocument = new Map<string, Map<number, CanvasPageFrame[]>>();
   for (const frame of frames) {
     const pages = byDocument.get(frame.docId) ?? new Map<number, CanvasPageFrame[]>();
@@ -44,8 +49,10 @@ export async function loadPageFramePreviews(frames: readonly CanvasPageFrame[], 
     byDocument.set(frame.docId, pages);
   }
   const previews = new Map<string, string>();
-  const { signal } = new AbortController();
+  const fallbackController = externalSignal ? undefined : new AbortController();
+  const signal = externalSignal ?? fallbackController!.signal;
   for (const [docId, pages] of byDocument) {
+    signal.throwIfAborted();
     let task: PDFDocumentLoadingTask | undefined;
     try {
       const source = await inkDb.documents.get(docId);
@@ -56,14 +63,17 @@ export async function loadPageFramePreviews(frames: readonly CanvasPageFrame[], 
       task = loadPdf(new Uint8Array(await stored.blob.arrayBuffer()));
       const pdf = await task.promise;
       for (const [page, peers] of pages) {
+        signal.throwIfAborted();
         try {
           const preview = await renderPreview(await pdf.getPage(page), peers, scale, signal);
           for (const frame of peers) previews.set(frame.id, preview);
-        } catch {
+        } catch (error) {
+          if (signal.aborted) throw error;
           // The frame still exports with a source-page label if the page cannot render.
         }
       }
-    } catch {
+    } catch (error) {
+      if (signal.aborted) throw error;
       // The frame still exports when the source file cannot load.
     } finally {
       await task?.destroy().catch(() => undefined);

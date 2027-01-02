@@ -1,10 +1,12 @@
 import type { Table } from 'dexie';
 import { inkDb } from '../db/inkDb';
+import { readEntitySyncTimestamps, syncEntityKey } from '../sync/entitySyncTimestamps';
 import { stripSyncOperationLegacyPayload } from '../sync/legacySyncPayload';
 import { documentIdForTarget, type SyncOperation } from '../sync/syncClient';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { decodeStrokeFromWire } from '../sync/strokeCompactCodec';
 import { mergeStrokeMetadata } from '../sync/strokeMetadataPatch';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 import type { CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, MarkdownNote, PdfClipCard, SpatialLink, Stroke, ToolSet } from '../types/ink';
 
 export interface PopoutInkCheckpoint {
@@ -30,7 +32,8 @@ function opTable(collection: CheckpointCollection): Table<CheckpointEntity, stri
 
 function isCheckpointOperation(op: SyncOperation): op is SyncOperation & { collection: CheckpointCollection } {
   return op !== null && typeof op === 'object' && typeof op.opId === 'string' && typeof op.documentId === 'string'
-    && typeof op.entityId === 'string' && checkpointCollections.some((collection) => collection === op.collection)
+    && typeof op.entityId === 'string' && Number.isFinite(op.timestamp)
+    && checkpointCollections.some((collection) => collection === op.collection)
     && (op.action === 'delete' || (op.action === 'patch' && op.collection === 'strokes') ||
       (op.action === 'put' && typeof op.value === 'object' && op.value !== null
       && 'id' in op.value && op.value.id === op.entityId));
@@ -70,7 +73,10 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
   try { journal = JSON.parse(serialized) as typeof journal; } catch { journal = null; }
   const { writerId, batches } = journal ?? {};
   if (typeof writerId !== 'string' || !Array.isArray(batches)) return { targets, workspaceIds };
-  await inkDb.transaction('rw', [inkDb.kv, inkDb.syncOps, ...checkpointCollections.map(opTable)], async () => {
+  await inkDb.transaction('rw', [inkDb.kv, inkDb.syncOps, inkDb.syncVersions, ...checkpointCollections.map(opTable)], async () => {
+    const operations = (batches as CheckpointBatch[]).flatMap((batch) => Array.isArray(batch?.ops)
+      ? batch.ops.filter((op) => isCheckpointOperation(op) && op.collection !== 'toolPresets') : []);
+    const timestamps = await readEntitySyncTimestamps(inkDb, operations);
     for (const batch of batches as CheckpointBatch[]) {
       if (!Number.isSafeInteger(batch?.revision) || !Array.isArray(batch.ops)) continue;
       for (const target of batch.targetIds ?? []) if (typeof target === 'string') targets.set(target, documentIdForTarget(target));
@@ -78,25 +84,42 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
       const committed = await isPopoutBatchCommitted(checkpoint);
       for (const op of batch.ops) {
         if (!isCheckpointOperation(op)) continue;
-        const cleanOp = stripSyncOperationLegacyPayload(op);
+        let cleanOp = stripSyncOperationLegacyPayload(op);
         const table = opTable(cleanOp.collection);
-        const value = cleanOp.action === 'put'
+        let value = cleanOp.action === 'put'
           ? cleanOp.collection === 'strokes' ? decodeStrokeFromWire(cleanOp.value as Record<string, unknown>) as CheckpointEntity
             : cleanOp.value as CheckpointEntity
           : await table.get(cleanOp.entityId);
         if (value && 'targetId' in value) targets.set(value.targetId, cleanOp.documentId);
         if (cleanOp.collection === 'spatialLinks') workspaceIds.add(cleanOp.documentId);
         if (committed) continue;
+        if (cleanOp.collection !== 'toolPresets') {
+          const key = syncEntityKey(cleanOp);
+          const previous = cleanOp.action === 'put' ? await table.get(cleanOp.entityId) : value;
+          const previousAt = previous && 'updatedAt' in previous ? previous.updatedAt ?? previous.createdAt : previous?.createdAt;
+          const prepared = cleanOp.value as { updatedAt?: number; createdAt?: number } | undefined;
+          const stamp = Math.max(cleanOp.timestamp, prepared?.updatedAt ?? prepared?.createdAt ?? 0);
+          if (stamp <= (timestamps.get(key) ?? -1) || stamp < (previousAt ?? -1)) continue;
+          const updatedAt = Math.max(stamp, (previousAt ?? -1) + 1);
+          cleanOp = cleanOp.action === 'delete' ? { ...cleanOp, timestamp: updatedAt }
+            : { ...cleanOp, timestamp: updatedAt, value: { ...prepared, updatedAt } };
+          if (cleanOp.action === 'put' && value) value = { ...value, updatedAt };
+          timestamps.set(key, updatedAt);
+        }
         if (cleanOp.action === 'delete') await table.delete(cleanOp.entityId);
         else if (cleanOp.action === 'patch' && cleanOp.collection === 'strokes' && value) {
-          await inkDb.strokes.put(mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>));
+          await inkDb.strokes.put(toPlainStroke(mergeStrokeMetadata(value as Stroke, cleanOp.value as Record<string, unknown>)));
         }
-        else if (value) await table.put(value);
+        else if (value) await table.put(cleanOp.collection === 'strokes' ? toPlainStroke(value as Stroke) : value);
         await putCoalescedSyncOps([cleanOp], inkDb.syncOps);
       }
       if (!committed) await markPopoutBatchCommitted(checkpoint);
     }
   });
-  if (localStorage.getItem(key) === serialized) localStorage.removeItem(key);
+  try {
+    if (localStorage.getItem(key) === serialized) localStorage.removeItem(key);
+  } catch {
+    // Ignore cleanup errors after the IndexedDB transaction has committed.
+  }
   return { targets, workspaceIds };
 }

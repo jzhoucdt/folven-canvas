@@ -42,11 +42,13 @@ from starlette.concurrency import run_in_threadpool
 
 try:
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 except ModuleNotFoundError as exc:
     if exc.name != "sidecar":
         raise
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from sidecar import ocr_worker
+    from sidecar.protocol import MathEvalStatus, OcrEngine, OcrMode
 
 from . import pptx_converter
 from .compression import (
@@ -85,6 +87,7 @@ from .p2p_signaling import P2PSignalingHub, register_p2p_routes
 from .realtime_broker import RealtimeBroker, build_realtime_broker_from_env
 from .share_rooms import (
     SHARE_SESSION_HEADER, SHARE_TOKEN_HEADER, ShareRoomHub, register_share_routes, share_signed_url_ttl_seconds,
+    should_redirect_blob,
 )
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members
 from .cloud_storage_db import serialized_blob_references
@@ -206,10 +209,31 @@ class PreferencesPatch(BaseModel):
 
 class OcrRequest(BaseModel):
     clusterId: str = Field(min_length=1, max_length=256)
-    engine: Literal["rapidocr", "pix2text", "rapid-latex-ocr", "auto"] = "rapidocr"
-    mode: Literal["auto", "formula", "text"] | None = None
+    engine: OcrEngine = "rapidocr"
+    mode: OcrMode | None = None
     imageBase64: str = Field(min_length=1, max_length=ocr_worker.MAX_IMAGE_BASE64)
     evaluate: bool | None = None
+
+
+class MathEvalResult(BaseModel):
+    exact: str | None = None
+    numeric: str | None = None
+    latex: str | None = None
+    approximate: bool | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
+
+
+class OcrResponse(BaseModel):
+    clusterId: str = Field(min_length=1, max_length=256)
+    engine: OcrEngine | None = None
+    text: str
+    latex: str | None = None
+    available: bool | None = None
+    detail: str | None = None
+    evaluated: MathEvalResult | dict[str, Any] | None = None
+    evalStatus: MathEvalStatus | None = None
+    evalError: str | None = None
 
 
 class MathEvalRequest(BaseModel):
@@ -353,7 +377,6 @@ def token_digest(token):
 
 
 def recognize_ocr(body: OcrRequest):
-    response = {"clusterId": body.clusterId, "engine": body.engine}
     try:
         result = ocr_worker.recognize(body.model_dump(exclude_none=True))
     except (ImportError, FileNotFoundError):
@@ -364,18 +387,31 @@ def recognize_ocr(body: OcrRequest):
                 raise ValueError("Empty base64 payload")
         except ValueError as exc:
             raise HTTPException(422, "Invalid OCR image base64") from exc
-        response.update(text="", latex=None, available=False, detail="OCR backend dependency not installed")
+        unavailable_fields: dict[str, Any] = {
+            "clusterId": body.clusterId,
+            "engine": body.engine,
+            "text": "",
+            "latex": None,
+            "available": False,
+            "detail": "OCR backend dependency not installed",
+        }
         if body.evaluate is True:
-            response.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
-        return response
+            unavailable_fields.update(evalStatus="syntax_error", evalError="未识别到可求值的公式")
+        return OcrResponse(**unavailable_fields).model_dump(exclude_unset=True)
     except (ValueError, OSError, SyntaxError) as exc:
         raise HTTPException(422, "Invalid OCR image") from exc
-    response.update(text=result["text"], latex=result.get("latex"), available=True)
+    response_fields: dict[str, Any] = {
+        "clusterId": body.clusterId,
+        "engine": body.engine,
+        "text": result["text"],
+        "latex": result.get("latex"),
+        "available": True,
+    }
     if body.evaluate is True:
-        response.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
+        response_fields.update(evalStatus=result["evalStatus"], evalError=result["evalError"])
     if "evaluated" in result:
-        response["evaluated"] = result["evaluated"]
-    return response
+        response_fields["evaluated"] = result["evaluated"]
+    return OcrResponse(**response_fields).model_dump(exclude_unset=True)
 
 
 async def read_presentation_upload(
@@ -546,10 +582,15 @@ def create_app(
             blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             db.initialize()
             if os.environ.get("INKOS_OCR_PREWARM", "").lower() in {"1", "true", "yes"}:
+                if ocr_upstream is None:
+                    try:
+                        await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
+                    except Exception as exc:
+                        logger.warning("OCR prewarm failed: %s", exc)
                 try:
-                    await run_in_threadpool(ocr_worker.load_engine, ocr_worker.PRIMARY_FORMULA_ENGINE)
+                    await run_in_threadpool(ocr_worker.warm_math_worker)
                 except Exception as exc:
-                    logger.warning("OCR prewarm failed: %s", exc)
+                    logger.warning("Math worker prewarm failed: %s", exc)
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(broker.close)
                 await broker.start()
@@ -1145,6 +1186,8 @@ def create_app(
                 latex = data.get("latex")
                 result = {"clusterId": body.clusterId, "engine": body.engine, "text": text,
                           "latex": latex, "available": True}
+                if "detail" in data:
+                    result["detail"] = data["detail"]
                 if body.evaluate is True:
                     for key in ("evalStatus", "evalError", "evaluated"):
                         if key in data:
@@ -1159,7 +1202,7 @@ def create_app(
                         except Exception:
                             result.setdefault("evalStatus", "syntax_error")
                             result.setdefault("evalError", "未识别到可求值的公式")
-                return result
+                return OcrResponse.model_validate(result).model_dump(exclude_unset=True)
             except (httpx.HTTPError, ValueError, TypeError) as exc:
                 logger.debug("OCR upstream request failed: %s", exc)
                 return fallback
@@ -1350,7 +1393,7 @@ def create_app(
     @app.get("/api/blobs/{sha256}/url")
     def blob_url(sha256: Sha256, request: Request, account: Annotated[str, Depends(resolve_blob_owner)],
                  ttl: Annotated[int, Query(ge=1, le=604800)] = 1800,
-                 purpose: Literal["pdf_range", "export", "thumbnail"] = "pdf_range"):
+                 purpose: Literal["pdf_range", "export", "thumbnail", "view"] = "pdf_range"):
         share = getattr(request.state, "share_policy", None)
         if purpose == "export" and share and share.get("link_access") is not None:
             role = share_role(db, share, request.state.share_viewer)
@@ -1370,9 +1413,9 @@ def create_app(
         sha256: Sha256,
         request: Request,
         account: Annotated[str, Depends(resolve_blob_owner)],
-        redirect: bool = True,
+        redirect: bool | None = None,
     ):
-        response = blobs.response(sha256, request, account, redirect=redirect)
+        response = blobs.response(sha256, request, account, redirect=should_redirect_blob(request, redirect))
         if response.status_code in (200, 206, 304):
             request.state.share_blob_immutable = True
         return response

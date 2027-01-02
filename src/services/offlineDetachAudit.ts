@@ -1,7 +1,8 @@
 import { inkDb, type InkOSDB } from '../db/inkDb';
-import { signOutAccount } from '../db/accountSessionGuard';
+import { accountSessionGeneration, signOutAccount } from '../db/accountSessionGuard';
 import { readWorkspaceContent, readWorkspaceDocuments, workspaceContainsTarget, workspaceContentScope } from '../db/workspaceContent';
 import { flushLibrary, refreshLibrary } from '../store/library';
+import { notifyPdfBlobCached } from '../store/thumbnailPackBackfill';
 import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 import { createOfflineDetachSafetySnapshot } from '../sync/localSafetySnapshot';
@@ -156,6 +157,7 @@ export async function auditOfflineDetachReadiness(options: OfflineDetachOptions 
 export async function hydrateAllWorkspacesForOffline(config: SyncConfig, audit: OfflineDetachAudit,
   options: OfflineDetachOptions = {}): Promise<OfflineDetachAudit> {
   const deps = dependencies(options);
+  const generation = accountSessionGeneration();
   const nextOptions = { ...options, config };
   let completed = 0;
   let downloadedBytes = 0;
@@ -188,6 +190,9 @@ export async function hydrateAllWorkspacesForOffline(config: SyncConfig, audit: 
       });
       options.signal?.throwIfAborted();
       await deps.db.blobs.put({ sha256: item.hash, blob });
+      if (deps.db === inkDb && generation === accountSessionGeneration() && !options.signal?.aborted) {
+        notifyPdfBlobCached(item.hash);
+      }
       downloadedBytes += blob.size;
       completed++;
       report(title);

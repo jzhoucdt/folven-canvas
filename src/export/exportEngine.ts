@@ -4,12 +4,14 @@ import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { listPdfPages } from '../pdf/pdfPageOrder';
+import { isInteractionActive, subscribeInteractionActivity } from '../runtime/interactionActivity';
 import { normalizeLayers } from '../store/layers';
 import { documentContent as readDocumentContent, documentSourceForExport, workspaceTransfer } from '../store/library';
 import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
 import { resolveBoardCanvasTarget } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
+import { downloadBlob } from '../utils/downloadBlob';
 import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
@@ -26,6 +28,9 @@ export type PageScope = 'all' | 'range' | 'current' | 'annotated' | 'selected';
 
 export interface ExportOptions {
   onPdfDownload?: (active: boolean) => void;
+  /** Fraction of the export completed, from 0 to 1. */
+  onProgress?: (progress: number) => void;
+  signal?: AbortSignal;
   mode: ExportMode;
   format: 'svg' | 'png' | 'pdf';
   canvasScope: CanvasScope;
@@ -102,20 +107,37 @@ export function getTargetContent(targetId: CanvasTargetId, includeHidden = false
   return includeHidden ? content : visibleLayerContent(content, layers ? normalizeLayers(layers) : selectDocumentLayers(state, documentIdForTarget(targetId)));
 }
 
-export async function captureBoardCover(document: InkDocument): Promise<string | null> {
-  const state = useInkStore.getState();
-  const targetId = resolveBoardCanvasTarget(document);
-  const owner = state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
-  const paper = targetId.startsWith('pdf-scratch-doc:') ? resolveScratchpadPaper(state, owner) : resolveBoardPaper(state, owner);
-  const layers = normalizeLayers(owner.layers ?? state.layers);
-  const content = getTargetContent(targetId, false, layers);
-  const artboard = targetId.startsWith('board:') ? getArtboardBounds(owner.artboard) : null;
-  const bounds = artboard ?? computeContentBounds(content, 24);
-  if (!bounds) return null;
-  const { width, height } = area(bounds);
-  const scale = 320 / Math.max(width, height);
-  const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale);
-  return dataUrl(await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview }));
+export async function captureBoardCover(document: InkDocument, externalSignal?: AbortSignal): Promise<string | null> {
+  if (isInteractionActive() || externalSignal?.aborted) return null;
+  const controller = new AbortController();
+  const abort = () => { if (!controller.signal.aborted) controller.abort(); };
+  const onExternalAbort = () => abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const unsubscribeActivity = subscribeInteractionActivity(() => { if (isInteractionActive()) abort(); });
+  try {
+    const state = useInkStore.getState();
+    const targetId = resolveBoardCanvasTarget(document);
+    const owner = state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
+    const paper = targetId.startsWith('pdf-scratch-doc:') ? resolveScratchpadPaper(state, owner) : resolveBoardPaper(state, owner);
+    const layers = normalizeLayers(owner.layers ?? state.layers);
+    const content = getTargetContent(targetId, false, layers);
+    const artboard = targetId.startsWith('board:') ? getArtboardBounds(owner.artboard) : null;
+    const bounds = artboard ?? computeContentBounds(content, 24);
+    if (!bounds || controller.signal.aborted) return null;
+    const { width, height } = area(bounds);
+    const scale = 320 / Math.max(width, height);
+    const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, controller.signal);
+    if (controller.signal.aborted) return null;
+    const blob = await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview, signal: controller.signal });
+    if (controller.signal.aborted) return null;
+    const cover = await dataUrl(blob);
+    return controller.signal.aborted ? null : cover;
+  } catch {
+    return null;
+  } finally {
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+    unsubscribeActivity();
+  }
 }
 
 const toBlob = (bytes: Uint8Array, type: string) => new Blob([new Uint8Array(bytes)], { type });
@@ -210,38 +232,12 @@ function markdownZip(document: InkDocument, selection: InkSelection, layers: rea
   return zip;
 }
 
-/** Replace the PNG resolution metadata because canvas encoders default to 96 DPI. */
-async function setPngResolution(blob: Blob, dpi: number): Promise<Blob> {
-  const raw = new Uint8Array(await blob.arrayBuffer());
-  const input = new DataView(raw.buffer);
-  const chunk = new Uint8Array(21);
-  const output = new DataView(chunk.buffer);
-  output.setUint32(0, 9);
-  chunk.set([112, 72, 89, 115], 4); // pHYs
-  output.setUint32(8, Math.round(dpi / .0254));
-  output.setUint32(12, Math.round(dpi / .0254));
-  chunk[16] = 1;
-  let crc = -1;
-  for (const byte of chunk.subarray(4, 17)) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  }
-  output.setUint32(17, crc ^ -1);
-  const parts: BlobPart[] = [raw.subarray(0, 8)];
-  for (let offset = 8; offset + 12 <= raw.length;) {
-    const length = input.getUint32(offset) + 12;
-    const type = input.getUint32(offset + 4);
-    if (type !== 0x70485973) parts.push(raw.subarray(offset, offset + length)); // pHYs
-    if (type === 0x49484452) parts.push(chunk); // IHDR
-    offset += length;
-  }
-  return new Blob(parts, { type: 'image/png' });
-}
-
 async function exportCanvas(document: InkDocument, options: ExportOptions, layers: readonly LayerMeta[],
   contentForTarget: ContentForTarget, docRefCover: (docId: string) => string | undefined,
   focused?: Pick<FocusedExportContext, 'targetId' | 'resource' | 'ownerDoc'>,
 ): Promise<ExportFile> {
+  const { signal, onProgress } = options;
+  signal?.throwIfAborted();
   const targetId = focused?.targetId ?? options.targetId ?? resolveBoardCanvasTarget(document);
   const state = useInkStore.getState();
   const owner = focused?.ownerDoc ?? state.documents.find(({ id }) => id === documentIdForTarget(targetId)) ?? document;
@@ -264,33 +260,37 @@ async function exportCanvas(document: InkDocument, options: ExportOptions, layer
     return { name: `${safeName(label)}-markdown.zip`, blob };
   }
   const scale = options.scale === 300 ? 300 / 96 : options.scale;
-  const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale);
+  const pageFramePreview = await loadPageFramePreviews(content.pageFrames, scale, signal);
   const format = options.mode === 'annotated-pdf' ? 'pdf' : options.format;
   const previewLegacyWithV2 = state.stylusSettings.previewLegacyWithV2 ?? false;
   let blob: Blob;
-  if (format === 'svg') blob = new Blob([generateSvg(content, bounds, paper, scale, layers, docRefCover, pageFramePreview, previewLegacyWithV2)], { type: 'image/svg+xml' });
+  if (format === 'svg') blob = new Blob([await generateSvg(content, bounds, paper, scale, layers, docRefCover,
+    pageFramePreview, previewLegacyWithV2, { signal, onProgress })], { type: 'image/svg+xml' });
   else if (format === 'pdf') blob = toBlob(await generateCanvasPdf(content, bounds, {
     paper, scale: options.scale === 300 ? 1 : scale, imageScale: scale, layers, docRefCover, pageFramePreview,
-    previewLegacyWithV2,
+    previewLegacyWithV2, signal, onProgress,
   }), 'application/pdf');
   else {
-    blob = await selectionPng(content, { bounds, padding: 0, scale, paper, strictSize: true, layers, docRefCover,
-      pageFramePreview, previewLegacyWithV2 });
-    if (options.scale === 300) blob = await setPngResolution(blob, 300);
+    blob = await selectionPng(content, { bounds, padding: 0, scale, paper, layers, docRefCover,
+      pageFramePreview, previewLegacyWithV2, dpi: options.scale === 300 ? 300 : undefined, signal, onProgress });
   }
   return { name: `${safeName(label)}.${format}`, blob };
 }
 
 async function sourceBytes(document: InkDocument, options: ExportOptions): Promise<Uint8Array<ArrayBuffer> | undefined> {
   const source = await documentSourceForExport(document, options.onPdfDownload);
+  options.signal?.throwIfAborted();
   return source ? new Uint8Array(await source.arrayBuffer()) : undefined;
 }
 
 async function exportDocument(document: InkDocument, options: ExportOptions, focused?: FocusedExportContext): Promise<ExportFile> {
+  const { signal, onProgress } = options;
+  signal?.throwIfAborted();
   const title = safeName(focused?.resource?.label ?? document.title);
   if (options.mode === 'inkos') {
     const root = focused?.rootDoc ?? document;
     const transfer = await workspaceTransfer(root.parentWorkspaceId ?? root.id, options.onPdfDownload);
+    signal?.throwIfAborted();
     const sources = new Map<string, Uint8Array<ArrayBuffer>>();
     for (const [hash, blob] of transfer.sources) sources.set(hash, new Uint8Array(await blob.arrayBuffer()));
     const bytes = await makeWorkspacePackage(transfer, sources);
@@ -300,6 +300,7 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
   const layers = normalizeLayers(document.layers ?? state.layers);
   const selectionOnly = document.kind === 'board' && options.canvasScope === 'selection';
   const content = selectionOnly ? emptySelection : await readDocumentContent(document.id);
+  signal?.throwIfAborted();
   const documentContent = () => {
     const belongs = ({ targetId }: { targetId: CanvasTargetId }) => belongsToDocument(targetId, document);
     const { strokes, notes, clips, images, docRefs, pageFrames } = content;
@@ -314,6 +315,7 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
   if (document.kind === 'board' && options.mode !== 'markdown') return exportCanvas(document, options, layers, contentForTarget, docRefCover, focused);
   // Shelf exports can include files that have never been opened in a reader.
   const source = options.mode === 'annotated-pdf' ? await sourceBytes(document, options) : undefined;
+  signal?.throwIfAborted();
   const docx = source && document.kind === 'docx' ? await import('../engine/docxConverter') : undefined;
   const parsed = docx && source ? await docx.convertDocx(source) : undefined;
   if (parsed) document = { ...document, pageCount: parsed.pages.length };
@@ -334,10 +336,10 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
   if (!pages.length) throw new Error(`《${document.title}》没有符合条件的页面`);
   if (!source) throw new Error(`《${document.title}》缺少原始文件`);
   const exportedContent = visibleLayerContent(pageContent(document, options, order, pages, contentForTarget), layers);
-  const pageFramePreview = await loadPageFramePreviews(exportedContent.pageFrames, 2);
+  const pageFramePreview = await loadPageFramePreviews(exportedContent.pageFrames, 2, signal);
   const annotation = { docId: document.id, pages, getContent: contentForTarget, includeScratchpad: options.scratchpad,
     scratchpadPaper: resolveScratchpadPaper(state, document), layers, docRefCover, pageFramePreview,
-    previewLegacyWithV2: state.stylusSettings.previewLegacyWithV2 ?? false };
+    previewLegacyWithV2: state.stylusSettings.previewLegacyWithV2 ?? false, signal, onProgress };
   if (document.kind === 'pdf') {
     const { virtualPages, hiddenPages } = document;
     return { name: `${title}.pdf`, blob: toBlob(await generateAnnotatedPdf(source, { ...annotation, virtualPages, hiddenPages }), 'application/pdf') };
@@ -352,6 +354,8 @@ async function exportDocument(document: InkDocument, options: ExportOptions, foc
 
 async function exportWorkspaceZip(root: InkDocument, options: ExportOptions): Promise<ExportFile> {
   const { document, childDocs, content } = await workspaceTransfer(root.id, options.onPdfDownload);
+  const { signal, onProgress } = options;
+  signal?.throwIfAborted();
   const config = document.workspace!;
   const documents = new Map([document, ...childDocs].map((doc) => [doc.id, doc]));
   const groups = new Map(config.groups?.map(({ id, name }) => [id, safeName(name)]));
@@ -359,24 +363,31 @@ async function exportWorkspaceZip(root: InkDocument, options: ExportOptions): Pr
   const names = new Set<string>();
   const contentForTarget = indexContent(content);
   const exportOptions: ExportOptions = { ...options, mode: 'annotated-pdf', pageScope: 'all', canvasScope: 'content', paper: true };
-  for (const resource of config.resources) {
-    if (resource.kind !== 'canvas' && resource.kind !== 'pdf' && resource.kind !== 'docx') continue;
+  const resources = config.resources.filter(({ kind }) => kind === 'canvas' || kind === 'pdf' || kind === 'docx');
+  for (const [index, resource] of resources.entries()) {
+    signal?.throwIfAborted();
+    const report = onProgress ? (progress: number) => onProgress(0.9 * (index + progress) / resources.length) : undefined;
+    const resourceOptions = { ...exportOptions, onProgress: report };
     const target = resource.legacyTargetId ?? resource.targetId;
     const owner = documents.get(resource.docId ?? (target ? documentIdForTarget(target) : resource.id));
     if (!owner) throw new Error(`无法读取资料「${resource.label}」`);
     const file = resource.kind === 'canvas' && target
-      ? await exportCanvas(owner, exportOptions, normalizeLayers(owner.layers), contentForTarget, (id) => documents.get(id)?.coverDataUrl ?? undefined,
+      ? await exportCanvas(owner, resourceOptions, normalizeLayers(owner.layers), contentForTarget, (id) => documents.get(id)?.coverDataUrl ?? undefined,
         { targetId: target, ownerDoc: owner, resource })
-      : await exportDocument(owner, exportOptions);
+      : await exportDocument(owner, resourceOptions);
+    signal?.throwIfAborted();
     const group = resource.groupId && groups.get(resource.groupId);
     const base = (group ? `${group}/` : '') + safeName(resource.label);
     let path = `${base}.pdf`;
     for (let i = 2; names.has(path.toLowerCase()); i++) path = `${base} (${i}).pdf`;
     names.add(path.toLowerCase());
     zip.file(path, await file.blob.arrayBuffer());
+    report?.(1);
   }
   if (!names.size) throw new Error('工作区暂无可导出的资料或画布');
-  return { name: `${safeName(root.title)}.zip`, blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) };
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }, ({ percent }) => onProgress?.(0.9 + percent / 1000));
+  signal?.throwIfAborted();
+  return { name: `${safeName(root.title)}.zip`, blob };
 }
 
 export async function exportDocuments(documents: InkDocument[], options: ExportOptions, batch?: {
@@ -385,28 +396,38 @@ export async function exportDocuments(documents: InkDocument[], options: ExportO
   focused?: FocusedExportContext;
   workspaceZip?: boolean;
 }): Promise<ExportFile> {
+  const { signal, onProgress } = options;
+  signal?.throwIfAborted();
   if (documents.length === 0) throw new Error('请选择要导出的文档');
-  const render = (doc: InkDocument) => batch?.workspaceZip ? exportWorkspaceZip(doc, options) : exportDocument(doc, options, batch?.focused);
-  if (documents.length === 1 && !batch?.forceZip) return render(documents[0]);
+  const render = (doc: InkDocument, renderOptions: ExportOptions) => batch?.workspaceZip
+    ? exportWorkspaceZip(doc, renderOptions) : exportDocument(doc, renderOptions, batch?.focused);
+  if (documents.length === 1 && !batch?.forceZip) {
+    const file = await render(documents[0], options);
+    signal?.throwIfAborted();
+    onProgress?.(1);
+    signal?.throwIfAborted();
+    return file;
+  }
   const zip = new JSZip();
   const names = new Set<string>();
-  for (const document of documents) {
-    const file = await render(document);
+  for (const [index, document] of documents.entries()) {
+    signal?.throwIfAborted();
+    const report = onProgress ? (progress: number) => onProgress(0.9 * (index + progress) / documents.length) : undefined;
+    const file = await render(document, { ...options, onProgress: report });
+    signal?.throwIfAborted();
     const dot = file.name.lastIndexOf('.');
     let name = file.name;
     let count = 2;
     while (names.has(name.toLocaleLowerCase())) name = `${file.name.slice(0, dot)} (${count++})${file.name.slice(dot)}`;
     names.add(name.toLocaleLowerCase());
     zip.file(name, await file.blob.arrayBuffer());
+    report?.(1);
   }
-  return { name: `${safeName(batch?.folderName ?? '素幅')}.zip`, blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) };
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }, ({ percent }) => onProgress?.(0.9 + percent / 1000));
+  signal?.throwIfAborted();
+  return { name: `${safeName(batch?.folderName ?? '素幅')}.zip`, blob };
 }
 
-export function downloadExport({ name, blob }: ExportFile) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+export async function downloadExport({ name, blob }: ExportFile): Promise<void> {
+  await downloadBlob(blob, name, blob.type || undefined);
 }

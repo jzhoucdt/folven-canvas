@@ -334,6 +334,57 @@ def test_private_layers_only_reach_their_author_across_reads_and_rooms(env):
     assert private.status_code == 403 and private.json()["code"] == "PRIVATE_LAYER_FORBIDDEN"
 
 
+def test_private_layer_author_broadcasts_public_live_strokes_but_restricts_private_ones(env):
+    share = policy(env)
+    invite(env)
+    invite(env, CAROL_PHONE)
+    add_private_layer(env)
+
+    def live_frame(stroke_id, layer_id=None):
+        frame = {
+            "type": "stroke-live",
+            "strokeId": stroke_id,
+            "targetId": f"board:{WS}",
+            "phase": "start",
+            "tool": "gel",
+            "strokeColor": "#111111",
+            "size": 2,
+            "opacity": 1,
+            "points": [{"x": 1, "y": 2}],
+            "ts": 100,
+        }
+        if layer_id is not None:
+            frame["layerId"] = layer_id
+        return frame
+
+    with ExitStack() as stack:
+        host = room(env, share, stack, "host", OWNER)
+        other = room(env, share, stack, "observer", CAROL)
+        bob = room(env, share, stack, "author", BOB)
+        bob_device = room(env, share, stack, "other-device", BOB)
+        for socket in (host, other, bob, bob_device):
+            initial(socket)
+
+        bob.send_json(live_frame("public-live-1", layer_id="original"))
+        for socket in (host, other, bob_device):
+            received = events(socket, "stroke-live")
+            assert received["strokeId"] == "public-live-1"
+            assert received["layerId"] == "original"
+
+        bob.send_json(live_frame("private-live-1", layer_id="bob-draft"))
+        received_private = events(bob_device, "stroke-live")
+        assert received_private["strokeId"] == "private-live-1"
+        assert received_private["layerId"] == "bob-draft"
+        ping(host)
+        ping(other)
+
+        bob.send_json(live_frame("legacy-layerless-1"))
+        received_legacy = events(bob_device, "stroke-live")
+        assert received_legacy["strokeId"] == "legacy-layerless-1"
+        ping(host)
+        ping(other)
+
+
 def test_embedded_private_checkpoint_never_passes_through_raw_gzip(env):
     client = env.client
     share = policy(env)

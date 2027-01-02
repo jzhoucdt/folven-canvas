@@ -1,5 +1,6 @@
-import { Eye, Presentation, X } from 'lucide-react';
+import { Eye, Presentation, RefreshCw, WifiOff, X } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
+import { useI18n } from '../i18n';
 import { captureCurrentViewport, getCollabRoomClient, useCollabStore } from '../store/collabStore';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import type { CollabParticipant } from '../sync/collabClient';
@@ -35,6 +36,10 @@ export function CollaboratorAvatar({ participant, size = 28, ring }: {
 }
 
 export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
+  const { t } = useI18n();
+  const mode = useCollabStore((state) => state.mode);
+  const connectionStatus = useCollabStore((state) => state.connectionStatus);
+  const permission = useCollabStore((state) => state.permission);
   const roomWorkspaceId = useCollabStore((state) => state.workspaceId);
   const roomParticipants = useCollabStore((state) => state.participants);
   const selfClientId = useCollabStore((state) => state.selfClientId);
@@ -46,11 +51,29 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
   const setFollowingId = useCollabStore((state) => state.setFollowingClientId);
   const participants = roomParticipants.filter((participant) =>
     participant && typeof participant === 'object' && typeof participant.clientId === 'string');
-  if ((workspaceId && roomWorkspaceId !== workspaceId) || !participants.length) return null;
+  if (workspaceId && roomWorkspaceId !== workspaceId) return null;
+  const presenceClass = workspaceId ? 'collab-presence collab-presence-owner' : 'collab-presence';
+  if (participants.length === 0) {
+    if (mode === 'idle' || (connectionStatus !== 'connecting' && connectionStatus !== 'disconnected')) return null;
+    const reconnecting = connectionStatus === 'connecting';
+    const statusText = t(reconnecting ? 'collab.presence.reconnecting' : 'collab.presence.disconnected');
+    const StatusIcon = reconnecting ? RefreshCw : WifiOff;
+    return <div className={presenceClass}>
+      <span className="collab-connection-badge" data-status={connectionStatus} data-testid="collab-connection-badge" role="status">
+        <StatusIcon size={12} strokeWidth={1.75} aria-hidden="true" />
+        {statusText}
+      </span>
+    </div>;
+  }
 
   const visibleCount = participants.length > 4 ? 3 : 4;
   const overflow = participants.slice(visibleCount);
+  const selfParticipant = participants.find((participant) => participant.clientId === selfClientId);
+  const isOwner = mode === 'owner' || selfParticipant?.role === 'owner';
   const isPresenting = Boolean(presentationMode && presenterClientId && presenterClientId === selfClientId);
+  const anotherPresenting = Boolean(presentationMode && presenterClientId && presenterClientId !== selfClientId);
+  const canStartPresentation = (isOwner || permission === 'edit') && (!anotherPresenting || isOwner);
+  const canTogglePresentation = isPresenting || canStartPresentation;
 
   function avatar(participant: CollabParticipant, expanded = false) {
     const { clientId, nickname = '' } = participant;
@@ -74,8 +97,14 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
         onClick={() => setFollowingId(following ? null : clientId)}>{contents}</button>;
   }
 
-  const presentationLabel = isPresenting ? '结束演示模式' : '召唤大家跟我看';
-  return <div className={workspaceId ? 'collab-presence collab-presence-owner' : 'collab-presence'}>
+  const presentationLabel = isPresenting
+    ? '结束演示模式'
+    : !isOwner && permission !== 'edit'
+      ? '只读模式下无法发起演示'
+      : anotherPresenting && !isOwner
+        ? '已有成员正在演示'
+        : '召唤大家跟我看';
+  return <div className={presenceClass}>
     <div className="collab-presence-strip" role="group" aria-label="在线协作者">
       {participants.slice(0, visibleCount).map((participant) => avatar(participant))}
       {overflow.length > 0 && <Popover label={`另外 ${overflow.length} 位在线协作者`} align="end" closeOnSelect
@@ -85,8 +114,9 @@ export function CollabPresence({ workspaceId }: { workspaceId?: string }) {
       <span className="collab-live-dot collab-presence-live-dot" aria-hidden="true" />
     </div>
     <button type="button" className="collab-spotlight-button" title={presentationLabel} aria-label={presentationLabel}
-      aria-pressed={isPresenting} data-presenting={isPresenting || undefined}
+      aria-pressed={isPresenting} data-presenting={isPresenting || undefined} disabled={!canTogglePresentation}
       data-testid="spotlight-button" onClick={() => {
+        if (!canTogglePresentation) return;
         if (followingId) setFollowingId(null);
         if (isPresenting) stopPresentation();
         else { startPresentation(); captureCurrentViewport(); getCollabRoomClient()?.sendSpotlight(); }
@@ -167,7 +197,7 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
   if (!active || (!followed && !spotlight && !followerCount && !isSelfPresenting && !isGuestInPresentation)) return null;
 
   const presenterTitle = presenter?.role === 'owner' ? '房主' : (presenter?.nickname ?? '演示者');
-  const showNormalFollow = Boolean(followed && !isGuestInPresentation);
+  const showNormalFollow = Boolean(followed && (!isGuestInPresentation || followed.clientId !== presenterClientId));
   const label = followed && `${paused ? '已暂停跟随' : '正在跟随'} ${followed.nickname}`;
 
   return <div className="collab-follow-status" aria-live="polite">

@@ -1,8 +1,12 @@
-import { createOverviewStrokeBatch, drawStroke } from '../canvas/strokeRenderer';
+import { canBatchOverviewStroke, createOverviewStrokeBatch, drawStroke } from '../canvas/strokeRenderer';
+import { strokeGeometryCache } from '../canvas/strokeGeometryCache';
 import { StrokeSegmentCache } from '../canvas/strokeSegmentCache';
+import { compactPackedStrokePoints, createBrushInterner, createCompactStrokePoints, getCompactPointsBacking,
+  toPlainStroke, type CompactPointsBacking } from '../engine/compactStrokeStore';
 import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { BBox, Stroke } from '../types/ink';
-import { geometryZoomBucket, prepareStrokeGeometry, strokeGeometryZoomBucket, type PreparedStrokeGeometry } from './inkGeometry';
+import { estimatePreparedGeometryBytes, geometryZoomBucket, prepareStrokeGeometry,
+  strokeGeometryZoomBucket, type PreparedStrokeGeometry } from './inkGeometry';
 
 interface TileTransform {
   width: number;
@@ -31,24 +35,47 @@ export interface InkRasterTileRequest {
   revision?: number;
 }
 
+type RasterStrokeFields = Pick<Stroke, 'id' | 'targetId' | 'layerId' | 'brush' | 'bbox' | 'engineVersion' |
+  'pointerType' | 'pressureGamma' | 'snappedShape' | 'rulerSnap' | 'shape'>;
+
+export interface InkRasterLegacyRequest extends TileTransform {
+  strokes: readonly { stroke: RasterStrokeFields & Pick<Stroke, 'points'>; geometry?: PreparedStrokeGeometry; opacity?: number }[];
+}
+
+interface CompactRasterFormat {
+  stride: CompactPointsBacking['stride'];
+  baseTimestamp: number;
+  float64?: boolean;
+}
+
+type RasterStrokeHeader = RasterStrokeFields & { pointCount: number; compactFormat?: CompactRasterFormat };
+
 export interface StrokeDelta {
-  strokes: (Omit<Stroke, 'points'> & { pointCount: number })[];
-  points: Float64Array;
+  strokes: RasterStrokeHeader[];
+  points: Float64Array<ArrayBuffer>;
+  compactPoints?: Float32Array<ArrayBuffer>;
+  compactPoints64?: Float64Array<ArrayBuffer>;
   extended?: Map<number, Stroke['points'][number]>;
 }
 
 export type InkRasterMessage =
-  | { id: number; request: InkRasterRequest }
-  | { kind: 'delete'; strokeIds: string[] }
-  | { kind: 'trim'; maxEntries: number; maxGeometry: number }
+  | { id: number; request: InkRasterLegacyRequest }
+  | { kind: 'delete'; id: number; strokeIds: string[] }
+  | { kind: 'budgets'; id: number; tier: import('../runtime/hostMemoryTier').HostMemoryTier; strokeEntries: number; geometryEntries: number }
   | { kind: 'render'; id: number; tile: InkRasterTile; strokeIds: string[]; delta?: StrokeDelta };
-export type InkRasterResponse = { id: number } & (
+export interface RasterCacheBytes {
+  strokeBytes: number;
+  geometryBytes: number;
+}
+
+export type InkRasterResponse = { id: number; cacheBytes?: RasterCacheBytes } & (
   | { kind: 'bitmap'; bitmap: ImageBitmap }
   | { kind: 'missing'; strokeIds: string[] }
+  | { kind: 'cache' }
   | { kind: 'error' });
 
 const pointStride = 6;
-export const maxCachedRasterStrokes = 16384;
+export const maxCachedRasterStrokes = 24_576;
 export const maxCachedRasterGeometry = 2048;
 
 export function trimRasterCache<Value>(
@@ -80,19 +107,90 @@ function isExtendedPoint(point: Stroke['points'][number]): boolean {
   return count !== pointStride;
 }
 
+function rasterStrokeFields(stroke: Stroke): RasterStrokeFields {
+  const { id, targetId, layerId, brush, bbox, engineVersion, pointerType, pressureGamma, snappedShape, rulerSnap, shape } = stroke;
+  return { id, targetId, layerId, brush, bbox, engineVersion, pointerType, pressureGamma, snappedShape, rulerSnap, shape };
+}
+
+function restoreRasterStroke(fields: RasterStrokeFields, points: Stroke['points']): Stroke {
+  return { ...fields, points, cluster_id: null, dirty: false, createdAt: 0, updatedAt: 0 };
+}
+
+export function packLegacyRasterRequest(request: InkRasterRequest): InkRasterLegacyRequest {
+  return { ...request, strokes: request.strokes.map(({ stroke, geometry, opacity }) => ({
+    stroke: { ...rasterStrokeFields(stroke), points: toPlainStroke(stroke).points }, geometry, opacity,
+  })) };
+}
+
+export function materializeLegacyRasterRequest(request: InkRasterLegacyRequest): InkRasterRequest {
+  return { ...request, strokes: request.strokes.map(({ stroke, geometry, opacity }) => ({
+    stroke: restoreRasterStroke(stroke, stroke.points), geometry, opacity,
+  })) };
+}
+
+function estimateRasterPointBytes(points: Stroke['points'], backing = getCompactPointsBacking(points)): number {
+  if (!backing) return 32 + points.length * 64;
+  return 192 + backing.data.byteLength;
+}
+
+export function estimateRasterStrokeBytes(stroke: Stroke): number {
+  const snappedBytes = stroke.snappedShape ? 96 + stroke.snappedShape.points.length * 40 : 0;
+  return 280 + snappedBytes + (stroke.shape ? 128 : 0) + (stroke.rulerSnap ? 104 : 0) + estimateRasterPointBytes(stroke.points);
+}
+
+function estimateRasterGeometryBytes(entry: CachedStroke): number {
+  return estimatePreparedGeometryBytes(entry.geometry) + 256 + entry.stroke.points.length * 24;
+}
+
 export function packRasterStrokes(changes: readonly Stroke[]): StrokeDelta {
-  let totalPoints = 0;
-  for (let index = 0; index < changes.length; index++) totalPoints += changes[index].points.length;
-  const buffer = new Float64Array(totalPoints * pointStride);
+  const backings = new Array<CompactPointsBacking | undefined>(changes.length);
+  let plainValues = 0;
+  let compact32Values = 0;
+  let compact64Values = 0;
+  for (let index = 0; index < changes.length; index++) {
+    const { points } = changes[index];
+    const backing = getCompactPointsBacking(points);
+    backings[index] = backing;
+    if (!backing) {
+      plainValues += points.length * pointStride;
+      continue;
+    }
+    if (backing.data instanceof Float64Array) compact64Values += backing.data.length;
+    else compact32Values += backing.data.length;
+  }
+  const buffer = new Float64Array(plainValues);
+  const compactPoints = compact32Values ? new Float32Array(compact32Values) : undefined;
+  const compactPoints64 = compact64Values ? new Float64Array(compact64Values) : undefined;
   let extended: StrokeDelta['extended'];
   let offset = 0;
-  const strokes = new Array<Omit<Stroke, 'points'> & { pointCount: number }>(changes.length);
+  let compact32Offset = 0;
+  let compact64Offset = 0;
+  const strokes = new Array<RasterStrokeHeader>(changes.length);
   for (let index = 0; index < changes.length; index++) {
-    const { points, ...stroke } = changes[index];
+    const stroke = changes[index];
+    const { points } = stroke;
+    const backing = backings[index];
+    const header: RasterStrokeHeader = { ...rasterStrokeFields(stroke), pointCount: points.length };
+    strokes[index] = header;
+    if (backing) {
+      if (backing.data instanceof Float64Array && compactPoints64) {
+        compactPoints64.set(backing.data, compact64Offset);
+        compact64Offset += backing.data.length;
+        header.compactFormat = { stride: backing.stride, baseTimestamp: backing.baseTimestamp, float64: true };
+        continue;
+      }
+      if (backing.data instanceof Float32Array && compactPoints) {
+        compactPoints.set(backing.data, compact32Offset);
+        compact32Offset += backing.data.length;
+        header.compactFormat = { stride: backing.stride, baseTimestamp: backing.baseTimestamp };
+        continue;
+      }
+    }
     for (let pointIndex = 0; pointIndex < points.length; pointIndex++) {
       const point = points[pointIndex];
       if (isExtendedPoint(point)) {
-        (extended ??= new Map()).set(offset, point);
+        if (!extended) extended = new Map();
+        extended.set(offset, point);
       }
       buffer[offset] = point.x;
       buffer[offset + 1] = point.y;
@@ -102,9 +200,8 @@ export function packRasterStrokes(changes: readonly Stroke[]): StrokeDelta {
       buffer[offset + 5] = point.timestamp;
       offset += pointStride;
     }
-    strokes[index] = { ...stroke, pointCount: points.length };
   }
-  return { strokes, points: buffer, extended };
+  return { strokes, points: buffer, compactPoints, compactPoints64, extended };
 }
 
 interface CachedStroke {
@@ -112,16 +209,62 @@ interface CachedStroke {
   zoom?: number;
   engineV2?: boolean;
   geometry?: PreparedStrokeGeometry;
+  geometryBytes?: number;
 }
 
 export class InkRasterCache {
   private readonly strokes = new Map<string, CachedStroke>();
   private readonly segments = new StrokeSegmentCache();
   private readonly geometryOrder = new Set<string>();
+  private readonly internBrush = createBrushInterner();
+  private strokeBytes = 0;
+  private geometryBytes = 0;
+  private maxStrokeEntries = maxCachedRasterStrokes;
+  private maxGeometryEntries = maxCachedRasterGeometry;
+
+  setBudgets(strokeEntries: number, geometryEntries: number): void {
+    this.maxStrokeEntries = strokeEntries;
+    this.maxGeometryEntries = geometryEntries;
+    this.trim(strokeEntries, geometryEntries);
+  }
+
+  getBytes(): RasterCacheBytes {
+    return { strokeBytes: this.strokeBytes, geometryBytes: this.geometryBytes };
+  }
+
+  evictToBytes(targetBytes: number, deadlineMs: number, protectedIds: ReadonlySet<string> = new Set()): number {
+    const before = this.strokeBytes + this.geometryBytes;
+    const goal = Math.max(0, targetBytes);
+    for (const [id, entry] of this.strokes) {
+      if (this.strokeBytes + this.geometryBytes <= goal || performance.now() >= deadlineMs) break;
+      if (protectedIds.has(id)) continue;
+      this.deleteGeometry(entry);
+      this.strokeBytes = Math.max(0, this.strokeBytes - estimateRasterStrokeBytes(entry.stroke));
+      this.strokes.delete(id);
+      this.geometryOrder.delete(id);
+    }
+    return Math.max(0, before - this.strokeBytes - this.geometryBytes);
+  }
+
+  private deleteGeometry(entry: CachedStroke): void {
+    if (!entry.geometry) return;
+    this.geometryBytes = Math.max(0, this.geometryBytes - (entry.geometryBytes ?? estimateRasterGeometryBytes(entry)));
+    entry.geometryBytes = undefined;
+    strokeGeometryCache.deleteCustomGeometryPath(entry.geometry);
+    strokeGeometryCache.deleteStroke(entry.stroke.id);
+    entry.geometry = undefined;
+    entry.zoom = undefined;
+    entry.engineV2 = undefined;
+  }
 
   remove(strokeIds: string[]): void {
     for (const id of strokeIds) {
-      this.strokes.delete(id);
+      const entry = this.strokes.get(id);
+      if (entry) {
+        this.deleteGeometry(entry);
+        this.strokeBytes = Math.max(0, this.strokeBytes - estimateRasterStrokeBytes(entry.stroke));
+        this.strokes.delete(id);
+      }
       this.geometryOrder.delete(id);
     }
   }
@@ -130,6 +273,8 @@ export class InkRasterCache {
     this.strokes.clear();
     this.segments.clear();
     this.geometryOrder.clear();
+    this.strokeBytes = 0;
+    this.geometryBytes = 0;
   }
 
   trim(maxEntries: number, maxGeometry = maxCachedRasterGeometry, protectedIds: ReadonlySet<string> = new Set()): void {
@@ -140,9 +285,7 @@ export class InkRasterCache {
       this.geometryOrder.delete(oldestId);
       const oldest = this.strokes.get(oldestId);
       if (oldest) {
-        oldest.geometry = undefined;
-        oldest.zoom = undefined;
-        oldest.engineV2 = undefined;
+        this.deleteGeometry(oldest);
       }
     }
     const entryLimit = Math.max(0, Math.floor(maxEntries));
@@ -151,6 +294,11 @@ export class InkRasterCache {
       for (const id of this.strokes.keys()) {
         if (this.strokes.size <= limit) break;
         if (protectedIds.has(id)) continue;
+        const entry = this.strokes.get(id);
+        if (entry) {
+          this.deleteGeometry(entry);
+          this.strokeBytes = Math.max(0, this.strokeBytes - estimateRasterStrokeBytes(entry.stroke));
+        }
         this.strokes.delete(id);
         this.geometryOrder.delete(id);
       }
@@ -160,16 +308,42 @@ export class InkRasterCache {
     }
   }
 
-  private apply({ strokes, points: buffer, extended }: StrokeDelta): void {
+  private apply(delta: StrokeDelta): void {
+    const { strokes, points: buffer, extended, compactPoints, compactPoints64 } = delta;
     let offset = 0;
-    for (const { pointCount, ...stroke } of strokes) {
-      const points: Stroke['points'] = new Array(pointCount);
-      for (let index = 0; index < pointCount; index++) {
-        points[index] = extended?.get(offset) ?? { x: buffer[offset], y: buffer[offset + 1], pressure: buffer[offset + 2],
-          tiltX: buffer[offset + 3], tiltY: buffer[offset + 4], timestamp: buffer[offset + 5] };
-        offset += pointStride;
+    let compact32Offset = 0;
+    let compact64Offset = 0;
+    for (const { pointCount, compactFormat, ...fields } of strokes) {
+      let points: Stroke['points'];
+      const previous = this.strokes.get(fields.id);
+      if (compactFormat?.float64 && compactPoints64 && compact64Offset + pointCount * compactFormat.stride <= compactPoints64.length) {
+        const len = pointCount * compactFormat.stride;
+        const data = strokes.length > 1
+          ? compactPoints64.slice(compact64Offset, compact64Offset + len)
+          : compactPoints64.subarray(compact64Offset, compact64Offset + len);
+        compact64Offset += len;
+        points = createCompactStrokePoints({ data, stride: compactFormat.stride, baseTimestamp: compactFormat.baseTimestamp });
+      } else if (compactFormat && !compactFormat.float64 && compactPoints && compact32Offset + pointCount * compactFormat.stride <= compactPoints.length) {
+        const len = pointCount * compactFormat.stride;
+        const data = strokes.length > 1
+          ? compactPoints.slice(compact32Offset, compact32Offset + len)
+          : compactPoints.subarray(compact32Offset, compact32Offset + len);
+        compact32Offset += len;
+        points = createCompactStrokePoints({ data, stride: compactFormat.stride, baseTimestamp: compactFormat.baseTimestamp });
+      } else {
+        const packed = compactPackedStrokePoints(buffer, offset, pointCount, 1);
+        offset += pointCount * pointStride;
+        points = extended ? packed.map((point, index) => extended.get(offset - pointCount * pointStride + index * pointStride) ?? point) : packed;
       }
-      this.strokes.set(stroke.id, { stroke: { ...stroke, points } });
+      const stroke = restoreRasterStroke({ ...fields, brush: this.internBrush(fields.brush) }, points);
+      const bytes = estimateRasterStrokeBytes(stroke);
+      if (previous) {
+        this.deleteGeometry(previous);
+        this.geometryOrder.delete(stroke.id);
+        this.strokeBytes = Math.max(0, this.strokeBytes - estimateRasterStrokeBytes(previous.stroke));
+      }
+      this.strokes.set(stroke.id, { stroke });
+      this.strokeBytes += bytes;
     }
   }
 
@@ -187,41 +361,38 @@ export class InkRasterCache {
       this.strokes.set(strokeId, entry);
       entries.push(entry);
     }
-    trimRasterCache(this.strokes, new Set(strokeIds));
+    this.trim(this.maxStrokeEntries, this.maxGeometryEntries, new Set(strokeIds));
     if (missing.length) return { id, kind: 'missing', strokeIds: missing };
     const { bounds, zoom, opacities, previewLegacyWithV2 = false } = tile;
     const overviewZoom = zoom < .25;
     const strokes = entries.map((entry, index) => {
       const { stroke } = entry;
-      const batchableOverview = overviewZoom && stroke.points.length > 0 && !stroke.shape && !stroke.snappedShape &&
-        stroke.brush.kind !== 'highlighter' && stroke.brush.kind !== 'neon';
-      if (batchableOverview) {
-        entry.geometry = undefined;
-        entry.zoom = undefined;
-        entry.engineV2 = undefined;
+      if (overviewZoom && canBatchOverviewStroke(stroke, zoom)) {
+        this.deleteGeometry(entry);
         this.geometryOrder.delete(stroke.id);
         return { stroke, geometry: undefined, opacity: opacities?.[index] };
       }
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
       let geometry = this.segments.get(stroke, zoom, bounds);
       if (!geometry) {
-        const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
-        const sharedZoom = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
-        const geometryZoom = sharedZoom === 1 ? 1 : geometryZoomBucket(sharedZoom);
+        const geometryZoom = engineV2 ? strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2) : geometryZoomBucket(zoom);
         if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
+          this.deleteGeometry(entry);
           entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
+          const added = estimateRasterGeometryBytes(entry);
+          entry.geometryBytes = added;
+          this.geometryBytes += added;
           entry.zoom = geometryZoom;
           entry.engineV2 = engineV2;
           this.geometryOrder.delete(stroke.id);
           this.geometryOrder.add(stroke.id);
-          while (this.geometryOrder.size > maxCachedRasterGeometry) {
+          while (this.geometryOrder.size > this.maxGeometryEntries) {
             const oldestId = this.geometryOrder.values().next().value;
             if (oldestId === undefined) break;
             this.geometryOrder.delete(oldestId);
             const oldest = this.strokes.get(oldestId);
             if (oldest) {
-              oldest.geometry = undefined;
-              oldest.zoom = undefined;
-              oldest.engineV2 = undefined;
+              this.deleteGeometry(oldest);
             }
           }
         }
@@ -233,7 +404,18 @@ export class InkRasterCache {
       }
       return { stroke, geometry, opacity: opacities?.[index] };
     });
-    return { id, kind: 'bitmap', bitmap: rasterizeInkTile({ ...tile, strokes }, true) };
+    const bitmap = rasterizeInkTile({ ...tile, strokes }, true);
+    // Caching a Path2D can drop the outline arrays from the retained geometry.
+    for (const entry of entries) {
+      if (!entry.geometry) continue;
+      const post = estimateRasterGeometryBytes(entry);
+      const prev = entry.geometryBytes ?? post;
+      if (post !== prev) {
+        entry.geometryBytes = post;
+        this.geometryBytes = Math.max(0, this.geometryBytes + (post - prev));
+      }
+    }
+    return { id, kind: 'bitmap', bitmap };
   }
 }
 
@@ -276,8 +458,9 @@ export function rasterizeInkTile(request: InkRasterRequest, cachePaths = false):
   for (const { stroke, geometry, opacity = 1 } of strokes) {
     if (opacity > 0) {
       if (overview?.add(stroke, opacity)) continue;
-      const prepared = geometry ?? (previewLegacyWithV2 && stroke.engineVersion === undefined && shouldUseInkEngineV2(stroke, true)
-        ? prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 }) : undefined);
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
+      const prepared = geometry ?? (engineV2 && (zoom !== undefined || previewLegacyWithV2)
+        ? prepareStrokeGeometry(stroke, zoom ?? 1, { previewLegacyWithV2 }) : undefined);
       drawStroke(ctx, stroke, darkPaper, cachePaths, prepared, opacity, false, false, previewLegacyWithV2, cachePaths);
     }
   }

@@ -2,7 +2,7 @@ import Dexie, { type Table } from 'dexie';
 import { inkDb, type InkOSDB } from '../db/inkDb';
 import { deferDuringWritingFreeze } from '../runtime/writingFreeze';
 import { useCollabStore } from './collabStore';
-import { createSyncClient, createSyncOperation, documentIdForTarget, SyncHttpError, type SyncConfig, type SyncOperation } from '../sync/syncClient';
+import { createSyncClient, createSyncOperation, documentIdForTarget, type SyncConfig, type SyncOperation } from '../sync/syncClient';
 import type {
   CanvasTargetId, InkDocument, SnapshotKind, SnapshotSummary, SpatialLink, Stroke,
   WorkspaceSnapshot, WorkspaceSnapshotEntry, WorkspaceSnapshotPayload,
@@ -18,9 +18,11 @@ import {
   type SnapshotMetadataRow,
 } from './snapshotMedia';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
+import { readEntitySyncTimestamps } from '../sync/entitySyncTimestamps';
 import { cloudDocumentSources, isLocalOnlyDocument, isTrashedDocument } from '../sync/workspaceBlobReferences';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
+import { toPlainStroke } from '../engine/compactStrokeStore';
 
 export const AUTO_SNAPSHOT_MAX_COUNT = 40;
 export const MAX_AUTO_SNAPSHOTS = AUTO_SNAPSHOT_MAX_COUNT;
@@ -28,11 +30,13 @@ export const AUTO_SNAPSHOT_MIN_EDITS = 12;
 export const AUTO_SNAPSHOT_MIN_INTERVAL_MS = 180_000;
 export const DISK_SNAPSHOT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
-type TargetEntity = { id: string; targetId: CanvasTargetId };
+type TimestampedEntity = { id: string; createdAt?: number; updatedAt?: number };
+type TargetEntity = TimestampedEntity & { targetId: CanvasTargetId };
 const historyTables = (db: InkOSDB = inkDb) => [db.workspaceSnapshots, db.kv];
 const snapshotTables = (db: InkOSDB = inkDb) => [db.documents, db.strokes, db.notes, db.clips, db.images, db.docRefs, db.pageFrames,
   db.spatialLinks, ...historyTables(db)];
 const deletionPrefix = 'snapshot-delete:';
+const bundleSnapshotIdPrefix = 'bundle-';
 const labels: Record<SnapshotKind, string> = { auto: '自动快照', manual: '手动快照', safety: '恢复前自动备份' };
 
 function rootSnapshotFields(doc: Partial<InkDocument>) {
@@ -142,11 +146,15 @@ function excessSnapshotIds(snapshots: readonly { id: string; kind: SnapshotKind;
     .slice(AUTO_SNAPSHOT_MAX_COUNT).map(({ id }) => id);
 }
 
+function isBundleSnapshot(entry: { id?: string; kind?: string }): boolean {
+  return entry.kind === 'bundle' || Boolean(entry.id?.startsWith(bundleSnapshotIdPrefix));
+}
+
 async function pruneSnapshotIds(ids: string[], db: InkOSDB = inkDb): Promise<void> {
   if (!ids.length) return;
   const snapshots = await readSnapshotMetadata(ids, db);
   await db.workspaceSnapshots.bulkDelete(ids);
-  const tombstones = snapshots.filter(({ kind }) => kind !== 'auto')
+  const tombstones = snapshots.filter((snapshot) => snapshot.kind !== 'auto' && !isBundleSnapshot(snapshot))
     .map(({ id, workspaceId }) => ({ key: deletionPrefix + id, value: workspaceId }));
   if (tombstones.length) await db.kv.bulkPut(tombstones);
   await db.kv.bulkDelete(ids.map(snapshotMetaKey));
@@ -375,22 +383,22 @@ export async function removeWorkspaceSnapshotRows(snapshots: readonly WorkspaceS
   if (!snapshots.length) return;
   await inkDb.workspaceSnapshots.bulkDelete(snapshots.map(({ id }) => id));
   await inkDb.kv.bulkDelete(snapshots.map(({ id }) => snapshotMetaKey(id)));
-  await inkDb.kv.bulkPut(snapshots.filter(({ kind }) => kind !== 'auto')
-    .map(({ id, workspaceId }) => ({ key: deletionPrefix + id, value: workspaceId })));
+  const tombstones = snapshots.filter((snapshot) => snapshot.kind !== 'auto' && !isBundleSnapshot(snapshot))
+    .map(({ id, workspaceId }) => ({ key: deletionPrefix + id, value: workspaceId }));
+  if (tombstones.length) await inkDb.kv.bulkPut(tombstones);
   if (!Dexie.currentTransaction) await collectSnapshotMediaGarbage();
 }
 
 export async function removeWorkspaceSnapshotIds(ids: readonly string[]): Promise<void> {
   if (!ids.length) return;
   const autoIds = new Set((await inkDb.workspaceSnapshots.where('kind').equals('auto').primaryKeys()) as string[]);
-  const nonAutoIds = ids.filter((id) => !autoIds.has(id));
+  const nonAutoIds = ids.filter((id) => !autoIds.has(id) && !isBundleSnapshot({ id }));
   const nonAutoMeta = nonAutoIds.length ? await readSnapshotMetadata(nonAutoIds) : [];
   await inkDb.workspaceSnapshots.bulkDelete([...ids]);
   await inkDb.kv.bulkDelete(ids.map(snapshotMetaKey));
-  if (nonAutoMeta.length) {
-    await inkDb.kv.bulkPut(nonAutoMeta.filter(({ kind }) => kind !== 'auto')
-      .map(({ id, workspaceId }) => ({ key: deletionPrefix + id, value: workspaceId })));
-  }
+  const tombstones = nonAutoMeta.filter((snapshot) => snapshot.kind !== 'auto' && !isBundleSnapshot(snapshot))
+    .map(({ id, workspaceId }) => ({ key: deletionPrefix + id, value: workspaceId }));
+  if (tombstones.length) await inkDb.kv.bulkPut(tombstones);
   if (!Dexie.currentTransaction) await collectSnapshotMediaGarbage();
 }
 
@@ -401,12 +409,20 @@ export async function deleteWorkspaceSnapshot(snapshotId: string): Promise<void>
     return snapshot && { id: snapshot.id, workspaceId: snapshot.workspaceId, kind: snapshot.kind };
   });
   if (deleted) await collectSnapshotMediaGarbage();
-  if (deleted && deleted.kind !== 'auto') scheduleWorkspaceDiskSnapshotSync(deleted.workspaceId, true);
+  if (deleted && deleted.kind !== 'auto' && !isBundleSnapshot(deleted)) scheduleWorkspaceDiskSnapshotSync(deleted.workspaceId, true);
+}
+
+export function isCloudSnapshotSyncActive(
+  settings: { syncEnabled: boolean; serverUrl: string; authToken: string },
+  collabMode: 'idle' | 'owner' | 'guest',
+): boolean {
+  return collabMode !== 'guest' && settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim());
 }
 
 function activeDiskSnapshotConfig(): SyncConfig | undefined {
-  const { syncEnabled, serverUrl, authToken, accountId } = useInkStore.getState().workspaceSettings;
-  if (useCollabStore.getState().mode === 'guest' || !syncEnabled || !serverUrl.trim() || !authToken.trim()) return;
+  const settings = useInkStore.getState().workspaceSettings;
+  if (!isCloudSnapshotSyncActive(settings, useCollabStore.getState().mode)) return;
+  const { serverUrl, authToken, accountId } = settings;
   return { serverUrl, authToken, accountId };
 }
 
@@ -423,16 +439,27 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
   const { snapshots: remote } = await client.listDiskSnapshots(workspaceId);
   if (db !== inkDb || !Array.isArray(remote)) return;
   const deleted = await db.kv.where('key').startsWith(deletionPrefix).toArray();
-  const pending = deleted.filter(({ value }) => typeof value === 'string' && (!workspaceId || workspaceId === value));
   const remoteIds = new Set(remote.map(({ id }) => id));
+  const remoteBundleIds = new Set(remote.filter(isBundleSnapshot).map(({ id }) => id));
   const deletedIds = new Set(deleted.map(({ key }) => key.slice(deletionPrefix.length)));
   let snapshotsChanged = false;
   const localIds = new Set((await (workspaceId
     ? db.workspaceSnapshots.where('workspaceId').equals(workspaceId)
     : db.workspaceSnapshots.toCollection()).primaryKeys()) as string[]);
-  await db.transaction('rw', historyTables(), async () => {
+  await db.transaction('rw', historyTables(db), async () => {
+    const [bundleKeys, bundleKindKeys] = await Promise.all([
+      db.workspaceSnapshots.where(':id').startsWith(bundleSnapshotIdPrefix).primaryKeys(),
+      db.workspaceSnapshots.where('kind').equals('bundle').primaryKeys(),
+    ]);
+    const bundleIds = [...new Set([...bundleKeys, ...bundleKindKeys])];
+    if (bundleIds.length) {
+      await db.workspaceSnapshots.bulkDelete(bundleIds);
+      await db.kv.bulkDelete(bundleIds.map(snapshotMetaKey));
+      for (const id of bundleIds) localIds.delete(id);
+    }
     for (const metadata of remote) {
-      if (metadata.kind === 'auto' || (workspaceId && metadata.workspaceId !== workspaceId) || deletedIds.has(metadata.id)
+      if (metadata.kind === 'auto' || isBundleSnapshot(metadata) || (workspaceId && metadata.workspaceId !== workspaceId)
+        || deletedIds.has(metadata.id)
         || await db.kv.get(deletionPrefix + metadata.id)) continue;
       const cachedMetadata = snapshotMetadata({ ...metadata, storageSource: 'cloud', cloudOnly: localIds.has(metadata.id) ? undefined : true });
       await db.kv.put({ key: snapshotMetaKey(metadata.id), value: cachedMetadata });
@@ -446,14 +473,24 @@ async function syncDiskSnapshots(config: SyncConfig, workspaceId?: string): Prom
     if (workspaceId) await pruneWorkspaceSnapshots(workspaceId);
     else await pruneAllWorkspaceSnapshots();
   }
-  for (const { key, value } of pending) {
-    try {
-      await client.deleteDiskSnapshot(key.slice(deletionPrefix.length), value as string);
+  for (const { key, value } of deleted) {
+    const snapshotId = key.slice(deletionPrefix.length);
+    if (workspaceId && value !== workspaceId && !isBundleSnapshot({ id: snapshotId })) continue;
+    if (isBundleSnapshot({ id: snapshotId }) || remoteBundleIds.has(snapshotId)) {
       await db.kv.delete(key);
-      snapshotsChanged = true;
-    } catch (error) {
-      if (error instanceof SyncHttpError && error.status === 404) await db.kv.delete(key);
+      continue;
     }
+    if (!remoteIds.has(snapshotId)) {
+      await db.kv.delete(key);
+      continue;
+    }
+    if (typeof value !== 'string') continue;
+    try {
+      await client.deleteDiskSnapshot(snapshotId, value);
+    } catch (error) {
+      if (typeof error !== 'object' || error === null || !('status' in error) || error.status !== 404) continue;
+    }
+    await db.kv.delete(key);
   }
   // Remote IDs already have a lightweight metadata record above, and `auto`
   // snapshots are local-only. Filter both out via index-only primary keys so
@@ -619,13 +656,16 @@ type RestoreChange<T extends Entity> = { id: string } & (
 
 function planCollectionRestore<T extends Entity>(
   collection: RestoreCollection, table: Table<T, string>, live: readonly T[], saved: readonly T[],
-  operation: (row: T, deleted?: boolean) => SyncOperation, preparePut: (row: T) => T = (row) => row,
+  operation: (row: T, deleted?: boolean) => SyncOperation, preparePut: (row: T, before?: T) => T = (row) => row,
+  { puts, deletes } = planEntityRestore(live, saved),
 ) {
-  const { puts, deletes } = planEntityRestore(live, saved);
   const originals = new Map(live.map((row) => [row.id, row]));
   const changes: RestoreChange<T>[] = [
     ...deletes.map((row) => ({ id: row.id, kind: 'delete' as const, before: row })),
-    ...puts.map((row) => ({ id: row.id, kind: 'put' as const, before: originals.get(row.id), after: preparePut(row) })),
+    ...puts.map((row) => {
+      const before = originals.get(row.id);
+      return { id: row.id, kind: 'put' as const, before, after: preparePut(row, before) };
+    }),
   ];
   const batches: RestoreBatch[] = [];
   for (let offset = 0; offset < changes.length; offset += RESTORE_BATCH_SIZE) {
@@ -664,6 +704,23 @@ function planCollectionRestore<T extends Entity>(
   return { collection, table, total: changes.length, batches };
 }
 
+async function planAnnotationRestore<T extends TimestampedEntity>(
+  db: InkOSDB, collection: Exclude<RestoreCollection, 'documents'>, table: Table<T, string>,
+  live: readonly T[], saved: readonly T[], now: number, documentId: (row: T) => string,
+  prepare: (row: T) => T = (row) => row,
+) {
+  const changes = planEntityRestore(live, saved);
+  const versions = await readEntitySyncTimestamps(db, [...changes.puts, ...changes.deletes]
+    .map(({ id }) => ({ collection, entityId: id })));
+  const stamp = (row: T, before?: T) => Math.max(now,
+    (row.updatedAt ?? row.createdAt ?? 0) + 1, (before?.updatedAt ?? before?.createdAt ?? 0) + 1,
+    (versions.get(`${collection}:${row.id}`) ?? 0) + 1);
+  return planCollectionRestore(collection, table, live, saved,
+    (row, deleted) => createSyncOperation(collection, documentId(row), row.id, deleted ? undefined : row,
+      deleted ? stamp(row) : row.updatedAt),
+    (row, before) => ({ ...prepare(row), updatedAt: stamp(row, before) }), changes);
+}
+
 async function refreshRestoredWorkspace(workspaceId: string, restoreToolWheel: boolean): Promise<void> {
   await Promise.all([refreshLibrary(), useInkStore.getState().refreshContent()]);
   const state = useInkStore.getState();
@@ -692,7 +749,7 @@ async function restoreSnapshotInBatches(
   checkRestoreActive();
   if (requested.cloudOnly) await loadWorkspaceSnapshot(requested);
   checkRestoreActive();
-  const { safetySnapshot, plans } = await db.transaction('rw', snapshotTables(), async () => {
+  const { safetySnapshot, plans } = await db.transaction('rw', [...snapshotTables(db), db.syncOps, db.syncVersions], async () => {
     checkRestoreActive();
     const [stored, root] = await Promise.all([db.workspaceSnapshots.get(snapshotId), getRoot(workspaceId)]);
     const snapshot = stored && !stored.cloudOnly ? await decodeStoredWorkspaceSnapshot(stored) : stored;
@@ -725,26 +782,28 @@ async function restoreSnapshotInBatches(
     const scopedLinks = (links: readonly SpatialLink[]) => [...new Map(links.map((row) => [row.id, row])).values()]
       .filter((link) => link.workspaceId === workspaceId
         && (scope === 'workspace' || link.from.targetId === pageTargetId || link.to.targetId === pageTargetId));
-    const contentOp = (collection: Exclude<RestoreCollection, 'documents' | 'spatialLinks'>) => (row: TargetEntity, deleted?: boolean) =>
-      createSyncOperation(collection, documentIdForTarget(row.targetId), row.id, deleted ? undefined : row, timestamp);
+    const contentDocument = (row: TargetEntity) => documentIdForTarget(row.targetId);
+    const annotations = await Promise.all([
+      planAnnotationRestore(db, 'strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument, toPlainStroke),
+      planAnnotationRestore(db, 'notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.clipsByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'images', db.images, scopedRows(live.imagesByTarget, liveIds, liveCanvasTargets),
+        scopedRows(saved.imagesByTarget, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'docRefs', db.docRefs, scopedRows(live.docRefsByTarget ?? {}, liveIds, liveCanvasTargets),
+        scopedRows(saved.docRefsByTarget ?? {}, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'pageFrames', db.pageFrames, scopedRows(live.pageFramesByTarget ?? {}, liveIds, liveCanvasTargets),
+        scopedRows(saved.pageFramesByTarget ?? {}, savedIds, savedCanvasTargets), timestamp, contentDocument),
+      planAnnotationRestore(db, 'spatialLinks', db.spatialLinks, scopedLinks(live.spatialLinks), scopedLinks(saved.spatialLinks),
+        timestamp, (row) => row.workspaceId),
+    ]);
     const plans = [
       ...(scope === 'workspace' ? [planCollectionRestore('documents', db.documents, [root, ...live.childDocs], [restoredRoot, ...restoredChildren],
         (row, deleted) => createSyncOperation('documents', row.id, row.id, deleted ? undefined : row, timestamp),
         (row) => ({ ...row, updatedAt: timestamp, syncState: root.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const, syncError: undefined }))] : []),
-      planCollectionRestore('strokes', db.strokes, scopedRows(live.strokesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.strokesByTarget, savedIds, savedCanvasTargets), contentOp('strokes')),
-      planCollectionRestore('notes', db.notes, scopedRows(live.notesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.notesByTarget, savedIds, savedCanvasTargets), contentOp('notes')),
-      planCollectionRestore('clips', db.clips, scopedRows(live.clipsByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.clipsByTarget, savedIds, savedCanvasTargets), contentOp('clips')),
-      planCollectionRestore('images', db.images, scopedRows(live.imagesByTarget, liveIds, liveCanvasTargets),
-        scopedRows(saved.imagesByTarget, savedIds, savedCanvasTargets), contentOp('images')),
-      planCollectionRestore('docRefs', inkDb.docRefs, scopedRows(live.docRefsByTarget ?? {}, liveIds, liveCanvasTargets),
-        scopedRows(saved.docRefsByTarget ?? {}, savedIds, savedCanvasTargets), contentOp('docRefs')),
-      planCollectionRestore('pageFrames', db.pageFrames, scopedRows(live.pageFramesByTarget ?? {}, liveIds, liveCanvasTargets),
-        scopedRows(saved.pageFramesByTarget ?? {}, savedIds, savedCanvasTargets), contentOp('pageFrames')),
-      planCollectionRestore('spatialLinks', db.spatialLinks, scopedLinks(live.spatialLinks), scopedLinks(saved.spatialLinks),
-        (row, deleted) => createSyncOperation('spatialLinks', workspaceId, row.id, deleted ? undefined : row, timestamp)),
+      ...annotations,
     ];
     return { safetySnapshot: safety, plans };
   });

@@ -7,6 +7,7 @@ import type {
   BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkDocument, MarkdownNote, MultiPaneLayoutPreset, PdfClipCard, SpatialAnchor,
   SpatialLink, Stroke, StudyWorkspaceConfig, WorkspaceResource,
 } from '../types/ink';
+import { nextEntityUpdatedAt } from './entityTimestamps';
 import { collectWorkspaceDocIds, extractShortLabel, getVisiblePanes, resolveCanvasTargetId, resolvePaneTargetId, targetBelongsToWorkspace, workspaceTargetFilter } from './workspaceModel';
 
 export interface TargetCollections {
@@ -130,7 +131,8 @@ export function createClipSpatialLink(workspaceId: string, clip: PdfClipCard, ow
   const label = sourceLabel ?? clip.sourceLabel;
   const bbox = getSelectionBounds({ strokes: [], notes: [], images: [], clips: [clip], pageFrames: [] })!;
   return {
-    id: clipLinkId(clip.id), workspaceId, kind: 'clip', createdAt: clip.createdAt, ...(label && { label }),
+    id: clipLinkId(clip.id), workspaceId, kind: 'clip', createdAt: clip.createdAt,
+    updatedAt: clip.updatedAt ?? clip.createdAt, ...(label && { label }),
     from: {
       docId: clip.sourceDocId, targetId: `${sourceKind === 'docx' ? 'docx' : 'pdf'}-page:${clip.sourceDocId}:${clip.sourcePage}`,
       bbox: { ...clip.sourceRect }, kind: 'pdf-region', pageNumber: clip.sourcePage,
@@ -151,7 +153,7 @@ export function createDocRefSpatialLink(
   workspaceId: string, card: DocRefCard, ownerDocId = documentIdForTarget(card.targetId),
 ): SpatialLink {
   return {
-    id: docRefLinkId(card.id), workspaceId, kind: 'link', createdAt: card.createdAt,
+    id: docRefLinkId(card.id), workspaceId, kind: 'link', createdAt: card.createdAt, updatedAt: card.updatedAt,
     from: { docId: ownerDocId, targetId: card.targetId, kind: 'canvas-selection',
       bbox: computePointsBBox(objectCorners(card)), elementIds: [card.id] },
     to: { docId: card.docId, targetId: `doc:${card.docId}`, kind: 'document',
@@ -274,6 +276,7 @@ export function reconcileSpatialLinksAfterTargetEdit(
   let entities: ReturnType<typeof indexEntitiesForTarget> | undefined;
   const getEntities = () => entities ??= indexEntitiesForTarget(targetId, collections);
   const nextLinks: SpatialLink[] = [];
+  const now = Date.now();
   const anchorChanged = (link: SpatialLink, anchor: SpatialAnchor) => {
     if (!changedIds || anchor.targetId !== targetId) return false;
     const managedId = managedAnchorId(link, anchor);
@@ -308,7 +311,7 @@ export function reconcileSpatialLinksAfterTargetEdit(
     }
     if (from === link.from && to === link.to) nextLinks.push(link);
     else {
-      const next = { ...link, from, to };
+      const next = { ...link, from, to, updatedAt: nextEntityUpdatedAt(link, now) };
       updated.push(next);
       nextLinks.push(next);
     }

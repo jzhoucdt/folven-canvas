@@ -171,4 +171,130 @@ describe('Presentation Mode, Follower Popover & Reconnect Preservation', () => {
 
     detachRoom();
   });
+
+  it('shows reconnecting and disconnected status after owner presence clears', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'owner',
+      share: {
+        id: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        hasPassword: false, createdAt: 0, updatedAt: 0, revoked: false, activeCount: 1, participants: [],
+      },
+    });
+    const originalLanguage = document.documentElement.lang;
+    try {
+      document.documentElement.lang = 'zh-CN';
+      client.emit('status', { type: 'status', status: 'connecting' });
+      const { rerender } = render(<CollabPresence workspaceId="ws-1" />);
+      const badge = screen.getByTestId('collab-connection-badge');
+      expect(badge.getAttribute('data-status')).toBe('connecting');
+      expect(badge.textContent).toBe('协作重连中');
+
+      document.documentElement.lang = 'en-US';
+      client.emit('status', { type: 'status', status: 'disconnected' });
+      rerender(<CollabPresence workspaceId="ws-1" />);
+      expect(badge.getAttribute('data-status')).toBe('disconnected');
+      expect(badge.textContent).toBe('Collaboration disconnected');
+
+      client.emit('welcome', {
+        type: 'welcome', clientId: 'host', role: 'owner', nickname: 'Host', color: '#527d9a',
+        shareId: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        participants: [{ clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' }],
+      });
+      client.emit('status', { type: 'status', status: 'connected' });
+      rerender(<CollabPresence workspaceId="ws-1" />);
+      expect(screen.queryByTestId('collab-connection-badge')).toBeNull();
+    } finally {
+      document.documentElement.lang = originalLanguage;
+      detachRoom();
+    }
+  });
+
+  it('exposes the regular follow controls when a viewer follows a third peer during presentation', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'guest', token: 'tok',
+      share: { id: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null, hasPassword: false, activeCount: 3 },
+      participants: [],
+    });
+    try {
+      client.emit('welcome', {
+        type: 'welcome', clientId: 'guest', role: 'guest', nickname: 'Guest', color: '#64866e',
+        shareId: 's1', workspaceId: 'ws-1', permission: 'edit', allowMathOcr: false, expiresAt: null,
+        participants: [
+          { clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' },
+          { clientId: 'guest', nickname: 'Guest', color: '#64866e', role: 'guest' },
+          { clientId: 'peer', nickname: 'Peer', color: '#b47171', role: 'guest' },
+        ],
+        presentationMode: true, presenterClientId: 'host',
+      });
+      client.emit('status', { type: 'status', status: 'connected' });
+      render(<><CollabPresence workspaceId="ws-1" /><CollabFollowStatus workspaceId="ws-1" /></>);
+      expect(screen.queryByTestId('follow-pill')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('follow-peer-peer'));
+      expect(screen.getByTestId('presentation-pill').getAttribute('data-detached')).toBe('true');
+      expect(screen.getByTestId('follow-pill').textContent).toContain('Peer');
+      fireEvent.click(screen.getByTestId('follow-exit'));
+      expect(screen.queryByTestId('follow-pill')).toBeNull();
+      expect(client.sendFollowState).toHaveBeenLastCalledWith(null);
+    } finally {
+      detachRoom();
+    }
+  });
 });
+
+  it('disables presentation start for read-only guests and non-owners while another participant presents', () => {
+    const { client } = createFakeClient();
+    const detachRoom = bindCollabRoom(client as unknown as CollabRoomClient, 'https://sync.example.com', {
+      mode: 'guest',
+      token: 'tok',
+      share: {
+        id: 's1', workspaceId: 'ws-1', permission: 'view', allowMathOcr: false, expiresAt: null,
+        hasPassword: false, activeCount: 2,
+      },
+      participants: [],
+    });
+
+    const participants = [
+      { clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' as const },
+      { clientId: 'guest', nickname: 'Guest', color: '#64866e', role: 'guest' as const },
+    ];
+    client.emit('welcome', {
+      type: 'welcome', clientId: 'guest', role: 'guest', nickname: 'Guest', color: '#64866e',
+      shareId: 's1', workspaceId: 'ws-1', permission: 'view', allowMathOcr: false, expiresAt: null,
+      participants,
+    });
+
+    const { rerender } = render(<CollabPresence workspaceId="ws-1" />);
+    const button = screen.getByTestId('spotlight-button') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    useCollabStore.getState().startPresentation();
+    expect(client.sendPresentationState).not.toHaveBeenCalled();
+    expect(client.sendSpotlight).not.toHaveBeenCalled();
+
+    // Upgrading to edit permission enables starting presentation when no one is presenting.
+    client.emit('room-config', { type: 'room-config', permission: 'edit', allowMathOcr: false, expiresAt: null });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    expect((screen.getByTestId('spotlight-button') as HTMLButtonElement).disabled).toBe(false);
+
+    // When the owner is actively presenting, the editor cannot hijack presentation.
+    client.emit('presentation_state', {
+      type: 'presentation_state', active: true, presenterClientId: 'host', presenterName: 'Host', presenterColor: '#527d9a',
+    });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    expect((screen.getByTestId('spotlight-button') as HTMLButtonElement).disabled).toBe(true);
+    useCollabStore.getState().startPresentation();
+    expect(client.sendPresentationState).not.toHaveBeenCalled();
+
+    // Room owner can still take over presentation even on a read-only share.
+    useCollabStore.setState({ mode: 'owner', selfClientId: 'host', permission: 'view', presentationMode: true, presenterClientId: 'guest' });
+    rerender(<CollabPresence workspaceId="ws-1" />);
+    const ownerButton = screen.getByTestId('spotlight-button') as HTMLButtonElement;
+    expect(ownerButton.disabled).toBe(false);
+    fireEvent.click(ownerButton);
+    expect(client.sendPresentationState).toHaveBeenCalledWith(true);
+
+    detachRoom();
+  });
