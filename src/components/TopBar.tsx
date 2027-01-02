@@ -154,7 +154,8 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   const authToken = useInkStore((state) => state.workspaceSettings.authToken);
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
-  const exportAllowed = !isSharedWorkspace || allowForkExport;
+  const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
+  const exportAllowed = isCollabOwner || !isSharedWorkspace || allowForkExport;
   const share = useCollabStore((state) => doc && state.activeShareByWorkspace[doc.id]);
   const following = useCollabStore((state) => state.workspaceId === doc?.id && state.followingClientId !== null);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);

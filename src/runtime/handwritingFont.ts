@@ -3,6 +3,18 @@ import { inkDb } from '../db/inkDb';
 const key = 'handwriting-font';
 const family = 'InkOS Handwriting';
 let registered: FontFace | undefined;
+const listeners = new Set<() => void>();
+
+export function subscribeHandwritingFontChange(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function notifyListeners(): void {
+  for (const listener of listeners) listener();
+}
 
 interface StoredFont {
   name: string;
@@ -18,6 +30,7 @@ function register(face: FontFace): void {
   registered = face;
   document.fonts.add(face);
   document.documentElement.style.setProperty('--ink-handwriting-font', `"${family}"`);
+  notifyListeners();
 }
 
 export async function setHandwritingFont(file: File): Promise<string> {
@@ -44,4 +57,5 @@ export async function clearHandwritingFont(): Promise<void> {
   if (registered) document.fonts.delete(registered);
   registered = undefined;
   document.documentElement.style.removeProperty('--ink-handwriting-font');
+  notifyListeners();
 }

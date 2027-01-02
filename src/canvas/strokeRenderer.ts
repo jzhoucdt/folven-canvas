@@ -2,9 +2,11 @@ import { applyPressureCurve, computeTiltWidthMultiplier, resolveSimulatePressure
 import type { SnappedShape, Stroke } from '../types/ink';
 import { prepareStrokeGeometry, type PreparedStrokeGeometry } from '../workers/inkGeometry';
 import { decimatePointsForZoom } from '../engine/lod';
+import { shouldUseInkEngineV2 } from '../engine/v2';
 import type { Point } from './geometry';
 import { shapePaint, traceShapeStroke, type StrokePath } from './shapePaint';
 import { strokeGeometryCache } from './strokeGeometryCache';
+import { getCompactPointsBacking, isCompactStrokePoints, materializeStrokePoints } from '../engine/compactStrokeStore';
 
 const darkSurfaceColors = new Map<string, string>();
 
@@ -44,6 +46,7 @@ function shapePath(path: StrokePath, shape: SnappedShape): void {
 
 function traceCenterline(path: StrokePath, points: Stroke['points'], smoothing: number,
   startsPath = true, endsPath = true): void {
+  if (isCompactStrokePoints(points)) points = materializeStrokePoints(points);
   const first = points[0];
   const last = points[points.length - 1];
   if (smoothing <= 0 || startsPath) path.moveTo(first.x, first.y);
@@ -65,6 +68,7 @@ export function strokeStyle(stroke: Stroke, points = stroke.points) {
   const { brush, snappedShape } = stroke;
   let pencilOpacity = 1;
   if (brush.kind === 'pencil' && points.length) {
+    if (isCompactStrokePoints(points)) points = materializeStrokePoints(points);
     const meanPressure = resolveSimulatePressure(points, stroke.pointerType) ? .5 :
       points.reduce((sum, { pressure }) => sum + applyPressureCurve(pressure, stroke.pressureGamma ?? 1), 0) / points.length;
     const meanTiltOpacity = points.reduce(
@@ -85,8 +89,8 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
     traceShapeStroke(path, shape);
     return;
   }
-  const points = geometry.points ?? stroke.points;
-  if (!points.length) return;
+  const sourcePoints = geometry.points ?? stroke.points;
+  if (!sourcePoints.length) return;
   if (snappedShape) shapePath(path, snappedShape);
   else if (brush.kind !== 'engineering' && brush.kind !== 'neon') {
     if (geometry.outlineSubpathsFlat || (geometry.outlineMode === 'polyline' && geometry.outlineFlat)) {
@@ -148,6 +152,7 @@ export function traceStroke(path: StrokePath, stroke: Stroke, geometry = prepare
 
 export function tracePencilGrain(stroke: Stroke, points: Stroke['points'], dot: (x: number, y: number, size: number) => void): void {
   if (stroke.brush.kind !== 'pencil' || stroke.snappedShape || stroke.shape) return;
+  if (isCompactStrokePoints(points)) points = materializeStrokePoints(points);
   for (let i = 0; i < points.length; i++) {
     const { x, y, tiltX, tiltY } = points[i];
     const { widthScale, isSideShading } = computeTiltWidthMultiplier('pencil', tiltX, tiltY);
@@ -328,6 +333,37 @@ export interface OverviewStrokeBatch {
   flush(): void;
 }
 
+export function canBatchOverviewStroke(stroke: Stroke, zoom: number): boolean {
+  const { brush, points, shape, snappedShape } = stroke;
+  return points.length > 0 && !shape && !snappedShape && brush.kind !== 'highlighter' && brush.kind !== 'neon' &&
+    (zoom < .25 || !shouldUseInkEngineV2(stroke));
+}
+
+function traceOverviewPoints(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  points: Stroke['points'], endpointsOnly: boolean): void {
+  const backing = getCompactPointsBacking(points);
+  if (backing) {
+    const { data, stride } = backing;
+    ctx.moveTo(data[0], data[1]);
+    if (data.length === stride) ctx.lineTo(data[0] + .001, data[1]);
+    else {
+      const start = endpointsOnly ? data.length - stride : stride;
+      for (let offset = start; offset < data.length; offset += stride) ctx.lineTo(data[offset], data[offset + 1]);
+    }
+    return;
+  }
+  const first = points[0];
+  ctx.moveTo(first.x, first.y);
+  if (endpointsOnly) {
+    const last = points[points.length - 1];
+    if (last !== first) ctx.lineTo(last.x, last.y);
+    else ctx.lineTo(first.x + .001, first.y);
+  } else {
+    for (let index = 1; index < points.length; index++) ctx.lineTo(points[index].x, points[index].y);
+    if (points.length === 1) ctx.lineTo(first.x + .001, first.y);
+  }
+}
+
 /** Coalesces compatible centerline strokes into a single Canvas stroke at overview zooms. */
 export function createOverviewStrokeBatch(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -355,7 +391,7 @@ export function createOverviewStrokeBatch(
     flush,
     add(stroke, layerOpacity = 1) {
       const { brush, points } = stroke;
-      if (!points.length || stroke.shape || stroke.snappedShape || brush.kind === 'highlighter' || brush.kind === 'neon') {
+      if (!canBatchOverviewStroke(stroke, zoom)) {
         flush();
         return false;
       }
@@ -375,20 +411,8 @@ export function createOverviewStrokeBatch(
         hasPath = true;
       }
       const span = Math.hypot(stroke.bbox.maxX - stroke.bbox.minX, stroke.bbox.maxY - stroke.bbox.minY) * zoom;
-      if (span < 2) {
-        ctx.moveTo(points[0].x, points[0].y);
-        const last = points[points.length - 1];
-        if (last !== points[0]) ctx.lineTo(last.x, last.y);
-        else ctx.lineTo(last.x + .001, last.y);
-      } else {
-        const samples = decimatePointsForZoom(points, zoom);
-        const first = samples[0];
-        if (first) {
-          ctx.moveTo(first.x, first.y);
-          for (let index = 1; index < samples.length; index++) ctx.lineTo(samples[index].x, samples[index].y);
-          if (samples.length === 1) ctx.lineTo(first.x + .001, first.y);
-        }
-      }
+      const endpointsOnly = span < 2;
+      traceOverviewPoints(ctx, endpointsOnly ? points : decimatePointsForZoom(points, zoom), endpointsOnly);
       return true;
     },
   };

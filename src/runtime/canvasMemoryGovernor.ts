@@ -1,4 +1,8 @@
 import { isWritingFrozen } from './writingFreeze';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from './hostMemoryTier';
+
+// Chromium can retain both a Canvas backing store and a GPU copy of its pixels.
+export const GPU_CANVAS_MEMORY_MULTIPLIER = 2;
 
 export type MemoryPressureLevel = 'normal' | 'moderate' | 'high' | 'critical';
 
@@ -7,6 +11,11 @@ export type MemoryEvictionTier = 1 | 2 | 3;
 export interface MemorySubsystem {
   readonly id: string;
   readonly tier: MemoryEvictionTier;
+  readonly idleTrim?: {
+    readonly targetBytes: number;
+    /** Retain pinned, visible, and in-flight resources during an idle pass. */
+    evictToBytes(targetBytes: number, deadlineMs: number): number;
+  };
   getBytes(): number;
   /**
    * Evict unpinned resources to free up to `targetReductionBytes`.
@@ -31,20 +40,15 @@ export interface CanvasMemoryGovernorOptions {
   idleTimeSliceMs?: number;
 }
 
-const DEFAULT_SOFT_BUDGET_BYTES = 640 * 1024 * 1024;
-const DEFAULT_HARD_BUDGET_BYTES = 896 * 1024 * 1024;
 const DEFAULT_WRITING_TIME_SLICE_MS = 4;
 const DEFAULT_IDLE_TIME_SLICE_MS = 12;
+const DEFAULT_IDLE_TRIM_DELAY_MS = 15_000;
+const UNFOCUSED_IDLE_TRIM_DELAY_MS = 60_000;
+const ZERO_EVICTION_COOLDOWN_MS = 10_000;
+const ZERO_EVICTION_GROWTH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const PRESSURE_RISE_DELAY_MS = 250;
 const PRESSURE_RECOVERY_DELAY_MS = 1000;
 const PRESSURE_RANK: Record<MemoryPressureLevel, number> = { normal: 0, moderate: 1, high: 2, critical: 3 };
-
-function defaultBudgetScale(): number {
-  const deviceMemory = typeof navigator === 'undefined' ? undefined :
-    (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  if (!deviceMemory || deviceMemory > 4) return 1;
-  return deviceMemory <= 2 ? 0.5 : 0.75;
-}
 
 type PressureListener = (pressure: MemoryPressureLevel) => void;
 type UsageListener = (totalBytes: number, softBudgetBytes: number, hardBudgetBytes: number) => void;
@@ -66,11 +70,15 @@ export class CanvasMemoryGovernor {
   private pendingPressure?: { level: MemoryPressureLevel; since: number };
   private pressureCheckTimer?: ReturnType<typeof setTimeout>;
   private lastCriticalCheckBytes?: number;
+  private lastZeroEvictionAt?: number;
+  private lastZeroEvictionBytes = 0;
+  private idleTrimTimer?: ReturnType<typeof setTimeout>;
+  private idleTrimAt = 0;
 
   constructor(options: CanvasMemoryGovernorOptions = {}) {
-    const scale = defaultBudgetScale();
-    this.softBudgetBytes = options.softBudgetBytes ?? DEFAULT_SOFT_BUDGET_BYTES * scale;
-    this.hardBudgetBytes = Math.max(this.softBudgetBytes, options.hardBudgetBytes ?? DEFAULT_HARD_BUDGET_BYTES * scale);
+    const budgets = getHostMemoryBudgets();
+    this.softBudgetBytes = options.softBudgetBytes ?? budgets.canvasSoftBytes;
+    this.hardBudgetBytes = Math.max(this.softBudgetBytes, options.hardBudgetBytes ?? budgets.canvasHardBytes);
     this.writingTimeSliceMs = options.writingTimeSliceMs ?? DEFAULT_WRITING_TIME_SLICE_MS;
     this.idleTimeSliceMs = options.idleTimeSliceMs ?? DEFAULT_IDLE_TIME_SLICE_MS;
   }
@@ -101,6 +109,8 @@ export class CanvasMemoryGovernor {
   setBudgets(softBudgetBytes: number, hardBudgetBytes = Math.max(softBudgetBytes, this.hardBudgetBytes)): void {
     this.softBudgetBytes = Math.max(0, softBudgetBytes);
     this.hardBudgetBytes = Math.max(this.softBudgetBytes, hardBudgetBytes);
+    this.lastZeroEvictionAt = undefined;
+    this.lastZeroEvictionBytes = 0;
     this.enforceBudget();
   }
 
@@ -133,21 +143,122 @@ export class CanvasMemoryGovernor {
     };
   }
 
+  /** Called after a cache grows past its idle working set. */
+  scheduleIdleTrim(delayMs = DEFAULT_IDLE_TRIM_DELAY_MS): void {
+    if (this.idleTrimTimer !== undefined) {
+      this.idleTrimAt = performance.now() + delayMs;
+      return;
+    }
+    for (const subsystem of this.subsystems.values()) {
+      const trim = subsystem.idleTrim;
+      if (trim && subsystem.getBytes() > trim.targetBytes) {
+        this.idleTrimAt = performance.now() + delayMs;
+        this.queueIdleTrim(delayMs);
+        return;
+      }
+    }
+  }
+
+  observePageLifecycle(pageWindow: Window, pageDocument: Document): () => void {
+    let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+    let blurTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelBlurTrim = () => {
+      clearTimeout(blurTimer);
+      blurTimer = undefined;
+    };
+    const onBlur = () => {
+      if (blurTimer !== undefined) return;
+      blurTimer = setTimeout(() => {
+        blurTimer = undefined;
+        this.trimIdleOffViewport();
+      }, UNFOCUSED_IDLE_TRIM_DELAY_MS);
+    };
+    const onVisibilityChange = () => {
+      if (pageDocument.visibilityState === 'hidden') {
+        hiddenTimer ??= setTimeout(() => {
+          hiddenTimer = undefined;
+          this.trimIdleOffViewport();
+        }, DEFAULT_IDLE_TRIM_DELAY_MS);
+      } else {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = undefined;
+        cancelBlurTrim();
+      }
+    };
+    pageWindow.addEventListener('blur', onBlur);
+    pageWindow.addEventListener('focus', cancelBlurTrim);
+    pageDocument.addEventListener('visibilitychange', onVisibilityChange);
+    onVisibilityChange();
+    return () => {
+      pageWindow.removeEventListener('blur', onBlur);
+      pageWindow.removeEventListener('focus', cancelBlurTrim);
+      pageDocument.removeEventListener('visibilitychange', onVisibilityChange);
+      clearTimeout(hiddenTimer);
+      cancelBlurTrim();
+    };
+  }
+
+  /** Runs one bounded pass, independently of pressure eviction and backing DPR. */
+  trimIdleOffViewport(): number {
+    clearTimeout(this.idleTrimTimer);
+    this.idleTrimTimer = undefined;
+    if (isWritingFrozen()) return 0;
+    const deadlineMs = performance.now() + this.idleTimeSliceMs;
+    let freed = 0;
+    for (const subsystem of this.subsystems.values()) {
+      if (performance.now() >= deadlineMs) break;
+      const trim = subsystem.idleTrim;
+      if (trim && subsystem.getBytes() > trim.targetBytes) {
+        freed += trim.evictToBytes(trim.targetBytes, deadlineMs);
+      }
+    }
+    return freed;
+  }
+
+  private queueIdleTrim(delayMs: number): void {
+    this.idleTrimTimer = setTimeout(() => {
+      this.idleTrimTimer = undefined;
+      if (isWritingFrozen()) return;
+      const remaining = this.idleTrimAt - performance.now();
+      // Allocations can move the deadline without creating or clearing a timer per stroke.
+      if (remaining > 0) this.queueIdleTrim(remaining);
+      else this.trimIdleOffViewport();
+    }, delayMs);
+  }
+
   /**
    * Checks global usage and runs a bounded-time tiered eviction pass if over budget.
    * Returns total estimated bytes freed.
    */
   enforceBudget(now?: number): number {
+    const currentNow = now ?? performance.now();
     const total = this.totalBytes();
     let freed = 0;
     let after = total;
     if (total >= this.softBudgetBytes) {
       const emergency = total >= this.hardBudgetBytes;
-      const targetBytes = emergency ? Math.floor(this.softBudgetBytes * 0.85) : this.softBudgetBytes;
-      freed = this.runEvictionPass(total - targetBytes, emergency ? 'critical' : 'high', emergency);
-      after = this.totalBytes();
+      const inZeroEvictionCooldown = !emergency
+        && now === undefined
+        && this.lastZeroEvictionAt !== undefined
+        && currentNow - this.lastZeroEvictionAt < ZERO_EVICTION_COOLDOWN_MS
+        && total < this.lastZeroEvictionBytes + ZERO_EVICTION_GROWTH_THRESHOLD_BYTES;
+      if (!inZeroEvictionCooldown) {
+        const targetBytes = emergency ? Math.floor(this.softBudgetBytes * 0.85) : this.softBudgetBytes;
+        freed = this.runEvictionPass(total - targetBytes, emergency ? 'critical' : 'high', emergency);
+        after = this.totalBytes();
+        if (freed === 0) {
+          this.lastZeroEvictionAt = currentNow;
+          this.lastZeroEvictionBytes = after;
+        } else {
+          this.lastZeroEvictionAt = undefined;
+          this.lastZeroEvictionBytes = 0;
+        }
+      }
+    } else if (this.lastZeroEvictionAt !== undefined) {
+      this.lastZeroEvictionAt = undefined;
+      this.lastZeroEvictionBytes = 0;
     }
-    this.updatePressure(after, now ?? performance.now(), now === undefined);
+    this.updatePressure(after, currentNow, now === undefined);
     this.emitUsage(after);
     return freed;
   }
@@ -161,6 +272,8 @@ export class CanvasMemoryGovernor {
     targetBytes?: number,
     now?: number,
   ): number {
+    this.lastZeroEvictionAt = undefined;
+    this.lastZeroEvictionBytes = 0;
     const override = this.forcedPressure;
     const previous = this.getPressure();
     this.forcedPressure = level;
@@ -311,3 +424,11 @@ export class CanvasMemoryGovernor {
 }
 
 export const canvasMemoryGovernor = new CanvasMemoryGovernor();
+subscribeHostMemoryTier((tier) => {
+  const { canvasSoftBytes, canvasHardBytes } = getHostMemoryBudgets(tier);
+  canvasMemoryGovernor.setBudgets(canvasSoftBytes, canvasHardBytes);
+});
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const stopObserving = canvasMemoryGovernor.observePageLifecycle(window, document);
+  import.meta.hot?.dispose(stopObserving);
+}

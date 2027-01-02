@@ -255,6 +255,7 @@ export interface PdfClipCard extends InkAuthorship {
   rotation?: number;
   skew?: number;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export type DocRefSizePreset = 'S' | 'M' | 'L';
@@ -295,6 +296,7 @@ export interface CanvasImage extends InkAuthorship {
   imageBytes?: number;
   imageBlobHash?: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface CanvasPageFrame extends InkAuthorship {
@@ -313,6 +315,7 @@ export interface CanvasPageFrame extends InkAuthorship {
   rotation?: number;
   z: number;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface InkSelection {
@@ -568,6 +571,7 @@ export interface SpatialLink {
   kind: 'clip' | 'link';
   label?: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface LinkingDraft {

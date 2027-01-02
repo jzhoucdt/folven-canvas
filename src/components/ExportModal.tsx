@@ -4,6 +4,7 @@ import { getArtboardBounds } from '../canvas/paperRenderer';
 import { downloadExport, exportDocuments, type ExportOptions, type FocusedExportContext, type WorkspaceExportContext } from '../export/exportEngine';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import type { InkDocument, InkSelection } from '../types/ink';
+import { useCollabStore } from '../store/collabStore';
 import { useInkStore } from '../store/useInkStore';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
@@ -55,7 +56,8 @@ function yieldToBrowser() {
 export function ExportModal({ documents, allWorkspaces, selectedPages, selection, forceZip, folderName, focused, workspace, onClose }: ExportModalProps) {
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
-  const exportAllowed = !isSharedWorkspace || allowForkExport;
+  const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
+  const exportAllowed = isCollabOwner || !isSharedWorkspace || allowForkExport;
   const focusedCanvas = focused?.kind === 'canvas' || focused?.kind === 'companion';
   const boards = focused ? (focusedCanvas ? [focused.ownerDoc] : []) : documents.filter(({ kind }) => kind === 'board');
   const hasPages = focused ? !focusedCanvas : boards.length !== documents.length;

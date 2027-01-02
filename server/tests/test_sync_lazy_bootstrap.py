@@ -244,7 +244,7 @@ def test_workspace_annotation_tombstones_follow_last_writer_wins(lazy_client, co
     assert bundle[collection] == []
     assert bundle["versions"][collection] == {entity: version(deleted, include_document=True)}
 
-    restored = operation(collection, entity, document_id=workspace, timestamp=4, value={"restored": True})
+    restored = operation(collection, entity, document_id=workspace, timestamp=4, value={"x": 20, "y": 30, "updatedAt": 4})
     push(client, restored)
     bundle = get_json(client, url)
     assert bundle[collection] == [restored["value"]]

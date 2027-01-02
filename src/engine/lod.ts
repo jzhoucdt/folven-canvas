@@ -1,32 +1,49 @@
 import type { StrokePoint } from '../types/ink';
+import { getCompactPointsBacking, readCompactPoint } from './compactStrokeStore';
 
-function squaredSegmentDistance(point: StrokePoint, start: StrokePoint, end: StrokePoint): number {
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const lengthSquared = dx * dx + dy * dy;
-  if (!lengthSquared) return (point.x - start.x) ** 2 + (point.y - start.y) ** 2;
-  const projection = ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared;
+export type GeometryVariant = 'capsules' | 'compactCapsules';
+
+export function resolveGeometryVariant(zoom: number): GeometryVariant {
+  return zoom < .5 ? 'compactCapsules' : 'capsules';
+}
+
+function squaredSegmentDistance(x: number, y: number, dx: number, dy: number, lengthSquared: number): number {
+  if (!lengthSquared) return x ** 2 + y ** 2;
+  const projection = (x * dx + y * dy) / lengthSquared;
   const position = Math.min(1, Math.max(0, projection));
-  return (point.x - start.x - position * dx) ** 2 + (point.y - start.y - position * dy) ** 2;
+  return (x - position * dx) ** 2 + (y - position * dy) ** 2;
 }
 
 /** Simplify the rendered path to within half a screen pixel of the original samples. */
 export function decimatePointsForZoom(points: StrokePoint[], zoom: number): StrokePoint[] {
-  if (points.length < 3 || !Number.isFinite(zoom) || zoom <= 0 || zoom >= .75) return points;
+  if (!Number.isFinite(zoom) || zoom <= 0 || zoom >= .75) return points;
+  const backing = getCompactPointsBacking(points);
+  const data = backing?.data;
+  const stride = backing?.stride ?? 0;
+  const count = data ? data.length / stride : points.length;
+  if (count < 3) return points;
 
   const toleranceSquared = (.5 / zoom) ** 2;
-  const last = points.length - 1;
-  const keep = new Uint8Array(points.length);
+  const last = count - 1;
+  const keep = new Uint8Array(count);
   keep[0] = keep[last] = 1;
   let kept = 2;
-  const segments: [number, number][] = [[0, last]];
+  const segments = [0, last];
 
   while (segments.length) {
-    const [start, end] = segments.pop()!;
+    const end = segments.pop()!;
+    const start = segments.pop()!;
+    const startX = data ? data[start * stride] : points[start].x;
+    const startY = data ? data[start * stride + 1] : points[start].y;
+    const dx = (data ? data[end * stride] : points[end].x) - startX;
+    const dy = (data ? data[end * stride + 1] : points[end].y) - startY;
+    const lengthSquared = dx * dx + dy * dy;
     let farthest = -1;
     let maxDistance = toleranceSquared;
     for (let index = start + 1; index < end; index++) {
-      const distance = squaredSegmentDistance(points[index], points[start], points[end]);
+      const x = (data ? data[index * stride] : points[index].x) - startX;
+      const y = (data ? data[index * stride + 1] : points[index].y) - startY;
+      const distance = squaredSegmentDistance(x, y, dx, dy, lengthSquared);
       if (distance > maxDistance) {
         farthest = index;
         maxDistance = distance;
@@ -35,9 +52,16 @@ export function decimatePointsForZoom(points: StrokePoint[], zoom: number): Stro
     if (farthest === -1) continue;
     keep[farthest] = 1;
     kept++;
-    if (farthest - start > 1) segments.push([start, farthest]);
-    if (end - farthest > 1) segments.push([farthest, end]);
+    if (farthest - start > 1) segments.push(start, farthest);
+    if (end - farthest > 1) segments.push(farthest, end);
   }
 
-  return kept === points.length ? points : points.filter((_, index) => keep[index]);
+  if (kept === count) return points;
+  if (!backing) return points.filter((_, index) => keep[index]);
+  const samples = new Array<StrokePoint>(kept);
+  let next = 0;
+  for (let index = 0; index < count; index++) {
+    if (keep[index]) samples[next++] = readCompactPoint(backing, index);
+  }
+  return samples;
 }

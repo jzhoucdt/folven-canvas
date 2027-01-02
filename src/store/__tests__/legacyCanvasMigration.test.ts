@@ -143,6 +143,9 @@ describe('legacy canvas promotion with IndexedDB content', () => {
   it('clears the cache when a workspace is permanently deleted', async () => {
     const board = { ...newDocument('board', 'Trashed board', 'trashed-board'), trashedAt: 1 };
     await Promise.all([inkDb.documents.put(board), inkDb.notes.put(note('board:trashed-board'))]);
+    const acknowledged = Date.now() + 100_000;
+    await inkDb.kv.put({ key: 'workspace-sync:delete-test', value: { seeded: true } });
+    await inkDb.syncVersions.put({ key: 'delete-test:notes:note', opId: 'acknowledged', timestamp: acknowledged });
     const state = useInkStore.getState();
     const unpin = state.pinWorkspace(board.id);
     try {
@@ -152,6 +155,8 @@ describe('legacy canvas promotion with IndexedDB content', () => {
       expect(useInkStore.getState().hydratedWorkspaceIds).toEqual([]);
       expect(useInkStore.getState().notesByTarget['board:trashed-board']).toBeUndefined();
       expect(await inkDb.notes.get('note')).toBeUndefined();
+      expect(await inkDb.syncOps.where('[collection+entityId]').equals(['notes', 'note']).first())
+        .toMatchObject({ action: 'delete', timestamp: acknowledged + 1 });
     } finally {
       unpin();
     }
