@@ -8,8 +8,10 @@ import { RootErrorBoundary } from './components/ErrorBoundary';
 import { installPenClickFallback } from './lib/penClickFallback';
 import { installDesktopDiagnostics } from './runtime/desktopDiagnostics';
 import { initializeI18n } from './i18n';
+import { initializeHostMemoryTier } from './runtime/hostMemoryTier';
 
 initializeI18n();
+void initializeHostMemoryTier();
 
 const root = document.getElementById('root');
 

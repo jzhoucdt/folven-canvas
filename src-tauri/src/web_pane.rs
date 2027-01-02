@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     ipc::Channel,
@@ -246,10 +246,138 @@ impl PageState {
 
 type PaneKey = (String, String);
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(100);
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_HEARTBEAT: Duration = Duration::from_millis(250);
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DRAG_HOVER_MOVE_THRESHOLD_PX: f64 = 6.0;
+
+#[derive(Default)]
+struct DragHoverState {
+    generation: u64,
+    active: Option<ActiveDragHover>,
+}
+
+struct ActiveDragHover {
+    pane_label: String,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    last_local: (f64, f64),
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    last_dispatch: Instant,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum DragHoverTransition {
+    None,
+    Enter {
+        leave_prev: Option<String>,
+        pane: String,
+        local: (f64, f64),
+    },
+    Over {
+        pane: String,
+        local: (f64, f64),
+    },
+    Leave {
+        pane: String,
+    },
+}
+
+impl DragHoverState {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn begin(&mut self) -> (u64, Option<String>) {
+        let previous = self.clear();
+        (self.generation, previous)
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn update(
+        &mut self,
+        expected_generation: Option<u64>,
+        hit: Option<(String, (f64, f64))>,
+        now: Instant,
+    ) -> DragHoverTransition {
+        if expected_generation.is_some_and(|generation| generation != self.generation) {
+            return DragHoverTransition::None;
+        }
+
+        let Some((pane, local)) = hit else {
+            return self
+                .active
+                .take()
+                .map_or(DragHoverTransition::None, |prev| {
+                    DragHoverTransition::Leave {
+                        pane: prev.pane_label,
+                    }
+                });
+        };
+
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.pane_label == pane)
+        {
+            let elapsed = now.saturating_duration_since(active.last_dispatch);
+            let dx = local.0 - active.last_local.0;
+            let dy = local.1 - active.last_local.1;
+            let moved = dx * dx + dy * dy >= DRAG_HOVER_MOVE_THRESHOLD_PX.powi(2);
+            if elapsed >= DRAG_HOVER_HEARTBEAT || (moved && elapsed >= DRAG_HOVER_MOVE_THROTTLE) {
+                active.last_local = local;
+                active.last_dispatch = now;
+                return DragHoverTransition::Over { pane, local };
+            }
+            return DragHoverTransition::None;
+        }
+
+        let leave_prev = self.active.take().map(|active| active.pane_label);
+        self.active = Some(ActiveDragHover {
+            pane_label: pane.clone(),
+            last_local: local,
+            last_dispatch: now,
+        });
+        DragHoverTransition::Enter {
+            leave_prev,
+            pane,
+            local,
+        }
+    }
+
+    fn clear(&mut self) -> Option<String> {
+        self.generation = self.generation.wrapping_add(1);
+        self.active.take().map(|active| active.pane_label)
+    }
+
+    fn clear_if_pane(&mut self, pane_label: &str) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pane_label == pane_label)
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_matching(&mut self, panes: &[Pane]) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| panes.iter().any(|pane| pane.label == active.pane_label))
+        {
+            self.active = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WebPaneRegistry {
     panes: Mutex<HashMap<PaneKey, Pane>>,
     lifecycle: tokio::sync::Mutex<()>,
+    drag_hover: Mutex<DragHoverState>,
 }
 
 fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
@@ -305,7 +433,8 @@ impl WebPaneRegistry {
     }
 
     fn take_panes(&self, matches: impl Fn(&PaneKey, &Pane) -> bool) -> Vec<Pane> {
-        self.panes
+        let removed = self
+            .panes
             .lock()
             .unwrap()
             .extract_if(|key, pane| matches(key, pane))
@@ -313,7 +442,23 @@ impl WebPaneRegistry {
                 pane.closing.store(true, Ordering::SeqCst);
                 pane
             })
-            .collect()
+            .collect::<Vec<_>>();
+        self.drag_hover.lock().unwrap().clear_matching(&removed);
+        removed
+    }
+
+    #[cfg(windows)]
+    fn has_drop_candidates(&self) -> bool {
+        self.panes
+            .lock()
+            .unwrap()
+            .values()
+            .any(Pane::is_drop_candidate)
+    }
+
+    #[cfg(windows)]
+    fn has_active_drag_hover(&self) -> bool {
+        self.drag_hover.lock().unwrap().active.is_some()
     }
 
     #[cfg(any(test, not(windows)))]
@@ -368,8 +513,10 @@ impl WebPaneRegistry {
     }
 
     fn remove(&self, key: &PaneKey) {
-        if let Some(pane) = self.panes.lock().unwrap().remove(key) {
+        let pane = self.panes.lock().unwrap().remove(key);
+        if let Some(pane) = pane {
             pane.closing.store(true, Ordering::SeqCst);
+            self.drag_hover.lock().unwrap().clear_if_pane(&pane.label);
         }
     }
 
@@ -401,6 +548,104 @@ fn child(owner: &Webview, pane: &Pane) -> Result<Webview, String> {
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_drag_hover_script(
+    _is_enter: bool,
+    local_x: f64,
+    local_y: f64,
+    filename: &str,
+) -> Result<String, String> {
+    if !local_x.is_finite() || !local_y.is_finite() || local_x < 0.0 || local_y < 0.0 {
+        return Err("Invalid web pane drag hover coordinates".into());
+    }
+    let filename = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !matches!(name.trim(), "" | "." | ".."))
+        .unwrap_or("folven-selection.png");
+    let filename = serde_json::to_string(filename).map_err(message)?;
+    // The document state also handles navigation and repeated native enter updates.
+    Ok(format!(
+        r#"(() => {{
+  const KEY = Symbol.for('folven.dragHoverState');
+  const x = {local_x}, y = {local_y};
+  const filename = {filename};
+  function makeTransfer() {{
+    const dt = new DataTransfer();
+    const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], filename, {{ type: 'image/png' }});
+    dt.items.add(file);
+    try {{ dt.dropEffect = 'copy'; dt.effectAllowed = 'copyMove'; }} catch {{}}
+    return dt;
+  }}
+  const fallback = document.body || document.documentElement;
+  if (!fallback) return;
+  const hit = document.elementFromPoint(x, y);
+  const target = (hit && hit.isConnected ? hit : null) || fallback;
+  const state = window[KEY];
+  const prev = state?.target && state.target.isConnected ? state.target : null;
+  if (!state) {{
+    window[KEY] = {{ target, x, y }};
+    target.dispatchEvent(new DragEvent('dragenter', {{
+      bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+      relatedTarget: null, dataTransfer: makeTransfer()
+    }}));
+  }} else {{
+    if (prev !== target) {{
+      const leaveTarget = prev || fallback;
+      target.dispatchEvent(new DragEvent('dragenter', {{
+        bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+        relatedTarget: prev, dataTransfer: makeTransfer()
+      }}));
+      leaveTarget.dispatchEvent(new DragEvent('dragleave', {{
+        bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+        relatedTarget: target, dataTransfer: makeTransfer()
+      }}));
+    }}
+    window[KEY] = {{ target, x, y }};
+  }}
+  target.dispatchEvent(new DragEvent('dragover', {{
+    bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+    dataTransfer: makeTransfer()
+  }}));
+}})();"#
+    ))
+}
+
+fn build_drag_leave_script() -> String {
+    r#"(() => {
+  const KEY = Symbol.for('folven.dragHoverState');
+  const state = window[KEY];
+  if (!state) return;
+  window[KEY] = null;
+  const fallback = document.body || document.documentElement;
+  const target = (state.target && state.target.isConnected) ? state.target : fallback;
+  if (!target) return;
+  target.dispatchEvent(new DragEvent('dragleave', {
+    bubbles: true, cancelable: true, composed: true, clientX: -1, clientY: -1,
+    relatedTarget: null, dataTransfer: new DataTransfer()
+  }));
+})();"#
+        .to_owned()
+}
+
+fn eval_drag_leave(app: &tauri::AppHandle, pane: &str) {
+    if let Some(view) = app.get_webview(pane) {
+        let _ = view.eval(build_drag_leave_script());
+    }
+}
+
+fn dispatch_drag_leave(app: &tauri::AppHandle, pane: String) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || eval_drag_leave(&handle, &pane));
+}
+
+fn clear_drag_hover(registry: &WebPaneRegistry, app: &tauri::AppHandle, drop_target: Option<&str>) {
+    let previous = registry.drag_hover.lock().unwrap().clear();
+    if let Some(pane) = previous.filter(|pane| Some(pane.as_str()) != drop_target) {
+        dispatch_drag_leave(app, pane);
+    }
 }
 
 fn build_drop_png_script(png_base64: &str, local_x: f64, local_y: f64) -> Result<String, String> {
@@ -514,6 +759,8 @@ pub(crate) async fn drop_png_into_web_pane(
         return Err("Web pane is not visible".into());
     }
     let view = child(&webview, &pane)?;
+    clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
+    let _ = view.eval(build_drag_leave_script());
     inject_staged_png(&view, &staged_id, (local_x, local_y)).await
 }
 
@@ -561,12 +808,17 @@ pub(crate) fn windows_web_pane_at_point(
     point: windows::Win32::Foundation::POINT,
 ) -> Option<(String, String, (f64, f64))> {
     use windows::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{POINT, RECT},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+            Gdi::ClientToScreen,
+        },
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+                GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+                WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_LAYERED,
+                WS_EX_TRANSPARENT,
             },
         },
     };
@@ -574,6 +826,54 @@ pub(crate) fn windows_web_pane_at_point(
     let hit = unsafe { WindowFromPoint(point) };
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
     let root = if root.0.is_null() { hit } else { root };
+    let ignored_hwnd = crate::native_drag::active_preview_hwnd();
+    let root = if ignored_hwnd != 0
+        && (hit.0 as usize == ignored_hwnd || root.0 as usize == ignored_hwnd)
+    {
+        // The first eligible window occludes everything below it, including panes.
+        std::iter::successors(
+            unsafe { GetWindow(root, GW_HWNDNEXT) }
+                .ok()
+                .filter(|w| !w.0.is_null()),
+            |&window| {
+                unsafe { GetWindow(window, GW_HWNDNEXT) }
+                    .ok()
+                    .filter(|w| !w.0.is_null())
+            },
+        )
+        .find(|&window| unsafe {
+            if window.0 as usize == ignored_hwnd
+                || !IsWindowVisible(window).as_bool()
+                || IsIconic(window).as_bool()
+            {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return false;
+            }
+            let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            if GetWindowLongW(window, GWL_EXSTYLE) as u32 & click_through == click_through {
+                return false;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(window, &mut rect).is_ok()
+                && rect.left <= point.x
+                && point.x < rect.right
+                && rect.top <= point.y
+                && point.y < rect.bottom
+        })?
+    } else {
+        root
+    };
     let mut origin = POINT::default();
     if root.0.is_null()
         || !unsafe { IsWindowVisible(root) }.as_bool()
@@ -587,6 +887,93 @@ pub(crate) fn windows_web_pane_at_point(
     let origin = (f64::from(origin.x), f64::from(origin.y));
 
     registry.pane_at_windows_position(root.0 as usize, cursor, origin, scale)
+}
+
+#[cfg(windows)]
+pub(crate) fn begin_web_pane_drag_hover(app: &tauri::AppHandle) -> u64 {
+    let Some(registry) = app.try_state::<WebPaneRegistry>() else {
+        return 0;
+    };
+    let (generation, previous) = registry.drag_hover.lock().unwrap().begin();
+    if let Some(pane) = previous {
+        dispatch_drag_leave(app, pane);
+    }
+    generation
+}
+
+#[cfg(windows)]
+pub(crate) fn update_web_pane_drag_hover(
+    app: &tauri::AppHandle,
+    expected_generation: Option<u64>,
+    cursor_physical_x: i32,
+    cursor_physical_y: i32,
+    filename: &str,
+) {
+    let Some(registry) = app.try_state::<WebPaneRegistry>() else {
+        return;
+    };
+    if !registry.has_drop_candidates() && !registry.has_active_drag_hover() {
+        return;
+    }
+
+    let handle = app.clone();
+    let filename = filename.to_owned();
+    // WindowFromPoint can synchronously hit-test HWNDs on other threads.
+    let _ = app.run_on_main_thread(move || {
+        let registry = handle.state::<WebPaneRegistry>();
+        if expected_generation
+            .is_some_and(|generation| generation != registry.drag_hover.lock().unwrap().generation)
+        {
+            return;
+        }
+        let point = windows::Win32::Foundation::POINT {
+            x: cursor_physical_x,
+            y: cursor_physical_y,
+        };
+        let hit = windows_web_pane_at_point(&registry, point);
+        let transition = {
+            // Keep canonical lock order (panes -> drag_hover) and guard against concurrent close.
+            let panes = registry.panes.lock().unwrap();
+            let hit = hit.and_then(|(_, label, local)| {
+                panes
+                    .values()
+                    .any(|pane| pane.label == label && pane.is_drop_candidate())
+                    .then_some((label, local))
+            });
+            let mut hover = registry.drag_hover.lock().unwrap();
+            hover.update(expected_generation, hit, Instant::now())
+        };
+        let (is_enter, pane, (x, y)) = match transition {
+            DragHoverTransition::None => return,
+            DragHoverTransition::Enter {
+                leave_prev,
+                pane,
+                local,
+            } => {
+                if let Some(previous) = leave_prev {
+                    eval_drag_leave(&handle, &previous);
+                }
+                (true, pane, local)
+            }
+            DragHoverTransition::Over { pane, local } => (false, pane, local),
+            DragHoverTransition::Leave { pane } => {
+                eval_drag_leave(&handle, &pane);
+                return;
+            }
+        };
+        if let Some(view) = handle.get_webview(&pane) {
+            if let Ok(script) = build_drag_hover_script(is_enter, x, y, &filename) {
+                let _ = view.eval(script);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_web_pane_drag_hover(app: &tauri::AppHandle) {
+    if let Some(registry) = app.try_state::<WebPaneRegistry>() {
+        clear_drag_hover(&registry, app, None);
+    }
 }
 
 fn pane_position(
@@ -674,6 +1061,8 @@ pub(crate) async fn drop_png_into_any_web_pane_at_cursor(
     if owner.label() != webview.window().label() {
         let _ = owner.set_focus();
     }
+    clear_drag_hover(&registry, view.app_handle(), Some(view.label()));
+    let _ = view.eval(build_drag_leave_script());
     inject_staged_png(&view, &staged_id, local).await?;
     Ok(true)
 }
@@ -913,7 +1302,16 @@ pub(crate) async fn web_pane_close(
     let key = pane_key(&webview, pane_id)?;
     let _guard = registry.lifecycle.lock().await;
     if let Ok(pane) = registry.get(&key) {
+        pane.closing.store(true, Ordering::SeqCst);
+        let was_hovered = registry
+            .drag_hover
+            .lock()
+            .unwrap()
+            .clear_if_pane(&pane.label);
         if let Ok(view) = child(&webview, &pane) {
+            if was_hovered {
+                let _ = view.eval(build_drag_leave_script());
+            }
             teardown_pane(&view, &pane).await?;
         }
         registry.remove(&key);
@@ -1301,6 +1699,215 @@ mod tests {
             width: 800.,
             height: 600.,
         }
+    }
+
+    #[test]
+    fn drag_hover_script_balances_bubbling_events_for_enter_and_move() {
+        let enter = build_drag_hover_script(true, 12.5, 31.25, "selection.png").unwrap();
+        let over = build_drag_hover_script(false, 12.5, 31.25, "selection.png").unwrap();
+        assert_eq!(enter, over);
+        assert!(enter.contains("Symbol.for('folven.dragHoverState')"));
+        assert!(enter.contains("const x = 12.5, y = 31.25;"));
+        assert!(enter.contains("new DataTransfer()"));
+        assert!(enter.contains(
+            "new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], filename, { type: 'image/png' })"
+        ));
+        assert!(enter.contains("dt.items.add(file)"));
+        assert!(enter.contains("dt.dropEffect = 'copy'; dt.effectAllowed = 'copyMove';"));
+        assert!(enter.contains("const fallback = document.body || document.documentElement;"));
+        assert!(enter.contains("const hit = document.elementFromPoint(x, y);"));
+        assert!(enter.contains("const target = (hit && hit.isConnected ? hit : null) || fallback;"));
+        assert!(enter.contains(
+            "const prev = state?.target && state.target.isConnected ? state.target : null;"
+        ));
+        assert_eq!(
+            enter
+                .matches("bubbles: true, cancelable: true, composed: true")
+                .count(),
+            4
+        );
+        assert_eq!(enter.matches("dataTransfer: makeTransfer()").count(), 4);
+
+        let (first_enter, already_hovering) = enter.split_once("  } else {").unwrap();
+        assert!(first_enter.contains("if (!state)"));
+        assert!(first_enter.contains("window[KEY] = { target, x, y };"));
+        assert_eq!(first_enter.matches("new DragEvent('dragenter'").count(), 1);
+        assert!(first_enter.contains("relatedTarget: null"));
+        assert!(!first_enter.contains("dragleave"));
+
+        let (target_change, final_over) = already_hovering
+            .split_once("\n    }\n    window[KEY]")
+            .unwrap();
+        assert!(target_change.contains("if (prev !== target)"));
+        assert!(target_change.contains("const leaveTarget = prev || fallback;"));
+        let enter_at = target_change
+            .find("target.dispatchEvent(new DragEvent('dragenter'")
+            .unwrap();
+        let leave_at = target_change
+            .find("leaveTarget.dispatchEvent(new DragEvent('dragleave'")
+            .unwrap();
+        assert!(enter_at < leave_at);
+        assert!(target_change[enter_at..leave_at].contains("relatedTarget: prev"));
+        assert!(target_change[leave_at..].contains("relatedTarget: target"));
+        assert!(final_over.contains("target.dispatchEvent(new DragEvent('dragover'"));
+        assert_eq!(enter.matches("new DragEvent('dragover'").count(), 1);
+    }
+
+    #[test]
+    fn drag_hover_script_validates_coordinates_and_encodes_a_basename() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(build_drag_hover_script(true, invalid, 0.0, "").is_err());
+            assert!(build_drag_hover_script(false, 0.0, invalid, "").is_err());
+        }
+        for filename in ["", " \t\n", "some/directory/", "another\\directory\\."] {
+            let script = build_drag_hover_script(true, 0.0, 0.0, filename).unwrap();
+            assert!(script.contains("const filename = \"folven-selection.png\";"));
+        }
+        let basename = "drag\"name\n.png";
+        for prefix in ["C:\\temp\\", "/tmp/"] {
+            let script =
+                build_drag_hover_script(true, 0.0, 0.0, &format!("{prefix}{basename}")).unwrap();
+            assert!(script.contains(r#"const filename = "drag\"name\n.png";"#));
+            assert!(!script.contains(prefix));
+        }
+    }
+
+    #[test]
+    fn drag_leave_script_clears_state_and_sends_one_viewport_exit() {
+        let script = build_drag_leave_script();
+        assert!(script.contains("Symbol.for('folven.dragHoverState')"));
+        assert!(script.contains("if (!state) return;\n  window[KEY] = null;"));
+        assert!(script.contains("const fallback = document.body || document.documentElement;"));
+        assert!(script.contains("state.target && state.target.isConnected"));
+        assert!(script.contains("if (!target) return;"));
+        assert_eq!(script.matches("new DragEvent('dragleave'").count(), 1);
+        assert!(script.contains("bubbles: true, cancelable: true, composed: true"));
+        assert!(script.contains("clientX: -1, clientY: -1"));
+        assert!(script.contains("relatedTarget: null, dataTransfer: new DataTransfer()"));
+    }
+
+    #[test]
+    fn drag_hover_throttles_moves_and_keeps_a_stationary_heartbeat() {
+        let mut state = DragHoverState::default();
+        let (generation, previous) = state.begin();
+        assert_eq!(previous, None);
+        let start = Instant::now();
+        let mut update = |pane: &str, local, ms| {
+            state.update(
+                Some(generation),
+                Some((pane.to_owned(), local)),
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(
+            update("A", (0.0, 0.0), 0),
+            DragHoverTransition::Enter {
+                leave_prev: None,
+                pane: "A".into(),
+                local: (0.0, 0.0),
+            }
+        );
+        assert_eq!(update("A", (0.0, 6.0), 99), DragHoverTransition::None);
+        assert_eq!(update("A", (0.0, 5.9), 100), DragHoverTransition::None);
+        assert_eq!(
+            update("A", (0.0, 6.0), 100),
+            DragHoverTransition::Over {
+                pane: "A".into(),
+                local: (0.0, 6.0),
+            }
+        );
+        assert_eq!(update("A", (0.0, 6.0), 349), DragHoverTransition::None);
+        assert_eq!(
+            update("A", (0.0, 6.0), 350),
+            DragHoverTransition::Over {
+                pane: "A".into(),
+                local: (0.0, 6.0),
+            }
+        );
+        assert_eq!(
+            update("B", (4.0, 8.0), 351),
+            DragHoverTransition::Enter {
+                leave_prev: Some("A".into()),
+                pane: "B".into(),
+                local: (4.0, 8.0),
+            }
+        );
+        let end = start + Duration::from_millis(352);
+        assert_eq!(
+            state.update(Some(generation), None, end),
+            DragHoverTransition::Leave { pane: "B".into() }
+        );
+        assert_eq!(
+            state.update(Some(generation), None, end),
+            DragHoverTransition::None
+        );
+    }
+
+    #[test]
+    fn drag_hover_begin_and_clear_invalidate_queued_updates() {
+        let mut state = DragHoverState::default();
+        let (generation, _) = state.begin();
+        let now = Instant::now();
+        let hit = Some(("A".to_owned(), (1.0, 2.0)));
+        assert!(matches!(
+            state.update(Some(generation), hit.clone(), now),
+            DragHoverTransition::Enter { .. }
+        ));
+        let (next_generation, previous) = state.begin();
+        assert_eq!(next_generation, generation.wrapping_add(1));
+        assert_eq!(previous.as_deref(), Some("A"));
+        assert_eq!(
+            state.update(Some(generation), hit.clone(), now),
+            DragHoverTransition::None
+        );
+        assert!(matches!(
+            state.update(None, hit.clone(), now),
+            DragHoverTransition::Enter { .. }
+        ));
+        assert_eq!(state.clear().as_deref(), Some("A"));
+        assert_eq!(state.generation, next_generation.wrapping_add(1));
+        assert_eq!(
+            state.update(Some(next_generation), hit, now),
+            DragHoverTransition::None
+        );
+        assert_eq!(state.clear(), None);
+    }
+
+    #[test]
+    fn closing_panes_clears_only_matching_hover_and_keeps_the_drag_generation() {
+        let registry = WebPaneRegistry::default();
+        let a = registry
+            .insert(("main".into(), "a".into()), bounds(), "local".into())
+            .unwrap();
+        let b = registry
+            .insert(("popout-b".into(), "b".into()), bounds(), "local".into())
+            .unwrap();
+        let now = Instant::now();
+        let (generation, _) = registry.drag_hover.lock().unwrap().begin();
+        let mut hover = registry.drag_hover.lock().unwrap();
+        hover.update(Some(generation), Some((a.label.clone(), (0.0, 0.0))), now);
+        assert!(!hover.clear_if_pane(&b.label));
+        assert!(hover.clear_if_pane(&a.label));
+        assert!(!hover.clear_if_pane(&a.label));
+        hover.update(Some(generation), Some((b.label.clone(), (0.0, 0.0))), now);
+        drop(hover);
+
+        registry.remove_window("main");
+        assert_eq!(
+            registry
+                .drag_hover
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .pane_label,
+            b.label
+        );
+        registry.remove_window("popout-b");
+        let hover = registry.drag_hover.lock().unwrap();
+        assert!(hover.active.is_none());
+        assert_eq!(hover.generation, generation);
     }
 
     #[test]

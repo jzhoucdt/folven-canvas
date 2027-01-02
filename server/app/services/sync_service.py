@@ -594,7 +594,20 @@ class SyncService(WorkspaceOperations):
                         result["skipped"].append(conflict)
                     continue
                 previous = json.loads(first["previous_value"]) if first["previous_value"] is not None else None
-                timestamp = max(int(time.time() * 1000), json.loads(current["payload"])["timestamp"] + 1)
+                winner = json.loads(current["payload"])
+                timestamp = max(int(time.time() * 1000), winner["timestamp"] + 1)
+                if op["collection"] in SHARE_ANNOTATIONS:
+                    if current["meta_timestamp"] is not None:
+                        timestamp = max(timestamp, current["meta_timestamp"] + 1)
+                    for value in (winner.get("value"), previous):
+                        if isinstance(value, dict):
+                            stamp = value.get("updatedAt")
+                            if stamp is None:
+                                stamp = value.get("createdAt")
+                            if type(stamp) is int:
+                                timestamp = max(timestamp, stamp + 1)
+                    if previous is not None:
+                        previous["updatedAt"] = timestamp
                 inverse.append({
                     "opId": uuid4().hex, "documentId": json.loads(first["payload"])["documentId"],
                     "entityId": op["entityId"], "collection": op["collection"],

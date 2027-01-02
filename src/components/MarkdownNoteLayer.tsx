@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { isMarkdownLoaded, renderMarkdown, subscribeMarkdownLoaded } from '../canvas/markdown';
 import { notePaperSpacing, paperBlockPadding, paperLineStep, paperTextMargin } from '../canvas/notePaper';
 import { isDarkPaper } from '../canvas/paperRenderer';
+import { subscribeHandwritingFontChange } from '../runtime/handwritingFont';
 import { useInkStore } from '../store/useInkStore';
 import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards';
 import type { CanvasImage, DocRefCard, InkDocument, InkSelection, MarkdownNote, PaperConfig, PdfClipCard } from '../types/ink';
@@ -163,75 +164,122 @@ const MarkdownContent = memo(function MarkdownContent({ content, paperSpacing, f
     void markdownReady;
     return renderMarkdown(content, autoEvaluate);
   }, [content, autoEvaluate, markdownReady]);
+  const markup = useMemo(() => ({ __html: html }), [html]);
   const containerRef = useRef<HTMLDivElement>(null);
+  const aligned = useRef<{ html: string; paperSpacing: number; fontSize: number; clientWidth: number }>(undefined);
 
   useLayoutEffect(() => {
     const root = containerRef.current;
     if (!root) return;
+    const previous = aligned.current;
+    if (previous?.html !== html || previous.paperSpacing !== paperSpacing || previous.fontSize !== fontSize) {
+      aligned.current = undefined;
+    }
     const alignBlocks = () => {
+      const { clientWidth } = root;
+      if (aligned.current?.clientWidth === clientWidth) return;
       const children = Array.from(root.children).filter((child): child is HTMLElement | SVGElement =>
         child instanceof HTMLElement || child instanceof SVGElement);
       for (const { style, dataset } of children) {
-        style.paddingTop = style.paddingBottom = style.marginBottom = style.minHeight = style.lineHeight = '';
-        delete dataset.paperTall;
-        delete dataset.paperWrappedHeading;
+        if (style.paddingTop) style.paddingTop = '';
+        if (style.paddingBottom) style.paddingBottom = '';
+        if (style.marginBottom) style.marginBottom = '';
+        if (style.minHeight) style.minHeight = '';
+        if (style.lineHeight) style.lineHeight = '';
+        if (dataset.paperTall !== undefined) delete dataset.paperTall;
+        if (dataset.paperWrappedHeading !== undefined) delete dataset.paperWrappedHeading;
       }
-      if (paperSpacing <= 0) return;
+      if (paperSpacing <= 0) {
+        aligned.current = { html, paperSpacing, fontSize, clientWidth };
+        return;
+      }
 
       const lineStep = paperLineStep(fontSize, paperSpacing);
       const tallContent = '.katex-display, svg, pre, table, img';
       // Computed border-box heights retain subpixels in canvas coordinates under zoom and rotation.
       const blocks = children.map((child) => {
         const style = getComputedStyle(child);
-        return { child, height: parseFloat(style.height), lineHeight: parseFloat(style.lineHeight) };
-      });
-      for (const { child, height: naturalHeight, lineHeight } of blocks) {
-        if (!(naturalHeight > 0)) continue;
-        let height = naturalHeight;
+        const height = parseFloat(style.height);
+        if (!(height > 0)) return undefined;
         const isHeading = child.matches('h1, h2, h3, h4, h5, h6');
-        if (isHeading) {
-          if (naturalHeight <= paperSpacing && naturalHeight <= lineHeight + 3.5) {
-            const { top, targetHeight } = paperBlockPadding(naturalHeight, paperSpacing, child.tagName === 'H1' ? 'h1' : 'heading');
-            child.style.paddingTop = `${top}px`;
-            child.style.minHeight = `${targetHeight}px`;
-            continue;
-          }
+        const simpleHeading = isHeading && height <= paperSpacing && height <= parseFloat(style.lineHeight) + 3.5;
+        const hasMath = !simpleHeading && child.querySelector('.katex') !== null;
+        const hasTallStrut = hasMath && Array.from(child.querySelectorAll('.katex-strut'), (strut) =>
+          parseFloat(getComputedStyle(strut).height)).some((strutHeight) => strutHeight > paperSpacing - 4);
+        const tallInlineMath = !isHeading && hasMath && (paperTextMargin(height, lineStep) !== 0 || hasTallStrut);
+        const isTall = !simpleHeading && (tallInlineMath || child.matches(tallContent) || child.querySelector(tallContent) !== null);
+        const compactMath = tallInlineMath && height <= lineStep && child.matches('p, .ink-math-result');
+        return { child, height, isHeading, simpleHeading, hasMath, hasTallStrut, isTall, compactMath };
+      }).filter((block) => block !== undefined);
+      for (const { child, height, isHeading, simpleHeading, isTall, compactMath } of blocks) {
+        if (simpleHeading) {
+          const { top, targetHeight } = paperBlockPadding(height, paperSpacing, child.tagName === 'H1' ? 'h1' : 'heading');
+          child.style.paddingTop = `${top}px`;
+          child.style.minHeight = `${targetHeight}px`;
+        } else if (isHeading) {
           child.dataset.paperWrappedHeading = 'true';
-          height = parseFloat(getComputedStyle(child).height);
+        } else if (compactMath) {
+          child.style.lineHeight = '1.15';
+        } else if (!isTall) {
+          const margin = paperTextMargin(height, paperSpacing);
+          if (margin !== 0) child.style.marginBottom = `${margin}px`;
         }
+      }
 
-        const tallInlineMath = child.querySelector('.katex') && (paperTextMargin(height, lineStep) !== 0 ||
-          Array.from(child.querySelectorAll('.katex-strut')).some((strut) =>
-            parseFloat(getComputedStyle(strut).height) > paperSpacing - 4));
-        if (child.matches(tallContent) || child.querySelector(tallContent) || tallInlineMath) {
-          if (tallInlineMath && child.matches('p, .ink-math-result') && height <= lineStep) {
-            child.style.lineHeight = '1.15';
-            height = parseFloat(getComputedStyle(child).height);
-          }
+      // Wrapped headings and compact math change line height before padding is calculated.
+      for (const block of blocks) {
+        if ((block.isHeading && !block.simpleHeading) || block.compactMath) {
+          block.height = parseFloat(getComputedStyle(block.child).height);
+        }
+      }
+      for (const { child, height, isHeading, simpleHeading, hasMath, hasTallStrut, isTall } of blocks) {
+        if (simpleHeading) continue;
+        const tallHeadingMath = isHeading && hasMath && (paperTextMargin(height, lineStep) !== 0 || hasTallStrut);
+        if (isTall || tallHeadingMath) {
           child.dataset.paperTall = 'true';
           const { top, bottom, targetHeight } = paperBlockPadding(height, paperSpacing, isHeading ? 'heading' : 'tall');
           child.style.paddingTop = `${top}px`;
           child.style.paddingBottom = `${bottom}px`;
           child.style.minHeight = `${targetHeight}px`;
-        } else {
+        } else if (isHeading) {
           const margin = paperTextMargin(height, paperSpacing);
           if (margin !== 0) child.style.marginBottom = `${margin}px`;
         }
       }
+      aligned.current = { html, paperSpacing, fontSize, clientWidth };
     };
 
     alignBlocks();
     if (paperSpacing <= 0) return;
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(alignBlocks) : undefined;
+    let frame: number | undefined;
+    const scheduleAlignment = () => {
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        alignBlocks();
+      });
+    };
+    const onContentMetricsChange = () => {
+      aligned.current = undefined;
+      scheduleAlignment();
+    };
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleAlignment) : undefined;
     observer?.observe(root);
-    document.fonts?.addEventListener('loadingdone', alignBlocks);
+    const unsubscribeHandwritingFont = subscribeHandwritingFontChange(onContentMetricsChange);
+    document.fonts?.addEventListener('loadingdone', onContentMetricsChange);
+    root.addEventListener('load', onContentMetricsChange, true);
+    root.addEventListener('error', onContentMetricsChange, true);
     return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
       observer?.disconnect();
-      document.fonts?.removeEventListener('loadingdone', alignBlocks);
+      unsubscribeHandwritingFont();
+      document.fonts?.removeEventListener('loadingdone', onContentMetricsChange);
+      root.removeEventListener('load', onContentMetricsChange, true);
+      root.removeEventListener('error', onContentMetricsChange, true);
     };
   }, [html, paperSpacing, fontSize, width]);
 
-  return <div ref={containerRef} className="ink-markdown-content" dangerouslySetInnerHTML={{ __html: html }} />;
+  return <div ref={containerRef} className="ink-markdown-content" dangerouslySetInnerHTML={markup} />;
 });
 
 const MarkdownCard = memo(function MarkdownCard({ note, getZoom, toolbarZoom, paper, paperTone, interactive, edit, readOnly, opacity, selected, onUpdate, onDelete, onEdit, onFinish, onGestureActiveChange }: {

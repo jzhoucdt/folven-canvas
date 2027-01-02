@@ -96,7 +96,12 @@ async function pendingOperation(collection: SyncCollection, entityId: string) {
   return operations[0];
 }
 
-async function expectPersisted<T extends { id: string }>(
+function expectReplayed<T extends { createdAt: number; updatedAt?: number }>(actual: T, expected: T, previous = expected) {
+  expect(actual.updatedAt).toBeGreaterThan(previous.updatedAt ?? previous.createdAt);
+  expect(actual).toEqual({ ...expected, updatedAt: actual.updatedAt });
+}
+
+async function expectPersisted<T extends { id: string; updatedAt?: number }>(
   collection: SyncCollection, table: Pick<Table<T, string>, 'get'>, id: string, value: T | undefined,
 ) {
   const persisted = await table.get(id);
@@ -110,6 +115,7 @@ async function expectPersisted<T extends { id: string }>(
   } else expect(persisted).toEqual(value);
   const operation = await pendingOperation(collection, id);
   expect(operation).toMatchObject({ documentId: workspaceId, action: value ? 'put' : 'delete' });
+  if (persisted) expect(operation.timestamp).toBe(persisted.updatedAt);
   expect(operation.value).toEqual(collection === 'strokes' && value
     ? encodeStrokeForWire(value as unknown as Stroke) : persisted);
 }
@@ -283,11 +289,14 @@ describe('PDF import to canvas', () => {
 
     get().redo(targetId);
     expect(layers()).toEqual(afterLayers);
-    expect(get().pageFramesByTarget[targetId]).toEqual([existing, ...imported]);
+    const [retained, ...restored] = get().pageFramesByTarget[targetId];
+    expect(retained).toEqual(existing);
+    expect(restored).toHaveLength(imported.length);
+    for (const [index, page] of restored.entries()) expectReplayed(page, imported[index]);
     expect(selection()).toEqual(importedIds);
     expect(toolSnapshot()).toEqual(afterTool);
     await get().flushPersistence();
-    for (const page of imported) await expectPersisted('pageFrames', inkDb.pageFrames, page.id, page);
+    for (const page of restored) await expectPersisted('pageFrames', inkDb.pageFrames, page.id, page);
     expect(await inkDb.documents.get(workspaceId)).toMatchObject({ layers: afterLayers });
     expect(await pendingOperation('documents', workspaceId)).toMatchObject({ action: 'put', value: { layers: afterLayers } });
 
@@ -397,12 +406,23 @@ describe('canvas object and spatial link history', () => {
       );
     }
     const roundTrip = async (previous: ReturnType<typeof read>, next: ReturnType<typeof read>) => {
+      const checkReplay = (expected: ReturnType<typeof read>, from: ReturnType<typeof read>) => {
+        const current = read();
+        for (const collection of collections) {
+          expect(current[collection]).toHaveLength(expected[collection].length);
+          expected[collection].forEach((row, index) => {
+            const actual = current[collection][index];
+            if (previous[collection][index] === next[collection][index]) expect(actual).toEqual(row);
+            else expectReplayed(actual, row, from[collection][index] ?? row);
+          });
+        }
+        return current;
+      };
       get().undo(targetId);
-      expect(read()).toEqual(previous);
-      await assertStored(previous);
+      const undone = checkReplay(previous, next);
+      await assertStored(undone);
       get().redo(targetId);
-      expect(read()).toEqual(next);
-      await assertStored(next);
+      await assertStored(checkReplay(next, undone));
     };
     await roundTrip(before, moved);
 
@@ -444,13 +464,17 @@ describe('canvas object and spatial link history', () => {
       else expect(after).toBeUndefined();
       expect(after).not.toEqual(before);
       get().undo(targetId);
-      expect(read()).toEqual(before);
+      const undone = read();
+      if (before) expectReplayed(undone!, before, after);
+      else expect(undone).toBeUndefined();
       await get().flushPersistence();
-      await expectPersisted('spatialLinks', inkDb.spatialLinks, link.id, before);
+      await expectPersisted('spatialLinks', inkDb.spatialLinks, link.id, undone);
       get().redo(targetId);
-      expect(read()).toEqual(after);
+      const redone = read();
+      if (after) expectReplayed(redone!, after, undone);
+      else expect(redone).toBeUndefined();
       await get().flushPersistence();
-      await expectPersisted('spatialLinks', inkDb.spatialLinks, link.id, after);
+      await expectPersisted('spatialLinks', inkDb.spatialLinks, link.id, redone);
     };
     await roundTrip(() => get().addSpatialLink(link), link);
     await roundTrip(() => get().updateSpatialAnchorOffset(link.id, 'from', { dx: 11, dy: -8 }),
@@ -480,7 +504,9 @@ describe('canvas object and spatial link history', () => {
     await expectPersisted('spatialLinks', inkDb.spatialLinks, completed.id, undefined);
     get().redo(targetId);
     await get().flushPersistence();
-    await expectPersisted('spatialLinks', inkDb.spatialLinks, completed.id, completed);
+    const restored = get().spatialLinks.find(({ id }) => id === completed.id)!;
+    expectReplayed(restored, completed);
+    await expectPersisted('spatialLinks', inkDb.spatialLinks, completed.id, restored);
   });
 
   it('restores a deleted clip with its edited link metadata and keeps its chronology after a silent image upgrade', async () => {
@@ -489,7 +515,7 @@ describe('canvas object and spatial link history', () => {
     const readLink = () => get().spatialLinks.find((entry) => entry.id === id);
     get().renameSpatialLink(id, 'Annotated source');
     get().updateSpatialAnchorOffset(id, 'to', { dx: 27, dy: -14 });
-    const editedLink = readLink();
+    const editedLink = readLink()!;
     expect(editedLink).toMatchObject({ label: 'Annotated source', to: { badgeOffset: { dx: 27, dy: -14 } } });
 
     get().deleteClipCard(targetId, clip.id);
@@ -500,28 +526,32 @@ describe('canvas object and spatial link history', () => {
     await expectPersisted('spatialLinks', inkDb.spatialLinks, id, undefined);
 
     get().undo(targetId);
-    expect(readLink()).toEqual(editedLink);
+    const restoredLink = readLink()!;
+    expectReplayed(restoredLink, editedLink);
     const imageDataUrl = 'data:image/png;base64,AQ==';
     get().updateClipCard(targetId, clip.id, { imageDataUrl }, { silentImageUpgrade: true });
     const upgraded = get().clipsByTarget[targetId][0];
     expect(upgraded.imageDataUrl).toBe(imageDataUrl);
-    expect(readLink()).toEqual(editedLink);
+    expect(readLink()).toBe(restoredLink);
     get().undo(targetId);
     expect(readLink()?.to.badgeOffset).toBeUndefined();
     expect(readLink()?.label).toBe('Annotated source');
     expect(get().clipsByTarget[targetId]).toEqual([upgraded]);
     get().redo(targetId);
-    expect(readLink()).toEqual(editedLink);
+    const redoneLink = readLink()!;
+    expectReplayed(redoneLink, editedLink, restoredLink);
 
     get().redo(targetId);
     expect(get().clipsByTarget[targetId]).toEqual([]);
     expect(readLink()).toBeUndefined();
     get().undo(targetId);
-    expect(get().clipsByTarget[targetId]).toEqual([upgraded]);
-    expect(readLink()).toEqual(editedLink);
+    const [restoredClip] = get().clipsByTarget[targetId];
+    const finalLink = readLink()!;
+    expectReplayed(restoredClip, upgraded);
+    expectReplayed(finalLink, editedLink, redoneLink);
     await get().flushPersistence();
-    await expectPersisted('clips', inkDb.clips, clip.id, upgraded);
-    await expectPersisted('spatialLinks', inkDb.spatialLinks, id, editedLink);
+    await expectPersisted('clips', inkDb.clips, clip.id, restoredClip);
+    await expectPersisted('spatialLinks', inkDb.spatialLinks, id, finalLink);
   });
 });
 
@@ -800,13 +830,17 @@ describe('layer history', () => {
     const assertEntities = async (restored: boolean) => {
       await get().flushPersistence();
       const state = get();
-      expect(state.strokesByTarget[targetId]).toEqual(restored ? before.strokesByTarget[targetId] : []);
-      expect(state.strokesByTarget[otherTarget]).toEqual(restored ? before.strokesByTarget[otherTarget] : []);
-      expect(state.pageFramesByTarget[targetId]).toEqual(restored ? before.pageFramesByTarget[targetId] : []);
-      expect(state.imagesByTarget[targetId]).toEqual(restored ? before.imagesByTarget[targetId] : []);
-      expect(state.notesByTarget[targetId]).toEqual(restored ? before.notesByTarget[targetId] : []);
-      expect(state.clipsByTarget[targetId]).toEqual(restored ? before.clipsByTarget[targetId] : []);
-      expect(state.docRefsByTarget[targetId]).toEqual(restored ? before.docRefsByTarget[targetId] : []);
+      const collections = ['strokesByTarget', 'pageFramesByTarget', 'imagesByTarget',
+        'notesByTarget', 'clipsByTarget', 'docRefsByTarget'] as const;
+      const checkCollection = (collection: typeof collections[number], target: CanvasTargetId) => {
+        const rows = state[collection][target];
+        if (restored) {
+          expect(rows).toHaveLength(before[collection][target].length);
+          for (const [index, row] of before[collection][target].entries()) expectReplayed(rows[index], row);
+        } else expect(rows).toEqual([]);
+      };
+      for (const collection of collections) checkCollection(collection, targetId);
+      checkCollection('strokesByTarget', otherTarget);
       await expectPersisted('strokes', inkDb.strokes, main.id, state.strokesByTarget[targetId][0]);
       await expectPersisted('strokes', inkDb.strokes, other.id, state.strokesByTarget[otherTarget][0]);
       await expectPersisted('pageFrames', inkDb.pageFrames, frame.id, state.pageFramesByTarget[targetId][0]);
@@ -833,7 +867,8 @@ describe('layer history', () => {
     get().undo(targetId);
     get().undo(otherTarget);
     expect(get().strokesByTarget[otherTarget]).toEqual([]);
-    expect(get().strokesByTarget[targetId]).toEqual(before.strokesByTarget[targetId]);
+    expect(get().strokesByTarget[targetId]).toHaveLength(1);
+    expectReplayed(get().strokesByTarget[targetId][0], before.strokesByTarget[targetId][0]);
   });
 });
 
@@ -949,7 +984,8 @@ describe('selection history', () => {
     expect(get().strokesByTarget[targetId]).toEqual([]);
     expect(get().undoByTarget[targetId]).toBeUndefined();
     get().redo(targetId);
-    expect(get().strokesByTarget[targetId]).toEqual([first]);
+    expect(get().strokesByTarget[targetId]).toHaveLength(1);
+    expectReplayed(get().strokesByTarget[targetId][0], first);
 
     useInkStore.setState({ strokesByTarget: { [targetId]: [first, lost] } });
     get().setTargetSelection(targetId, [lost.id]);
@@ -962,7 +998,9 @@ describe('selection history', () => {
     useInkStore.setState({ strokesByTarget: { [targetId]: [first] }, selectionByTarget: {} });
     get().redo(targetId);
     expect(selection()).toEqual([]);
-    expect(get().strokesByTarget[targetId]).toEqual([first, later]);
+    const [kept, restored] = get().strokesByTarget[targetId];
+    expect(kept).toBe(first);
+    expectReplayed(restored, later);
   });
 
   it('undoes continuous writing stroke by stroke with no selection history', () => {

@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { suiteConfig } from '../../config/suiteConfig';
 import { inkDb } from '../../db/inkDb';
-import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, setWorkspaceResourceLocalSource,
+import { addResourceToWorkspace, createStudyWorkspace, flushLibrary, hashSource, newDocument, refreshLibrary, setWorkspaceResourceLocalSource,
   updateDocument, updateReadingState } from '../../store/library';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary } from '../../store/libraryState';
 import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot, resetDiskSnapshotSyncThrottleForTest } from '../../store/timeMachine';
@@ -158,6 +158,64 @@ describe('cloud sync', () => {
     vi.unstubAllGlobals();
     await flushLibrary();
     await inkDb.delete();
+  });
+
+  it('clears a stale workspace error on a successful empty retry and refreshes the shelf', async () => {
+    const cloud = api();
+    const doc = newDocument('board', 'Study', 'study');
+    const error = { syncState: 'error' as const, syncError: 'HTTP 400 Bad Request' };
+    useInkStore.setState({ workspaceSettings: { ...defaultWorkspaceSettings, ...config, syncEnabled: true } });
+    cloud.remote(createSyncOperation('documents', doc.id, doc.id, doc, doc.updatedAt));
+    await syncWorkspace(config);
+    await inkDb.documents.update(doc.id, error);
+    await refreshLibrary();
+    expect(await inkDb.syncOps.count()).toBe(0);
+
+    const controller = new AbortController();
+    await expect(syncWorkspace(config, undefined, { signal: controller.signal, finishOpenWorkspace: async () => {
+      controller.abort();
+    } })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await inkDb.documents.get(doc.id)).toMatchObject(error);
+
+    await expect(syncWorkspace(config)).resolves.toEqual({ cursor: 1, changed: true });
+    expect(await inkDb.syncOps.count()).toBe(0);
+    expect(await inkDb.documents.get(doc.id)).toMatchObject({ syncState: 'synced', updatedAt: doc.updatedAt });
+    expect((await inkDb.documents.get(doc.id))?.syncError).toBeUndefined();
+    const shelfDoc = useInkStore.getState().documents.find(({ id }) => id === doc.id);
+    expect(shelfDoc?.syncState).toBe('synced');
+    expect(shelfDoc?.syncError).toBeUndefined();
+    expect(cloud.pushed).toEqual([]);
+
+    await inkDb.documents.update(doc.id, { syncError: error.syncError });
+    cloud.remote(createSyncOperation('documents', doc.id, doc.id, { ...doc, ...error, title: 'Updated' }, doc.updatedAt + 1));
+    await syncWorkspace(config);
+    const pulled = await inkDb.documents.get(doc.id);
+    expect(pulled).toMatchObject({ title: 'Updated', syncState: 'synced' });
+    expect(pulled?.syncError).toBeUndefined();
+  });
+
+  it('keeps workspace errors with pending child operations, unfinished transfers, or unpublished metadata', async () => {
+    const cloud = api();
+    const [pending, failed, queued, unpublished] = ['pending', 'failed', 'queued', 'unpublished']
+      .map((id) => newDocument('board', id, id));
+    const child = { ...newDocument('board', 'Child', 'child'), parentWorkspaceId: pending.id };
+    const error = { syncState: 'error' as const, syncError: 'HTTP 400 Bad Request' };
+    for (const doc of [pending, failed, queued, child]) cloud.remote(createSyncOperation('documents', doc.id, doc.id, doc));
+    await syncWorkspace(config);
+    await inkDb.documents.where('id').anyOf([pending.id, failed.id, queued.id]).modify(error);
+    await inkDb.documents.put({ ...unpublished, ...error });
+    const operation = createSyncOperation('notes', child.id, 'note', { id: 'note', targetId: `board:${child.id}` });
+    await inkDb.syncOps.put({ ...operation, lastConflict: { code: 'opid_payload_mismatch', at: Date.now() } });
+    const transfers = useTransferStore.getState();
+    const transfer = { name: 'Source', direction: 'upload' as const, channel: 'direct' as const, loadedBytes: 0, totalBytes: 1 };
+    transfers.startTransfer({ ...transfer, id: 'failed', documentId: failed.id });
+    transfers.failTransfer('failed', 'Upload failed');
+    transfers.startTransfer({ ...transfer, id: 'queued', workspaceId: queued.id, status: 'queued' });
+
+    await syncWorkspace(config);
+
+    expect(await inkDb.syncOps.count()).toBe(1);
+    for (const { id } of [pending, failed, queued, unpublished]) expect(await inkDb.documents.get(id)).toMatchObject(error);
   });
 
   it('skips the ownership write transaction when all documents are owned or ineligible', async () => {
@@ -727,7 +785,7 @@ describe('cloud sync', () => {
 
   it('defaults a 50 MiB video to local-only and uploads it only after explicit opt-in', async () => {
     const cloud = api();
-    const root = await addBoard('Video sources');
+    const root = await createStudyWorkspace('Video sources', null, { open: false });
     const small = await addResourceToWorkspace(root.id, { kind: 'video', title: 'small.mp4', blob: new File(['small'], 'small.mp4', { type: 'video/mp4' }) });
     const largeBlob = new File([new Uint8Array(AUTO_CLOUD_MEDIA_MAX_BYTES)], 'large.mp4', { type: 'video/mp4' });
     const large = await addResourceToWorkspace(root.id, { kind: 'video', title: largeBlob.name, blob: largeBlob });
@@ -772,7 +830,7 @@ describe('cloud sync', () => {
     [422, { detail: 'Checksum mismatch' }, 'INVALID_BLOB', '文件格式或大小校验失败'],
   ] as const)('fails closed on terminal HTTP %i %j and keeps dependent operations queued', async (status, errorBody, code, message) => {
     const cloud = api();
-    const root = await addBoard('Videos');
+    const root = await createStudyWorkspace('Videos', null, { open: false });
     const bad = await addResourceToWorkspace(root.id, { kind: 'video', title: 'bad.mp4', blob: new Blob(['bad']) });
     const good = await addResourceToWorkspace(root.id, { kind: 'video', title: 'good.mp4', blob: new Blob(['good']) });
     await inkDb.syncOps.put(createSyncOperation('notes', root.id, 'note', { id: 'note', targetId: `board:${root.id}` }));
@@ -821,7 +879,7 @@ describe('cloud sync', () => {
 
   it.each([402, 403, 426])('propagates HTTP %i action details through BlobUploadError', async (status) => {
     const cloud = api();
-    const root = await addBoard(`Access ${status}`);
+    const root = await createStudyWorkspace(`Access ${status}`, null, { open: false });
     await addResourceToWorkspace(root.id, { kind: 'video', title: 'blocked.mp4', blob: new Blob(['blocked']) });
     const fallback = cloud.fetchMock.getMockImplementation()!;
     cloud.fetchMock.mockImplementation(async (url, init) => {
@@ -868,7 +926,7 @@ describe('cloud sync', () => {
     expect(firstBlob.type).toBe('application/pdf');
     expect(await firstBlob.text()).toBe(contents);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][0]).toBe(`${config.serverUrl}/api/blobs/${hash}`);
+    expect(fetchMock.mock.calls[1][0]).toBe(`${config.serverUrl}/api/blobs/${hash}?redirect=false`);
     for (const callback of [firstProgress, secondProgress]) {
       expect(callback).toHaveBeenLastCalledWith({ loaded: bytes.byteLength, total: bytes.byteLength, percent: 100 });
     }
@@ -995,7 +1053,7 @@ describe('cloud sync', () => {
       let finishBlob!: (response: Response) => void;
       const fetcher = vi.fn((url: string, { signal }: RequestInit) => new Promise<Response>((resolve, reject) => {
         if (url.includes('/api/blobs/book/url?')) resolve(Response.json({ direct: false }));
-        if (url.endsWith('/api/blobs/book')) finishBlob = resolve;
+        if (url.endsWith('/api/blobs/book?redirect=false')) finishBlob = resolve;
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
       }));
       vi.stubGlobal('fetch', fetcher);
@@ -1345,7 +1403,12 @@ describe('cloud sync', () => {
     expect(kept?.lastConflict).toBeUndefined();
 
     await syncWorkspace(config);
-    expect(pushed.map(({ entityId }) => entityId).sort()).toEqual(['stroke-mismatch', 'stroke-other']);
+    expect(pushed.sort((a, b) => a.entityId.localeCompare(b.entityId))).toMatchObject([
+      { opId: rekeyed?.opId, action: opMismatch.action, collection: opMismatch.collection,
+        documentId: opMismatch.documentId, entityId: opMismatch.entityId, value: opMismatch.value },
+      { opId: opOther.opId, action: opOther.action, collection: opOther.collection,
+        documentId: opOther.documentId, entityId: opOther.entityId, value: opOther.value },
+    ]);
     expect(await inkDb.syncOps.count()).toBe(0);
   });
 

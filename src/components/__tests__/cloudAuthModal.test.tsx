@@ -8,11 +8,16 @@ const { settings, runtime, invoke, openExternalUrl, setWorkspaceSettings } = vi.
   settings: { serverUrl: '', syncMode: 'local' as 'local' | 'cloud' | 'self-hosted', syncEnabled: false, authToken: '', accountId: undefined as string | undefined },
   runtime: { platform: 'web' as 'web' | 'tauri' }, invoke: vi.fn(), openExternalUrl: vi.fn().mockResolvedValue(undefined), setWorkspaceSettings: vi.fn((patch: object) => Object.assign(settings, patch)),
 }));
+const { notifyTokens, restoreGuard } = vi.hoisted(() => ({ notifyTokens: vi.fn(async () => undefined), restoreGuard: vi.fn(async () => undefined) }));
 
 vi.mock('../../store/useInkStore', () => ({
   useInkStore: Object.assign((select: (state: unknown) => unknown) => select({ workspaceSettings: settings }), {
     getState: () => ({ workspaceSettings: settings, setWorkspaceSettings }),
   }),
+}));
+vi.mock('../../db/accountSessionGuard', () => ({
+  notifyAccountSessionTokensUpdated: notifyTokens,
+  restoreAccountSessionGuard: restoreGuard,
 }));
 vi.mock('../../sync/workspaceSync', () => ({ assertWorkspaceSyncAccount: vi.fn() }));
 vi.mock('../../sync/localSafetySnapshot', () => ({ ensurePreCloudMergeSafetySnapshot: vi.fn(async () => undefined) }));
@@ -66,6 +71,8 @@ beforeEach(() => {
   settings.authToken = '';
   settings.accountId = undefined;
   setWorkspaceSettings.mockClear();
+  notifyTokens.mockClear();
+  restoreGuard.mockClear();
   delete suiteConfig.cloud;
   vi.stubEnv('VITE_SYNC_SERVER_URL', '');
   vi.stubGlobal('fetch', request);
@@ -385,6 +392,8 @@ describe('cloud authentication modal', () => {
     await waitFor(() => expect(calls('/api/auth/register')).toHaveLength(1));
     expect(payload(calls('/api/auth/register')[0])).toEqual({ username: 'alice', password: 'password123' });
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+    expect(restoreGuard).toHaveBeenCalledOnce();
+    expect(notifyTokens).toHaveBeenCalledOnce();
     expect(settings.syncMode).toBe('self-hosted');
   });
 
