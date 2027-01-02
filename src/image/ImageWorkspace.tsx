@@ -11,6 +11,8 @@ import { createSyncClient } from '../sync/syncClient';
 import { downloadDocumentBlob } from '../sync/workspaceSync';
 import type { BBox, ImageAnnotation, WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass';
+import { observeResize } from '../utils/domCompat';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { randomUuid } from '../utils/randomUuid';
 import './imageWorkspace.css';
 
@@ -140,13 +142,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
       setViewport({ width, height });
     };
     measure();
-    if (typeof ResizeObserver === 'undefined') {
-      window.addEventListener('resize', measure);
-      return () => window.removeEventListener('resize', measure);
-    }
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
+    return observeResize(node, measure);
   }, []);
 
   useResourceJump(workspaceId, paneId, resource.id, (anchor) => {
@@ -221,7 +217,7 @@ export function ImageWorkspace({ workspaceId, paneId, resource, readOnly, getCan
     if (!current || event.button !== 0 || gesture.current) return;
     const active = readOnly ? 'pan' : tool;
     if (active !== 'pan' && event.target === event.currentTarget) return;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     const startPoint = { x: event.clientX, y: event.clientY };
     velocityRef.current.reset(performance.now());
     gesture.current = { id: event.pointerId, tool: active, start: startPoint, last: startPoint,

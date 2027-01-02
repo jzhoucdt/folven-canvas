@@ -5,6 +5,9 @@
 @import '@fontsource-variable/jetbrains-mono/wght.css';
 @custom-variant dark (&:where(.dark, .dark *));
 
+[data-ink-scroll-instant] { scroll-behavior: auto !important; }
+[data-ink-inert], [data-ink-inert] * { pointer-events: none !important; }
+
 /* ── InkOS design tokens (ported 1:1 from the AI Studio prototype) ───────────── */
 :root {
   color-scheme: light;

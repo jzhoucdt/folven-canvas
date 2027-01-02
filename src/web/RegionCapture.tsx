@@ -1,5 +1,6 @@
 import { useRef, useState, type PointerEvent } from 'react';
 import type { WebPaneBounds } from '../runtime/adapter';
+import { capturePointerSafely } from '../utils/pointerCapture';
 
 function relativePoint(event: PointerEvent<HTMLDivElement>) {
   const rect = event.currentTarget.getBoundingClientRect();
@@ -60,13 +61,14 @@ export function RegionCapture({ screenshot, onSave, onCancel }: RegionCapturePro
   }}>
     <div className="web-pane-region" onPointerDown={(event) => {
       if (event.button !== 0 || saving || start.current) return;
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      capturePointerSafely(event.currentTarget, event.pointerId);
       start.current = { ...relativePoint(event), id: event.pointerId };
       setBox(undefined);
     }} onPointerMove={(event) => {
       const region = selection(event);
       if (region) setBox(region);
     }} onPointerCancel={() => { start.current = null; setBox(undefined); }}
+    onLostPointerCapture={() => { start.current = null; setBox(undefined); }}
     onPointerUp={(event) => {
       const region = selection(event);
       if (!region) return;

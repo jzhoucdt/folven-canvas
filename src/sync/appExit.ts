@@ -1,6 +1,6 @@
-import { invoke } from '@tauri-apps/api/core';
 import { liveQuery } from 'dexie';
 import { inkDb, type AccountOwned } from '../db/inkDb';
+import { invokeTauri, listenCurrentWindowEvent } from '../runtime/tauriIpc';
 import type { InkDocument } from '../types/ink';
 import { hasPendingLibraryWrites } from '../store/library';
 import { hasActiveUploads, useTransferStore } from '../store/transferStore';
@@ -32,14 +32,13 @@ function flushLocal() {
 }
 
 export const desktopExit = {
-  async listen(handler: () => void) {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    return getCurrentWindow().listen('app-close-requested', () => {
-      void invoke<void>('acknowledge_app_close_request').catch(() => undefined);
+  listen(handler: () => void) {
+    return listenCurrentWindowEvent('app-close-requested', () => {
+      void invokeTauri('acknowledge_app_close_request').catch(() => undefined);
       return handler();
     });
   },
-  exit: () => invoke<void>('exit_app'),
+  exit: () => invokeTauri('exit_app'),
   async readState() {
     // A write can leave the in-memory queue after count() takes its IDB snapshot.
     const writing = localWritesPending();

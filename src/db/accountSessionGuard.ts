@@ -1,7 +1,7 @@
-import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type InkOSDB } from './inkDb';
+import { inkDb, personalInkDb, type AccountOwned, type CachedDocument, type CachedFolder, type InkOSDB } from './inkDb';
 import { workspaceContentScope, workspaceContainsTarget } from './workspaceContent';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
-import { abortAuthenticatedSyncRequests, isObservedSyncRequest, isSameTrustedOrigin, markTransientAuthResponse } from '../sync/syncClient';
+import { abortAuthenticatedSyncRequests, isObservedSyncRequest, isSameTrustedOrigin, markTransientAuthResponse, type SyncOperation } from '../sync/syncClient';
 import { accountOwnerScope, authenticatedAccountId, isLegacyBareAccountId, matchesAccountOwner, syncOperationOwner } from '../sync/accountOwnerScope';
 import { cancelBlobUploadsForDocuments } from '../sync/smartBlobUpload';
 import { allDocumentBlobHashes } from '../sync/workspaceBlobReferences';
@@ -9,8 +9,14 @@ import { useInkStore } from '../store/useInkStore';
 import { useTransferStore } from '../store/transferStore';
 import type { WorkspaceSettings } from '../types/ink';
 import { isNetworkResilienceError } from '../sync/networkGuard';
+import { isTauriRuntime } from '../runtime/tauriIpc';
 
 export type CacheDisposition = 'wipe' | 'keep-locked' | 'keep-local' | 'wipe-device';
+export type PreparedAccountCache = {
+  documents: CachedDocument[];
+  folders: CachedFolder[];
+  syncOpsCount: number;
+};
 type Session = {
   authToken?: string;
   accountId?: string;
@@ -32,6 +38,7 @@ const scopePrefix = 'workspace-sync-owner:';
 const cursorPrefix = 'workspace-sync:';
 const unknownOwner = 'inkos:unidentified-account';
 const legacyBindingKey = 'workspace-sync-account';
+const legacyTaggedKey = 'account-session:legacy-tagged-v1';
 const settingsKey = 'settings';
 const cacheRegistryKey = 'onDemandCacheRegistry';
 
@@ -268,22 +275,25 @@ export async function readSyncAccountScope(scope: string, db = personalInkDb): P
 
 const accountStates = new Set(['synced', 'cloud-only', 'pinned-offline', 'syncing', 'error']);
 
-async function tagLegacyRecords(db: InkOSDB, fallback?: string) {
-  const [documents, folders, cursors, scopeOwners, versions, binding, lastAccount] = await Promise.all([
+async function readAccountRecords(db: InkOSDB) {
+  const [documents, folders, cursors, scopeOwners, binding, lastAccount] = await Promise.all([
     db.documents.toArray(), db.folders.toArray(), db.kv.where('key').startsWith(cursorPrefix).toArray(),
-    db.kv.where('key').startsWith(scopePrefix).toArray(), db.syncVersions.toArray(),
-    db.kv.get(legacyBindingKey), db.kv.get(lastAccountKey),
+    db.kv.where('key').startsWith(scopePrefix).toArray(), db.kv.get(legacyBindingKey),
+    db.kv.get(lastAccountKey),
   ]);
-  const last = typeof lastAccount?.value === 'string' ? lastAccount.value : fallback;
   const ownersByScope = new Map(scopeOwners.map(({ key, value }) => [key.slice(scopePrefix.length), String(value)]));
-  const legacyOwner = last || unknownOwner;
+  return { documents, folders, cursors, ownersByScope, binding,
+    lastAccount: typeof lastAccount?.value === 'string' ? lastAccount.value : undefined };
+}
+
+type AccountRecords = Awaited<ReturnType<typeof readAccountRecords>>;
+
+function legacyCursorDocumentOwners(cursors: AccountRecords['cursors'], ownersByScope: Map<string, string>, legacyOwner: string) {
   const documentOwners = new Map<string, string>();
-  const folderOwners = new Map<string, string>();
-  const documentIds = new Set(documents.map(({ id }) => id));
   for (const { key, value } of cursors) {
     const scope = key.slice(cursorPrefix.length);
     const owner = ownersByScope.get(scope) ?? legacyOwner;
-    if (documentIds.has(scope)) documentOwners.set(scope, owner);
+    documentOwners.set(scope, owner);
     if (!value || typeof value !== 'object') continue;
     const cursor = value as Record<string, unknown>;
     if (typeof cursor.workspaceId === 'string') documentOwners.set(cursor.workspaceId, owner);
@@ -292,6 +302,74 @@ async function tagLegacyRecords(db: InkOSDB, fallback?: string) {
       if (entries && typeof entries === 'object') for (const id of Object.keys(entries)) documentOwners.set(id, owner);
     }
   }
+  return documentOwners;
+}
+
+function accountFolderOwners(documents: CachedDocument[], folders: CachedFolder[], owners = new Map<string, string>()) {
+  for (const { folderId, ownerAccountId } of documents) {
+    if (folderId && ownerAccountId) owners.set(folderId, ownerAccountId);
+  }
+  if (owners.size) {
+    const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
+    for (const [id, owner] of owners) {
+      const parentId = foldersById.get(id)?.parentId;
+      if (parentId && !owners.has(parentId)) owners.set(parentId, owner);
+    }
+  }
+  return owners;
+}
+
+async function needsLegacyTagging(db: InkOSDB, { documents, folders, cursors, ownersByScope, binding }: AccountRecords): Promise<boolean> {
+  if (binding || cursors.some(({ key }) => !ownersByScope.has(key.slice(cursorPrefix.length)))) return true;
+  let byId: Map<string, CachedDocument> | undefined;
+  let cursorDocuments: Map<string, string> | undefined;
+  const unownedDocuments = new Set<string>();
+  for (const doc of documents) {
+    if (doc.ownerAccountId) continue;
+    unownedDocuments.add(doc.id);
+    if (doc.serverRevision != null || doc.remoteUpdatedAt != null || accountStates.has(doc.syncState)) return true;
+    if (doc.parentWorkspaceId) {
+      byId ??= new Map(documents.map((entry) => [entry.id, entry]));
+      if (byId.get(doc.parentWorkspaceId)?.ownerAccountId) return true;
+    }
+    if (cursors.length) {
+      cursorDocuments ??= legacyCursorDocumentOwners(cursors, ownersByScope, unknownOwner);
+      if (cursorDocuments.has(doc.id)) return true;
+    }
+  }
+  const unownedFolders = new Set(folders.filter((folder) => !folder.ownerAccountId).map(({ id }) => id));
+  if (unownedFolders.size) {
+    const folderOwners = accountFolderOwners(documents, folders);
+    if ([...unownedFolders].some((id) => folderOwners.has(id))) return true;
+    // A version can also associate an ownerless parent through a descendant folder.
+    const childFolders = new Map<string, string[]>();
+    for (const { id, parentId } of folders) {
+      if (!parentId) continue;
+      const children = childFolders.get(parentId) ?? [];
+      children.push(id);
+      childFolders.set(parentId, children);
+    }
+    for (const id of unownedFolders) {
+      for (const childId of childFolders.get(id) ?? []) unownedFolders.add(childId);
+    }
+  }
+  const candidateIds = [...new Set([...unownedDocuments, ...unownedFolders])];
+  if (!candidateIds.length) return false;
+  // Older records can carry ownership evidence only in version rows, even when marked local-only.
+  return (await db.syncVersions.where('documentId').anyOf(candidateIds).filter(({ key, documentId }) =>
+    !!documentId && (key.split(':', 2)[1] === 'folders' ? unownedFolders : unownedDocuments).has(documentId),
+  ).limit(1).count()) > 0;
+}
+
+async function ensureLegacyRecordsTagged(db: InkOSDB, records: AccountRecords, fallback?: string): Promise<void> {
+  const tagged = (await db.kv.get(legacyTaggedKey))?.value === true;
+  if (tagged && !await needsLegacyTagging(db, records)) return;
+  const { documents, folders, cursors, ownersByScope, binding, lastAccount } = records;
+  const last = lastAccount ?? fallback;
+  const legacyOwner = last || unknownOwner;
+  const documentOwners = legacyCursorDocumentOwners(cursors, ownersByScope, legacyOwner);
+  const folderOwners = new Map<string, string>();
+  const versions = await db.syncVersions.toArray();
   for (const { key, documentId } of versions) {
     if (!documentId) continue;
     const [scope, collection] = key.split(':');
@@ -318,18 +396,13 @@ async function tagLegacyRecords(db: InkOSDB, fallback?: string) {
   for (const doc of documents) {
     const owner = doc.parentWorkspaceId ? byId.get(doc.parentWorkspaceId)?.ownerAccountId : undefined;
     if (owner && !doc.ownerAccountId) { doc.ownerAccountId = owner; changed.push(doc); }
-    if (doc.folderId && doc.ownerAccountId) folderOwners.set(doc.folderId, doc.ownerAccountId);
   }
-  const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
-  for (const [id, owner] of folderOwners) {
-    const parentId = foldersById.get(id)?.parentId;
-    if (parentId && !folderOwners.has(parentId)) folderOwners.set(parentId, owner);
-  }
+  accountFolderOwners(documents, folders, folderOwners);
   const changedFolders = folders.filter((folder) => !folder.ownerAccountId && folderOwners.has(folder.id));
   for (const folder of changedFolders) folder.ownerAccountId = folderOwners.get(folder.id);
   if (changed.length) await db.documents.bulkPut(changed);
   if (changedFolders.length) await db.folders.bulkPut(changedFolders);
-  return { documents, folders, ownersByScope, cursors };
+  if (!tagged && !(binding && !last)) await db.kv.put({ key: legacyTaggedKey, value: true });
 }
 
 function lockMap(value: unknown): Record<string, true> {
@@ -340,23 +413,31 @@ function isLocked(locked: Record<string, true>, owner: string): boolean {
   return Object.keys(locked).some((key) => matchesAccountOwner(key, owner) || matchesAccountOwner(owner, key));
 }
 
-async function pinLegacyAccountRecords(db: InkOSDB, activeOwner?: string) {
+function legacyAccountPins({ documents, folders }: AccountRecords, syncOps: SyncOperation[], activeOwner?: string) {
   if (!activeOwner || isLegacyBareAccountId(activeOwner)) return;
   const isMatchingLegacy = (owner?: string | null) =>
     Boolean(owner && isLegacyBareAccountId(owner) && matchesAccountOwner(owner, activeOwner));
-  const ownedDocuments = await db.documents.filter((row) => matchesAccountOwner(row.ownerAccountId, activeOwner)).toArray();
-  const ownedFolders = await db.folders.filter((row) => matchesAccountOwner(row.ownerAccountId, activeOwner)).toArray();
-  const documentIds = new Set(ownedDocuments.map(({ id }) => id));
-  const folderIds = new Set(ownedFolders.map(({ id }) => id));
+  const documentIds = new Set(documents.filter((row) => matchesAccountOwner(row.ownerAccountId, activeOwner)).map(({ id }) => id));
+  const folderIds = new Set(folders.filter((row) => matchesAccountOwner(row.ownerAccountId, activeOwner)).map(({ id }) => id));
+  const pinnedDocuments = documents.filter((row) => isMatchingLegacy(row.ownerAccountId));
+  const pinnedFolders = folders.filter((row) => isMatchingLegacy(row.ownerAccountId));
+  const pinnedOps = syncOps.filter((op) => {
+    const owner = syncOperationOwner(op);
+    return owner ? isMatchingLegacy(owner) : (op.collection === 'folders' ? folderIds : documentIds).has(op.documentId);
+  });
+  if (pinnedDocuments.length || pinnedFolders.length || pinnedOps.length) {
+    return { activeOwner, pinnedDocuments, pinnedFolders, pinnedOps };
+  }
+}
+
+async function pinLegacyAccountRecords(db: InkOSDB, pins: ReturnType<typeof legacyAccountPins>): Promise<void> {
+  if (!pins) return;
+  const { activeOwner, pinnedDocuments, pinnedFolders, pinnedOps } = pins;
+  for (const row of [...pinnedDocuments, ...pinnedFolders, ...pinnedOps]) row.ownerAccountId = activeOwner;
   await Promise.all([
-    db.documents.bulkPut(ownedDocuments.filter((row) => isMatchingLegacy(row.ownerAccountId))
-      .map((row) => ({ ...row, ownerAccountId: activeOwner }))),
-    db.folders.bulkPut(ownedFolders.filter((row) => isMatchingLegacy(row.ownerAccountId))
-      .map((row) => ({ ...row, ownerAccountId: activeOwner }))),
-    db.syncOps.filter((op) => {
-      const owner = syncOperationOwner(op);
-      return owner ? isMatchingLegacy(owner) : (op.collection === 'folders' ? folderIds : documentIds).has(op.documentId);
-    }).modify({ ownerAccountId: activeOwner }),
+    pinnedDocuments.length ? db.documents.bulkPut(pinnedDocuments) : undefined,
+    pinnedFolders.length ? db.folders.bulkPut(pinnedFolders) : undefined,
+    pinnedOps.length ? db.syncOps.bulkPut(pinnedOps) : undefined,
   ]);
 }
 
@@ -365,30 +446,59 @@ function localWorkspaceIds() {
     document.syncState === 'local-only' && !document.ownerAccountId).map(({ id }) => id));
 }
 
-export async function prepareAccountCache(session: Session, db = personalInkDb): Promise<void> {
+async function readAccountCacheState(db: InkOSDB, records: AccountRecords, session: Session, accountId?: string) {
+  const { documents, folders, ownersByScope, cursors, lastAccount } = records;
+  const [lockedRow, syncOps] = await Promise.all([db.kv.get(lockedKey), db.syncOps.toArray()]);
+  const locked = lockMap(lockedRow?.value);
+  const owners = new Set<string>();
+  for (const doc of documents) if (doc.ownerAccountId) owners.add(doc.ownerAccountId);
+  for (const folder of folders) if (folder.ownerAccountId) owners.add(folder.ownerAccountId);
+  for (const { key } of cursors) {
+    owners.add(ownersByScope.get(key.slice(cursorPrefix.length)) ?? accountId ?? lastAccount ?? unknownOwner);
+  }
+  for (const op of syncOps) {
+    const owner = syncOperationOwner(op);
+    if (owner) owners.add(owner);
+  }
+  return {
+    cache: { documents, folders, syncOpsCount: syncOps.length },
+    lastAccountUpdate: accountId !== lastAccount ? accountId : undefined,
+    pins: legacyAccountPins(records, syncOps, accountId),
+    stale: session.authToken?.trim() ? [] : [...owners].filter((owner) => !isLocked(locked, owner)),
+    hasForeign: [...owners].some((owner) => !matchesAccountOwner(owner, accountId)),
+  };
+}
+
+export async function prepareAccountCache(session: Session, db = personalInkDb): Promise<PreparedAccountCache | undefined> {
   if (db !== personalInkDb) return;
   const accountId = authenticatedAccountId(session);
-  const { stale, hasForeign } = await db.transaction('rw', [db.documents, db.folders, db.kv, db.syncVersions, db.syncOps], async () => {
-    const { documents, folders, ownersByScope, cursors } = await tagLegacyRecords(db, accountId || session.accountId);
-    const locked = lockMap((await db.kv.get(lockedKey))?.value);
-    if (accountId) await db.kv.put({ key: lastAccountKey, value: accountId });
-    const owners = new Set([...documents, ...folders].flatMap(({ ownerAccountId }) => ownerAccountId ? [ownerAccountId] : []));
-    const last = (await db.kv.get(lastAccountKey))?.value;
-    for (const { key } of cursors) {
-      owners.add(ownersByScope.get(key.slice(cursorPrefix.length)) ?? (typeof last === 'string' ? last : unknownOwner));
-    }
-    await db.syncOps.each((op) => {
-      const owner = syncOperationOwner(op);
-      if (owner) owners.add(owner);
-    });
-    await pinLegacyAccountRecords(db, accountId);
-    return {
-      stale: session.authToken?.trim() ? [] : [...owners].filter((owner) => !isLocked(locked, owner)),
-      hasForeign: [...owners].some((owner) => !matchesAccountOwner(owner, accountId)),
-    };
+  const currentGeneration = generation;
+  const tables = [db.documents, db.folders, db.kv, db.syncOps, db.syncVersions];
+  const prepared = await db.transaction('r', tables, async () => {
+    if ((await db.kv.get(legacyTaggedKey))?.value !== true) return;
+    const records = await readAccountRecords(db);
+    if (await needsLegacyTagging(db, records)) return;
+    const result = await readAccountCacheState(db, records, session, accountId);
+    if (!result.lastAccountUpdate && !result.pins) return result;
   });
-  foreignCache = hasForeign;
-  for (const owner of stale) await purgeAccountLocalCache(owner, db, false);
+  if (currentGeneration !== generation) return;
+  // Re-read within the write transaction so migration cannot overwrite intervening edits.
+  const result = prepared ?? await db.transaction('rw', tables, async () => {
+    if (currentGeneration !== generation) return;
+    const records = await readAccountRecords(db);
+    await ensureLegacyRecordsTagged(db, records, accountId || session.accountId);
+    const next = await readAccountCacheState(db, records, session, accountId);
+    if (next.lastAccountUpdate) await db.kv.put({ key: lastAccountKey, value: next.lastAccountUpdate });
+    await pinLegacyAccountRecords(db, next.pins);
+    return next;
+  });
+  if (!result || currentGeneration !== generation) return;
+  foreignCache = result.hasForeign;
+  if (result.stale.length) {
+    for (const owner of result.stale) await purgeAccountLocalCache(owner, db, false);
+    return;
+  }
+  return result.cache;
 }
 
 async function clearBrowserAccountCache(ids: Set<string>, hashes: Set<string>, all: boolean) {
@@ -431,7 +541,9 @@ export async function purgeAccountLocalCache(accountId?: string | null, db = per
     store.discardPrivatePendingEdits(localIds);
   }
   const { ids, hashes, all } = await db.transaction('rw', db.tables, async () => {
-    const { documents, folders, ownersByScope, cursors } = await tagLegacyRecords(db, accountId || undefined);
+    const records = await readAccountRecords(db);
+    await ensureLegacyRecordsTagged(db, records, accountId || undefined);
+    const { documents, folders, ownersByScope, cursors } = records;
     const owns = (owner?: string | null) => Boolean(owner && (!accountId || matchesAccountOwner(owner, accountId) || owner === unknownOwner));
     const included = ({ ownerAccountId }: AccountOwned) => owns(ownerAccountId);
     const removed = documents.filter(included);
@@ -543,7 +655,8 @@ function storedEvent(value: string | null) {
 async function updateStoredSession(event: SignOut) {
   const db = personalInkDb;
   await db.transaction('rw', [db.kv, db.documents, db.folders, db.syncVersions, db.syncOps], async () => {
-    await tagLegacyRecords(db, event.accountId || undefined);
+    const records = await readAccountRecords(db);
+    await ensureLegacyRecordsTagged(db, records, event.accountId || undefined);
     if (event.disposition === 'keep-local') {
       const owns = (row: AccountOwned) => !row.ownerAccountId || matchesAccountOwner(row.ownerAccountId, event.accountId) || row.ownerAccountId === unknownOwner;
       const localDocuments = await db.documents.filter(owns).toArray();
@@ -590,7 +703,7 @@ async function updateStoredSession(event: SignOut) {
     }
     if (event.accountId && event.disposition !== 'keep-local') await db.kv.put({ key: lastAccountKey, value: event.accountId });
     if (event.disposition === 'keep-locked') {
-      await pinLegacyAccountRecords(db, event.accountId || undefined);
+      await pinLegacyAccountRecords(db, legacyAccountPins(records, await db.syncOps.toArray(), event.accountId || undefined));
       const locked = lockMap((await db.kv.get(lockedKey))?.value);
       await db.kv.put({ key: lockedKey, value: { ...locked, [event.accountId || unknownOwner]: true } });
     }
@@ -683,7 +796,7 @@ async function tryRefreshAccessToken(
 ): Promise<'failed' | 'transient' | string> {
   const base = session.serverUrl?.trim().replace(/\/+$/, '');
   const refreshToken = session.refreshToken?.trim();
-  const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const isNative = isTauriRuntime();
   if (!base || (!refreshToken && isNative)) return 'failed';
   if (activeRefresh) {
     return toRefreshOutcome(await activeRefresh);
@@ -900,7 +1013,7 @@ function revokeServerSession(session: Session): void {
   const token = session.authToken?.trim();
   const base = session.serverUrl?.trim().replace(/\/+$/, '');
   if (!base || typeof fetch !== 'function') return;
-  const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const isNative = isTauriRuntime();
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   const credentials: RequestCredentials = isNative ? 'omit' : 'include';
   if (token) {
