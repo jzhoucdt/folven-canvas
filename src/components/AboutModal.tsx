@@ -1,13 +1,16 @@
 import { ExternalLink } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { useI18n } from '../i18n';
 import { runtimeAdapter, type RuntimeInfo } from '../runtime/adapter';
 import { APP_VERSION } from '../runtime/appUpdater';
 import type { DesktopUpdaterController } from '../runtime/useDesktopUpdater';
+import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { BetaBadge } from './BetaBadge';
 import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
+import { GESTURE_GROUPS, HELP_MODAL_TABS, QUICK_START_CARDS, SHORTCUT_GROUPS, type HelpModalTab, type ShortcutEntry } from './helpCatalog';
 import { InkMark } from './LibraryView';
+import './aboutModal.css';
 
 export const libraries = [
   ['perfect-freehand', 'Steve Ruiz', 'MIT'],
@@ -43,7 +46,66 @@ export const libraries = [
   ['Model Context Protocol SDK', 'Anthropic / MCP contributors', 'MIT'],
 ] as const;
 
-export function AboutModal({ onClose, updater }: { onClose(): void; updater?: DesktopUpdaterController }) {
+function KeyCombo({ keys }: { keys: ShortcutEntry['keys'] }) {
+  const { t } = useI18n();
+  return keys.map((key) => {
+    const label = typeof key === 'string' ? key : t(key.label);
+    return <kbd key={typeof key === 'string' ? key : key.label} className="font-mono-tabular">{label}</kbd>;
+  });
+}
+
+export function ShortcutRow({ entry }: { entry: ShortcutEntry }) {
+  const { t } = useI18n();
+  return <div className="apple-row">
+    <dt>{t(entry.action)}</dt>
+    <dd>
+      <KeyCombo keys={entry.keys} />
+      {entry.altKeys && <>
+        <span className="ink-help-key-or">{t('help.keyOr')}</span>
+        <KeyCombo keys={entry.altKeys} />
+      </>}
+    </dd>
+  </div>;
+}
+
+function QuickStartPanel() {
+  const { t } = useI18n();
+  return <div className="ink-help-quickstart-grid">
+    {QUICK_START_CARDS.map((card) => <section key={card.title} className="apple-inset-card ink-help-quickstart-card">
+      <h3 className="ink-help-quickstart-title">{t(card.title)}</h3>
+      <p className="ink-help-quickstart-desc">{t(card.description)}</p>
+      <p className="ink-help-quickstart-tip">{t(card.tip)}</p>
+    </section>)}
+  </div>;
+}
+
+function ShortcutsPanel() {
+  const { t } = useI18n();
+  return SHORTCUT_GROUPS.map((group) => <section key={group.title}>
+    <h3 className="apple-group-caption">{t(group.title)}</h3>
+    <dl className="apple-inset-card ink-help-shortcut-list">
+      {group.items.map((entry) => <ShortcutRow key={entry.action} entry={entry} />)}
+    </dl>
+  </section>);
+}
+
+function GesturesPanel() {
+  const { t } = useI18n();
+  return GESTURE_GROUPS.map((group) => <section key={group.title}>
+    <h3 className="apple-group-caption">{t(group.title)}</h3>
+    <div className="apple-inset-card">
+      {group.items.map((item) => <div key={item.title} className="apple-row ink-help-gesture-row">
+        <div>
+          <h4 className="apple-row-title">{t(item.title)}</h4>
+          <p className="apple-row-desc">{t(item.description)}</p>
+        </div>
+        <span className="ink-help-gesture-trigger">{t(item.trigger)}</span>
+      </div>)}
+    </div>
+  </section>);
+}
+
+function AboutPanel({ updater }: { updater?: DesktopUpdaterController }) {
   const { t, isZh } = useI18n();
   const [runtime, setRuntime] = useState<RuntimeInfo>();
   useEffect(() => {
@@ -58,60 +120,99 @@ export function AboutModal({ onClose, updater }: { onClose(): void; updater?: De
     [t('settings.about.pdfEngine'), runtimeAdapter.pdfEngine === 'pdfium' ? 'PDFium' : 'PDF.js'],
     [t('settings.about.storageEngine'), runtimeAdapter.storageEngine === 'sqlite' ? 'SQLite' : 'IndexedDB'],
   ];
-  return <Dialog title={t('library.aboutTitle')} onClose={onClose} className="ink-about-dialog" subtitle={t('settings.about.edition')}>
-    <div className="grid gap-4 py-5 [--set-card:var(--lg-card-bg)]">
-      <section className="apple-inset-card grid gap-4 p-4">
-        <div className="flex items-center gap-3">
-          <InkMark size={42} />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <h3 className="font-display m-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-xl font-semibold tracking-tight">
-                <span className="inline-flex items-center gap-2 whitespace-nowrap">{t(isZh ? 'app.shortName' : 'app.fullName')} <BetaBadge /></span>
-                {isZh && <span>· Folven Canvas</span>}
-              </h3>
-              <span className="font-mono-tabular rounded-full bg-[var(--lg-well-bg)] px-2 py-0.5 text-[11px] text-[var(--ink-text-secondary)]">v{runtime?.version ?? APP_VERSION}</span>
-            </div>
-            <p className="apple-row-desc">{t('about.tagline')}</p>
+  return <>
+    <section className="apple-inset-card grid gap-4 p-4">
+      <div className="flex items-center gap-3">
+        <InkMark size={42} />
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h3 className="font-display m-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-xl font-semibold tracking-tight">
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">{t(isZh ? 'app.shortName' : 'app.fullName')} <BetaBadge /></span>
+              {isZh && <span>· Folven Canvas</span>}
+            </h3>
+            <span className="font-mono-tabular rounded-full bg-[var(--lg-well-bg)] px-2 py-0.5 text-[11px] text-[var(--ink-text-secondary)]">v{runtime?.version ?? APP_VERSION}</span>
           </div>
+          <p className="apple-row-desc">{t('about.tagline')}</p>
+          <p className="apple-row-desc">{t('settings.about.edition')}</p>
         </div>
-        <dl className="m-0 grid grid-cols-3 gap-2">
-          {specs.map(([label, value]) => <div key={label} className="min-w-0 rounded-[var(--r-well)] border-[0.5px] border-[var(--set-divider)] bg-[var(--lg-well-bg)] px-2.5 py-2 sm:px-3">
-            <dt className="text-[11px] font-medium text-[var(--ink-text-secondary)]">{label}</dt>
-            <dd className="font-mono-tabular m-0 mt-0.5 text-[12px] wrap-anywhere">{value}</dd>
-          </div>)}
-        </dl>
-      </section>
-      <p className="m-0 text-[12px] text-[var(--ink-text-secondary)]">{t('about.operator')}</p>
-      <DesktopUpdaterSection updater={updater} />
-      <div className="apple-inset-card px-4 py-3.5">
-        <p className="m-0 text-[12px] leading-relaxed text-[var(--ink-text-secondary)]">
-          {t('about.licenseModalBody')}
-        </p>
-        <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
-          {t('about.readLicense')}<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
-        </a>
       </div>
-      <section>
-        <h3 className="apple-group-caption">{t('about.upstream')}</h3>
-        <div className="apple-inset-card overflow-hidden">
-          <table className="w-full table-fixed border-collapse text-left text-[12px] wrap-anywhere">
-            <thead>
-              <tr className="border-b-[0.5px] border-[var(--set-divider)] bg-[var(--lg-well-bg)]">
-                <th scope="col" className="w-[30%] px-3 py-2 font-semibold">{t('about.colComponent')}</th>
-                <th scope="col" className="px-3 py-2 font-semibold">{t('about.colAuthor')}</th>
-                <th scope="col" className="w-[26%] px-3 py-2 font-semibold">{t('about.colLicense')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {libraries.map(([name, author, license]) => <tr key={name} className="border-b-[0.5px] border-[var(--set-divider)] align-top last:border-b-0">
-                <th scope="row" className="px-3 py-2 font-medium">{name}</th>
-                <td className="px-3 py-2 text-[var(--ink-text-secondary)]">{author}</td>
-                <td className="font-mono-tabular px-3 py-2 text-[11px] text-[var(--ink-text-secondary)]">{license}</td>
-              </tr>)}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <dl className="m-0 grid grid-cols-3 gap-2">
+        {specs.map(([label, value]) => <div key={label} className="min-w-0 rounded-[var(--r-well)] border-[0.5px] border-[var(--set-divider)] bg-[var(--lg-well-bg)] px-2.5 py-2 sm:px-3">
+          <dt className="text-[11px] font-medium text-[var(--ink-text-secondary)]">{label}</dt>
+          <dd className="font-mono-tabular m-0 mt-0.5 text-[12px] wrap-anywhere">{value}</dd>
+        </div>)}
+      </dl>
+    </section>
+    <p className="m-0 text-[12px] text-[var(--ink-text-secondary)]">{t('about.operator')}</p>
+    <DesktopUpdaterSection updater={updater} />
+    <div className="apple-inset-card px-4 py-3.5">
+      <p className="m-0 text-[12px] leading-relaxed text-[var(--ink-text-secondary)]">
+        {t('about.licenseModalBody')}
+      </p>
+      <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-[var(--fv-ink-primary)] no-underline hover:underline">
+        {t('about.readLicense')}<ExternalLink size={13} strokeWidth={1.5} aria-hidden="true" />
+      </a>
     </div>
+    <section>
+      <h3 className="apple-group-caption">{t('about.upstream')}</h3>
+      <div className="apple-inset-card overflow-hidden">
+        <table className="w-full table-fixed border-collapse text-left text-[12px] wrap-anywhere">
+          <thead>
+            <tr className="border-b-[0.5px] border-[var(--set-divider)] bg-[var(--lg-well-bg)]">
+              <th scope="col" className="w-[30%] px-3 py-2 font-semibold">{t('about.colComponent')}</th>
+              <th scope="col" className="px-3 py-2 font-semibold">{t('about.colAuthor')}</th>
+              <th scope="col" className="w-[26%] px-3 py-2 font-semibold">{t('about.colLicense')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {libraries.map(([name, author, license]) => <tr key={name} className="border-b-[0.5px] border-[var(--set-divider)] align-top last:border-b-0">
+              <th scope="row" className="px-3 py-2 font-medium">{name}</th>
+              <td className="px-3 py-2 text-[var(--ink-text-secondary)]">{author}</td>
+              <td className="font-mono-tabular px-3 py-2 text-[11px] text-[var(--ink-text-secondary)]">{license}</td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </>;
+}
+
+export function AboutModal({ onClose, updater, initialTab = 'about' }: {
+  onClose(): void;
+  updater?: DesktopUpdaterController;
+  initialTab?: HelpModalTab;
+}) {
+  const { t } = useI18n();
+  const [tab, setTab] = useState(initialTab);
+  const tabsetId = useId();
+  const panels: Record<HelpModalTab, ReactNode> = {
+    quickstart: <QuickStartPanel />,
+    shortcuts: <ShortcutsPanel />,
+    gestures: <GesturesPanel />,
+    about: <AboutPanel updater={updater} />,
+  };
+  return <Dialog title={t('help.title')} onClose={onClose} className="ink-about-dialog" subtitle={t('help.subtitle')}>
+    <div className="ink-help-tabs-wrap">
+      <LiquidSegmented<HelpModalTab>
+        stretch
+        className="ink-help-tabs"
+        tabsetId={tabsetId}
+        ariaLabel={t('help.tabs')}
+        value={tab}
+        onChange={setTab}
+        options={HELP_MODAL_TABS.map(({ value, label }) => ({ value, label: t(label) }))}
+      />
+    </div>
+    {HELP_MODAL_TABS.map(({ value }, index) => <div
+      key={value}
+      className="ink-help-panel"
+      id={`${tabsetId}-panel-${index}`}
+      role="tabpanel"
+      aria-labelledby={`${tabsetId}-tab-${index}`}
+      tabIndex={0}
+      hidden={tab !== value}
+    >
+      {tab === value && panels[value]}
+    </div>)}
   </Dialog>;
 }

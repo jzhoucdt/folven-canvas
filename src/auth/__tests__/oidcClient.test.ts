@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudAuthModal } from '../../components/CloudAuthModal';
@@ -13,6 +13,10 @@ vi.mock('../../store/useInkStore', () => ({
 }));
 vi.mock('../../sync/workspaceSync', () => ({ assertWorkspaceSyncAccount: assertAccount }));
 vi.mock('../../sync/localSafetySnapshot', () => ({ ensurePreCloudMergeSafetySnapshot: vi.fn(async () => undefined) }));
+vi.mock('../../db/accountSessionGuard', () => ({
+  notifyAccountSessionTokensUpdated: vi.fn(async () => undefined),
+  restoreAccountSessionGuard: vi.fn(async () => undefined),
+}));
 vi.mock('../../sync/ssoClient', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../sync/ssoClient')>(),
   applyVerifiedAccount: vi.fn(), refreshActiveSuiteProfile: vi.fn(),
@@ -69,7 +73,9 @@ describe('OIDC', () => {
     }));
   });
 
-  it('keeps local login available when the configured server changes or lacks OIDC', async () => {
+  it('keeps local login available when the configured server changes or lacks OIDC', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     request.mockImplementation(async (input) => {
       const pathname = new URL(String(input)).pathname;
       if (pathname === '/api/id/config') return new Response(null, { status: 404 });
@@ -79,15 +85,18 @@ describe('OIDC', () => {
     });
     const modal = () => createElement(CloudAuthModal, { onClose: vi.fn(), onSuccess: vi.fn() });
     const view = render(modal());
-    expect(await screen.findByRole('button', { name: /OIDC/ })).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(request).toHaveBeenCalledWith(window.location.origin + '/api/auth/oidc/config', expect.objectContaining({ method: 'GET' }));
+    expect(screen.getByRole('button', { name: /OIDC/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('radio', { name: '邮箱密码' }));
     expect(screen.getByLabelText('密码')).toBeTruthy();
     expect(screen.queryByLabelText('同步服务器')).toBeNull();
-    for (const [index, value] of ['/other', '/offline'].entries()) {
+    for (const value of ['/other', '/offline']) {
       settings.serverUrl = value;
       view.rerender(modal());
       expect(screen.queryByText(/OIDC/)).toBeNull();
-      await waitFor(() => expect(request.mock.calls.some(([input]) => String(input).includes(value))).toBe(true));
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(request).toHaveBeenCalledWith(window.location.origin + value + '/api/auth/oidc/config', expect.objectContaining({ method: 'GET' }));
       expect(screen.queryByText(/OIDC/)).toBeNull();
       expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.getByRole('button', { name: '登录' })).toBeTruthy();
@@ -117,5 +126,34 @@ describe('OIDC', () => {
     expect(assertAccount).toHaveBeenCalledBefore(save);
     expect(save).toHaveBeenCalledWith({ syncEnabled: true, serverUrl: base, authToken: 'session', accountId: 'account', syncMode: 'cloud' });
     expect(window.location.href).toBe(window.location.origin + '/');
+  });
+
+  it('reports blocked sessionStorage during authorize and callback reads', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    await expect(startOidcAuthorize(base, redirectUri)).rejects.toThrow(/会话存储/);
+    setItemSpy.mockRestore();
+
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    expect(() => consumeOidcRedirect(new URL(redirectUri + '?code=code&state=request-id'), 'web')).toThrow(/会话存储/);
+    getItemSpy.mockRestore();
+  });
+
+  it('does not fail a verified callback when sessionStorage cleanup is blocked', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    await startOidcAuthorize(base, redirectUri);
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Blocked cleanup', 'SecurityError');
+    });
+    const result = consumeOidcRedirect(new URL(redirectUri + '?code=code&state=request-id'), 'web');
+    expect(result.serverUrl).toBe(base);
+    expect(result.payload.codeVerifier).toBe(authorization.codeVerifier);
+    removeItemSpy.mockRestore();
   });
 });

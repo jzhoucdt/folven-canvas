@@ -27,7 +27,7 @@ describe('workspace cloud state data safety', () => {
     const { doc, blob, hash } = await source('document', 'cloud-only');
     const fetch = vi.fn().mockImplementation(async (url: string) => {
       if (url.includes('/url?')) return new Response('{}', { status: 404 });
-      if (url.endsWith(`/api/blobs/${hash}`)) return new Response(blob);
+      if (url.endsWith(`/api/blobs/${hash}?redirect=false`)) return new Response(blob);
       expect(await inkDb.blobs.get(hash)).toBeDefined();
       return new Response('{}');
     });
@@ -35,8 +35,8 @@ describe('workspace cloud state data safety', () => {
     await inkDb.syncOps.put(createSyncOperation('notes', doc.id, 'note', { id: 'note' }));
     await setWorkspaceLocalOnly(doc.id, config);
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-      `https://example.test/api/blobs/${hash}/url?ttl=1800&purpose=export`,
-      `https://example.test/api/blobs/${hash}`, 'https://example.test/api/workspaces/document/evict-cloud',
+      `https://example.test/api/blobs/${hash}/url?ttl=1800&purpose=view`,
+      `https://example.test/api/blobs/${hash}?redirect=false`, 'https://example.test/api/workspaces/document/evict-cloud',
     ]);
     expect((await inkDb.documents.get(doc.id))?.syncState).toBe('local-only');
     expect(await inkDb.syncOps.count()).toBe(0);

@@ -10,6 +10,7 @@ from .access_guard import AccessError
 from .cloud_storage_db import WORKSPACE_COLLECTIONS, WorkspaceInventory, blob_references
 from .collab_canvas import CanvasPrivacy
 from .services.collab_policy import explicit_role
+from .services.privacy_service import explicit_private_owner, has_private_canvas_marker
 
 
 DETACHED_DRAFT_SECONDS = 7 * 86400
@@ -40,13 +41,7 @@ def _canvas_items(value, collections, collection=None):
 
 
 def _has_private_marker(value):
-    if isinstance(value, dict):
-        if value.get('privateOwnerUserId') is not None or value.get('visibility') == 'private':
-            return True
-        return any(_has_private_marker(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_has_private_marker(child) for child in value)
-    return False
+    return has_private_canvas_marker(value)
 
 
 def _remap_canvas(value, ids, key=None):
@@ -128,7 +123,7 @@ class CollaborationDatabaseMixin:
                             namespace = row["ops_namespace"] or "personal"
                             namespace_id = row["namespace_id"] or row["owner"]
                             document_id = operation.get("documentId") or namespace_id
-                            private_owner = operation.get("privateOwnerUserId") or private_owners.get(document_id) or row["owner"]
+                            private_owner = explicit_private_owner(operation) or private_owners.get(document_id) or row["owner"]
                             run("""INSERT INTO private_canvas_operations
                                    (cursor, owner, document_id, ops_namespace, namespace_id)
                                    VALUES (?, ?, ?, ?, ?) ON CONFLICT (cursor) DO NOTHING""",
@@ -522,6 +517,7 @@ class CollaborationDatabaseMixin:
             return user not in users
 
         retired = []
+        rewritten = False
         for row, op in operations:
             filtered = privacy.filter_op(op, keep_private)
             if filtered is None:
@@ -537,6 +533,7 @@ class CollaborationDatabaseMixin:
                     run("DELETE FROM private_canvas_operations WHERE cursor = ?", (row['cursor'],))
                 run('UPDATE operations SET payload = ?, previous_value = ? WHERE cursor = ?',
                     (json.dumps(filtered), json.dumps(new_previous) if new_previous is not None else None, row['cursor']))
+                rewritten = True
         if retired:
             if self.postgres:
                 self._retire_operations(run, 'o.cursor = ANY(?)', (retired,))
@@ -556,12 +553,15 @@ class CollaborationDatabaseMixin:
             if entity in members and (cleaned := privacy.filter_snapshot(value, keep_snapshot_item)) != value:
                 run('UPDATE metadata SET payload = ? WHERE owner = ? AND kind = ? AND id = ?',
                     (json.dumps(cleaned), owner, collection, entity))
+                rewritten = True
         for row, state, extras in snapshots:
             cleaned = privacy.filter_snapshot(state, keep_snapshot_item)
             cleaned_extras = privacy.filter_snapshot(extras, keep_snapshot_item)
             if cleaned != state or cleaned_extras != extras:
                 self._rewrite_collab_snapshot(run, owner, row, cleaned, cleaned_extras)
         self._reconcile_workspace_blobs_indexed(run, owner)
+        if rewritten and not retired:
+            self.invalidate_share_blob_scopes(run)
         return drafts
 
     @staticmethod

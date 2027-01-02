@@ -339,6 +339,8 @@ describe('Wave 6 docking UI', () => {
   });
 
   it('renders a migrated document tab as a workspace canvas and writes to its original target', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
     const group = listAllGroups(saved().dockRoot!)[0];
     const workspace = { ...saved(), dockRoot: { ...group, activeTabId: 'legacy-notes', tabs: [
       ...group.tabs, { id: 'legacy-notes', kind: 'companion-notes' as const, scope: 'doc' as const, docId: workspaceId },

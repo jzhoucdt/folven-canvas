@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -10,6 +10,7 @@ import {
   computeGlisseDisplacementField,
   createGlisseRefractionMap,
   detectDefaultTier,
+  enterMotionLock,
   enterWritingLock,
   exitWritingLock,
   getGlassTelemetry,
@@ -39,6 +40,7 @@ vi.hoisted(() => {
 });
 
 afterEach(() => {
+  cleanup();
   resetWritingFreezeForTest();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -261,15 +263,23 @@ describe('Liquid Glass optical primitives', () => {
     expect(control.style.opacity).toBe('0.72');
   });
 
-  it('releases standalone glass motion after its settling window', () => {
+  it('handles glass motion and its settling window without mutating the root attribute', () => {
     vi.useFakeTimers();
-    pulseGlassMotion();
-    expect(document.documentElement.dataset.glassMotion).toBe('active');
-    vi.advanceTimersByTime(210);
-    expect(document.documentElement.dataset.glassMotion).toBeUndefined();
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {});
+    observer.observe(root, { attributeFilter: ['data-glass-motion'] });
+    try {
+      enterMotionLock();
+      pulseGlassMotion();
+      vi.advanceTimersByTime(210);
+      expect(root.hasAttribute('data-glass-motion')).toBe(false);
+      expect(observer.takeRecords()).toHaveLength(0);
+    } finally {
+      observer.disconnect();
+    }
   });
 
-  it('keeps both glass attributes and cached blur coverage through consecutive strokes', () => {
+  it('keeps the writing lock and cached blur coverage through consecutive strokes', () => {
     vi.useFakeTimers();
     const glass = document.createElement('div');
     glass.className = 'pane-tab-strip';
@@ -279,7 +289,7 @@ describe('Liquid Glass optical primitives', () => {
     observer.observe(document.documentElement, { attributeFilter: ['data-ink-lock', 'data-glass-motion'] });
     try {
       enterWritingLock();
-      expect(observer.takeRecords()).toHaveLength(2);
+      expect(observer.takeRecords().map(({ attributeName }) => attributeName)).toEqual(['data-ink-lock']);
       exitWritingLock();
       vi.advanceTimersByTime(850);
       pulseGlassMotion();
@@ -292,7 +302,7 @@ describe('Liquid Glass optical primitives', () => {
       expect(measure).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(1);
-      expect(observer.takeRecords()).toHaveLength(2);
+      expect(observer.takeRecords().map(({ attributeName }) => attributeName)).toEqual(['data-ink-lock']);
       expect(getGlassTelemetry().lockState).toBe('GLASS_LIVE');
       expect(measure).toHaveBeenCalledOnce();
     } finally {
@@ -341,7 +351,7 @@ describe('Liquid Glass optical primitives', () => {
   });
 
   it('keeps syncing transfer pill glass backdrop-filter and refraction intact', () => {
-    expect(transferPillSource).toMatch(/data-transfer-state="syncing"\]\s+\.transfer-pill-ring[^}]*isolation:\s*isolate/s);
+    expect(transferPillSource).toMatch(/\.transfer-pill-ring-layer\s+\.transfer-pill-ring[^}]*isolation:\s*isolate/s);
     expect(transferPillSource).not.toMatch(/data-transfer-state="syncing"[^}]*backdrop-filter:\s*none/s);
     expect(transferPillSource).not.toMatch(/data-transfer-state="syncing"[^}]*lg-refract-backdrop[^}]*opacity:\s*0/s);
   });

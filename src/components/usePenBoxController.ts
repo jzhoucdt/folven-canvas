@@ -26,9 +26,11 @@ export function useRadialWheelInput(
     const element = root.current;
     if (!enabled || !element) return;
     const consume = (event: Event, input: WheelInput) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[data-ink-pen-ui="wheel-guide"]')) return;
       event.preventDefault();
       event.stopPropagation();
-      latest.current(input, event.target instanceof Element ? event.target : null);
+      latest.current(input, target);
     };
     const native = (event: WheelEvent) => consume(event, event);
     const routed = (event: Event) => consume(event, (event as CustomEvent<WheelInput>).detail);

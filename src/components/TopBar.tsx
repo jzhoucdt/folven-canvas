@@ -11,6 +11,7 @@ import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore'
 import { getDockLayoutPreset, listAllTabs, type DockLayoutPreset } from '../store/dockLayout';
 import { addBoard, setWorkspaceDockPreset, showLibrary } from '../store/library';
 import type { SyncProgressState } from '../sync/syncProgress';
+import type { ManualSyncHandler } from '../sync/syncDisplay';
 import type { CanvasTargetId, InkDocument } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
@@ -50,7 +51,7 @@ interface TopBarProps {
   syncStatus?: string;
   syncDiagnostic?: string[];
   syncProgress?: SyncProgressState;
-  onSync?(): void;
+  onSync?: ManualSyncHandler;
   onCancelSync?(): void;
   onSyncForShare?: SyncBeforeShare;
   /** Attach a resource (PDF/PPTX/DOCX/Canvas) to the current workspace. Optional for backwards compatibility. */
@@ -153,7 +154,8 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
   const authToken = useInkStore((state) => state.workspaceSettings.authToken);
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
-  const exportAllowed = !isSharedWorkspace || allowForkExport;
+  const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
+  const exportAllowed = isCollabOwner || !isSharedWorkspace || allowForkExport;
   const share = useCollabStore((state) => doc && state.activeShareByWorkspace[doc.id]);
   const following = useCollabStore((state) => state.workspaceId === doc?.id && state.followingClientId !== null);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
@@ -397,7 +399,7 @@ export function TopBar({ zoom, onZoomChange, onFit, onOpen, onSettings, onCloudA
           {showOpenInDesktop && <MenuRow icon={Monitor} label={t('topbar.openInDesktop')} onClick={openInDesktop} />}
           <MenuRow icon={Maximize2} label={t('topbar.zenMode')} hint="Ctrl Shift \" onClick={() => setZen(true)} />
           <RecentDropdown menuRow />
-          <MenuRow icon={CircleHelp} label={t('topbar.about')} onClick={onAbout} />
+          <MenuRow icon={CircleHelp} label={t('help.title')} hint="?" onClick={onAbout} />
         </div>
       </Popover>
     </div>

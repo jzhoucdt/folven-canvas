@@ -15,11 +15,18 @@ function recordPaperDrawing(dpr: number) {
 }
 
 function createStubOffscreenCanvas() {
-  const created: Array<{ width: number; height: number; ctx: { fillStyle: string; fillRect: ReturnType<typeof vi.fn> } }> = [];
+  function recordTileDrawing() {
+    return {
+      fillStyle: '', strokeStyle: '', fillRect: vi.fn(),
+      beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), createPattern: vi.fn(() => ({})),
+    };
+  }
+  const created: Array<{ width: number; height: number; ctx: ReturnType<typeof recordTileDrawing> }> = [];
   class StubOffscreenCanvas {
     width: number;
     height: number;
-    private ctx = { fillStyle: '', fillRect: vi.fn() };
+    private ctx = recordTileDrawing();
     constructor(width: number, height: number) {
       this.width = width;
       this.height = height;
@@ -175,21 +182,56 @@ describe('createPaperSnapResolver', () => {
     expect(drawing.createPattern).toHaveBeenCalledTimes(1);
   });
 
-  it('renders dot-ruled with horizontal lines and one pattern fill for integer steps or one batched fill for fractional steps', () => {
+  it.each(['ruled', 'grid', 'dot-ruled'] as const)('fills %s from one cached tile across pans', (pattern) => {
     const { StubOffscreenCanvas, created } = createStubOffscreenCanvas();
     vi.stubGlobal('OffscreenCanvas', StubOffscreenCanvas);
-    vi.stubGlobal('Path2D', StubPath2D);
-
-    const config: PaperConfig = { pattern: 'dot-ruled', tone: 'kokuyo', spacing: 28, opacity: 0.85 };
+    const config: PaperConfig = { pattern, tone: 'kokuyo', spacing: 18, opacity: 0.85 };
     const { drawing, ctx } = recordPaperDrawing(2);
 
-    renderPaper(ctx, config, { x: -5, y: 11, zoom: 1 }, 2);
-    expect(drawing.stroke).toHaveBeenCalledTimes(1);
+    renderPaper(ctx, config, { x: 3.2, y: 4.7, zoom: 1 }, 2);
+    renderPaper(ctx, config, { x: -13.4, y: -27.8, zoom: 1 }, 2);
     expect(drawing.createPattern).toHaveBeenCalledTimes(1);
+    expect(ctx.fillStyle).toBe(drawing.createPattern.mock.results[0].value);
     expect(drawing.fillRect).toHaveBeenCalledTimes(2);
+    expect(drawing.translate).toHaveBeenNthCalledWith(1, pattern === 'ruled' ? 0 : 6, 9);
+    expect(drawing.translate).toHaveBeenNthCalledWith(2, pattern === 'ruled' ? 0 : 9, 16);
+    expect(drawing.fillRect).toHaveBeenLastCalledWith(pattern === 'ruled' ? -0 : -9, -16, 400, 320);
+    expect(drawing.stroke).not.toHaveBeenCalled();
     expect(drawing.fill).not.toHaveBeenCalled();
-    expect(created[0].ctx.fillRect).toHaveBeenCalledWith(0, 0, 2, 2);
 
+    const tile = created[0];
+    expect(tile.width).toBe(pattern === 'ruled' ? 1 : 36);
+    expect(tile.height).toBe(36);
+    expect(tile.ctx.fillRect).toHaveBeenNthCalledWith(1, 0, 0, tile.width, 36);
+    if (pattern === 'grid') {
+      expect(tile.ctx.moveTo.mock.calls).toEqual([[0, .5], [.5, 0]]);
+      expect(tile.ctx.lineTo.mock.calls).toEqual([[36, .5], [.5, 36]]);
+      expect(tile.ctx.stroke).toHaveBeenCalledTimes(1);
+    } else {
+      expect(tile.ctx.fillRect).toHaveBeenNthCalledWith(2, 0, 0, tile.width, 1);
+    }
+    if (pattern === 'dot-ruled') {
+      expect(tile.ctx.translate).toHaveBeenCalledWith(-1, -1);
+      expect(tile.ctx.fillRect).toHaveBeenLastCalledWith(1, 1, 36, 36);
+      expect(created[1].ctx.fillStyle).toBe('rgba(207,220,226,1)');
+      expect(created[1].ctx.fillRect).toHaveBeenCalledWith(0, 0, 2, 2);
+    }
+
+    const camera = { x: 0, y: 0, zoom: 1 };
+    renderPaper(ctx, { ...config, customLineColor: '#123456' }, camera, 2);
+    renderPaper(ctx, { ...config, opacity: 0.4 }, camera, 2);
+    renderPaper(ctx, { ...config, spacing: 24 }, camera, 2);
+    renderPaper(ctx, { ...config, customBgColor: '#112233' }, camera, 2);
+    expect(drawing.createPattern).toHaveBeenCalledTimes(5);
+    renderPaper(ctx, config, camera, 2);
+    expect(drawing.createPattern).toHaveBeenCalledTimes(5);
+  });
+
+  it('renders dot-ruled with one stroke and a batched dot fill at fractional steps', () => {
+    const { StubOffscreenCanvas } = createStubOffscreenCanvas();
+    vi.stubGlobal('OffscreenCanvas', StubOffscreenCanvas);
+    vi.stubGlobal('Path2D', StubPath2D);
+    const config = paper('dot-ruled');
     const fractional = recordPaperDrawing(1.5);
     renderPaper(fractional.ctx, config, { x: 3.8, y: 3.2, zoom: 1.25 }, 1.5);
     expect(fractional.drawing.stroke).toHaveBeenCalledTimes(1);
@@ -197,6 +239,23 @@ describe('createPaperSnapResolver', () => {
     expect(fractional.drawing.fillRect).toHaveBeenCalledTimes(1);
     expect(fractional.drawing.fill).toHaveBeenCalledTimes(1);
     expect(fractional.drawing.fill.mock.calls[0][0]).toBeInstanceOf(StubPath2D);
+  });
+
+  it.each(['ruled', 'grid', 'dot-ruled'] as const)('falls back to strokes for unsupported %s tiles', (pattern) => {
+    const { StubOffscreenCanvas, created } = createStubOffscreenCanvas();
+    vi.stubGlobal('OffscreenCanvas', StubOffscreenCanvas);
+    const config = paper(pattern);
+    const oversized = recordPaperDrawing(1);
+    renderPaper(oversized.ctx, config, { x: 0, y: 0, zoom: 25 }, 1);
+    expect(oversized.drawing.stroke).toHaveBeenCalledTimes(1);
+    expect(oversized.drawing.createPattern).not.toHaveBeenCalled();
+
+    const noTranslate = recordPaperDrawing(1);
+    (noTranslate.drawing as Record<string, unknown>).translate = undefined;
+    renderPaper(noTranslate.ctx, config, { x: 0, y: 0, zoom: 1 }, 1);
+    expect(noTranslate.drawing.stroke).toHaveBeenCalledTimes(1);
+    expect(noTranslate.drawing.createPattern).not.toHaveBeenCalled();
+    expect(created).toHaveLength(0);
   });
 
   it('falls back to a single batched fill when createPattern is unavailable or tile step exceeds the cap', () => {
@@ -239,6 +298,8 @@ describe('createPaperSnapResolver', () => {
   });
 
   it('preserves the world origin for offset artboards and excludes clipped rows', () => {
+    const { StubOffscreenCanvas } = createStubOffscreenCanvas();
+    vi.stubGlobal('OffscreenCanvas', StubOffscreenCanvas);
     const camera = { x: 7, y: -1, zoom: 1 };
     const artboard = { preset: 'custom', x: 20, y: 15, width: 100, height: 48 } as const;
     const config = paper('ruled');
@@ -248,6 +309,7 @@ describe('createPaperSnapResolver', () => {
     const snap = createPaperSnapResolver(config, camera, 1, artboard)!;
     expect(drawing.rect).toHaveBeenCalledWith(27.5, 14.5, 100, 48);
     expect(drawing.moveTo).toHaveBeenCalledWith(0, 27.5);
+    expect(drawing.createPattern).not.toHaveBeenCalled();
     expect(snap('y', { x: 27, y: 12 }, { x: 90, y: 12 })).toBe(28.5);
     expect(snap('y', { x: -40, y: 28 }, { x: -4, y: 28 })).toBeUndefined();
   });

@@ -45,7 +45,7 @@ function geometryForStroke(stroke: Stroke, zoom: number): HitGeometry {
   const geometry = prepareStrokeGeometry(stroke, geometryZoom);
   const centerline = geometry.centerline ?? geometry.points;
   const toPoints = (ring: number[][]) => ring.map(([x, y]) => ({ x, y }));
-  const flatToPoints = (ring: Float32Array): Point[] => {
+  const flatToPoints = (ring: Float32Array | Float64Array): Point[] => {
     const out = new Array<Point>(ring.length >>> 1);
     for (let i = 0; i < out.length; i++) out[i] = { x: ring[i * 2], y: ring[i * 2 + 1] };
     return out;

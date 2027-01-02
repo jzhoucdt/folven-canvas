@@ -4,7 +4,8 @@ import json
 from typing import Literal
 
 from server.app.services.acl_service import PermissionDeniedError
-from server.app.services.mcp_tokens import _limit_scope
+from server.app.services.mcp_tokens import limit_scope
+from server.app.services.privacy_service import is_layer_visible, is_private_layer
 
 from ..ink_store import (
     append_operations, create_workspace_snapshot, document_id_for_target, list_workspace_snapshots,
@@ -30,7 +31,7 @@ def query_permissions(
     with session() as (store, _):
         key = resourceId or workspaceId
         _, role, _ = store.sync_service.resource_access(store.execute, store.actor, resourceKind, key, workspaceId)
-        scopes = _limit_scope(store.actor.scope, role).split(",")
+        scopes = limit_scope(store.actor.scope, role).split(",")
         return {"workspaceId": workspaceId, "resourceKind": resourceKind, "resourceId": key,
                 "userId": store.actor.user_id, "role": role, "effectiveRole": role, "scopes": scopes}
 
@@ -55,11 +56,8 @@ def _restore(store, owner, workspace, payload):
     current_private_layers = {}
     for document in workspace.documents.values():
         for layer in document.get("layers", []):
-            if isinstance(layer, dict) and layer.get("visibility") == "private":
-                layer_owner = (layer.get("privateOwnerUserId") or layer.get("private_owner_user_id")
-                               or layer.get("ownerUserId") or layer.get("owner_user_id"))
-                if layer_owner != actor_id:
-                    current_private_layers.setdefault(document["id"], set()).add(layer.get("id"))
+            if isinstance(layer, dict) and is_private_layer(layer) and not is_layer_visible(layer, actor_id):
+                current_private_layers.setdefault(document["id"], set()).add(layer.get("id"))
     root_value = desired["documents", workspace.id][1]
     if current_private_layers.get(workspace.id):
         current_layers = {item.get("id"): item for item in workspace.root.get("layers", [])

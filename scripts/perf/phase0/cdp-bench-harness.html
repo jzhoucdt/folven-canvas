@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase 0 canvas benchmark</title>
+<style>
+  html, body { margin: 0; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+<canvas aria-label="Canvas benchmark viewport"></canvas>
+<script type="module">
+  import {
+    corpusLayout, corpusStrokeBounds, LAYERS, materializeCorpusStroke, streamCorpusBatches, streamCorpusMedia,
+  } from './corpus-generator.mjs';
+
+  const FRAME_COUNT = 72;
+  const HOME_PADDING = 64;
+  const canvas = document.querySelector('canvas');
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const query = new URLSearchParams(location.search);
+  const options = { count: Number(query.get('count')), seed: Number(query.get('seed')) };
+  const nextFrame = () => new Promise((done) => requestAnimationFrame(done));
+  const nextTask = () => globalThis.scheduler?.yield?.() ?? new Promise((done) => setTimeout(done, 0));
+  const longTasks = { count: 0, maxMs: 0, totalBlockingMs: 0 };
+  function recordLongTasks(entries) {
+    for (const { duration } of entries) {
+      longTasks.count += 1;
+      longTasks.maxMs = Math.max(longTasks.maxMs, duration);
+      longTasks.totalBlockingMs += Math.max(0, duration - 50);
+    }
+  }
+  const observer = new PerformanceObserver((list) => recordLongTasks(list.getEntries()));
+  let peakPageHeapBytes = 0;
+  function sampleHeap() {
+    peakPageHeapBytes = Math.max(peakPageHeapBytes, performance.memory.usedJSHeapSize);
+  }
+
+  function intersect(a, b) {
+    return a.maxX >= b.minX && a.maxY >= b.minY && a.minX <= b.maxX && a.minY <= b.maxY;
+  }
+
+  function rectBounds({ x, y, width, height }) {
+    return { minX: x, minY: y, maxX: x + width, maxY: y + height };
+  }
+
+  function mediaPaint({ type, x, y, width, height }) {
+    const colors = {
+      pageFrame: '#fffefa', clip: '#e9eff8', image: '#dae7ec', spatialLink: '#dce7f7', note: '#f7edd1',
+    };
+    ctx.fillStyle = colors[type];
+    ctx.fillRect(x, y, width, height);
+    if (type === 'pageFrame' || type === 'clip') {
+      ctx.beginPath();
+      ctx.strokeStyle = '#d6dce7';
+      ctx.lineWidth = 1;
+      for (let lineY = y + 52; lineY < y + height - 20; lineY += 38) {
+        ctx.moveTo(x + 32, lineY);
+        ctx.lineTo(x + width - 32, lineY);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function inkPaint({ brush, width, color, seed, points }) {
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    if (brush === 'pencil' || brush === 'watercolor' || brush === 'charcoal') {
+      ctx.globalAlpha = brush === 'pencil' ? 0.67 : 0.28;
+      ctx.beginPath();
+      for (let i = 0; i < points.length; i += 2) {
+        const { x, y, pressure, tiltX, tiltY } = points[i];
+        const radius = width * pressure * (0.32 + ((seed >>> (i % 24)) & 7) / 40);
+        const rotation = tiltX / 120;
+        ctx.moveTo(x + radius * Math.cos(rotation), y + radius * Math.sin(rotation));
+        ctx.ellipse(x, y, radius, radius * (1 - Math.abs(tiltY) / 150), rotation, 0, 2 * Math.PI);
+        ctx.closePath();
+      }
+      ctx.fill();
+      return;
+    }
+    ctx.globalAlpha = brush === 'highlighter' ? 0.27 : 0.9;
+    ctx.lineWidth = width * (0.6 + points[Math.floor(points.length / 2)].pressure / 2);
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+    ctx.stroke();
+  }
+
+  async function buildScene() {
+    const layout = corpusLayout(options);
+    const { chunkSize, chunksPerPage, pageColumns, pageStrideX, pageStrideY, wordsPerStroke } = layout;
+    const pageChunksX = pageStrideX - 1;
+    const pageChunksY = pageStrideY - 1;
+    const batchesByChunk = new Map();
+    const mediaByPage = new Map();
+    let strokeCount = 0;
+    let batchCount = 0;
+    let maxOversizedReach = HOME_PADDING;
+    let firstStrokeBounds;
+    for (const { firstStrokeIndex, records } of streamCorpusBatches({
+      ...options, mode: 'summary', batchSize: layout.strokesPerPage,
+    })) {
+      firstStrokeBounds ??= corpusStrokeBounds(records, 0, layout);
+      const byChunk = new Map();
+      for (let cursor = 0; cursor < records.length; cursor += wordsPerStroke) {
+        const id = records[cursor];
+        let offsets = byChunk.get(id);
+        if (!offsets) {
+          offsets = { normal: [], oversized: [] };
+          byChunk.set(id, offsets);
+        }
+        if (records[cursor + 1] & 64) {
+          offsets.oversized.push(cursor);
+          const page = Math.floor(id / chunksPerPage);
+          const local = id % chunksPerPage;
+          const homeX = (page % pageColumns * pageStrideX + local % pageChunksX) * chunkSize;
+          const homeY = (Math.floor(page / pageColumns) * pageStrideY +
+            Math.floor(local / pageChunksX)) * chunkSize;
+          const { minX, minY, maxX, maxY } = corpusStrokeBounds(records, cursor, layout);
+          maxOversizedReach = Math.max(maxOversizedReach,
+            homeX - minX, homeY - minY, maxX - homeX - chunkSize, maxY - homeY - chunkSize);
+        } else {
+          offsets.normal.push(cursor);
+        }
+        strokeCount += 1;
+      }
+      for (const [id, { normal, oversized }] of byChunk) {
+        const batch = {
+          firstStrokeIndex, records, normal: Uint16Array.from(normal), oversized: Uint16Array.from(oversized),
+        };
+        const chunk = batchesByChunk.get(id);
+        if (chunk) chunk.push(batch);
+        else batchesByChunk.set(id, [batch]);
+      }
+      batchCount += 1;
+      if (batchCount % 16 === 0) {
+        sampleHeap();
+        await nextTask();
+      }
+    }
+    for (const media of streamCorpusMedia(options)) {
+      media.bounds = rectBounds(media);
+      const page = mediaByPage.get(media.pageIndex);
+      if (page) page.push(media);
+      else mediaByPage.set(media.pageIndex, [media]);
+    }
+
+    let lastVisible = new Map();
+    function draw({ x, y, zoom }) {
+      const viewport = rectBounds({ x, y, width: canvas.width / zoom, height: canvas.height / zoom });
+      const visible = new Map();
+      const layerInk = LAYERS.map(() => []);
+      const minCx = Math.max(0, Math.floor((viewport.minX - maxOversizedReach) / chunkSize));
+      const minCy = Math.max(0, Math.floor((viewport.minY - maxOversizedReach) / chunkSize));
+      const maxCx = Math.min(pageColumns * pageStrideX - 2,
+        Math.floor((viewport.maxX + maxOversizedReach) / chunkSize));
+      const maxCy = Math.min(layout.pageRows * pageStrideY - 2,
+        Math.floor((viewport.maxY + maxOversizedReach) / chunkSize));
+      function collect(batch, offsets) {
+        for (const cursor of offsets) {
+          const index = batch.firstStrokeIndex + cursor / wordsPerStroke;
+          let stroke = lastVisible.get(index);
+          const bounds = stroke?.paddedBbox ?? corpusStrokeBounds(batch.records, cursor, layout);
+          if (!intersect(bounds, viewport)) continue;
+          stroke ??= materializeCorpusStroke(index, batch.records, cursor, layout);
+          visible.set(index, stroke);
+          layerInk[LAYERS.indexOf(stroke.layer)].push(stroke);
+        }
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#e9eaf0';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.setTransform(zoom, 0, 0, zoom, -x * zoom, -y * zoom);
+      for (let row = Math.floor(minCy / pageStrideY); row <= Math.floor(maxCy / pageStrideY); row += 1) {
+        for (let col = Math.floor(minCx / pageStrideX); col <= Math.floor(maxCx / pageStrideX); col += 1) {
+          for (const media of mediaByPage.get(row * pageColumns + col) ?? []) {
+            if (intersect(media.bounds, viewport)) mediaPaint(media);
+          }
+        }
+      }
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        for (let cx = minCx; cx <= maxCx; cx += 1) {
+          const localX = cx % pageStrideX;
+          const localY = cy % pageStrideY;
+          if (localX >= pageChunksX || localY >= pageChunksY) continue;
+          const page = Math.floor(cy / pageStrideY) * pageColumns + Math.floor(cx / pageStrideX);
+          const batches = batchesByChunk.get(page * chunksPerPage + localY * pageChunksX + localX);
+          if (!batches) continue;
+          const nearHome = intersect(viewport, rectBounds({
+            x: cx * chunkSize - HOME_PADDING, y: cy * chunkSize - HOME_PADDING,
+            width: chunkSize + 2 * HOME_PADDING, height: chunkSize + 2 * HOME_PADDING,
+          }));
+          for (const batch of batches) {
+            if (nearHome) collect(batch, batch.normal);
+            collect(batch, batch.oversized);
+          }
+        }
+      }
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const layer of layerInk) {
+        for (const stroke of layer) inkPaint(stroke);
+      }
+      lastVisible = visible;
+      return visible.size;
+    }
+    return { layout, strokeCount, firstStrokeBounds, draw };
+  }
+
+  function cameraAt(frame, layout) {
+    // Sweep three occupied rows, including cross-page pans and both zoom directions.
+    const sweep = Math.min(2, Math.floor(frame / 24));
+    const row = Math.floor(sweep * (layout.pageRows - 1) / 2);
+    const occupied = Math.min(layout.pageColumns, layout.pageCount - row * layout.pageColumns);
+    const phase = (frame % 24) / 23;
+    const pan = sweep % 2 === 0 ? phase : 1 - phase;
+    return {
+      x: 110 + pan * (Math.max(0, occupied - 1) * layout.pageStrideX * layout.chunkSize + 860),
+      y: row * layout.pageStrideY * layout.chunkSize + 125 + 1360 * phase,
+      zoom: 0.86 + 0.48 * Math.sin(phase * Math.PI),
+    };
+  }
+
+  function round(ms) {
+    return Number(ms.toFixed(3));
+  }
+
+  function percentile(sorted, proportion) {
+    const rank = (sorted.length - 1) * proportion;
+    const index = Math.floor(rank);
+    return round(sorted[index] + (sorted[Math.ceil(rank)] - sorted[index]) * (rank - index));
+  }
+
+  async function run() {
+    observer.observe({ type: 'longtask', buffered: true });
+    if (!performance.memory) throw new Error('Chromium did not expose performance.memory');
+    const { layout, strokeCount, firstStrokeBounds, draw } = await buildScene();
+    await nextFrame();
+    const firstInkStrokes = draw(cameraAt(0, layout)) || draw({
+      x: firstStrokeBounds.minX - 16, y: firstStrokeBounds.minY - 16, zoom: 1,
+    });
+    if (firstInkStrokes === 0) throw new Error('First paint did not draw any ink');
+    sampleHeap();
+    await nextFrame();
+    const coldLoadMs = round(performance.now());
+    const frames = [];
+    let precedingFrame = await nextFrame();
+    for (let frame = 0; frame < FRAME_COUNT; frame += 1) {
+      draw(cameraAt(frame, layout));
+      sampleHeap();
+      const next = await nextFrame();
+      frames.push(next - precedingFrame);
+      precedingFrame = next;
+    }
+    await nextTask();
+    recordLongTasks(observer.takeRecords());
+    observer.disconnect();
+    const sorted = frames.sort((a, b) => a - b);
+    window.phase0Benchmark = {
+      strokeCount,
+      firstInkStrokes,
+      coldLoadMs,
+      panZoomFrameMs: {
+        p50: percentile(sorted, 0.5),
+        p95: percentile(sorted, 0.95),
+        max: round(sorted.at(-1)),
+        frameCount: sorted.length,
+      },
+      longTasks: { ...longTasks, totalBlockingMs: round(longTasks.totalBlockingMs) },
+      peakPageHeapBytes,
+    };
+  }
+
+  run().catch((error) => { window.phase0Error = error.stack ?? String(error); });
+</script>
+</html>

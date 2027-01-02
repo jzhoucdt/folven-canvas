@@ -4,8 +4,10 @@ import { runtimeAdapter } from '../runtime/adapter';
 import { buildDesktopDeepLinkUrl } from '../runtime/deepLink';
 import { createCameraMotionController, type CameraMotionController } from '../canvas/cameraMotion';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canvasInteraction';
+import { isPresentationLocked } from '../canvas/collabViewport';
 import { getAccountGuardState, readPersonalAccountSettings, revokeAccountSession } from '../db/accountSessionGuard';
 import { WorkspaceOcrSubscription } from '../engine/workspaceOcr';
+import { useI18n, type MessageKey } from '../i18n';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import { useCollabStore } from '../store/collabStore';
 import { findGroup } from '../store/dockLayout';
@@ -38,6 +40,26 @@ function accountSettingsForShare() {
   return useCollabStore.getState().mode === 'guest'
     ? getGuestRoomAccountSettings()
     : useInkStore.getState().workspaceSettings;
+}
+
+function trustedTokenForServer(serverUrl: string, settings?: Partial<WorkspaceSettings>): string | undefined {
+  const token = settings?.authToken?.trim();
+  if (!token) return undefined;
+  const trustedServerUrl = settings?.serverUrl?.trim() || globalThis.location?.origin;
+  return isSameTrustedOrigin(serverUrl, trustedServerUrl) ? token : undefined;
+}
+
+function resolveInMemoryShareAuthToken(serverUrl: string): string | undefined {
+  if (getAccountGuardState() !== 'ready') return undefined;
+  return trustedTokenForServer(serverUrl, accountSettingsForShare())
+    ?? trustedTokenForServer(serverUrl, useInkStore.getState().workspaceSettings);
+}
+
+async function resolvePersistedShareAuthToken(serverUrl: string): Promise<string | undefined> {
+  if (getAccountGuardState() !== 'ready') return undefined;
+  const persisted = await readPersonalAccountSettings().catch(() => undefined);
+  if (getAccountGuardState() !== 'ready') return undefined;
+  return trustedTokenForServer(serverUrl, persisted);
 }
 
 interface SharedWorkspaceViewProps {
@@ -134,22 +156,29 @@ function ShareCard({ title, children, busy = false }: { title: string; children?
   </main>;
 }
 
-function ClosedRoom({ reason, onRetry }: { reason: string | null; onRetry(): void }) {
-  let title = '分享链接已失效';
-  let message = '这个房间已关闭。请向房主索取可用的分享链接。';
-  if (reason === 'revoked') {
-    title = '房主已停止分享';
-    message = '协作房间已关闭。需要继续查看时，请联系房主。';
-  } else if (reason === 'rotated') {
-    title = '分享链接已更新';
-    message = '房主重置了分享链接，请使用房主提供的新链接。';
-  } else if (reason === 'unauthorized') {
-    title = '房间验证已失效';
-    message = '请重新验证并进入协作房间。';
-  }
-  return <ShareCard title={title}>
-    <p className="shared-message" role="status">{message}</p>
-    {reason === 'unauthorized' && <LiquidPillButton variant="prominent" size="lg" className="shared-primary" onClick={onRetry}>重新进入</LiquidPillButton>}
+const closedRoomCopy = new Map<string, { title: MessageKey; message: MessageKey }>([
+  ['room_full', { title: 'collab.share.room_full.title', message: 'collab.share.room_full.message' }],
+  ['member_removed', { title: 'collab.share.member_removed.title', message: 'collab.share.member_removed.message' }],
+  ['link_closed', { title: 'collab.share.link_closed.title', message: 'collab.share.link_closed.message' }],
+  ['forbidden', { title: 'collab.share.forbidden.title', message: 'collab.share.forbidden.message' }],
+  ['payment-required', { title: 'collab.share.payment-required.title', message: 'collab.share.payment-required.message' }],
+  ['upgrade-required', { title: 'collab.share.upgrade-required.title', message: 'collab.share.upgrade-required.message' }],
+  ['revoked', { title: 'collab.share.revoked.title', message: 'collab.share.revoked.message' }],
+  ['rotated', { title: 'collab.share.rotated.title', message: 'collab.share.rotated.message' }],
+  ['unauthorized', { title: 'collab.share.unauthorized.title', message: 'collab.share.unauthorized.message' }],
+  ['expired', { title: 'collab.share.expired.title', message: 'collab.share.expired.message' }],
+  ['unavailable', { title: 'collab.share.unavailable.title', message: 'collab.share.unavailable.message' }],
+]);
+
+function ClosedRoom({ reason, allowForkExport, onRetry }: { reason: string | null; allowForkExport: boolean; onRetry(): void }) {
+  const { t } = useI18n();
+  const normalizedReason = reason?.split(':', 1)[0].trim() ?? '';
+  const copy = closedRoomCopy.get(normalizedReason) ?? closedRoomCopy.get('unavailable')!;
+  const message = normalizedReason === 'member_removed' && allowForkExport ? 'collab.share.removedWithCopy' : copy.message;
+  const canRetry = normalizedReason === 'room_full' || normalizedReason === 'unauthorized';
+  return <ShareCard title={t(copy.title)}>
+    <p className="shared-message" role="status">{t(message)}</p>
+    {canRetry && <LiquidPillButton variant="prominent" size="lg" className="shared-primary" onClick={onRetry}>{t('collab.share.rejoin')}</LiquidPillButton>}
   </ShareCard>;
 }
 
@@ -218,11 +247,12 @@ export function ForkWorkspaceButton({ workspaceId, title, serverUrl, shareToken,
   </LiquidPillButton>;
 }
 
-function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, allowForkExport, onOpenWorkspace }: {
+function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl, shareToken, shareSessionToken, onOpenWorkspace }: {
   doc: InkDocument; documents: InkDocument[]; loading: boolean; allowedResourceIds?: ReadonlySet<string> | null;
-  serverUrl: string; shareToken: string; shareSessionToken?: string; allowForkExport: boolean; onOpenWorkspace?: (workspaceId: string) => void;
+  serverUrl: string; shareToken: string; shareSessionToken?: string; onOpenWorkspace?: (workspaceId: string) => void;
 }) {
   const permission = useCollabStore((state) => state.permission);
+  const allowForkExport = useCollabStore((state) => state.allowForkExport);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
   const connectionStatus = useCollabStore((state) => state.connectionStatus);
   const mathNotice = useCollabStore((state) => state.mathServiceNotice);
@@ -279,9 +309,10 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
       element.removeEventListener('keydown', cancelDocZoom);
     };
   }, []);
-  const readOnly = loading || permission === 'view';
+  const { t } = useI18n();
+  const readOnly = loading || permission === 'view' || connectionStatus !== 'connected';
   const notice = operationNotice || status || (cooldown > 0 ? mathNotice?.message : undefined)
-    || (loading ? '正在载入共享墨迹…' : connectionStatus !== 'connected' ? '正在连接协作房间…' : undefined);
+    || (loading ? '正在载入共享墨迹…' : connectionStatus !== 'connected' ? t('collab.share.connecting') : undefined);
 
   function changePage(next: number): void {
     if (!pdf || !pageCount) return;
@@ -295,6 +326,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
   }, [activeTarget, setHydrationPriorityTarget]);
 
   function setZoom(next: number): void {
+    if (isPresentationLocked()) return;
     pauseFollow();
     const scale = Math.min(5, Math.max(0.1, next));
     if (isDocument && resourceDoc) {
@@ -352,6 +384,7 @@ function GuestWorkspace({ doc, documents, loading, allowedResourceIds, serverUrl
 }
 
 function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serverUrl: string; onOpenWorkspace?: (workspaceId: string) => void }) {
+  const { t } = useI18n();
   const [info, setInfo] = useState<ShareInfo>();
   const [nickname, setNickname] = useState(readNickname);
   const [password, setPassword] = useState('');
@@ -362,24 +395,47 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   const [joinedId, setJoinedId] = useState<string>();
   const [shareSessionToken, setShareSessionToken] = useState<string>();
   const [allowedResourceIds, setAllowedResourceIds] = useState<ReadonlySet<string> | null>(null);
-  const [roomClosed, setRoomClosed] = useState<{ reason: string | null }>();
+  const [roomClosed, setRoomClosed] = useState<{ reason: string | null; allowForkExport: boolean }>();
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [showStage1Progress, setShowStage1Progress] = useState(false);
   const [stage1Progress, setStage1Progress] = useState<ShareSkeletonProgress>({ loadedBytes: 0, totalBytes: 0, percent: 0 });
   const joinRequest = useRef<AbortController | null>(null);
   const leave = useRef<(() => void) | null>(null);
+  const resolvedAuthToken = useRef<string | undefined>(undefined);
   const cooldown = useCooldown(issue?.retryAt);
   const inGuestRoom = useCollabStore((state) => state.mode === 'guest' && state.shareToken === token);
   const closed = useCollabStore((state) => inGuestRoom && state.connectionStatus === 'closed');
   const closedReason = useCollabStore((state) => state.closedReason);
+  const allowForkExport = useCollabStore((state) => state.allowForkExport);
   const documents = useInkStore((state) => inGuestRoom && joinedId ? state.documents : noGuestDocuments);
+  const capacity = info?.maxParticipants ?? 0;
+  const isRoomFull = Boolean(info && capacity > 0 && info.activeCount >= capacity);
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchShareInfo(serverUrl, token, controller.signal, { prepareBundle: true }).then((result) => {
+    const authToken = resolveInMemoryShareAuthToken(serverUrl);
+    resolvedAuthToken.current = authToken;
+    const infoOptions = authToken ? { prepareBundle: true, authToken } : { prepareBundle: true };
+    void fetchShareInfo(serverUrl, token, controller.signal, infoOptions).then((result) => {
       if (!controller.signal.aborted) setInfo(result);
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setIssue(joinProblem(error, 'info'));
+      if (controller.signal.aborted) return;
+      const problem = joinProblem(error, 'info');
+      setIssue(problem);
+      if (!authToken && problem.kind === 'login_required' && getAccountGuardState() === 'ready') {
+        void resolvePersistedShareAuthToken(serverUrl).then((persistedToken) => {
+          if (controller.signal.aborted || !persistedToken) return;
+          resolvedAuthToken.current = persistedToken;
+          return fetchShareInfo(serverUrl, token, controller.signal, { prepareBundle: true, authToken: persistedToken }).then((result) => {
+            if (!controller.signal.aborted) {
+              setIssue(undefined);
+              setInfo(result);
+            }
+          });
+        }).catch((retryError: unknown) => {
+          if (!controller.signal.aborted) setIssue(joinProblem(retryError, 'info'));
+        });
+      }
     });
     return () => controller.abort();
   }, [serverUrl, token, reload]);
@@ -392,10 +448,13 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
 
   useEffect(() => {
     if (!closed || !joinedId) return;
-    setRoomClosed({ reason: closedReason });
+    setRoomClosed({ reason: closedReason, allowForkExport });
+    joinRequest.current?.abort();
+    joinRequest.current = null;
+    setJoining(false);
     leave.current?.();
     leave.current = null;
-  }, [closed, closedReason, joinedId]);
+  }, [allowForkExport, closed, closedReason, joinedId]);
 
   function retry(): void {
     setIssue(undefined);
@@ -409,7 +468,7 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   async function join(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const name = nickname.trim();
-    if (!info || !name || (info.requiresPassword && !password) || joining || joinRequest.current || cooldown > 0) return;
+    if (!info || isRoomFull || !name || (info.requiresPassword && !password) || joining || joinRequest.current || cooldown > 0) return;
     const controller = new AbortController();
     const { signal } = controller;
     joinRequest.current = controller;
@@ -423,11 +482,15 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
     let room: PreparedGuestRoom | undefined;
     let authenticatedSession: string | undefined;
     try {
-      authenticatedSession = info.requiresPassword ? (await unlockShare(serverUrl, token, password, signal)).sessionToken : undefined;
+      const authToken = resolveInMemoryShareAuthToken(serverUrl)
+        ?? (getAccountGuardState() === 'ready' ? resolvedAuthToken.current : undefined);
+      authenticatedSession = info.requiresPassword
+        ? (await (authToken ? unlockShare(serverUrl, token, password, signal, authToken) : unlockShare(serverUrl, token, password, signal))).sessionToken
+        : undefined;
       stage1Timer = window.setTimeout(() => setShowStage1Progress(true), 400);
-      const result = await fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, {
-        onStage1Progress(progress) { setStage1Progress(progress); },
-        async onSnapshot(bootstrap) {
+      const bundleCallbacks = {
+        onStage1Progress(progress: ShareSkeletonProgress) { setStage1Progress(progress); },
+        async onSnapshot(bootstrap: Parameters<typeof prepareGuestCollabRoom>[0]['bootstrap']) {
           window.clearTimeout(stage1Timer);
           setShowStage1Progress(false);
           setAllowedResourceIds(bootstrap.allowedResourceIds == null ? null : new Set(bootstrap.allowedResourceIds));
@@ -435,33 +498,36 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
             await room.replaceBootstrap(bootstrap);
             return;
           }
-          room = await prepareGuestCollabRoom({ serverUrl, token, sessionToken: authenticatedSession, nickname: name, bootstrap, signal,
+          room = await prepareGuestCollabRoom({ serverUrl, token, sessionToken: authenticatedSession, ...(authToken ? { authToken } : {}), nickname: name, bootstrap, signal,
             onSnapshotReady: () => setJoinedId(bootstrap.workspace.id),
           });
           if (signal.aborted) { room.leave(); return; }
           leave.current = room.leave;
         },
-        onSkeleton(skeleton) {
+        onSkeleton(skeleton: { cursor: number }) {
           if (!room || signal.aborted) return;
           setSkeletonEntered(true);
           room.connect(skeleton.cursor, 'bundle');
         },
-        onStage2Progress(progress) {
+        onStage2Progress(progress: Parameters<ReturnType<typeof useCollabStore.getState>['setHydration']>[0]) {
           useCollabStore.getState().setHydration(progress);
         },
-        onMeta(meta) { return room?.applyMetaChunk(meta); },
-        onTarget(target) {
+        onMeta(meta: unknown) { return room?.applyMetaChunk(meta); },
+        onTarget(target: Parameters<PreparedGuestRoom['hydrateTargetChunk']>[0]) {
           if (!room) throw new Error('The shared workspace has not been prepared');
           return room.hydrateTargetChunk(target);
         },
         getPriorityTarget() {
           return useCollabStore.getState().hydrationPriorityTargetId ?? undefined;
         },
-        onIncremental(ops) {
+        onIncremental(ops: Parameters<PreparedGuestRoom['applyIncremental']>[0]) {
           if (!room) throw new Error('共享工作区尚未就绪');
           return room.applyIncremental(ops);
         },
-      });
+      };
+      const result = await (authToken
+        ? fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, bundleCallbacks, authToken)
+        : fetchShareSkeletonBundle(serverUrl, token, authenticatedSession, signal, bundleCallbacks));
       if (signal.aborted) return;
       room?.connect(result.cursor, result.source);
       if (!result.skeleton) useCollabStore.getState().setHydration({ phase: 'idle', percent: 0, loadedBytes: 0,
@@ -487,12 +553,12 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
     setLoginModalOpen(true);
   }
 
-  if (roomClosed || (closed && joinedId)) return <ClosedRoom reason={roomClosed ? roomClosed.reason : closedReason} onRetry={retry} />;
+  if (roomClosed || (closed && joinedId)) return <ClosedRoom reason={roomClosed ? roomClosed.reason : closedReason}
+    allowForkExport={roomClosed?.allowForkExport ?? allowForkExport} onRetry={retry} />;
   const doc = joinedId ? documents.find(({ id }) => id === joinedId) : undefined;
   if (doc) return <CanvasInteractionProvider onOpenPdf={noop}>
     <GuestWorkspace doc={doc} documents={documents} loading={joining && !skeletonEntered} allowedResourceIds={allowedResourceIds}
-      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken}
-      allowForkExport={info?.allow_fork_export === true} onOpenWorkspace={onOpenWorkspace} />
+      serverUrl={serverUrl} shareToken={token} shareSessionToken={shareSessionToken} onOpenWorkspace={onOpenWorkspace} />
   </CanvasInteractionProvider>;
   if (issue?.kind === 'missing') return <ShareCard title="分享链接已失效"><p className="shared-message" role="status">{issue.message}</p></ShareCard>;
   if (issue?.kind === 'login_required') return <>
@@ -521,10 +587,16 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
   return <ShareCard title={info.title} busy={joining}>
     <div className="shared-card-meta">
       <SharePermissionBadge permission={info.permission} />
-      <span className="shared-online"><Users size={14} strokeWidth={1.5} aria-hidden="true" />{info.activeCount} 人在线</span>
+      <span className="shared-online" data-room-full={isRoomFull || undefined}>
+        <Users size={14} strokeWidth={1.5} aria-hidden="true" />
+        {t(capacity > 0 ? 'collab.share.onlineCapacity' : 'collab.share.online', { count: info.activeCount, capacity })}
+      </span>
       {info.requiresPassword && <span className="shared-online"><LockKeyhole size={13} strokeWidth={1.5} aria-hidden="true" />密码保护</span>}
     </div>
     <form className="shared-join-form" onSubmit={(event) => void join(event)}>
+      {isRoomFull && <p className="shared-join-issue" role="status">
+        {t('collab.share.capacityNotice')}
+      </p>}
       <label>昵称
         <input name="nickname" className="ink-glass-input" autoComplete="nickname" value={nickname} maxLength={32} required disabled={joining}
           placeholder="协作者看到的名字" onChange={(event) => setNickname(event.currentTarget.value)} />
@@ -537,15 +609,17 @@ function GuestShare({ token, serverUrl, onOpenWorkspace }: { token: string; serv
       </label>}
       {issue && <p className="shared-join-issue" id="shared-join-issue" role="alert">{issue.message}</p>}
       <LiquidPillButton type="submit" variant="prominent" size="lg" className="shared-primary"
-        disabled={joining || cooldown > 0 || !nickname.trim() || (info.requiresPassword && !password)}>
+        disabled={joining || cooldown > 0 || isRoomFull || !nickname.trim() || (info.requiresPassword && !password)}>
         {joining ? <><LoaderCircle className="shared-spinner" size={15} strokeWidth={1.5} aria-hidden="true" />正在进入…</>
+          : isRoomFull ? t('collab.share.room_full.title')
           : cooldown > 0 ? `${cooldown} 秒后可进入` : <>进入协作房间<ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" /></>}
       </LiquidPillButton>
+      {isRoomFull && <LiquidPillButton type="button" size="lg" className="shared-secondary" onClick={retry}>
+        {t('collab.share.checkCapacity')}
+      </LiquidPillButton>}
       {joining && showStage1Progress && !joinedId && <div className="shared-stage1-progress" role="status" aria-live="polite">
         <span>正在加载工作区 · {Math.max(0, Math.min(100, Math.round(stage1Progress.percent)))}%</span>
-        <span className="shared-stage1-track" aria-hidden="true">
-          <span style={{ width: `${Math.max(0, Math.min(100, stage1Progress.percent))}%` }} />
-        </span>
+        <progress className="shared-stage1-track" aria-hidden="true" max={100} value={stage1Progress.percent} />
       </div>}
     </form>
   </ShareCard>;

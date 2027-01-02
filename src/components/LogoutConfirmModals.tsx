@@ -1,4 +1,4 @@
-import { CloudUpload, FolderLock, ShieldAlert } from 'lucide-react';
+import { CloudUpload, FolderLock, Loader2, ShieldAlert } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { Dialog } from './Dialog';
@@ -170,10 +170,11 @@ export function LogoutConfirmModals(props: LogoutConfirmModalsProps) {
   </Dialog>;
 }
 
-export function SessionRevokedGate({ onLogin, onUseLocal, onQuit }: {
+export function SessionRevokedGate({ onLogin, onUseLocal, onQuit, loginPending = false }: {
   onLogin: () => void;
   onUseLocal?: () => void;
   onQuit?: () => void;
+  loginPending?: boolean;
 }) {
   const titleId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -189,7 +190,10 @@ export function SessionRevokedGate({ onLogin, onUseLocal, onQuit }: {
       <h1 ref={heading} id={titleId} tabIndex={-1}>登录已失效</h1>
       <p>请重新登录以访问你的工作区，或先回到仅本机模式。</p>
       <div className="ink-session-revoked-actions">
-        <LiquidPillButton size="lg" variant="prominent" onClick={onLogin}>重新登录</LiquidPillButton>
+        <LiquidPillButton size="lg" variant="prominent" onClick={onLogin} disabled={loginPending} aria-busy={loginPending || undefined}>
+          {loginPending && <Loader2 size={15} aria-hidden="true" className="ink-session-login-spinner" />}
+          {loginPending ? '正在准备登录…' : '重新登录'}
+        </LiquidPillButton>
         {onUseLocal && <LiquidPillButton size="lg" onClick={onUseLocal}>返回本机模式</LiquidPillButton>}
         {onQuit && <LiquidPillButton variant="ghost" onClick={onQuit}>退出应用</LiquidPillButton>}
       </div>
