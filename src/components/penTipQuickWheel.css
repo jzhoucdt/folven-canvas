@@ -1,0 +1,92 @@
+.ink-pen-tip-quick-wheel.lg-lens {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  width: min(var(--quick-wheel-diameter), 100dvw, 100dvh);
+  height: min(var(--quick-wheel-diameter), 100dvw, 100dvh);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  animation: ink-pen-tip-quick-wheel-enter 130ms var(--ease-fluid, ease-out) both;
+  user-select: none;
+  touch-action: none;
+}
+
+@keyframes ink-pen-tip-quick-wheel-enter {
+  from { opacity: 0; scale: 0.94; }
+  to { opacity: 1; scale: 1; }
+}
+
+.ink-pen-tip-quick-wheel-wedge {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 90ms ease-out, color 90ms ease-out;
+}
+
+.ink-pen-tip-quick-wheel-wedge[aria-pressed="true"] {
+  color: var(--accent, #5a4fd8);
+  background: color-mix(in srgb, var(--accent, #5a4fd8) 14%, transparent);
+}
+
+.ink-pen-tip-quick-wheel-wedge:is([data-hovered], :focus-visible),
+.ink-pen-tip-quick-wheel:not([data-flicking]) .ink-pen-tip-quick-wheel-wedge:hover {
+  color: var(--accent, #5a4fd8);
+  background: color-mix(in srgb, var(--accent, #5a4fd8) 24%, transparent);
+}
+
+.ink-pen-tip-quick-wheel-icon {
+  position: absolute;
+  left: var(--quick-wheel-icon-x);
+  top: var(--quick-wheel-icon-y);
+  width: 10%;
+  height: 10%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.ink-pen-tip-quick-wheel-color {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 12%;
+  height: 12%;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transform: translate(-50%, -50%);
+}
+
+.ink-pen-tip-quick-wheel-color > span {
+  width: 62%;
+  height: 62%;
+  border-radius: 50%;
+  background: var(--quick-wheel-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent);
+  transition: scale 90ms ease-out;
+}
+
+.ink-pen-tip-quick-wheel-color[aria-pressed="true"] > span {
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+
+.ink-pen-tip-quick-wheel-color:hover > span,
+.ink-pen-tip-quick-wheel-color:focus-visible > span { scale: 1.15; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-pen-tip-quick-wheel.lg-lens,
+  .ink-pen-tip-quick-wheel-wedge,
+  .ink-pen-tip-quick-wheel-color > span {
+    animation: none;
+    transition: none;
+  }
+  .ink-pen-tip-quick-wheel-color:hover > span,
+  .ink-pen-tip-quick-wheel-color:focus-visible > span { scale: 1; }
+}

@@ -3,6 +3,13 @@ import type { BBox } from '../types/ink';
 import { retainPdfPage } from './pdfPageLifetime';
 import { drawWithFallback } from './pdfRasterBackend';
 import { pdfRasterPool, PdfRasterPriority } from './pdfRasterPool';
+import { acquirePdfActivityLock } from './pdfTabHibernation';
+
+const documentIds = new WeakMap<PDFDocumentProxy, string>();
+
+export function registerPdfClipCaptureDocument(pdf: PDFDocumentProxy, docId: string) {
+  documentIds.set(pdf, docId);
+}
 
 export function computeClipCaptureScale(width: number, height: number, dpr: number): number {
   const target = Math.min(4, Math.max(3.5, Math.ceil((dpr || 1) * 2.5)));
@@ -24,6 +31,8 @@ export async function capturePdfRegionToDataUrl(pdf: PDFDocumentProxy, page: PDF
   const pixelWidth = Math.min(2800, Math.ceil(scaledWidth));
   const pixelHeight = Math.min(2800, Math.ceil(scaledHeight));
   const releasePage = retainPdfPage(page);
+  const docId = documentIds.get(pdf);
+  const releaseActivity = docId === undefined ? undefined : acquirePdfActivityLock(docId, 'clip-capture');
   try {
     signal.throwIfAborted();
     return await pdfRasterPool.schedule({
@@ -66,6 +75,10 @@ export async function capturePdfRegionToDataUrl(pdf: PDFDocumentProxy, page: PDF
       },
     }).promise;
   } finally {
-    releasePage();
+    try {
+      releasePage();
+    } finally {
+      releaseActivity?.();
+    }
   }
 }

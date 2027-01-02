@@ -1,17 +1,27 @@
 // @vitest-environment jsdom
-import { Children, isValidElement } from 'react';
+import 'fake-indexeddb/auto';
+import { act, Children, isValidElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
-import { buildAnswerStrokes } from '../../engine/handwrittenMath';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { inkDb } from '../../db/inkDb';
+import * as handwrittenMath from '../../engine/handwrittenMath';
+import { buildAnswerStrokes, detectTrailingEquals } from '../../engine/handwrittenMath';
 import { buildMathNoteResult, evaluateMathNote } from '../../engine/mathNotes';
 import type { MathResultFormat } from '../../engine/mathNotes';
+import { computePointsBBox } from '../../engine/spatialIndex';
+import { newDocument } from '../../store/library';
 import { resolveMathAutoMode } from '../../store/libraryState';
+import { useInkStore } from '../../store/useInkStore';
 import type { BBox, Stroke } from '../../types/ink';
+import { CanvasInteractionProvider } from '../canvasInteraction';
 import { emptySelection, getSelectionBounds } from '../geometry';
+import { InkCanvas } from '../InkCanvas';
 import { MathAnswerEditor } from '../MathAnswerEditor';
 import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer, MathAnswerConfirmation,
   toggleMathAnswerPreview } from '../mathAnswerBubble';
 import type { MathAnswerContext, ResolvedMathAnswer } from '../mathAnswerBubble';
+import * as strokeRenderer from '../strokeRenderer';
 
 const target = 'board:math';
 const context: MathAnswerContext = {
@@ -280,5 +290,201 @@ describe('math mode UX and integral eval handling', () => {
     expect(resolveMathAutoMode({ mathAutoMode: 'always', mathAutoEval: true })).toBe('always');
     expect(resolveMathAutoMode({ mathAutoMode: undefined as any, mathAutoEval: false })).toBe('off');
     expect(resolveMathAutoMode({ mathAutoMode: undefined as any, mathAutoEval: true })).toBe('silent-suggest');
+  });
+});
+
+describe('inline math actions on the canvas', () => {
+  const board = newDocument('board', 'Math actions', 'math');
+  const noop = () => undefined;
+  let mount: HTMLDivElement;
+  let root: Root;
+  let canvas: HTMLElement;
+  let timestamp: number;
+  const currentStrokes = () => useInkStore.getState().strokesByTarget[target];
+
+  function handwrittenStroke(id: string, coordinates: [number, number][]): Stroke {
+    const points = coordinates.map(([x, y], timestamp) => ({ x, y, pressure: .22, timestamp, tiltX: 0, tiltY: 0 }));
+    return { id, targetId: target, layerId: 'tool:gel', brush: context.brush, points, bbox: computePointsBBox(points),
+      pointerType: 'pen', cluster_id: null, createdAt: 0, updatedAt: 0, dirty: true };
+  }
+
+  function pointer(type: string, x: number, y: number) {
+    const event = new PointerEvent(type, {
+      pointerType: 'mouse', pointerId: 1, clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+      pressure: .5, bubbles: true, cancelable: true,
+    });
+    Object.defineProperty(event, 'timeStamp', { value: timestamp += 16 });
+    canvas.dispatchEvent(event);
+  }
+
+  function writeLine(fromX: number, toX: number, y: number) {
+    pointer('pointerdown', fromX, y);
+    pointer('pointermove', toX, y);
+    pointer('pointerup', toX, y);
+  }
+
+  async function suggest() {
+    await act(() => writeLine(54, 72, 16));
+    vi.mocked(strokeRenderer.drawStroke).mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(450));
+    const trigger = mount.querySelector<HTMLButtonElement>('button[data-math-state="trigger"]');
+    expect(trigger).not.toBeNull();
+    return trigger!;
+  }
+
+  function action(label: string) {
+    const button = mount.querySelector<HTMLButtonElement>(`[data-math-state="committed"] button[aria-label="${label}"]`);
+    expect(button).not.toBeNull();
+    return button!;
+  }
+
+  beforeEach(async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      return this.classList.contains('ink-active-canvas')
+        ? { canvas: this, resetTransform: noop, clearRect: noop, setTransform: noop }
+        : null;
+    } as HTMLCanvasElement['getContext']);
+    vi.spyOn(strokeRenderer, 'drawStroke').mockImplementation(noop);
+    vi.spyOn(handwrittenMath, 'resolveHandwrittenMathPipeline').mockResolvedValue({
+      answer: evaluateMathNote('1/2 + 1/3 ='), complexFallback: false, ocrAvailable: false,
+    });
+    await inkDb.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const state = useInkStore.getInitialState();
+    useInkStore.setState({ ...state, documents: [board], activeTabId: board.id, activeTool: 'gel', activeBrushPreset: context.brush,
+      workspaceSettings: { ...state.workspaceSettings, autoLearnHandwriting: false, mathResultFormat: 'exact' },
+      strokesByTarget: { [target]: [
+        handwrittenStroke('first-one', [[12, 1], [10, 24]]),
+        handwrittenStroke('plus-bar', [[20, 12], [35, 12]]),
+        handwrittenStroke('plus-stem', [[27, 4], [27, 20]]),
+        handwrittenStroke('second-one', [[47, 1], [45, 24]]),
+        handwrittenStroke('upper-equals', [[54, 8], [72, 8]]),
+      ] },
+    }, true);
+    mount = document.createElement('div');
+    document.body.append(mount);
+    root = createRoot(mount);
+    await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
+      <InkCanvas targetId={target} zoom={1} />
+    </CanvasInteractionProvider>));
+    canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
+    Object.assign(canvas, { setPointerCapture: noop, hasPointerCapture: () => true, releasePointerCapture: noop });
+    timestamp = 0;
+  });
+
+  afterEach(async () => {
+    await act(() => root.unmount());
+    vi.useRealTimers();
+    await useInkStore.getState().flushPersistence();
+    await inkDb.delete();
+    mount.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps the result out of the markup and only paints a ghost while hovered or focused', async () => {
+    const trigger = await suggest();
+    expect(trigger.classList.contains('ink-math-micro-trigger')).toBe(true);
+    expect(trigger.getAttribute('aria-label')).toBe('填入结果');
+    expect(trigger.title).toBe('填入结果');
+    expect(mount.innerHTML).not.toContain('5/6');
+    expect(mount.querySelector('.ink-math-result')).toBeNull();
+    expect(strokeRenderer.drawStroke).not.toHaveBeenCalled();
+
+    await act(() => trigger.dispatchEvent(new PointerEvent('pointerover', { pointerType: 'pen', bubbles: true })));
+    expect(strokeRenderer.drawStroke).toHaveBeenCalled();
+    await act(() => trigger.dispatchEvent(new PointerEvent('pointerout', { pointerType: 'pen', bubbles: true })));
+    vi.mocked(strokeRenderer.drawStroke).mockClear();
+    await act(() => trigger.focus());
+    expect(strokeRenderer.drawStroke).toHaveBeenCalled();
+    expect(currentStrokes()).toHaveLength(6);
+    expect(mount.innerHTML).not.toContain('5/6');
+  });
+
+  it.each(['write', 'Escape'])('dismisses an ignored suggestion on %s without accepting any answer strokes', async (action) => {
+    await suggest();
+    const before = currentStrokes();
+    await act(() => {
+      if (action === 'write') writeLine(160, 185, 60);
+      else canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(mount.querySelector('[data-math-state]')).toBeNull();
+    expect(currentStrokes().slice(0, before.length)).toEqual(before);
+    expect(currentStrokes()).toHaveLength(before.length + (action === 'write' ? 1 : 0));
+  });
+
+  it('commits inline with the source brush and baseline, swaps format, edits, and removes only the answer on undo', async () => {
+    const trigger = await suggest();
+    const original = currentStrokes();
+    const priorHistory = useInkStore.getState().undoByTarget[target]?.length ?? 0;
+    const equals = detectTrailingEquals(original, original.at(-1)!.id)!;
+    const expressionStrokes = vi.mocked(handwrittenMath.resolveHandwrittenMathPipeline).mock.calls[0][0].strokes;
+    const expected = buildAnswerStrokes('5/6', equals, original.at(-1)!.brush, target, 'tool:gel', {
+      expressionStrokes, seed: '1/2+1/3=5/6',
+    });
+    await act(() => trigger.click());
+    const accepted = currentStrokes().slice(original.length);
+    expect(useInkStore.getState().undoByTarget[target]).toHaveLength(priorHistory + 1);
+    expect(accepted).toHaveLength(expected.length);
+    expect(accepted.every(({ brush }) => brush.color === context.brush.color && brush.size === context.brush.size)).toBe(true);
+    expect(getSelectionBounds({ ...emptySelection, strokes: accepted })?.minX).toBeGreaterThan(equals.maxX);
+    expect(getSelectionBounds({ ...emptySelection, strokes: accepted })?.maxY)
+      .toBeCloseTo(getSelectionBounds({ ...emptySelection, strokes: expected })!.maxY, 0);
+    expect(mount.querySelector('[data-math-state="trigger"]')).toBeNull();
+    expect(action('忽略答案')).toBeTruthy();
+    const toggle = action('切换分数与小数格式');
+    await act(() => toggle.click());
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(currentStrokes().slice(original.length).map(({ id }) => id))
+      .not.toContain(accepted[0].id);
+
+    const decimalIds = currentStrokes().slice(original.length).map(({ id }) => id);
+    await act(() => action('编辑算式').click());
+    const editor = mount.querySelector<HTMLInputElement>('[data-math-state="committed"] input[aria-label="算式"]')!;
+    expect(editor).not.toBeNull();
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(editor, '2+3=');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = editor.form!;
+    await act(() => form.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true })));
+    const edited = currentStrokes().slice(original.length);
+    expect(edited.length).toBeGreaterThan(0);
+    expect(edited.some(({ id }) => decimalIds.includes(id))).toBe(false);
+    expect(mount.querySelector('.ink-math-sd')).toBeNull();
+    await act(() => action('撤销填入结果').click());
+    expect(currentStrokes()).toEqual(original);
+    expect(mount.querySelector('[data-math-state]')).toBeNull();
+  });
+
+  it('removes only the committed note when a result cannot be drawn with handwritten glyphs', async () => {
+    const exactText = String.raw`\alpha`;
+    vi.mocked(handwrittenMath.resolveHandwrittenMathPipeline).mockResolvedValueOnce({
+      answer: buildMathNoteResult({ expression: '1+1', exactText }), complexFallback: false, ocrAvailable: false,
+    });
+    const trigger = await suggest();
+    const original = currentStrokes();
+    expect(mount.innerHTML).not.toContain(exactText);
+    await act(() => trigger.click());
+    expect(useInkStore.getState().notesByTarget[target]?.map(({ content }) => content)).toEqual([exactText]);
+    expect(currentStrokes()).toEqual(original);
+    await act(() => action('撤销填入结果').click());
+    expect(useInkStore.getState().notesByTarget[target] ?? []).toEqual([]);
+    expect(currentStrokes()).toEqual(original);
+  });
+
+  it.each(['write', 'Escape', 'dismiss'])('keeps committed ink when the action pill closes on %s', async (actionName) => {
+    const trigger = await suggest();
+    await act(() => trigger.click());
+    const committed = currentStrokes();
+    await act(() => {
+      if (actionName === 'write') writeLine(240, 260, 70);
+      else if (actionName === 'dismiss') action('忽略答案').click();
+      else canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(mount.querySelector('[data-math-state]')).toBeNull();
+    expect(currentStrokes().slice(0, committed.length)).toEqual(committed);
   });
 });

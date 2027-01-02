@@ -26,7 +26,7 @@ import { formatCanvasError } from '../sync/formatCanvasError';
 import { createSyncClient, normalizeSyncUrl, type SyncConfig } from '../sync/syncClient';
 import { clearActiveSuiteProfile } from '../sync/ssoClient';
 import { abortAccountWorkspaceSync, countPendingAccountSyncOps, listWorkspaceSnapshots, restoreWorkspaceSnapshot, saveWorkspaceSnapshot, type WorkspaceSnapshotMetadata } from '../sync/workspaceSync';
-import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAction, StylusSettings, WorkspaceSettings } from '../types/ink';
+import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAction, StylusQuickWheelButton, StylusSettings, WorkspaceSettings } from '../types/ink';
 import { getOpticalTier, mountSpringLens, setOpticalTier, subscribeGlassTelemetry } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
@@ -442,6 +442,14 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       <Toggle label={t('settings.input.singleKeyShortcuts')}
         desc={t('settings.input.singleKeyShortcutsDesc')}
         checked={allowsSingleKeyShortcuts(settings)} change={(singleKeyShortcutsEnabled) => setSettings({ singleKeyShortcutsEnabled })} />
+      <Row label={t('settings.input.quickWheelShortcut')} desc={t('settings.input.quickWheelShortcutDesc')}>
+        <Select label={t('settings.input.quickWheelShortcut')} value={stylus.quickWheelShortcutKey ?? 'KeyQ'}
+          options={[
+            { value: 'KeyQ', label: 'Q' },
+            { value: 'KeyG', label: 'G' },
+            { value: 'none', label: t('settings.input.quickWheelOff') },
+          ]} change={(quickWheelShortcutKey) => setStylus({ quickWheelShortcutKey })} />
+      </Row>
     </Section>
     <Section title={t('settings.input.pressureSection')}>
       <Row label={t('settings.input.pressurePreset')} desc={t('settings.input.pressurePresetDesc')}>
@@ -474,6 +482,14 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         checked={magneticSnapEnabled} change={setMagneticSnapEnabled} />
     </Section>
     <Section title={t('settings.input.buttonsSection')}>
+      <Row label={t('settings.input.quickWheelStylusButton')} desc={t('settings.input.quickWheelStylusButtonDesc')}>
+        <Select<StylusQuickWheelButton> label={t('settings.input.quickWheelStylusButton')} value={stylus.stylusQuickWheelButton ?? 'none'}
+          options={[
+            { value: 'none', label: t('settings.input.quickWheelOff') },
+            { value: 'barrel1', label: t('settings.input.sideButton1') },
+            { value: 'barrel2', label: t('settings.input.sideButton2') },
+          ]} change={(stylusQuickWheelButton) => setStylus({ stylusQuickWheelButton })} />
+      </Row>
       {hardwareControls.map(([key, labelKey, descKey]) => {
         const label = t(labelKey);
         return <Row key={key} label={label} desc={t(descKey)}>

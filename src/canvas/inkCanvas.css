@@ -104,30 +104,77 @@
   position: absolute;
   left: 0;
   top: 0;
+  width: 0;
+  height: 0;
   contain: layout style;
   pointer-events: none;
-  border: 1px solid #17181b;
-  background: color-mix(in srgb, var(--nib-ink, #17181b) var(--nib-fill-opacity, 16%), transparent);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.96), 0 0 0 2px rgba(18, 19, 22, 0.78), 0 1px 4px rgba(0, 0, 0, 0.28);
-  border-radius: 50%;
-  visibility: hidden;
-}
-.ink-nib::after {
-  position: absolute;
-  inset: -3px;
-  border: 1px solid rgba(20, 21, 24, 0.55);
-  border-radius: inherit;
-  content: "";
   opacity: 0;
+  --nib-ink: #17181b;
+  --nib-fill-opacity: 1;
+  --nib-ring-scale: 1;
+  --nib-tip-scale: 1;
+  --nib-pressure-scale: 1;
+}
+.ink-canvas[data-nib-visible="true"] > .ink-nib { opacity: var(--nib-hover-opacity, 1); }
+.ink-nib-ring, .ink-nib-core, .ink-nib-halo {
+  position: absolute;
+  border-radius: 50%;
   pointer-events: none;
 }
-.ink-nib-locate::after { animation: ink-nib-locate 350ms ease-out; }
-@keyframes ink-nib-locate {
-  0% { transform: scale(0.72); opacity: 0.65; }
-  100% { transform: scale(2.2); opacity: 0; }
+.ink-nib-ring, .ink-nib-core {
+  top: -4px;
+  left: -4px;
+  width: 8px;
+  height: 8px;
+}
+.ink-nib-ring {
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--nib-ink) 52%, #17181b);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.88);
+  transform: scale(var(--nib-ring-scale));
+  transition: transform 180ms cubic-bezier(0.22, 0.85, 0.26, 1), opacity 140ms ease-out;
+}
+.ink-nib-core {
+  background: var(--nib-ink);
+  opacity: var(--nib-fill-opacity);
+  transform: scale(var(--nib-tip-scale));
+}
+.ink-nib[data-nib-tool="highlighter"] .ink-nib-ring { border-style: dashed; }
+.ink-nib[data-nib-tool="eraser"] .ink-nib-core { opacity: 0.18; }
+.ink-nib-halo {
+  top: -16px;
+  left: -16px;
+  width: 32px;
+  height: 32px;
+  background: radial-gradient(circle, transparent 25%, color-mix(in srgb, var(--nib-ink) 20%, transparent) 65%, transparent 74%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.58);
+  transform: scale(0.6);
+  opacity: 0;
+  transition: transform 230ms cubic-bezier(0.22, 0.85, 0.26, 1), opacity 180ms ease-out;
+}
+.ink-nib[data-nib-state="writing"] .ink-nib-ring {
+  transform: scale(calc(var(--nib-ring-scale) * 0.4));
+  opacity: 0;
+  transition: none;
+}
+.ink-nib[data-nib-state="writing"] .ink-nib-core {
+  opacity: calc(var(--nib-fill-opacity) * 0.25);
+  transform: scale(calc(var(--nib-tip-scale) * var(--nib-pressure-scale)));
+}
+.ink-nib[data-nib-state="writing"] .ink-nib-halo {
+  opacity: 0;
+  transition: none;
+}
+.ink-nib[data-nib-state="writing"][data-nib-tool="eraser"] .ink-nib-core { opacity: 0.1; }
+.ink-nib[data-nib-state="locate"] .ink-nib-ring {
+  transform: scale(calc(var(--nib-ring-scale) * 1.25));
+}
+.ink-nib[data-nib-state="locate"] .ink-nib-halo {
+  transform: scale(calc(1 + var(--nib-ring-scale) * 0.24));
+  opacity: 0.9;
 }
 @media (prefers-reduced-motion: reduce) {
-  .ink-nib-locate::after { animation-duration: 1ms; }
+  .ink-nib-ring, .ink-nib-halo { transition: none; }
 }
 .ink-canvas[data-nib-visible="true"] { cursor: none; }
 .ink-canvas .ink-canvas-pill {
@@ -251,6 +298,39 @@
 .ink-math-answer[data-placement="right"] { transform: translate(0, -50%); }
 .ink-math-answer[data-placement="above"] { transform: translate(0, -100%); }
 .ink-math-answer[data-placement="below"] { transform: none; }
+.ink-canvas .ink-math-micro-trigger {
+  justify-content: center;
+  gap: 2px;
+  width: 32px;
+  height: 23px;
+  padding: 0;
+  border: 1px solid var(--lg-outer-border);
+  color: var(--text-secondary);
+  font: 600 12px var(--font-mono);
+  cursor: pointer;
+}
+.ink-canvas .ink-math-micro-trigger:is(:hover, :focus-visible) {
+  color: var(--text-primary);
+}
+.ink-canvas .ink-math-answer[data-math-state="committed"]:not([data-editing]) {
+  gap: 2px;
+  padding: 2px 4px;
+}
+.ink-math-answer[data-math-state="committed"]:not([data-editing]) .ink-math-edit {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ink-math-micro-trigger,
+  .ink-math-answer[data-math-state="committed"] {
+    animation: ink-math-pill-reveal 140ms ease-out;
+  }
+  @keyframes ink-math-pill-reveal {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+}
 .ink-math-answer[data-kind="complex-fallback"] {
   border-color: var(--accent-ring);
 }

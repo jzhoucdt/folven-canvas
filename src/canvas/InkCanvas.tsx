@@ -25,6 +25,9 @@ import { autoLayerIdForBrush, autoLayerIdForStroke, isWritableLayer, resolveManu
 import { documentIdForTarget } from '../sync/syncClient';
 import { strokeFadeOpacity, WorkspaceSyncContext } from '../sync/workspaceSyncUiState';
 import { MarkdownNoteLayer } from '../components/MarkdownNoteLayer';
+import { PenTipQuickWheel } from '../components/PenTipQuickWheel';
+import { buildPenTipQuickWheelModel, clampQuickWheelCenter, QUICK_WHEEL_INNER_DEADZONE, QUICK_WHEEL_OUTER_MAX,
+  QUICK_WHEEL_RADIUS, resolveQuickWheelHover, type PenTipQuickWheelColor, type PenTipQuickWheelSlot } from '../components/penTipQuickWheelModel';
 import { SpatialLinkLayer } from '../components/SpatialLinkLayer';
 import { regionAroundPoint, useSpatialLinkContext } from '../components/spatialLinkContext';
 import { PageFrameCard } from '../pdf/PageFrameCard';
@@ -52,13 +55,14 @@ import { CanvasEntitySpatialIndex } from './canvasEntitySpatialIndex';
 import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
-import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
+import { advancePenCursor, computeHoverOpacity, computeWritingTipScale, createPenCursorTracker, settlePenCursor,
+  type PenCursorState, type PenCursorTool } from './penCursorState';
 import { createCanvasImage, copySelection, getSelectionRenderBounds, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, SELECTION_COPY_PADDING,
   type SelectionSubstrate } from './clipboard';
 import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
 import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
-import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
+import { allowsSingleKeyShortcuts, isEditing, isShortcutBlocked, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay } from './CollabOverlay';
 import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
 import { canvasViewport, fitCanvasViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useFollowCamera } from './collabViewport';
@@ -69,8 +73,8 @@ import { hitInkStrokeColor, inkHitRadius, registerInkColorSampler } from './inkE
 import { appendLaserPoint, paintLaserTrails, type LaserTrail } from './laserTrail';
 import { LiveInkLayer } from './liveInk';
 import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer, DismissMathAnswerButton,
-  MathAnswerConfirmation, toggleMathAnswerPreview } from './mathAnswerBubble';
-import type { MathAnswer, MathAnswerContext, ResolvedMathAnswer } from './mathAnswerBubble';
+  MathAnswerConfirmation, MathAnswerMicroTrigger, MathAnswerPostCommit, toggleMathAnswerPreview } from './mathAnswerBubble';
+import type { MathAnswer, MathAnswerContext, MathAnswerOutputIds, ResolvedMathAnswer } from './mathAnswerBubble';
 import { handwrittenMathOptions, MathAnswerEditor } from './MathAnswerEditor';
 import { notePlacementOnPaper } from './notePaper';
 import { isPalmRejectionActive, TouchNavigation } from './palmRejection';
@@ -93,6 +97,22 @@ import { CanvasPaneOffscreenContext } from './canvasPaneVisibility';
 import { beginSelectionWheelEdit, computeWheelZoomScale, endSelectionWheelEdit, getLastPointerState, normalizeWheelDelta,
   resolveZoomAnchor, ROUTED_WHEEL_EVENT, type PointerPosition, type WheelInput } from './wheelRouter';
 import './inkCanvas.css';
+
+type QuickWheelInput = { kind: 'key'; code: string; startedAt: number } | { kind: 'barrel' | 'click' };
+type QuickWheelView = ReturnType<typeof buildPenTipQuickWheelModel> & { center: Point };
+type QuickWheelSession = QuickWheelView & {
+  input: QuickWheelInput;
+  origin: Point;
+  pointer: Point;
+  hovered: PenTipQuickWheelSlot | null;
+};
+type QuickWheelBarrel = { pointerId: number; button: 1 | 2 };
+let hoveredQuickWheelCanvas: HTMLDivElement | null = null;
+let openQuickWheelCanvas: HTMLDivElement | null = null;
+
+function isQuickWheelTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('[data-pen-tip-quick-wheel]'));
+}
 
 function zeroDomCanvas(canvas: HTMLCanvasElement | null | undefined): void {
   if (!canvas) return;
@@ -501,6 +521,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return () => window.removeEventListener('keydown', cancel, true);
   }, [reboxMode]);
   const root = useRef<HTMLDivElement>(null);
+  const [quickWheel, setQuickWheel] = useState<QuickWheelView | null>(null);
+  const quickWheelRef = useRef<QuickWheelSession | null>(null);
+  const quickWheelSurface = useRef<HTMLElement>(null);
+  const latestQuickWheelPoint = useRef<Point | null>(null);
+  const quickWheelBarrel = useRef<QuickWheelBarrel | null>(null);
+  const [capturingQuickWheelBarrel, setCapturingQuickWheelBarrel] = useState(false);
   const objectWorldElements = useRef<NodeListOf<HTMLElement> | null>(null);
   const objectWorldChildCount = useRef(0);
   const refreshObjectWorldElements = useCallback(() => {
@@ -526,21 +552,65 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const overlayBackingSizeRef = useRef({ width: 1, height: 1 });
   const selectionProxy = useRef<SelectionProxy | null>(null);
   const nib = useRef<HTMLDivElement>(null);
-  const nibLocate = useRef(createNibLocateState());
-  const lastNibRippleAt = useRef(Number.NEGATIVE_INFINITY);
+  const nibCursor = useRef(createPenCursorTracker());
+  const nibSettleTimer = useRef<number | undefined>(undefined);
+  const nibPointerId = useRef<number | null>(null);
   const lastNibSize = useRef(-1);
   const lastNibInk = useRef('');
   const lastNibFillOpacity = useRef('');
+  const lastNibPressureScale = useRef(-1);
+  const lastNibHoverOpacity = useRef(1);
   const lastNibVisibleRef = useRef(false);
+  const clearNibSettleTimer = useCallback(() => {
+    if (nibSettleTimer.current === undefined) return;
+    window.clearTimeout(nibSettleTimer.current);
+    nibSettleTimer.current = undefined;
+  }, []);
+  const setNibState = useCallback((state: PenCursorState) => {
+    const element = nib.current;
+    if (element && element.dataset.nibState !== state) element.dataset.nibState = state;
+  }, []);
+  const updateNibBrush = useCallback((preset: BrushPreset, zoom: number) => {
+    const element = nib.current;
+    if (!element) return;
+    const tool: PenCursorTool = preset.kind === 'eraser' || preset.kind === 'highlighter' ? preset.kind : 'pen';
+    if (element.dataset.nibTool !== tool) element.dataset.nibTool = tool;
+    const size = preset.size * zoom;
+    const style = element.style;
+    if (lastNibSize.current !== size) {
+      style.setProperty('--nib-tip-scale', String(size / 8));
+      style.setProperty('--nib-ring-scale', String(Math.max(6, Math.min(14, size + 4)) / 8));
+      lastNibSize.current = size;
+    }
+    if (lastNibInk.current !== preset.color) {
+      style.setProperty('--nib-ink', preset.color);
+      lastNibInk.current = preset.color;
+    }
+    const fillOpacity = String(preset.opacity);
+    if (lastNibFillOpacity.current !== fillOpacity) {
+      style.setProperty('--nib-fill-opacity', fillOpacity);
+      lastNibFillOpacity.current = fillOpacity;
+    }
+  }, []);
+  const resetNibCursor = useCallback(() => {
+    clearNibSettleTimer();
+    nibCursor.current = createPenCursorTracker();
+    nibPointerId.current = null;
+    setNibState('hover');
+  }, [clearNibSettleTimer, setNibState]);
   const setNibVisible = useCallback((visible: boolean) => {
     if (lastNibVisibleRef.current === visible) return;
     lastNibVisibleRef.current = visible;
-    if (nib.current) nib.current.style.visibility = visible ? 'visible' : 'hidden';
+    if (!visible) resetNibCursor();
     if (root.current) {
       if (visible) root.current.dataset.nibVisible = 'true';
       else delete root.current.dataset.nibVisible;
     }
-  }, []);
+  }, [resetNibCursor]);
+  useLayoutEffect(() => () => setNibVisible(false), [setNibVisible, targetId]);
+  useLayoutEffect(() => {
+    if (disabled || offscreen) setNibVisible(false);
+  }, [disabled, offscreen, setNibVisible]);
   const sidePill = useRef<HTMLDivElement>(null);
   const snapPill = useRef<HTMLDivElement>(null);
   const snapPillCache = useRef<{
@@ -804,6 +874,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const mathAnswerRef = useRef<MathAnswer | null>(null);
   const [mathAnswer, setMathAnswer] = useState<MathAnswer | null>(null);
   const [editingMath, setEditingMath] = useState(false);
+  const [previewingMathAnswer, setPreviewingMathAnswer] = useState(false);
   useLayoutEffect(() => {
     const previous = committedCamera.current;
     const next = { x: camera.x, y: camera.y, zoom };
@@ -1252,9 +1323,16 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (!ref) return;
     if (!isHovering) {
       if (ref.current) ref.current.isHovering = false;
+      if (hoveredQuickWheelCanvas === event.currentTarget) hoveredQuickWheelCanvas = null;
       return;
     }
     if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+    if (event.target instanceof Node && event.currentTarget.contains(event.target)) {
+      hoveredQuickWheelCanvas = event.currentTarget;
+      const latest = latestQuickWheelPoint.current ?? (latestQuickWheelPoint.current = { x: 0, y: 0 });
+      latest.x = event.clientX;
+      latest.y = event.clientY;
+    }
     const rect = rootRect.current ?? event.currentTarget.getBoundingClientRect();
     const point = ref.current ?? (ref.current = { x: 0, y: 0, time: 0, isHovering: false });
     point.x = event.clientX - rect.left;
@@ -1797,7 +1875,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
     }
     const answer = mathAnswerRef.current;
-    const answerPreview = !editingMath && answer?.kind === 'resolved' ? answer.strokes : noStrokes;
+    const answerPreview = previewingMathAnswer && !editingMath && answer?.kind === 'resolved' && !answer.committed
+      ? answer.strokes : noStrokes;
     const foreground = Boolean(current?.kind === 'select' || feedback || answerPreview.length || laserTrails.current.length);
     const showShape = current?.kind === 'shape' && current.distance > 0 && authorVisible(current.stroke);
     const active = foreground || showShape || current?.kind === 'draw';
@@ -1879,7 +1958,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [authorVisible, authorOpacity, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, resolveLayer, restoreOverlayCanvas, tool, viewport.dpr, viewport.width]);
+  }, [authorVisible, authorOpacity, darkPaper, editingMath, layerOpacity, magneticSnapEnabled, previewingMathAnswer,
+    resolveLayer, restoreOverlayCanvas, tool, viewport.dpr, viewport.width]);
 
   const liveStrokes = useCallback((): Stroke[] => {
     const current = gesture.current;
@@ -1932,23 +2012,31 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     mathAnswerRef.current = null;
     setMathAnswer(null);
     setEditingMath(false);
+    setPreviewingMathAnswer(false);
   }, [abortMathRequest]);
 
-  const mathInputIsCurrent = useCallback((input: readonly Stroke[], layerId: LayerId): boolean => {
+  const mathInputIsCurrent = useCallback((input: readonly Stroke[], layerId: LayerId, committed?: MathAnswerOutputIds): boolean => {
     const state = useInkStore.getState();
     if (!inlineMathEnabled(state.workspaceSettings) || !isWritableLayer(selectDocumentLayers(state, docId)
       .find((layer) => layer.id === layerId))) return false;
     const latest = state.strokesByTarget[targetId] ?? noStrokes;
+    if (committed?.noteId && !state.notesByTarget[targetId]?.some(({ id }) => id === committed.noteId)) return false;
     // Saving a transcription replaces the stroke objects without changing the handwriting.
-    return latest === input || (latest.length === input.length && latest.every((stroke, i) =>
-      stroke.id === input[i].id && stroke.points === input[i].points && stroke.snappedShape === input[i].snappedShape));
+    return latest === input && !committed?.strokeIds.length ||
+      (latest.length === input.length + (committed?.strokeIds.length ?? 0) && latest.every((stroke, i) => {
+        const original = input[i];
+        return original
+          ? stroke.id === original.id && stroke.points === original.points && stroke.snappedShape === original.snappedShape
+          : stroke.id === committed?.strokeIds[i - input.length];
+      }));
   }, [docId, targetId]);
 
   useLayoutEffect(() => {
     const context = mathAnswer ?? mathRequest.current?.context;
+    const committed = mathAnswer?.kind === 'resolved' ? mathAnswer.committed : undefined;
     if (!active || disabled || !mathEnabled || (context &&
-      !mathInputIsCurrent(context.input, context.layerId))) dismissMathAnswer();
-  }, [active, disabled, mathEnabled, targetId, strokes, layers, mathAnswer, mathInputIsCurrent, dismissMathAnswer]);
+      !mathInputIsCurrent(context.input, context.layerId, committed))) dismissMathAnswer();
+  }, [active, disabled, mathEnabled, targetId, strokes, liveNotes, layers, mathAnswer, mathInputIsCurrent, dismissMathAnswer]);
   useLayoutEffect(() => () => abortMathRequest(false), [abortMathRequest]);
 
   useLayoutEffect(() => {
@@ -2130,6 +2218,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(() => {
     if (editsBlocked || offscreen) exitWritingLock();
   }, [editsBlocked, exitWritingLock, offscreen]);
+  useLayoutEffect(() => {
+    if (!lastNibVisibleRef.current || nibCursor.current.state === 'writing') return;
+    const sideButton = activeSideButtonRef.current?.held ?? null;
+    if (resolveStylusButtonAction(sideButton, useInkStore.getState().stylusSettings)) return;
+    if (brushKinds.has(tool)) updateNibBrush(brush, liveCamera.current.zoom);
+    else setNibVisible(false);
+  }, [brush, setNibVisible, tool, updateNibBrush, zoom]);
   useLayoutEffect(() => {
     if (!readOnly) return;
     const current = gesture.current;
@@ -2650,6 +2745,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     mathAnswerRef.current = answer;
     setMathAnswer(answer);
     setEditingMath(false);
+    setPreviewingMathAnswer(false);
   }
 
   function resolveMathAnswer(context: MathAnswerContext, evaluation: MathNoteResult): void {
@@ -2658,7 +2754,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   function toggleMathAnswerFormat(): void {
     const answer = mathAnswerRef.current;
-    if (answer?.kind === 'resolved' && answer.hasAlternateFormat) showMathAnswer(toggleMathAnswerPreview(answer, targetId));
+    if (answer?.kind === 'resolved' && answer.committed && answer.hasAlternateFormat) {
+      commitMathAnswer(toggleMathAnswerPreview(answer, targetId), answer.committed);
+    }
   }
 
   function queueMathAnswer(stroke: Stroke): void {
@@ -2737,22 +2835,41 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     setPendingEquals(equalsBounds);
   }
 
+  function commitMathAnswer(answer: ResolvedMathAnswer, previous?: MathAnswerOutputIds): boolean {
+    if (editsBlockedRef.current || !mathInputIsCurrent(answer.input, answer.layerId, previous)) return false;
+    const now = Date.now();
+    const note: MarkdownNote | undefined = answer.strokes.length ? undefined : {
+      id: crypto.randomUUID(), targetId, layerId: 'ai-notes', x: answer.equalsBounds.maxX + 8, y: answer.equalsBounds.minY,
+      width: 160, height: 64, content: answer.result, collapsed: false, createdAt: now, updatedAt: now,
+    };
+    const { replaceMathAnswer } = useInkStore.getState();
+    if (!replaceMathAnswer(targetId, { strokes: answer.strokes, note }, previous)) return false;
+    const committed = { strokeIds: answer.strokes.map(({ id }) => id), noteId: note?.id };
+    const bounds = note ? { minX: note.x, minY: note.y, maxX: note.x + note.width, maxY: note.y + (note.height ?? 64) }
+      : answer.bounds;
+    showMathAnswer({ ...answer, committed, bounds });
+    onUserInteract?.(liveCamera.current);
+    return true;
+  }
+
   function acceptMathAnswer(answer: ResolvedMathAnswer): void {
-    if (editsBlockedRef.current) return;
-    dismissMathAnswer();
-    if (!mathInputIsCurrent(answer.input, answer.layerId)) return;
-    const { addStroke, addNote, workspaceSettings } = useInkStore.getState();
-    if (answer.strokes.length) {
-      const added = answer.strokes.map((stroke) => addStroke(stroke, answer.layerId));
-      if (added.some((accepted) => accepted !== false)) onUserInteract?.(liveCamera.current);
-    } else {
-      const now = Date.now();
-      const added = addNote({ id: crypto.randomUUID(), targetId, layerId: 'ai-notes', x: answer.equalsBounds.maxX + 8, y: answer.equalsBounds.minY,
-        width: 160, height: 64, content: answer.result, collapsed: false, createdAt: now, updatedAt: now });
-      if (added !== false) onUserInteract?.(liveCamera.current);
+    if (mathAnswerRef.current !== answer || answer.committed) return;
+    if (!commitMathAnswer(answer)) {
+      dismissMathAnswer();
+      return;
     }
-    if (workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
+    if (document.activeElement?.matches('.ink-math-micro-trigger')) root.current?.focus({ preventScroll: true });
+    if (useInkStore.getState().workspaceSettings.autoLearnHandwriting !== false && answer.expressionStrokes?.length) {
       void learnHandwritingFromAcceptedMath(answer.expression, answer.expressionStrokes).catch(() => undefined);
+    }
+  }
+
+  function undoMathAnswer(): void {
+    const answer = mathAnswerRef.current;
+    if (editsBlockedRef.current || answer?.kind !== 'resolved' || !answer.committed) return;
+    if (useInkStore.getState().replaceMathAnswer(targetId, { strokes: [] }, answer.committed)) {
+      dismissMathAnswer();
+      root.current?.focus({ preventScroll: true });
     }
   }
 
@@ -2907,11 +3024,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (!layerId) return;
       restoreOverlayCanvas(liveCanvas.current);
       restoreOverlayCanvas(activeCanvas.current);
-
-      // Auto-dismiss any unaccepted auto-suggested math bubble when starting a new stroke
-      if (mathAnswerRef.current && !editingMath && !lastCanvasPointer.current?.maskId) {
-        dismissMathAnswer();
-      }
+      if (!lastCanvasPointer.current?.maskId) dismissMathAnswer();
 
       const now = Date.now();
       const engineVersion = selectedBrush.kind === 'fountain' || selectedBrush.kind === 'gel' || selectedBrush.kind === 'ballpoint' ? selectedBrush.engineVersion ?? 2 : undefined;
@@ -2990,43 +3103,55 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     return { action, changed: action !== resolveStylusButtonAction(previous, settings), wasHeld: !!previous };
   }
 
-  function positionNib(e: ReactPointerEvent, p: Point, action: StylusOverride): void {
-    if (gesture.current?.kind === 'pan') {
-      setNibVisible(false);
-      return;
-    }
-    if (!nib.current) return;
+  function positionNib(e: ReactPointerEvent, p: Point, action: StylusOverride, isWriting = false): void {
+    const element = nib.current;
+    if (!element) return;
     const state = useInkStore.getState();
     const temporaryBrush = action === 'eraser' || action === 'highlighter' ? state.brushSlots.find((s) => s.kind === action) : null;
-    const activeBrush = temporaryBrush ?? brush;
-    const size = Math.max(4, activeBrush.size * zoom);
-    const style = nib.current.style;
-    if (lastNibSize.current !== size) {
-      style.width = `${size}px`;
-      style.height = `${size}px`;
-      lastNibSize.current = size;
-    }
-    const erasing = activeBrush.kind === 'eraser';
-    const nibInk = erasing ? 'rgba(248, 248, 246, 0.72)' : activeBrush.color;
-    const nibFillOpacity = `${activeBrush.opacity * (erasing ? 1 : activeBrush.kind === 'highlighter' ? 0.28 : 0.16) * 100}%`;
-    if (lastNibInk.current !== nibInk) { style.setProperty('--nib-ink', nibInk); lastNibInk.current = nibInk; }
-    if (lastNibFillOpacity.current !== nibFillOpacity) { style.setProperty('--nib-fill-opacity', nibFillOpacity); lastNibFillOpacity.current = nibFillOpacity; }
-    style.transform = `translate3d(${p.x - size / 2}px, ${p.y - size / 2}px, 0)`;
-    const visible = e.pointerType !== 'touch' && !spaceHeld.current && e.target === root.current &&
-      action !== 'pan' && action !== 'lasso' && action !== 'undo' &&
+    const visible = !disabled && !readOnly && !offscreen && e.pointerType !== 'touch' && e.target === root.current &&
+      gesture.current?.kind !== 'pan' && !spaceHeld.current && action !== 'pan' && action !== 'lasso' && action !== 'undo' &&
       (!!temporaryBrush || brushKinds.has(tool));
-    const wasVisible = lastNibVisibleRef.current;
     setNibVisible(visible);
-    if (visible && !wasVisible && e.buttons === 0) triggerNibRipple(e.timeStamp);
-  }
+    if (!visible) return;
 
-  function triggerNibRipple(time: number): void {
-    const element = nib.current;
-    if (!element || time - lastNibRippleAt.current < 600) return;
-    lastNibRippleAt.current = time;
-    element.classList.remove('ink-nib-locate');
-    void element.offsetWidth;
-    element.classList.add('ink-nib-locate');
+    if (nibPointerId.current !== e.pointerId) {
+      resetNibCursor();
+      nibPointerId.current = e.pointerId;
+    }
+    const previous = nibCursor.current;
+    const cursor = advancePenCursor(previous, { x: e.clientX, y: e.clientY, time: e.timeStamp, isWriting, buttons: e.buttons });
+    nibCursor.current = cursor;
+    setNibState(cursor.state);
+    if (cursor.settleAt !== previous.settleAt) {
+      clearNibSettleTimer();
+      const settleAt = cursor.settleAt;
+      if (settleAt !== null) {
+        nibSettleTimer.current = window.setTimeout(() => {
+          nibSettleTimer.current = undefined;
+          const settled = settlePenCursor(nibCursor.current, settleAt);
+          nibCursor.current = settled;
+          setNibState(settled.state);
+        }, settleAt - e.timeStamp);
+      }
+    }
+
+    updateNibBrush(temporaryBrush ?? state.activeBrushPreset, liveCamera.current.zoom);
+    const style = element.style;
+    if (cursor.state === 'writing') {
+      const pressureScale = computeWritingTipScale(e.pressure);
+      if (lastNibPressureScale.current !== pressureScale) {
+        style.setProperty('--nib-pressure-scale', String(pressureScale));
+        lastNibPressureScale.current = pressureScale;
+      }
+    }
+    const hoverDistance = (e.nativeEvent as PointerEvent & { hoverDistance?: number }).hoverDistance;
+    const hoverOpacity = computeHoverOpacity(e.pointerType === 'pen' && cursor.state !== 'writing' ? hoverDistance : undefined);
+    if (lastNibHoverOpacity.current !== hoverOpacity) {
+      style.setProperty('--nib-hover-opacity', String(hoverOpacity));
+      lastNibHoverOpacity.current = hoverOpacity;
+    }
+    const translation = `translate3d(${p.x}px, ${p.y}px, 0px)`;
+    if (style.transform !== translation) style.transform = translation;
   }
 
   function capturePointer(id: number): void {
@@ -3343,7 +3468,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
 
   function down(e: ReactPointerEvent<HTMLDivElement>): void {
     cameraMotionRef.current?.cancel();
-    resetNibLocate(nibLocate.current);
     const selectionPan = hasSelection && (e.button === 1 || spaceHeld.current) && e.target instanceof Element &&
       e.target.matches('.ink-selection-interior, .ink-transform-handle');
     if (disabled || (e.target !== root.current && !selectionPan) || (e.pointerType !== 'pen' && e.button === 2)) return;
@@ -3399,7 +3523,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const contact = !pen || isPenContact(e.nativeEvent, false);
     const { action, changed } = pen && !readOnly ? penButton(e.nativeEvent, contact, p) : { action: null, changed: false };
     if (action === 'undo' && changed) state.undo(targetId);
-    positionNib(e, p, action);
+    positionNib(e, p, action, contact);
     if (contact) {
       activeTouchPoint.current = e.pointerType === 'touch'
         ? { pointerId: e.pointerId, clientX: event.clientX, clientY: event.clientY }
@@ -3450,10 +3574,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     if (e.pointerType === 'touch' && pointerId.current === null) return;
     const current = gesture.current;
-    if (e.buttons !== 0) resetNibLocate(nibLocate.current);
-    else if (pointerId.current === null && e.target === root.current && shouldLocateNib(nibLocate.current, e.clientX, e.timeStamp, e.buttons)) {
-      triggerNibRipple(e.timeStamp);
-    }
     const samples = readMotion(e.nativeEvent, current?.kind === 'draw' || current?.kind === 'erase' || current?.kind === 'laser');
     const latest = samples.at(-1) ?? (motion.current?.event.pointerId === e.pointerId ? motion.current : null);
     const event = latest?.event;
@@ -3465,7 +3585,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (!latest || !event || !p) return;
     const offset = { x: event.clientX - p.x, y: event.clientY - p.y };
     lastPointer.current = p;
-    positionNib(e, p, action);
+    positionNib(e, p, action, pen && contact);
     const at = world(p, liveCamera.current);
     if (!locked) {
       if (action === 'undo' && changed) useInkStore.getState().undo(targetId);
@@ -3500,6 +3620,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     } else if (current?.kind === 'draw') {
       if (!editsBlocked && (!lastCanvasPointer.current?.maskId || lastCanvasPointer.current.moved)) {
         if (!writingStroke.current) {
+          dismissMathAnswer();
           writingStroke.current = true;
           writingLock.enterWritingLock(e.clientX, e.clientY);
         }
@@ -3616,6 +3737,188 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (root.current?.hasPointerCapture?.(e.pointerId)) root.current.releasePointerCapture(e.pointerId);
   }
 
+  function closeQuickWheel(): void {
+    if (!quickWheelRef.current) return;
+    if (openQuickWheelCanvas === root.current) openQuickWheelCanvas = null;
+    quickWheelRef.current = null;
+    setQuickWheel(null);
+  }
+
+  function openQuickWheel(input: QuickWheelInput, origin: Point): void {
+    const canvas = root.current;
+    if (!canvas) return;
+    const { innerWidth, innerHeight } = window;
+    const radius = Math.min(QUICK_WHEEL_RADIUS, innerWidth / 2, innerHeight / 2);
+    const wheel: QuickWheelView = {
+      ...buildPenTipQuickWheelModel(useInkStore.getState()),
+      center: clampQuickWheelCenter(origin.x, origin.y, innerWidth, innerHeight, radius),
+    };
+    openQuickWheelCanvas = canvas;
+    quickWheelRef.current = { ...wheel, input, origin: { ...origin }, pointer: { ...origin }, hovered: null };
+    setQuickWheel(wheel);
+    setNibVisible(false);
+    setActiveTarget(targetId);
+  }
+
+  function selectQuickWheelSlot(slot: PenTipQuickWheelSlot): void {
+    closeQuickWheel();
+    if (editsBlockedRef.current || offscreenRef.current) return;
+    const state = useInkStore.getState();
+    if (slot.kind === 'brush') state.setActiveBrushPreset(slot.preset);
+    else if (slot.kind === 'tool') state.setActiveTool(slot.tool);
+    else state.undo(targetId);
+  }
+
+  function selectQuickWheelColor({ color }: PenTipQuickWheelColor): void {
+    const session = quickWheelRef.current;
+    closeQuickWheel();
+    if (!session || editsBlockedRef.current || offscreenRef.current) return;
+    const state = useInkStore.getState();
+    if (state.activeBrushPreset.kind === 'eraser') {
+      const writingSlot = session.slots.find((slot) => slot.kind === 'brush' && slot.preset.kind !== 'highlighter');
+      if (writingSlot?.kind === 'brush') state.setActiveBrushPreset(writingSlot.preset);
+    } else if (state.activeTool !== state.activeBrushPreset.kind) {
+      state.setActiveBrushPreset(state.activeBrushPreset);
+    }
+    state.setActiveColor(color);
+  }
+
+  function updateQuickWheelHover(event: PointerEvent): void {
+    const wheel = quickWheelRef.current;
+    if (!wheel) return;
+    wheel.pointer.x = event.clientX;
+    wheel.pointer.y = event.clientY;
+    // Clamping can move the visual center away from a stationary pointer at the viewport edge.
+    const moved = Math.hypot(wheel.pointer.x - wheel.origin.x, wheel.pointer.y - wheel.origin.y);
+    const scale = Math.min(1, window.innerWidth / (2 * QUICK_WHEEL_RADIUS), window.innerHeight / (2 * QUICK_WHEEL_RADIUS));
+    const deadzone = QUICK_WHEEL_INNER_DEADZONE * scale;
+    const hovered = wheel.input.kind !== 'click' && moved <= deadzone ? null
+      : resolveQuickWheelHover(wheel.center, wheel.pointer, wheel.slots, deadzone, QUICK_WHEEL_OUTER_MAX * scale);
+    if (hovered === wheel.hovered) return;
+    wheel.hovered = hovered;
+    const surface = quickWheelSurface.current;
+    surface?.querySelector('[data-hovered]')?.removeAttribute('data-hovered');
+    surface?.toggleAttribute('data-flicking', Boolean(hovered));
+    if (hovered) surface?.querySelector(`[data-quick-wheel-slot="${hovered.id}"]`)?.setAttribute('data-hovered', '');
+  }
+
+  function consumeQuickWheelBarrel(event: PointerEvent): boolean {
+    const barrel = quickWheelBarrel.current;
+    if (event.pointerType !== 'pen' || !barrel || event.pointerId !== barrel.pointerId) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    const held = detectStylusButton({ pointerType: 'pen', button: -1, buttons: event.buttons });
+    if (event.type === 'pointercancel' || held !== barrel.button) {
+      quickWheelBarrel.current = null;
+      setCapturingQuickWheelBarrel(false);
+      const slot = quickWheelRef.current?.hovered;
+      if (slot && event.type !== 'pointercancel') selectQuickWheelSlot(slot);
+      else closeQuickWheel();
+    } else if (event.type === 'pointermove') updateQuickWheelHover(event);
+    return true;
+  }
+
+  function handleQuickWheelBarrel(e: ReactPointerEvent<HTMLDivElement>): boolean {
+    if (consumeQuickWheelBarrel(e.nativeEvent)) return true;
+    if (openQuickWheelCanvas || editsBlocked || offscreen || e.pointerType !== 'pen' ||
+      (pointerId.current !== null && (pointerId.current !== e.pointerId || gesture.current?.kind === 'select')) ||
+      isOtherLassoActive(lassoOwner) || pointerDragSessionRef.current) return false;
+    const configured = useInkStore.getState().stylusSettings.stylusQuickWheelButton;
+    const button = configured === 'barrel1' ? 1 : configured === 'barrel2' ? 2 : 0;
+    if (!button || detectStylusButton(e) !== button) return false;
+    if (pointerId.current === e.pointerId) endPointer(e, e.nativeEvent);
+    activeSideButtonRef.current = null;
+    if (sidePill.current) sidePill.current.hidden = true;
+    quickWheelBarrel.current = { pointerId: e.pointerId, button };
+    setCapturingQuickWheelBarrel(true);
+    openQuickWheel({ kind: 'barrel' }, { x: e.clientX, y: e.clientY });
+    return true;
+  }
+
+  const onQuickWheelKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    const wheel = quickWheelRef.current;
+    if (event.key === 'Escape' && wheel) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeQuickWheel();
+      return;
+    }
+    const state = useInkStore.getState();
+    const code = state.stylusSettings.quickWheelShortcutKey ?? 'KeyQ';
+    if (code === 'none' || event.code !== code || event.ctrlKey || event.altKey || event.metaKey ||
+      isShortcutBlocked(event) || isEditing(document.activeElement) || !allowsSingleKeyShortcuts(state.workspaceSettings)) return;
+    if (wheel || quickWheelBarrel.current) {
+      event.preventDefault();
+      if (!event.repeat && wheel?.input.kind === 'click') closeQuickWheel();
+      return;
+    }
+    if (openQuickWheelCanvas || event.repeat || editsBlocked || offscreen || pointerId.current !== null ||
+      isOtherLassoActive(lassoOwner)) return;
+    const target = hoveredQuickWheelCanvas ?? document.activeElement?.closest('.ink-canvas');
+    const canvas = root.current;
+    if (!canvas || (target ? target !== canvas : !active)) return;
+    let origin = latestQuickWheelPoint.current;
+    if (!origin) {
+      const rect = canvas.getBoundingClientRect();
+      origin = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }
+    openQuickWheel({ kind: 'key', code, startedAt: performance.now() }, origin);
+    event.preventDefault();
+  });
+
+  const onQuickWheelKeyUp = useEffectEvent((event: KeyboardEvent) => {
+    const wheel = quickWheelRef.current;
+    if (!wheel || wheel.input.kind !== 'key' || event.code !== wheel.input.code) return;
+    event.preventDefault();
+    if (wheel.hovered) selectQuickWheelSlot(wheel.hovered);
+    else if (performance.now() - wheel.input.startedAt < 260 &&
+      Math.min(Math.hypot(wheel.pointer.x - wheel.origin.x, wheel.pointer.y - wheel.origin.y),
+        Math.hypot(wheel.pointer.x - wheel.center.x, wheel.pointer.y - wheel.center.y)) <= QUICK_WHEEL_INNER_DEADZONE) {
+      wheel.input = { kind: 'click' };
+    } else closeQuickWheel();
+  });
+
+  useEffect(() => {
+    const canvas = root.current;
+    window.addEventListener('keydown', onQuickWheelKeyDown, true);
+    window.addEventListener('keyup', onQuickWheelKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', onQuickWheelKeyDown, true);
+      window.removeEventListener('keyup', onQuickWheelKeyUp, true);
+      if (hoveredQuickWheelCanvas === canvas) hoveredQuickWheelCanvas = null;
+      if (openQuickWheelCanvas === canvas) openQuickWheelCanvas = null;
+    };
+  }, []);
+
+  const onQuickWheelPointer = useEffectEvent((event: PointerEvent) => {
+    if (consumeQuickWheelBarrel(event)) return;
+    if (event.type === 'pointermove' && event.pointerType !== 'touch' && quickWheelRef.current?.input.kind !== 'barrel') {
+      updateQuickWheelHover(event);
+    } else if (event.type === 'pointerdown' && !isQuickWheelTarget(event.target)) closeQuickWheel();
+  });
+  const resetQuickWheel = useEffectEvent(() => {
+    closeQuickWheel();
+    quickWheelBarrel.current = null;
+    setCapturingQuickWheelBarrel(false);
+  });
+  const watchQuickWheelPointer = Boolean(quickWheel || capturingQuickWheelBarrel);
+  useLayoutEffect(() => {
+    if (!watchQuickWheelPointer) return;
+    const types = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const;
+    for (const type of types) window.addEventListener(type, onQuickWheelPointer, true);
+    window.addEventListener('blur', resetQuickWheel);
+    window.addEventListener('resize', resetQuickWheel);
+    return () => {
+      for (const type of types) window.removeEventListener(type, onQuickWheelPointer, true);
+      window.removeEventListener('blur', resetQuickWheel);
+      window.removeEventListener('resize', resetQuickWheel);
+    };
+  }, [watchQuickWheelPointer]);
+
+  useLayoutEffect(() => {
+    if (editsBlocked || offscreen) resetQuickWheel();
+  }, [editsBlocked, offscreen]);
+
   function up(e: ReactPointerEvent<HTMLDivElement>, cancel = false): void {
     if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
       if (cancel || e.type === 'lostpointercapture') cancelPointerDragSession();
@@ -3640,14 +3943,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (gesture.current?.kind === 'select') return;
     const fresh = !cancel ? readMotion(e.nativeEvent).at(-1)?.event : undefined;
     const event = fresh ?? (motion.current?.event.pointerId === e.pointerId ? motion.current.event : null);
-    if (e.pointerType === 'pen' && !readOnly) {
+    if (e.pointerType !== 'touch' && !readOnly) {
       if (cancel) {
         activeSideButtonRef.current = null;
         if (sidePill.current) sidePill.current.hidden = true;
         setNibVisible(false);
       } else {
         const p = event ? local(event) : undefined;
-        const { action } = penButton(e.nativeEvent, false, p);
+        const { action } = e.pointerType === 'pen' ? penButton(e.nativeEvent, false, p) : { action: null };
         if (p) positionNib(e, p, action);
       }
     }
@@ -4084,11 +4387,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const y = crop.region.y + (i >= 2 ? crop.region.height : 0);
     return screen({ x: a.x + (b.x - a.x) * x + (d.x - a.x) * y, y: a.y + (b.y - a.y) * x + (d.y - a.y) * y }, camera);
   });
-  const mathBubbleWidth = Math.min(560, Math.max(0, viewport.width - 16));
+  const mathCommitted = mathAnswer?.kind === 'resolved' && Boolean(mathAnswer.committed);
+  const mathTrigger = mathAnswer?.kind === 'resolved' && !mathCommitted && !editingMath;
+  const mathPillWidth = mathTrigger ? 32 : mathCommitted && !editingMath ? 124 : 560;
+  const mathBubbleWidth = Math.min(mathPillWidth, Math.max(0, viewport.width - 16));
   const mathPosition = mathAnswer && computeMathBubblePosition({
     kind: mathAnswer.kind, expressionBounds: mathAnswer.expressionBounds, equalsBounds: mathAnswer.equalsBounds,
     answerBounds: mathAnswer.kind === 'resolved' ? mathAnswer.bounds : undefined, camera, viewport,
-    bubbleWidth: mathBubbleWidth,
+    bubbleWidth: mathBubbleWidth, bubbleHeight: mathTrigger ? 24 : mathCommitted && !editingMath ? 30 : 40,
+    anchorToAnswer: mathCommitted,
   });
   const mathWavePosition = pendingEquals && !mathAnswer && !offscreen
     ? screen({ x: (pendingEquals.minX + pendingEquals.maxX) / 2, y: pendingEquals.maxY }, camera) : null;
@@ -4107,16 +4414,20 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     tabIndex={disabled ? -1 : 0} aria-label="墨迹画布"
     onPointerEnter={(e) => {
       trackZoomPointer(e);
+      if (e.pointerType !== 'touch' && pointerId.current === null && e.target === root.current && isValidCoalescedPoint(e.nativeEvent)) {
+        positionNib(e, local(e), null);
+      }
       updateMaskHover(e);
     }}
     onPointerDownCapture={(e) => {
+      if (isQuickWheelTarget(e.target)) return;
       trackZoomPointer(e);
+      if (handleQuickWheelBarrel(e)) { e.preventDefault(); e.stopPropagation(); return; }
       if (e.pointerType === 'pen') {
         stylusHintTracker.current.penSeen = true;
         stylusHintTracker.current.resetBlockedAttempts();
         setStylusHint(null);
       }
-      resetNibLocate(nibLocate.current);
       resetMaskHover();
       if (isOtherLassoActive(lassoOwner)) {
         e.preventDefault();
@@ -4139,13 +4450,16 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const maskTarget = e.target === root.current || (e.target instanceof Element && e.target.matches('.ink-selection-interior'));
       const maskId = !editsBlocked && maskTool && maskTarget && e.button === 0 && !spaceHeld.current && isValidCoalescedPoint(e.nativeEvent)
         ? maskAt(world(local(e), liveCamera.current))?.id : undefined;
+      if (maskTarget && e.button === 0 && !maskId) dismissMathAnswer();
       lastCanvasPointer.current = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, time: e.timeStamp, moved: false, maskId };
       if (handleButtonLasso(e)) { e.preventDefault(); e.stopPropagation(); return; }
       if (detectStylusButton(e) || (e.pointerType === 'mouse' && e.button === 1 && e.target === root.current)) e.preventDefault();
       if (!disabled && e.target !== root.current) setActiveTarget(targetId);
     }}
     onPointerMoveCapture={(e) => {
+      if (isQuickWheelTarget(e.target)) return;
       trackZoomPointer(e);
+      if (handleQuickWheelBarrel(e)) { e.preventDefault(); e.stopPropagation(); return; }
       if (isOtherLassoActive(lassoOwner) && pointerId.current === null) {
         resetMaskHover();
         e.stopPropagation();
@@ -4161,6 +4475,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       updateMaskHover(e);
     }}
     onPointerUpCapture={(e) => {
+      if (isQuickWheelTarget(e.target)) return;
       trackZoomPointer(e);
       trackCanvasPointerMovement(e);
       if (activeTouchPoint.current?.pointerId === e.pointerId) activeTouchPoint.current = null;
@@ -4175,7 +4490,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     onLostPointerCapture={(e) => up(e, true)}
     onPointerLeave={(e) => {
       trackZoomPointer(e, false);
-      resetNibLocate(nibLocate.current);
+      if (nibPointerId.current === e.pointerId && nibSettleTimer.current !== undefined) resetNibCursor();
       if (maskHover.current?.pointerId === e.pointerId) resetMaskHover();
       if (pointerId.current !== null) return;
       lastPointer.current = null;
@@ -4187,6 +4502,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
     }}
     onContextMenuCapture={(e) => {
+      if (quickWheelBarrel.current) { e.preventDefault(); e.stopPropagation(); return; }
       if (e.target instanceof Element && e.target.closest('.spatial-badge')) return;
       if (!selectionLifted && !isNativeSelectionDragActive()) return;
       e.preventDefault();
@@ -4197,17 +4513,19 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' ', '+', '-', '=', '0'].includes(e.key)) {
         cameraMotionRef.current?.cancel();
       }
-      if (e.key === 'Escape' && (mathAnswerRef.current || mathRequest.current)) {
+      const answer = mathAnswerRef.current;
+      if (e.key === 'Escape' && (answer || mathRequest.current)) {
         e.preventDefault();
         e.stopPropagation();
-        if (editingMath) setEditingMath(false);
+        if (editingMath && !mathCommitted) setEditingMath(false);
         else dismissMathAnswer();
-      } else if ((e.key === 'Tab' || e.key === 'Enter') && e.target === e.currentTarget && !editingMath &&
-        !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && mathAnswerRef.current?.kind === 'resolved') {
+      } else if ((e.key === 'Tab' || e.key === 'Enter') && !editingMath &&
+        (e.target === e.currentTarget || (e.target instanceof Element && e.target.matches('.ink-math-micro-trigger'))) &&
+        !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && answer?.kind === 'resolved' && !answer.committed) {
         e.preventDefault();
         e.stopPropagation();
-        acceptMathAnswer(mathAnswerRef.current);
-      } else if (e.key === 'Tab' && mathAnswerRef.current) e.stopPropagation();
+        acceptMathAnswer(answer);
+      } else if (e.key === 'Tab' && answer) e.stopPropagation();
     }}
     onDoubleClickCapture={(e) => {
       const pointer = lastCanvasPointer.current;
@@ -4246,6 +4564,9 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
       if (e.dataTransfer.types.includes('Files') || (!editsBlocked && e.dataTransfer.types.includes(DOC_REF_MIME))) e.preventDefault();
     }} onDrop={drop}>
+    {quickWheel && <PenTipQuickWheel open center={quickWheel.center} slots={quickWheel.slots} colors={quickWheel.colors}
+      surfaceRef={quickWheelSurface} onSelectSlot={selectQuickWheelSlot}
+      onSelectColor={selectQuickWheelColor} onDismiss={closeQuickWheel} />}
     {paper && <canvas ref={paperCanvas} className="ink-paper-canvas" style={finiteCanvasStyle} {...canvasProps} />}
     {layerElements}
     {showQuoteCards &&
@@ -4337,7 +4658,11 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         width: Math.abs(linkPick.end.x - linkPick.start.x), height: Math.abs(linkPick.end.y - linkPick.start.y),
       }} />}
     </div>}
-    <div className="ink-nib" ref={nib} />
+    <div className="ink-nib" ref={nib} aria-hidden="true">
+      <span className="ink-nib-halo" />
+      <span className="ink-nib-ring" />
+      <span className="ink-nib-core" />
+    </div>
     <div className="lg-control ink-canvas-pill ink-side-pill" ref={sidePill} aria-hidden="true" hidden />
     <div className="lg-control ink-canvas-pill ink-snap-pill" ref={snapPill} aria-hidden="true" hidden />
     {blockedLayerNotice && <div className="lg-control ink-layer-block-notice" role="status" data-layer-block-notice="true"
@@ -4359,23 +4684,35 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     </div>}
     {mathWavePosition && <div className="ink-math-wave-bar" role="status" aria-label="正在识别算式"
       style={{ left: mathWavePosition.x, top: mathWavePosition.y + 5 }} />}
-    {mathAnswer && mathPosition && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
+    {mathAnswer && mathPosition && (mathTrigger && mathAnswer.kind === 'resolved'
+      ? <MathAnswerMicroTrigger position={mathPosition} onAccept={() => acceptMathAnswer(mathAnswer)}
+        onPreviewChange={setPreviewingMathAnswer} />
+      : <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
       className="ink-canvas-pill ink-math-answer ink-math-bubble" role="group" aria-label="手写算式答案"
       data-kind={mathAnswer.kind} data-placement={mathPosition.placement} data-editing={editingMath || undefined}
+      data-math-state={mathCommitted ? 'committed' : undefined}
       style={{ maxWidth: mathPosition.placement === 'right' ? Math.min(mathBubbleWidth, viewport.width - mathPosition.left) : mathBubbleWidth,
         left: mathPosition.left, top: mathPosition.top }}
       onPointerDown={(e) => e.stopPropagation()}>
       {editingMath ? <>
         <MathAnswerEditor expression={mathAnswer.kind === 'resolved' ? mathAnswer.expression : (mathAnswer.recognizedExpression ?? '')}
           onResolve={(evaluation) => {
-            if (mathAnswerRef.current === mathAnswer && mathInputIsCurrent(mathAnswer.input, mathAnswer.layerId)) {
+            if (mathAnswerRef.current !== mathAnswer) return;
+            if (mathAnswer.kind === 'resolved' && mathAnswer.committed) {
+              if (commitMathAnswer(createMathAnswer(mathAnswer, evaluation, targetId, mathAnswer.displayFormat), mathAnswer.committed)) {
+                root.current?.focus({ preventScroll: true });
+              }
+            } else if (mathInputIsCurrent(mathAnswer.input, mathAnswer.layerId)) {
               resolveMathAnswer(mathAnswer, evaluation);
+              root.current?.focus({ preventScroll: true });
             }
           }} />
         <DismissMathAnswerButton onDismiss={dismissMathAnswer} />
-      </> : <MathAnswerConfirmation answer={mathAnswer} onToggle={toggleMathAnswerFormat} onAccept={acceptMathAnswer}
+      </> : mathAnswer.kind === 'resolved' ? <MathAnswerPostCommit answer={mathAnswer} onUndo={undoMathAnswer}
+        onToggle={toggleMathAnswerFormat} onEdit={() => setEditingMath(true)} onDismiss={dismissMathAnswer} />
+      : <MathAnswerConfirmation answer={mathAnswer} onToggle={toggleMathAnswerFormat} onAccept={acceptMathAnswer}
         onEdit={() => setEditingMath(true)} onDismiss={dismissMathAnswer} />}
-    </LiquidSurface>}
+    </LiquidSurface>)}
     {liftGhostUrl && <div ref={liftGhost} className={`ink-lift-ghost${liftGhostExiting ? ' is-exiting' : ''}`}
       data-exiting={liftGhostExiting ? 'true' : undefined} aria-hidden="true"
       onAnimationEnd={(event) => {

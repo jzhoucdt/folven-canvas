@@ -8,6 +8,7 @@ import { isDarkPaper, resolvePaperBackground, resolvePaperLineColor, resolveVirt
 import { neonPaintLayers } from '../canvas/strokeRenderer';
 import { releaseCanvas } from '../pdf/pdfClipCapture';
 import { listPdfPages, VIRTUAL_PDF_PAGE_SIZE } from '../pdf/pdfPageOrder';
+import { acquirePdfActivityLock } from '../pdf/pdfTabHibernation';
 import { normalizeLayers } from '../store/layers';
 import { resolveEntityImageBlob } from '../sync/clipBlobStorage';
 import type { BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, DocRefCard, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, Stroke, VirtualPdfPage } from '../types/ink';
@@ -593,56 +594,61 @@ async function addPdfPageWithBaseOpacity(output: PDFDocument, source: PDFPage, o
 export async function generateAnnotatedPdf(
   source: Uint8Array | ArrayBuffer, options: AnnotationOptions & { virtualPages?: readonly VirtualPdfPage[]; hiddenPages?: readonly number[] },
 ): Promise<Uint8Array> {
-  options.signal?.throwIfAborted();
-  const original = await PDFDocument.load(source);
-  const output = await PDFDocument.create();
-  const order = listPdfPages(original.getPageCount(), options.virtualPages, options.hiddenPages);
-  const selected = options.pages.flatMap((page) => order[page - 1] ? [order[page - 1]] : []);
-  if (!selected.length) throw new Error('没有符合条件的页面');
-  const layers = options.layers ?? normalizeLayers();
-  const opacity = baseOpacity(layers);
-  const copied = opacity === 1 ? await output.copyPages(original, selected.filter((page) => !page.paper).map(({ id }) => id - 1)) : [];
-  let copy = 0;
-  let renderer: PDFDocumentLoadingTask | undefined;
-  // Keep one PDF.js input view. Creating a sliced Uint8Array here duplicated a
-  // potentially multi-hundred-MB source while flattening annotated pages.
+  const releaseActivity = acquirePdfActivityLock(options.docId, 'export');
   try {
-    for (const [pageIndex, { id, paper }] of selected.entries()) {
-      options.signal?.throwIfAborted();
-      let page: PDFPage;
-      if (paper) page = output.addPage([letterbox.width, letterbox.height]);
-      else if (opacity === 1) page = output.addPage(copied[copy++]);
-      else {
-        const originalPage = original.getPage(id - 1);
-        let flattened: PDFPageProxy | undefined;
-        // Native annotation appearance streams are outside the embeddable vector page content.
-        if (opacity > 0 && originalPage.node.Annots()?.size() && typeof document !== 'undefined') {
-          renderer ??= (await import('../pdf/pdfLoader')).loadPdf(source instanceof Uint8Array ? source : new Uint8Array(source));
-          flattened = await (await renderer.promise).getPage(id);
+    options.signal?.throwIfAborted();
+    const original = await PDFDocument.load(source);
+    const output = await PDFDocument.create();
+    const order = listPdfPages(original.getPageCount(), options.virtualPages, options.hiddenPages);
+    const selected = options.pages.flatMap((page) => order[page - 1] ? [order[page - 1]] : []);
+    if (!selected.length) throw new Error('没有符合条件的页面');
+    const layers = options.layers ?? normalizeLayers();
+    const opacity = baseOpacity(layers);
+    const copied = opacity === 1 ? await output.copyPages(original, selected.filter((page) => !page.paper).map(({ id }) => id - 1)) : [];
+    let copy = 0;
+    let renderer: PDFDocumentLoadingTask | undefined;
+    // Keep one PDF.js input view. Creating a sliced Uint8Array here duplicated a
+    // potentially multi-hundred-MB source while flattening annotated pages.
+    try {
+      for (const [pageIndex, { id, paper }] of selected.entries()) {
+        options.signal?.throwIfAborted();
+        let page: PDFPage;
+        if (paper) page = output.addPage([letterbox.width, letterbox.height]);
+        else if (opacity === 1) page = output.addPage(copied[copy++]);
+        else {
+          const originalPage = original.getPage(id - 1);
+          let flattened: PDFPageProxy | undefined;
+          // Native annotation appearance streams are outside the embeddable vector page content.
+          if (opacity > 0 && originalPage.node.Annots()?.size() && typeof document !== 'undefined') {
+            renderer ??= (await import('../pdf/pdfLoader')).loadPdf(source instanceof Uint8Array ? source : new Uint8Array(source));
+            flattened = await (await renderer.promise).getPage(id);
+          }
+          try {
+            page = await addPdfPageWithBaseOpacity(output, originalPage, opacity, flattened);
+          } finally {
+            flattened?.cleanup();
+          }
         }
-        try {
-          page = await addPdfPageWithBaseOpacity(output, originalPage, opacity, flattened);
-        } finally {
-          flattened?.cleanup();
-        }
+        const transform = pageTransform(page);
+        const content = visibleLayerContent(options.getContent(`pdf-page:${options.docId}:${id}`), layers);
+        extendPage(page, computeContentBounds(content), transform);
+        const paperOptions = paper && opacity > 0 ? { bounds: { minX: 0, minY: 0, maxX: letterbox.width, maxY: letterbox.height },
+          config: resolveVirtualPagePaper({ paper, paperConfig: undefined }), opacity } : undefined;
+        await drawContent(output, page, content, transform, paperOptions, undefined, layers, options.docRefCover,
+          options.pageFramePreview, options.previewLegacyWithV2, options.signal);
+        options.onProgress?.(((pageIndex + 1) / selected.length) * 0.9);
       }
-      const transform = pageTransform(page);
-      const content = visibleLayerContent(options.getContent(`pdf-page:${options.docId}:${id}`), layers);
-      extendPage(page, computeContentBounds(content), transform);
-      const paperOptions = paper && opacity > 0 ? { bounds: { minX: 0, minY: 0, maxX: letterbox.width, maxY: letterbox.height },
-        config: resolveVirtualPagePaper({ paper, paperConfig: undefined }), opacity } : undefined;
-      await drawContent(output, page, content, transform, paperOptions, undefined, layers, options.docRefCover,
-        options.pageFramePreview, options.previewLegacyWithV2, options.signal);
-      options.onProgress?.(((pageIndex + 1) / selected.length) * 0.9);
+    } finally {
+      await renderer?.destroy();
     }
+    await addScratchpad(output, options, selected.map(({ id }) => id));
+    options.signal?.throwIfAborted();
+    const bytes = await output.save();
+    options.onProgress?.(1);
+    return bytes;
   } finally {
-    await renderer?.destroy();
+    releaseActivity();
   }
-  await addScratchpad(output, options, selected.map(({ id }) => id));
-  options.signal?.throwIfAborted();
-  const bytes = await output.save();
-  options.onProgress?.(1);
-  return bytes;
 }
 
 async function drawDocxRegion(html: string, width: number, height: number, padding: number, css: string,
