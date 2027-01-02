@@ -37,10 +37,13 @@ export function DocumentErrorCard({
   const [password, setPassword] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const resetKey = passwordPrompt?.resetKey;
+  const lastResetKeyRef = useRef(resetKey);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Clear the password when the PDF document changes.
   useEffect(() => {
-    setPassword('');
+    if (lastResetKeyRef.current !== resetKey) {
+      lastResetKeyRef.current = resetKey;
+      setPassword('');
+    }
     return () => {
       setPassword('');
     };
