@@ -1,5 +1,6 @@
 import { memo, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, PointerEvent as ReactPointerEvent } from 'react';
+import { flushSync } from 'react-dom';
 import { isTauri } from '@tauri-apps/api/core';
 import { recordInkDiagnosticFrame, recordInkDiagnosticInput } from '../runtime/desktopDiagnostics';
 import { useShallow } from 'zustand/react/shallow';
@@ -15,13 +16,13 @@ import { maximumStrokeRadius, rulerSmoothingThreshold } from '../engine/pressure
 import { pointInShapeFill, rotateShapePoint, shapeDragPreview, shapeMaskBadge, shapeStrokePoints } from '../engine/shapeStroke';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { shouldUseInkEngineV2 } from '../engine/v2';
-import { canonicalizeStrokePoint } from '../engine/v2/profiles';
+import { canonicalizeStrokePoint, V2_BRUSH_PROFILES } from '../engine/v2/profiles';
 import { adjustSnappedShape, recognizeShapeWithGuide, snapRecognizedShape } from '../engine/shapeSnap';
 import { AI_AUTHOR_KEY, authorFilterHelper, getIncrementalStrokeChanges, getRecordedStrokeChanges, sanitizeBrushPreset, selectDocumentLayers, strokesWithErasePreview,
   useInkStore } from '../store/useInkStore';
-import { getCollabRoomClient, registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
+import { canEditWorkspaceContent, getCollabRoomClient, registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
 import { resolveMathAutoMode } from '../store/libraryState';
-import { autoLayerIdForBrush, autoLayerIdForStroke, isWritableLayer, resolveManualLayer } from '../store/layers';
+import { autoLayerIdForBrush, autoLayerIdForStroke, ensureAutoLayer, isWritableLayer, resolveManualLayer } from '../store/layers';
 import { documentIdForTarget } from '../sync/syncClient';
 import { strokeFadeOpacity, WorkspaceSyncContext } from '../sync/workspaceSyncUiState';
 import { MarkdownNoteLayer } from '../components/MarkdownNoteLayer';
@@ -68,6 +69,7 @@ import type { Camera, Matrix, Point } from './geometry';
 import { hitInkStrokeColor, inkHitRadius, registerInkColorSampler } from './inkEyedropper';
 import { appendLaserPoint, paintLaserTrails, type LaserTrail } from './laserTrail';
 import { LiveInkLayer } from './liveInk';
+import { useNativeInkOverlay } from './nativeInkOverlay';
 import { computeMathBubblePosition, createComplexMathFallback, createMathAnswer, DismissMathAnswerButton,
   MathAnswerConfirmation, toggleMathAnswerPreview } from './mathAnswerBubble';
 import type { MathAnswer, MathAnswerContext, ResolvedMathAnswer } from './mathAnswerBubble';
@@ -349,6 +351,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const paper = useMemo(() => configuredPaper && resolvePaperForTheme(configuredPaper, darkTheme), [configuredPaper, darkTheme]);
   const darkPaper = darkPaperOverride ?? (paper ? isDarkPaper(paper) : !finite && darkTheme);
   const wheelZoomSensitivity = useInkStore((s) => s.workspaceSettings.wheelZoomSensitivity);
+  const nativeInkEnabled = useInkStore((s) => s.workspaceSettings.experimentalNativeInkOverlay === true);
   const includePaperBackground = useInkStore((s) => s.workspaceSettings.copyWithPaperBackground !== false);
   const selectionLockStrokeWidth = useInkStore((s) => s.selectionLockStrokeWidth);
   const brush = useInkStore((s) => s.activeBrushPreset);
@@ -1326,6 +1329,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const zoomChanged = previous.zoom !== next.zoom;
     if (!originChanged && !zoomChanged) return;
     liveCamera.current = next;
+    nativeInk.current?.refresh();
     const pending = pendingCamera.current;
     pendingCamera.current = {
       camera: next,
@@ -2755,6 +2759,65 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       void learnHandwritingFromAcceptedMath(answer.expression, answer.expressionStrokes).catch(() => undefined);
     }
   }
+
+  const nativeInk = useNativeInkOverlay(nativeInkEnabled && active && !offscreen, root, () => {
+    const state = useInkStore.getState();
+    const preset = state.activeBrushPreset.kind === tool ? state.activeBrushPreset :
+      state.brushSlots.find((slot) => slot.kind === tool) ?? { ...state.activeBrushPreset, kind: tool as BrushPreset['kind'] };
+    const selected = sanitizeBrushPreset(preset);
+    const profile = tool === 'fountain' || tool === 'gel' || tool === 'ballpoint' ? V2_BRUSH_PROFILES[tool] : undefined;
+    const autoId = autoLayerIdForBrush(selected.kind);
+    const doc = state.documents.find(({ id }) => id === docId);
+    const layer = (doc ? doc.layerMode : state.layerMode) === 'manual'
+      ? resolveManualLayer(layers, doc ? doc.activeLayerId : state.activeLayerId)
+      : ensureAutoLayer(layers, autoId).find(({ id }) => id === autoId);
+    return {
+      targetId, layerId: layer?.id ?? '', darkPaper, spaceHeld: spaceHeld.current,
+      blocked: editsBlocked || hasSelection || !!(crop || pickingLinkTarget || noteId || editingMath || gesture.current) ||
+        !isWritableLayer(layer) || layer.opacity < .99 || !canEditWorkspaceContent() || isOtherLassoActive(lassoOwner) ||
+        hiddenAuthorIds.includes(state.workspaceSettings.accountId ?? ''),
+      camera: { ...liveCamera.current, dpr: window.devicePixelRatio || 1 },
+      brush: { tool, color: selected.color, size: selected.size, opacity: Number.isFinite(preset.opacity) ? preset.opacity : 0,
+        pressureGamma: selected.pressureGamma ?? state.stylusSettings.pressureGamma,
+        engineVersion: profile ? selected.engineVersion ?? 2 : 1,
+        aspect: profile?.aspect ?? 1, nibAngleDeg: profile?.nibAngleDeg ?? 0 },
+    };
+  }, (payload) => {
+    if (payload.targetId !== targetId || editsBlockedRef.current || offscreenRef.current) return false;
+    const state = useInkStore.getState();
+    const { tool: kind, color, size, opacity, pressureGamma } = payload.brush;
+    const preset = state.activeBrushPreset.kind === kind ? state.activeBrushPreset :
+      state.brushSlots.find((slot) => slot.kind === kind);
+    const engineVersion = kind === 'pencil' ? undefined : payload.brush.engineVersion;
+    const brush: BrushPreset = { ...preset, id: preset?.id ?? kind, name: preset?.name ?? kind,
+      kind, color, size, opacity, smoothing: preset?.smoothing ?? 0, engineVersion, pressureGamma };
+    const points = shouldUseInkEngineV2({ brush, engineVersion }) ? payload.points.map(canonicalizeStrokePoint) : payload.points;
+    const now = Date.now();
+    const { accountId: authorUserId, accountProfile } = state.workspaceSettings;
+    const authorName = accountProfile?.name || accountProfile?.username;
+    const stroke: Stroke = { id: payload.strokeId, targetId, layerId: payload.layerId, points, brush, pointerType: 'pen',
+      ...(authorUserId ? { authorUserId } : {}), ...(authorName ? { authorName } : {}),
+      engineVersion, pressureGamma, bbox: computePointsBBox(points), cluster_id: null, dirty: true, createdAt: now, updatedAt: now };
+    stroke.bbox = strokeBounds(stroke);
+    if (finite && viewport.width > 0 && viewport.height > 0) {
+      const pageBounds = finitePageBounds ?? computePointsBBox([world({ x: 0, y: 0 }, liveCamera.current),
+        world({ x: viewport.width, y: viewport.height }, liveCamera.current)]);
+      stroke.bbox = clampFiniteStrokeBBox(stroke.bbox, pageBounds, maximumStrokeRadius(brush));
+    }
+    const committed = flushSync(() => {
+      if (state.addStroke(stroke, stroke.layerId) === false) return false;
+      observeStylusStroke('pen');
+      sync?.machine.recordLocalStroke(stroke.id);
+      pendingStrokes.current.push(stroke);
+      return true;
+    });
+    if (!committed) return false;
+    const paint = repaintStatic.current;
+    if (pendingStrokes.current.includes(stroke)) paint?.();
+    onUserInteract?.(liveCamera.current);
+    queueMathAnswer(stroke);
+    return Boolean(paint);
+  });
 
   function finish(end?: Point, cancel = false, strokeComplete = false, event?: PointerEvent): void {
     const current = gesture.current;

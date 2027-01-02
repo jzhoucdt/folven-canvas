@@ -849,6 +849,7 @@ export function migrateStoredPreferences(stored: Partial<InkPreferences> | undef
       wheelZoomSensitivity: stored.workspaceSettings?.wheelZoomSensitivity ?? defaultWorkspaceSettings.wheelZoomSensitivity,
       copyWithPaperBackground: stored.workspaceSettings?.copyWithPaperBackground ?? defaultWorkspaceSettings.copyWithPaperBackground,
       singleKeyShortcutsEnabled: stored.workspaceSettings?.singleKeyShortcutsEnabled ?? defaultWorkspaceSettings.singleKeyShortcutsEnabled,
+      experimentalNativeInkOverlay: stored.workspaceSettings?.experimentalNativeInkOverlay ?? defaultWorkspaceSettings.experimentalNativeInkOverlay,
     };
   }
   if (version < 11 && typeof result.magneticSnapEnabled !== 'boolean') {
@@ -2795,6 +2796,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
             singleKeyShortcutsEnabled: pendingWorkspaceSettingsPatch?.singleKeyShortcutsEnabled
               ?? stored?.workspaceSettings?.singleKeyShortcutsEnabled
               ?? defaultWorkspaceSettings.singleKeyShortcutsEnabled,
+            experimentalNativeInkOverlay: pendingWorkspaceSettingsPatch?.experimentalNativeInkOverlay
+              ?? stored?.workspaceSettings?.experimentalNativeInkOverlay
+              ?? defaultWorkspaceSettings.experimentalNativeInkOverlay,
           },
         };
         if (pendingWorkspaceSettingsPatch && 'accountProfile' in pendingWorkspaceSettingsPatch &&

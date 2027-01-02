@@ -714,6 +714,7 @@ export interface WorkspaceSettings {
   wheelZoomSensitivity?: WheelZoomSensitivity;
   copyWithPaperBackground?: boolean;
   singleKeyShortcutsEnabled?: boolean;
+  experimentalNativeInkOverlay?: boolean;
   thumbnailConcurrency: number;
   syncEnabled: boolean;
   minimizeToTray?: boolean;

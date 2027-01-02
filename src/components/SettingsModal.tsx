@@ -462,6 +462,9 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       <Row label={t('settings.input.stylusStatus')}>
         <span className="settings-stylus-status" role="status">{stylusStatusText}</span>
       </Row>
+      {stylusHardware.platform === 'windows' && <Toggle label={t('settings.input.experimentalNativeInkOverlay')}
+        desc={t('settings.input.experimentalNativeInkOverlayDesc')}
+        checked={Boolean(settings.experimentalNativeInkOverlay)} change={(experimentalNativeInkOverlay) => setSettings({ experimentalNativeInkOverlay })} />}
       <Slider label={t('settings.input.smoothing')} min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label={t('settings.input.palmRejection')} desc={t('settings.input.palmRejectionDesc')} checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />

@@ -21,6 +21,7 @@ use tauri::{
 mod deep_link;
 mod local_streamer;
 mod native_drag;
+pub mod native_ink_overlay;
 mod net_policy;
 mod ocr_sidecar;
 mod platform;
@@ -86,7 +87,26 @@ struct RuntimeInfo {
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
     #[cfg(windows)]
-    native_drag::cancel_active_drag();
+    {
+        native_drag::cancel_active_drag();
+        if app
+            .state::<native_ink_overlay::NativeInkOverlayManager>()
+            .is_running()
+        {
+            let closing_app = app.clone();
+            if app
+                .run_on_main_thread(move || {
+                    closing_app
+                        .state::<native_ink_overlay::NativeInkOverlayManager>()
+                        .shutdown();
+                    closing_app.exit(0);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
     app.exit(0);
 }
 
@@ -409,6 +429,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(ocr_sidecar::LocalOcr::default())
         .manage(local_streamer::LocalStreamerState::default())
+        .manage(native_ink_overlay::NativeInkOverlayManager::default())
         .manage(TraySettings::default())
         .manage(deep_link::PendingDeepLink::from_env_args())
         .invoke_handler(tauri::generate_handler![
@@ -431,6 +452,10 @@ pub fn run() {
             native_drag::move_pointer_drag_preview,
             native_drag::end_pointer_drag_preview,
             native_drag::copy_drag_png_to_clipboard,
+            native_ink_overlay::configure_native_ink_overlay,
+            native_ink_overlay::ack_native_ink_stroke,
+            native_ink_overlay::cancel_native_ink_overlay,
+            native_ink_overlay::get_native_ink_overlay_status,
             #[cfg(desktop)]
             web_pane::web_pane_open,
             #[cfg(desktop)]
@@ -478,6 +503,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                window
+                    .state::<native_ink_overlay::NativeInkOverlayManager>()
+                    .shutdown();
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window
                     .state::<web_pane::WebPaneRegistry>()
@@ -503,7 +539,13 @@ pub fn run() {
     let app = builder.build(context).expect("error starting InkOS");
     #[cfg(windows)]
     drop(startup_lock);
-    app.run(|_, _| {});
+    app.run(|_app, _event| {
+        #[cfg(windows)]
+        if matches!(_event, tauri::RunEvent::Exit) {
+            _app.state::<native_ink_overlay::NativeInkOverlayManager>()
+                .shutdown();
+        }
+    });
 }
 
 #[cfg(test)]
