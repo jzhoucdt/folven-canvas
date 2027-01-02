@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauriRuntime as isTauri } from '../runtime/tauriIpc';
 import { inkDb } from '../db/inkDb';
 import {
   createBaiduStreamTicket, createWebDavStreamTicket, ExternalDriveError, getBaiduStatus, resolveIntegrationsConfig,
@@ -286,7 +286,7 @@ export function createVideoRangeSource(
       }
 
       async function resolve(): Promise<StreamUrl | undefined> {
-        const plan = await client.getBlobUrl(sha256, 'export', signal);
+        const plan = await client.getBlobUrl(sha256, 'view', signal);
         signal.throwIfAborted();
         if (!plan?.supports_range) return;
         const url = new URL(plan.url);

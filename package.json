@@ -15,12 +15,17 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "lint": "tsc --noEmit && biome lint src && node scripts/check-focus-rings.mjs",
+    "lint": "tsc --noEmit && biome lint src && npm run check:pointer-capture && node scripts/check-focus-rings.mjs",
     "test": "vitest run",
+    "perf:phase0:corpus": "node scripts/perf/phase0/corpus-generator.mjs",
+    "perf:phase0:cdp": "node scripts/perf/phase0/cdp-benchmark.mjs",
+    "perf:phase0:fuzz": "node scripts/perf/phase0/eviction-fuzz.mjs --evict-after-every-op",
+    "perf:phase0:opfs-chaos": "node scripts/perf/phase0/opfs-chaos-harness.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "generate:icons": "node scripts/generate-icons.mjs",
+    "check:pointer-capture": "node scripts/check-pointer-capture-and-viewport.mjs",
     "check:cnipa": "folven-guard cnipa",
     "check:csp": "folven-guard csp dist"
   },

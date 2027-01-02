@@ -60,7 +60,7 @@ describe('video playback sources', () => {
     const source = createVideoRangeSource(sha256, sync, onUrl);
     await source.ready;
     const firstExpiry = source.expiresAt!;
-    expect(server.mock.calls[0][0]).toBe(sync.serverUrl + '/api/blobs/' + sha256 + '/url?ttl=1800&purpose=export');
+    expect(server.mock.calls[0][0]).toBe(sync.serverUrl + '/api/blobs/' + sha256 + '/url?ttl=1800&purpose=view');
     expect(server.mock.calls[0][1].headers.get('Authorization')).toBe('Bearer owner');
     expect(onUrl).toHaveBeenCalledWith(url + '?first');
     await vi.advanceTimersByTimeAsync(80_000);

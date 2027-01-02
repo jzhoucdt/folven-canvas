@@ -30,10 +30,12 @@ import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAc
 import { getOpticalTier, mountSpringLens, setOpticalTier, subscribeGlassTelemetry } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
+import { matchesMedia, safeMatchMedia, subscribeMediaQuery } from '../utils/domCompat';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
-import { libraries } from './AboutModal';
+import { libraries, ShortcutRow } from './AboutModal';
+import { SHORTCUT_GROUPS } from './helpCatalog';
 import { BetaBadge } from './BetaBadge';
 import { DesktopUpdaterSection } from './DesktopUpdaterSection';
 import { Dialog } from './Dialog';
@@ -394,7 +396,7 @@ function SettingsPaperControls() {
   </Section>;
 }
 
-function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHud?: () => void }) {
+function InputSettings({ hudOpen, onToggleHud, onOpenShortcuts }: { hudOpen?: boolean; onToggleHud?: () => void; onOpenShortcuts?: () => void }) {
   const { t } = useI18n();
   const stylus = useInkStore((state) => state.stylusSettings);
   const setStylus = useInkStore((state) => state.setStylusSettings);
@@ -438,7 +440,8 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
         desc={t('settings.input.copyPaperBgDesc')}
         checked={settings.copyWithPaperBackground !== false} change={(copyWithPaperBackground) => setSettings({ copyWithPaperBackground })} />
     </Section>
-    <Section title={t('settings.input.shortcutsSection')}>
+    <Section title={t('settings.input.shortcutsSection')} aside={onOpenShortcuts &&
+      <LiquidPillButton size="sm" onClick={onOpenShortcuts}>{t('help.openShortcuts')}</LiquidPillButton>}>
       <Toggle label={t('settings.input.singleKeyShortcuts')}
         desc={t('settings.input.singleKeyShortcutsDesc')}
         checked={allowsSingleKeyShortcuts(settings)} change={(singleKeyShortcutsEnabled) => setSettings({ singleKeyShortcutsEnabled })} />
@@ -465,7 +468,7 @@ function InputSettings({ hudOpen, onToggleHud }: { hudOpen?: boolean; onToggleHu
       <Slider label={t('settings.input.smoothing')} min={0} max={100} value={Math.round(stylus.smoothing * 100)}
         formatted={`${Math.round(stylus.smoothing * 100)}%`} change={(smoothing) => setStylus({ smoothing: smoothing / 100 })} />
       <Toggle label={t('settings.input.palmRejection')} desc={t('settings.input.palmRejectionDesc')} checked={stylus.palmRejection} change={(palmRejection) => setStylus({ palmRejection })} />
-      <Toggle label={t('settings.input.mouseAndTouch')} checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
+      <Toggle label={t('settings.input.mouseAndTouch')} desc={t('settings.input.mouseAndTouchDesc')} checked={stylus.allowMouseAndTouchDraw} change={(allowMouseAndTouchDraw) => setStylus({ allowMouseAndTouchDraw })} />
       <Toggle label={t('settings.input.holdToSnap')} desc={t('settings.input.holdToSnapDesc')} checked={stylus.holdToSnapEnabled}
         change={(holdToSnapEnabled) => setStylus({ holdToSnapEnabled })} />
       <Slider label={t('settings.input.snapDelay')} min={200} max={1200} step={25} value={stylus.holdToSnapDelayMs}
@@ -992,7 +995,7 @@ function OcrSettings() {
     </Section>
   </div>;
 }
-function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' | 'updater'>) {
+function AboutSettings({ onAbout, onOpenShortcuts, updater }: Pick<SettingsModalProps, 'onAbout' | 'onOpenShortcuts' | 'updater'>) {
   const { t } = useI18n();
   const [runtime, setRuntime] = useState<RuntimeInfo>();
   useEffect(() => {
@@ -1000,22 +1003,6 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
     void runtimeAdapter.getRuntimeInfo().then((info) => { if (active) setRuntime(info); }).catch(() => undefined);
     return () => { active = false; };
   }, []);
-  const shortcuts: readonly [readonly string[], string][] = [
-    [['Ctrl', 'K'], t('settings.about.shortcut.search')],
-    [['Ctrl', 'F'], t('settings.about.shortcut.find')],
-    [['Ctrl', 'Shift', '\\'], t('settings.about.shortcut.zen')],
-    [['Esc'], t('settings.about.shortcut.esc')],
-    [['Space', t('settings.about.keyDrag')], t('settings.about.shortcut.pan')],
-    [['Ctrl', t('settings.about.keyWheel')], t('settings.about.shortcut.zoom')],
-    [['Ctrl', 'Z'], t('settings.about.shortcut.undo')],
-    [['Ctrl', 'Shift', 'Z'], t('settings.about.shortcut.redo')],
-    [['Ctrl', 'C'], t('settings.about.shortcut.copy')],
-    [['Ctrl', 'V'], t('settings.about.shortcut.paste')],
-    [['Ctrl', 'D'], t('settings.about.shortcut.duplicate')],
-    [['Delete'], t('settings.about.shortcut.delete')],
-    [['T'], t('settings.about.shortcut.note')],
-    [['='], t('settings.about.shortcut.math')],
-  ];
   return <div className="settings-groups">
     <Section title={t('settings.about.appSection')}>
       <div className="apple-row settings-identity">
@@ -1048,12 +1035,10 @@ function AboutSettings({ onAbout, updater }: Pick<SettingsModalProps, 'onAbout' 
         <span className="font-mono-tabular apple-row-desc">{license}</span>
       </Row>)}
     </Section>
-    <Section title={t('settings.about.shortcutsSection')}>
+    <Section title={t('settings.about.shortcutsSection')} aside={onOpenShortcuts &&
+      <LiquidPillButton size="sm" onClick={onOpenShortcuts}>{t('help.openShortcuts')}</LiquidPillButton>}>
       <dl className="ink-settings-shortcuts m-0">
-        {shortcuts.map(([keys, action]) => <div className="apple-row" key={action}>
-          <dt>{action}</dt>
-          <dd>{keys.map((key) => <kbd key={key} className="font-mono-tabular">{key}</kbd>)}</dd>
-        </div>)}
+        {SHORTCUT_GROUPS.flatMap((group) => group.items.map((entry) => <ShortcutRow key={entry.action} entry={entry} />))}
       </dl>
     </Section>
   </div>;
@@ -1067,20 +1052,20 @@ interface SettingsModalProps {
   onSync?: () => void;
   syncStatus?: string;
   onAbout?: () => void;
+  onOpenShortcuts?: () => void;
   stylusHudOpen?: boolean;
   onToggleStylusHud?: () => void;
   updater?: DesktopUpdaterController;
   externalDriveWorkspace?: ExternalDriveWorkspace;
 }
 
-const MOBILE_SETTINGS_QUERY = '(width < 40rem)';
+const MOBILE_SETTINGS_QUERY = '(max-width: 39.999rem)';
 
 function readIsMobileSettings(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia(MOBILE_SETTINGS_QUERY).matches;
+  return matchesMedia(MOBILE_SETTINGS_QUERY);
 }
 
-export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, stylusHudOpen, onToggleStylusHud, updater,
+export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, onOpenShortcuts, stylusHudOpen, onToggleStylusHud, updater,
   initialTab, externalDriveWorkspace }: SettingsModalProps) {
   const { t } = useI18n();
   const isDesktop = runtimeAdapter.platform === 'tauri';
@@ -1088,12 +1073,11 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia(MOBILE_SETTINGS_QUERY);
+    const mql = safeMatchMedia(MOBILE_SETTINGS_QUERY);
+    if (!mql) return;
     setIsMobile(mql.matches);
     const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
-    mql.addEventListener?.('change', onChange);
-    return () => { mql.removeEventListener?.('change', onChange); };
+    return subscribeMediaQuery(mql, onChange);
   }, []);
   const [selectedId, setSelectedId] = useState<SettingsSectionId>(() => resolveInitialSettingsSection(initialTab, visibleSections));
   useEffect(() => {
@@ -1142,11 +1126,11 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
       case 'storage': return <StorageBackupsSettings onSync={onSync} syncStatus={syncStatus} />;
       case 'integrations': return <IntegrationsSettings externalDriveWorkspace={externalDriveWorkspace} />;
       case 'appearance': return <AppearanceSettings />;
-      case 'input': return <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} />;
+      case 'input': return <InputSettings hudOpen={stylusHudOpen} onToggleHud={onToggleStylusHud} onOpenShortcuts={onOpenShortcuts} />;
       case 'ocr': return <OcrSettings />;
       case 'performance': return <PerformanceSettings />;
       case 'desktop': return <DesktopBehaviorSettings />;
-      case 'about': return <AboutSettings onAbout={onAbout} updater={updater} />;
+      case 'about': return <AboutSettings onAbout={onAbout} onOpenShortcuts={onOpenShortcuts} updater={updater} />;
     }
   }
   return <><Dialog title={t('settings.title')} onClose={onClose} className="ink-settings-dialog" headless twoMaterial>

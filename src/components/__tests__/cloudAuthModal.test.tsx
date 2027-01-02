@@ -4,21 +4,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { suiteConfig } from '../../config/suiteConfig';
 import { CloudAuthModal } from '../CloudAuthModal';
 
-const { settings, runtime, invoke, openExternalUrl, setWorkspaceSettings } = vi.hoisted(() => ({
+const { settings, runtime, invoke, listen, openExternalUrl, setWorkspaceSettings } = vi.hoisted(() => ({
   settings: { serverUrl: '', syncMode: 'local' as 'local' | 'cloud' | 'self-hosted', syncEnabled: false, authToken: '', accountId: undefined as string | undefined },
-  runtime: { platform: 'web' as 'web' | 'tauri' }, invoke: vi.fn(), openExternalUrl: vi.fn().mockResolvedValue(undefined), setWorkspaceSettings: vi.fn((patch: object) => Object.assign(settings, patch)),
+  runtime: { platform: 'web' as 'web' | 'tauri' }, invoke: vi.fn(), listen: vi.fn(), openExternalUrl: vi.fn().mockResolvedValue(undefined), setWorkspaceSettings: vi.fn((patch: object) => Object.assign(settings, patch)),
 }));
+const { notifyTokens, restoreGuard } = vi.hoisted(() => ({ notifyTokens: vi.fn(async () => undefined), restoreGuard: vi.fn(async () => undefined) }));
 
 vi.mock('../../store/useInkStore', () => ({
   useInkStore: Object.assign((select: (state: unknown) => unknown) => select({ workspaceSettings: settings }), {
     getState: () => ({ workspaceSettings: settings, setWorkspaceSettings }),
   }),
 }));
+vi.mock('../../db/accountSessionGuard', () => ({
+  notifyAccountSessionTokensUpdated: notifyTokens,
+  restoreAccountSessionGuard: restoreGuard,
+}));
 vi.mock('../../sync/workspaceSync', () => ({ assertWorkspaceSyncAccount: vi.fn() }));
 vi.mock('../../sync/localSafetySnapshot', () => ({ ensurePreCloudMergeSafetySnapshot: vi.fn(async () => undefined) }));
 vi.mock('../../runtime/adapter', () => ({ runtimeAdapter: runtime }));
 vi.mock('../../runtime/externalUrl', () => ({ openExternalUrl }));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...await importOriginal<typeof import('@tauri-apps/api/core')>(), invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const configPath = '/api/id/config';
 const legacyCaptchaPath = '/api/auth/captcha-config';
@@ -66,6 +72,9 @@ beforeEach(() => {
   settings.authToken = '';
   settings.accountId = undefined;
   setWorkspaceSettings.mockClear();
+  listen.mockResolvedValue(() => undefined);
+  notifyTokens.mockClear();
+  restoreGuard.mockClear();
   delete suiteConfig.cloud;
   vi.stubEnv('VITE_SYNC_SERVER_URL', '');
   vi.stubGlobal('fetch', request);
@@ -84,6 +93,7 @@ afterEach(() => {
   request.mockReset();
   initCaptcha.mockReset();
   invoke.mockReset();
+  listen.mockReset();
   openExternalUrl.mockReset().mockResolvedValue(undefined);
   delete suiteConfig.cloud;
   window.sessionStorage.clear();
@@ -355,6 +365,43 @@ describe('cloud authentication modal', () => {
     expect(String(calls(configPath)[0]?.[0])).toBe(`${commercial.defaultServerUrl}${configPath}`);
   });
 
+  it('completes desktop OIDC login from the deep-link plugin event', async () => {
+    runtime.platform = 'tauri';
+    suiteConfig.cloud = commercial;
+    const onSuccess = vi.fn();
+    let deepLinkHandler: ((event: { payload: string[] }) => void) | undefined;
+    listen.mockImplementationOnce(async (_event: string, handler: (event: { payload: string[] }) => void) => {
+      deepLinkHandler = handler;
+      return () => undefined;
+    });
+    request.mockImplementation(async (input, init) => {
+      const pathname = path(input);
+      if (pathname === configPath) return Response.json({ captcha_enabled: false });
+      if (pathname === '/api/auth/oidc/config') return Response.json({ enabled: true });
+      if (pathname === '/api/auth/oidc/authorize') {
+        return Response.json({ authorizeUrl: 'https://login.example.test/oidc', state: 'oidc-state', codeVerifier: 'oidc-verifier' });
+      }
+      if (pathname === '/api/auth/oidc/callback' && init?.method === 'POST') {
+        return Response.json({ token: 'oidc-token', accountId: 'oidc-user' });
+      }
+      if (pathname === '/api/auth/me' || pathname === '/api/id/me') return Response.json({ accountId: 'oidc-user', username: 'oidc-user' });
+      if (pathname === '/api/sync/account/guard') return Response.json({ ok: true });
+      return missing();
+    });
+
+    render(<CloudAuthModal onClose={vi.fn()} onSuccess={onSuccess} />);
+    await waitFor(() => expect(listen).toHaveBeenCalledWith('deep-link://new-url', expect.any(Function)));
+    fireEvent.click(await screen.findByRole('button', { name: /OIDC/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_external_url', { url: 'https://login.example.test/oidc' }));
+
+    await act(async () => {
+      deepLinkHandler?.({ payload: ['inkos://w/workspace', 'inkos://auth/callback?code=auth-code-123&state=oidc-state'] });
+    });
+
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+    expect(settings.authToken).toBe('oidc-token');
+  });
+
   it('uses standalone password registration for a server without Folven ID', async () => {
     const onSuccess = vi.fn();
     request.mockImplementation(async (input, init) => {
@@ -385,6 +432,8 @@ describe('cloud authentication modal', () => {
     await waitFor(() => expect(calls('/api/auth/register')).toHaveLength(1));
     expect(payload(calls('/api/auth/register')[0])).toEqual({ username: 'alice', password: 'password123' });
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+    expect(restoreGuard).toHaveBeenCalledOnce();
+    expect(notifyTokens).toHaveBeenCalledOnce();
     expect(settings.syncMode).toBe('self-hosted');
   });
 

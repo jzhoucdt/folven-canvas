@@ -50,7 +50,7 @@ interface TransferState {
     details?: Pick<TransferItem, 'errorCode' | 'terminal' | 'makeLocalOnly'>): void;
   removeTransfer(id: string): void;
   clearFinishedTransfers(): void;
-  markSynced(timestamp?: number): void;
+  markSynced(timestamp?: number, showReceipt?: boolean): void;
   clearJustSynced(): void;
   resetTransferStore(): void;
 }
@@ -157,7 +157,8 @@ export const useTransferStore = create<TransferState>()((set) => {
         return { items };
       });
     },
-    markSynced: (lastSyncedAt = Date.now()) => set({ lastSyncedAt, justSyncedUntil: lastSyncedAt + 2500 }),
+    markSynced: (lastSyncedAt = Date.now(), showReceipt = true) => set(showReceipt
+      ? { lastSyncedAt, justSyncedUntil: lastSyncedAt + 2500 } : { lastSyncedAt }),
     clearJustSynced: () => set({ justSyncedUntil: null }),
     resetTransferStore() {
       samples.clear();

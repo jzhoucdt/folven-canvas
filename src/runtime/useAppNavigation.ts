@@ -6,6 +6,7 @@ import { useCollabStore } from '../store/collabStore';
 import { createSyncClient, isSameTrustedOrigin, normalizeSyncUrl } from '../sync/syncClient';
 import { runtimeAdapter } from './adapter';
 import { parseInkOsLink } from './deepLink';
+import { invokeTauri, listenTauriEvent } from './tauriIpc';
 import { isExplicitDeepRoute, parsePathname, resolveInitialStartupRoute, writeRouteHistory, type AppRoute } from './urlRouter';
 
 export interface CollaborationTab { id: string; token: string; serverUrl: string }
@@ -185,13 +186,11 @@ export function useAppNavigation(initialPathname: string) {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void (async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      const { invoke } = await import('@tauri-apps/api/core');
       const receive = (raw: string) => { const target = parseInkOsLink(raw); if (target && !cancelled) void join(target); };
-      const detach = await listen<string>('inkos://deep-link', ({ payload }) => receive(payload));
+      const detach = await listenTauriEvent('inkos://deep-link', (payload) => receive(payload));
       if (cancelled) { detach(); return; }
       unlisten = detach;
-      const pending = await invoke<string | null>('take_pending_deep_link');
+      const pending = await invokeTauri('take_pending_deep_link');
       if (pending) receive(pending);
     })().catch((error: unknown) => { if (!cancelled) setIssue(String(error)); });
     return () => { cancelled = true; unlisten?.(); };

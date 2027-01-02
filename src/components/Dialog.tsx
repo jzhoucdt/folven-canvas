@@ -1,5 +1,7 @@
 import { X } from 'lucide-react';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useId, useRef, type ReactNode } from 'react';
+import { useI18n } from '../i18n';
+import { useNativeDialogFocus } from '../ui/glass/useNativeDialogFocus';
 import { useNativeWebPaneOverlayFreeze } from '../web/nativePaneOverlayFreeze';
 
 /** Native modal `<dialog>` with a glass sheet or a two-material surface. */
@@ -10,23 +12,15 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
   subtitle?: ReactNode;
   twoMaterial?: boolean;
 }) {
+  const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useNativeWebPaneOverlayFreeze(true);
 
-  useEffect(() => {
-    const element = dialog.current;
-    if (!element) return;
-    if (typeof element.showModal === 'function' && typeof element.close === 'function') {
-      element.showModal();
-      return () => element.close();
-    }
-    element.setAttribute('open', '');
-    return () => element.removeAttribute('open');
-  }, []);
+  useNativeDialogFocus(dialog, { onFallbackEscape: onClose });
 
   return (
-    <dialog ref={dialog} className={`ink-dialog ink-material-l3 ${twoMaterial ? 'ink-dialog-two-material' : 'lg-modal'} ${className}`} aria-labelledby={titleId}
+    <dialog ref={dialog} tabIndex={-1} className={`ink-dialog ink-material-l3 ${twoMaterial ? 'ink-dialog-two-material' : 'lg-modal'} ${className}`} aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); onClose(); }}
       onClick={(event) => {
         if (event.target !== event.currentTarget) return;
@@ -40,7 +34,7 @@ export function Dialog({ title, onClose, className = '', children, headless = fa
             <h2 id={titleId} className="font-display m-0 text-[14.5px] font-semibold text-[var(--ink-text-primary)]">{title}</h2>
             {subtitle && <div className="mt-0.5 text-[11.5px] text-[var(--ink-text-muted)]">{subtitle}</div>}
           </div>
-          <button className="ink-dialog-close-btn" type="button" aria-label="关闭" title="关闭" onClick={onClose}>
+          <button className="ink-dialog-close-btn" type="button" aria-label={t('app.close')} title={t('app.close')} onClick={onClose}>
             <X size={15} strokeWidth={1.75} />
           </button>
         </div>}

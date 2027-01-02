@@ -1,6 +1,7 @@
 import { useLayoutEffect } from 'react';
 import type { LanguagePreference } from '../i18n';
 import { useInkStore } from '../store/useInkStore';
+import { safeMatchMedia, subscribeMediaQuery } from '../utils/domCompat';
 
 export interface SuiteApp {
   id: string;
@@ -105,7 +106,7 @@ export function useAppTheme(followSystemTheme = false): void {
 
   useLayoutEffect(() => {
     const root = document.documentElement;
-    const systemTheme = followSystemTheme ? window.matchMedia?.('(prefers-color-scheme: dark)') : undefined;
+    const systemTheme = followSystemTheme ? safeMatchMedia('(prefers-color-scheme: dark)') : null;
     const applyMode = () => {
       const mode = systemTheme ? (systemTheme.matches ? 'dark' : 'light') : theme.mode;
       root.classList.toggle('dark', mode === 'dark');
@@ -125,7 +126,7 @@ export function useAppTheme(followSystemTheme = false): void {
       }
     };
     applyMode();
-    systemTheme?.addEventListener('change', applyMode);
+    const unsubscribeTheme = subscribeMediaQuery(systemTheme, applyMode);
 
     // UI Scale: normalize to 100 | 110 | 120, then convert to decimal factor
     const uiScalePct = typeof theme.uiScale === 'number' && [100, 110, 120].includes(theme.uiScale)
@@ -140,6 +141,6 @@ export function useAppTheme(followSystemTheme = false): void {
     root.style.removeProperty('--accent-ring');
     root.style.removeProperty('--accent-strong');
     root.style.removeProperty('--accent-muted');
-    return () => systemTheme?.removeEventListener('change', applyMode);
+    return () => unsubscribeTheme();
   }, [theme, followSystemTheme]);
 }

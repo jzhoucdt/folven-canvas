@@ -79,11 +79,50 @@ def test_evaluate_uses_local_fallback(client, monkeypatch):
     async def handler(*_args):
         return response(data={"available": True, "text": "2+2"})
 
-    local = {"evalStatus": "ok", "evalError": "", "evaluated": 4}
+    local = {"evalStatus": "ok", "evalError": "", "evaluated": {"exact": "4"}}
     monkeypatch.setattr(ocr_worker, "evaluate_latex_detailed", lambda value: (assert_value(value), local)[1])
     install(monkeypatch, handler)
     result = client.post("/api/ocr", json={**REQUEST, "evaluate": True}).json()
-    assert result["evalStatus"] == "ok" and result["evaluated"] == 4
+    assert result["evalStatus"] == "ok" and result["evaluated"] == {"exact": "4"}
+
+
+def test_forwarded_math_fields_are_validated_and_preserved(client, monkeypatch):
+    async def handler(*_args):
+        return response(data={
+            "available": True,
+            "text": "2+2",
+            "latex": "2 + 2",
+            "detail": "recognized by upstream",
+            "evalStatus": "ok",
+            "evalError": None,
+            "evaluated": {"exact": "4", "numeric": "4", "source": "upstream"},
+            "upstreamExtra": "ignored",
+        })
+
+    install(monkeypatch, handler)
+    result = client.post("/api/ocr", json={**REQUEST, "evaluate": True}).json()
+    assert result == {
+        "clusterId": "cluster-1",
+        "engine": "rapidocr",
+        "text": "2+2",
+        "latex": "2 + 2",
+        "available": True,
+        "detail": "recognized by upstream",
+        "evalStatus": "ok",
+        "evalError": None,
+        "evaluated": {"exact": "4", "numeric": "4"},
+    }
+
+
+def test_upstream_prewarm_skips_local_ocr_engine(monkeypatch):
+    configure(monkeypatch)
+    monkeypatch.setenv("INKOS_OCR_PREWARM", "1")
+    calls = []
+    monkeypatch.setattr(ocr_worker, "load_engine", lambda engine: calls.append(("engine", engine)))
+    monkeypatch.setattr(ocr_worker, "warm_math_worker", lambda: calls.append(("math", None)))
+    with TestClient(create_app(Database("sqlite:///:memory:"), require_auth=False)):
+        pass
+    assert calls == [("math", None)]
 
 
 def assert_value(value):

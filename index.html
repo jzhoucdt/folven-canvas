@@ -2,7 +2,7 @@
 <html>
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Folven Canvas</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" media="(prefers-color-scheme: light)" />
     <link rel="icon" type="image/svg+xml" href="/favicon-dark.svg" media="(prefers-color-scheme: dark)" />
@@ -13,6 +13,13 @@
   </head>
   <body class="antialiased selection:bg-[var(--accent-soft)] selection:text-[var(--accent)]">
     <div id="root"></div>
+    <noscript>
+      <div role="alert">
+        <p>请启用 JavaScript 以使用 素幅 · Folven Canvas。</p>
+        <p>Please enable JavaScript to use Folven Canvas.</p>
+      </div>
+    </noscript>
+    <script src="/boot-error.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

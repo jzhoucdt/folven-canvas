@@ -5,6 +5,9 @@
 @import '@fontsource-variable/jetbrains-mono/wght.css';
 @custom-variant dark (&:where(.dark, .dark *));
 
+[data-ink-scroll-instant] { scroll-behavior: auto !important; }
+[data-ink-inert], [data-ink-inert] * { pointer-events: none !important; }
+
 /* ── InkOS design tokens (ported 1:1 from the AI Studio prototype) ───────────── */
 :root {
   color-scheme: light;
@@ -339,7 +342,6 @@ button:disabled { cursor: default; }
 }
 .ink-dialog[open] { display: flex; flex-direction: column; }
 .ink-dialog-head { flex: none; }
-.ink-about-dialog.ink-dialog { width: min(calc(660px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-dialog-body { min-height: 0; padding: 0 calc(24px * var(--ink-ui-scale)); overflow: auto; overscroll-behavior: contain; }
 .ink-compact-dialog.ink-dialog { width: min(calc(420px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-library-drag-count {

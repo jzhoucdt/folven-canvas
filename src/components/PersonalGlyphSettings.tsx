@@ -10,6 +10,7 @@ import type { BrushPreset, Stroke, StrokePoint } from '../types/ink';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
+import { capturePointerSafely } from '../utils/pointerCapture';
 
 const categories = [
   { label: '数字与符号', chars: PERSONAL_GLYPH_CHARS.filter((char) => !/^[a-z]$/i.test(char)) },
@@ -81,11 +82,7 @@ function GlyphCapture({ char, samples, id, busy, save, remove, removeSample, clo
     const pointerType = event.pointerType === 'pen' || event.pointerType === 'touch' ? event.pointerType : 'mouse';
     const points = [padPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect())];
     active.current = { pointerId: event.pointerId, points, pointerType };
-    try {
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-    } catch {
-      // Synthetic or already-ended pointers cannot be captured.
-    }
+    capturePointerSafely(event.currentTarget, event.pointerId);
     setPreview(points);
   }
 

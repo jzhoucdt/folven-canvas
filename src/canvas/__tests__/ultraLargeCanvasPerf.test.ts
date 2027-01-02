@@ -257,13 +257,15 @@ it.each([5_000, 200_000])('bounds hot-path work at %i strokes and 2,000 linked c
   expect(viewportQuery).not.toHaveBeenCalled();
   const finalStrokes = useInkStore.getState().strokesByTarget[targetId];
   expect(finalStrokes).toHaveLength(strokeCount + 1 + sampleCount);
-  const finalStroke = finalStrokes.at(-1);
+  const finalStroke = finalStrokes.at(-1)!;
   undo(targetId);
   expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(finalStrokes.length - 1);
   expect(useInkStore.getState().strokesByTarget[targetId].at(-1)?.id).not.toBe(latestId);
   redo(targetId);
   expect(useInkStore.getState().strokesByTarget[targetId]).toHaveLength(finalStrokes.length);
-  expect(useInkStore.getState().strokesByTarget[targetId].at(-1)).toBe(finalStroke);
+  const restoredStroke = useInkStore.getState().strokesByTarget[targetId].at(-1)!;
+  expect(restoredStroke).toEqual({ ...finalStroke, updatedAt: expect.any(Number) });
+  expect(restoredStroke.updatedAt).toBeGreaterThan(finalStroke.updatedAt);
   expect(useInkStore.getState().spatialLinks).toBe(observedLinks);
   expect(useInkStore.getState().clipsByTarget[targetId]).toBe(clips);
   for (const zoom of [.1, .25, 1, 4]) {

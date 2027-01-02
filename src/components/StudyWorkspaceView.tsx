@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, Minus, Plus, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, LoaderCircle, Minus, Plus, X } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands, useWritingState } from '../canvas/canvasInteraction';
@@ -6,7 +6,9 @@ import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
 import { collabStyle } from './CollabPresence';
 import { InkCanvas } from '../canvas/InkCanvas';
 import { suiteConfig } from '../config/suiteConfig';
+import { accountSessionGeneration } from '../db/accountSessionGuard';
 import { inkDb } from '../db/inkDb';
+import { t, useI18n } from '../i18n';
 import { insertImportedPageFrames } from '../pdf/canvasPageFrameImport';
 import type { ImportPageSize } from '../pdf/pageFrameImport';
 import type { PdfSource } from '../pdf/PdfWorkspace';
@@ -15,13 +17,14 @@ import { popOutDockTab, poppedOutTabOwnsAnchor, recallPoppedOutTab, routeAnchorT
 import { focusMainWindow, focusPopoutWindow } from '../runtime/windowManager';
 import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
 import {
-  addNamedCanvasToWorkspace, closeDockTab, dropDockResource, focusDockGroup, focusOrOpenDockResource, openDockTarget, openTab, resizeDockSplit, setDockCompanionPin,
+  addNamedCanvasToWorkspace, closeDockTab, dropDockResource, focusDockGroup, focusOrOpenDockResource, openDockTarget, openTab, relinkDocumentSource, resizeDockSplit, setDockCompanionPin,
   showLibrary, convertQuickPdf, openWorkspaceResourceInNextPane, sameValue, switchWorkspaceVideo, updateDocument, updateReadingState,
 } from '../store/library';
 import { guestDockLayoutDiffers, guestDockStorageKey, getGuestDockOverride, initializeGuestDockOverride,
   resetGuestDockOverride, subscribeGuestDockOverride } from '../store/guestDockLayout';
 import { documentReferenceWorkspace, openDocumentReference, openResourceAnchor } from '../store/spatialLinkNavigation';
 import { BlockDocumentPane } from '../blocknote/blockWorkspace';
+import { createAndOpenBlockDocument } from '../store/blockDocuments';
 import { ImageWorkspace } from '../image/ImageWorkspace';
 import { VideoWorkspace, type VideoNavigation } from '../video/VideoWorkspace';
 import { buildWorkspaceVideoPlaylist, resolveAdjacentVideo, type WorkspaceVideoEntry } from '../video/workspaceVideoPlaylist';
@@ -33,6 +36,7 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInk
 import { setCurrentReaderPage } from '../store/focusedContext';
 import { readCanvasCamera, saveCanvasCamera } from '../store/canvasCameraStore';
 import { applyRemoteSessionState } from '../sync/sessionHandoff';
+import { useInertRef } from '../utils/useInert';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { registerWorkspacePreview, WorkspaceSyncContext, WorkspaceSyncStateMachine } from '../sync/workspaceSyncUiState';
 import { createSyncClient, documentIdForTarget, SyncHttpError, type BlobDownloadProgress } from '../sync/syncClient';
@@ -52,12 +56,14 @@ import { AiBatchUndoBanner } from './AiBatchUndoBanner';
 import { CompanionNotesHeader } from './CompanionScratchpad';
 import { DockGroup } from './DockGroup';
 import { DockViewport } from './DockViewport';
+import { DocumentErrorCard } from './DocumentErrorCard';
 import { PaneErrorBoundary } from './ErrorBoundary';
 import { PaperSettingsPopover } from './PaperSettingsPopover';
 import { SpatialLinkContext, type SpatialLinkContextValue } from './spatialLinkContext';
 import { TimeMachineDrawer, TimeMachineRestoreFeedback, type TimeMachineRestoreStatus } from './TimeMachineDrawer';
 import { captureFolderDrop, extractFolderDrop, sha256Bytes } from '../utils/folderDropImport';
 import { composeWorkspaceCover, createWorkspaceCoverTriggers } from '../export/workspaceCover';
+import { isWritingFrozen } from '../runtime/writingFreeze';
 import type { ImportFolders } from './FolderImportPicker';
 import { hasWorkspaceFileDrag, WorkspaceExplorer } from './WorkspaceExplorer';
 import { ExternalDriveModal } from './ExternalDriveModal';
@@ -68,6 +74,29 @@ import './studyWorkspace.css';
 const PdfWorkspace = lazy(() => import('../pdf/PdfWorkspace').then(({ PdfWorkspace }) => ({ default: PdfWorkspace })));
 const DocxWorkspace = lazy(() => import('../docx/DocxWorkspace').then(({ DocxWorkspace }) => ({ default: DocxWorkspace })));
 const noop = () => undefined;
+
+function pickRelinkFile(kind: 'pdf' | 'docx'): Promise<File | null> {
+  if (typeof document === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = kind === 'pdf'
+      ? '.pdf,application/pdf'
+      : '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    input.hidden = true;
+    let settled = false;
+    const finish = (file: File | null) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(file);
+    };
+    input.addEventListener('change', () => finish(input.files?.[0] ?? null), { once: true });
+    input.addEventListener('cancel', () => finish(null), { once: true });
+    document.body.append(input);
+    input.click();
+  });
+}
 
 const workspaceDocumentFields = [
   'id', 'parentWorkspaceId', 'title', 'kind', 'pageCount', 'sourceSha256', 'readingState', 'virtualPages', 'hiddenPages',
@@ -233,9 +262,11 @@ interface PaneContentProps {
   organizerOpen: boolean;
   onOrganizerToggle(): void;
   onRetryBlob(docId: string): void;
+  onRelinkDocument?(docId: string, kind: 'pdf' | 'docx'): void;
   onClosePane?(paneId: string, tabId?: string): void;
   registerFit?(fit: (() => void) | null): void;
   onExportPages?(docId: string, pages: number[]): void;
+  onImportMedia?(): unknown;
   onImportPageFrames?(docId: string, pages: readonly ImportPageSize[]): Promise<void>;
   onShowImportCanvas?(paneId: string): Promise<void>;
   onCanvasZoom?(zoom: number): void;
@@ -271,11 +302,16 @@ const CanvasPaneContent = memo(function CanvasPaneContent({ workspaceId, targetI
 });
 
 const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, readOnly, previewing, restoring, resource, doc, blob, canvasTarget, videoNavigation, onVideoAutoplayHandled, onFocus, isFocused, onPageChange, onClipSource,
-  organizerOpen, onOrganizerToggle, onRetryBlob, onClosePane, registerFit, onExportPages, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
+  organizerOpen, onOrganizerToggle, onRetryBlob, onRelinkDocument, onClosePane, registerFit, onExportPages, onImportMedia, onImportPageFrames, onShowImportCanvas, onCanvasZoom,
   resolveClipTarget, thumbnailConcurrency, onOpenPageNotes }: PaneContentProps) {
   const { getCanvasCenter } = useCanvasSurfaceCommands();
+  const { t: translate } = useI18n();
   const docId = doc?.id ?? resource?.docId ?? resource?.id ?? '';
   const pageCount = doc?.pageCount;
+  const [retryingMissing, setRetryingMissing] = useState(false);
+  useEffect(() => {
+    setRetryingMissing(false);
+  }, [docId, doc?.sourceSha256]);
   const setZoom = useCallback((scale: number) => {
     if (restoring) return;
     const zoom = Math.min(5, Math.max(0.1, scale));
@@ -292,6 +328,25 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   const saveCover = useCallback((coverDataUrl: string) => void updateDocument(docId, { coverDataUrl }, false), [docId]);
   const changeVirtualPages = useCallback((virtualPages: NonNullable<InkDocument['virtualPages']>) => void updateDocument(docId, { virtualPages }), [docId]);
   const retry = useCallback(() => onRetryBlob(docId), [docId, onRetryBlob]);
+  const retryMissing = useCallback(() => {
+    const db = inkDb;
+    const generation = accountSessionGeneration();
+    setRetryingMissing(true);
+    onRetryBlob(docId);
+    void db.documents.get(docId).then((stored) => {
+      if (stored?.sourceSha256 && db === inkDb && generation === accountSessionGeneration()) {
+        useInkStore.setState(({ documents }) => ({
+          documents: documents.map((entry) => entry.id === docId && !entry.sourceSha256
+            ? { ...entry, sourceSha256: stored.sourceSha256 } : entry),
+        }));
+      }
+    }).catch(noop).finally(() => {
+      setRetryingMissing(false);
+    });
+  }, [docId, onRetryBlob]);
+  const relinkPdf = useCallback(() => onRelinkDocument?.(docId, 'pdf'), [docId, onRelinkDocument]);
+  const relinkDocx = useCallback(() => onRelinkDocument?.(docId, 'docx'), [docId, onRelinkDocument]);
+  const canRelink = !readOnly && !previewing && Boolean(onRelinkDocument);
   const closePane = useMemo(() => onClosePane ? () => onClosePane(paneId, tabId) : undefined, [onClosePane, paneId, tabId]);
   const exportPages = useCallback((pages: number[]) => onExportPages?.(docId, pages), [docId, onExportPages]);
   const showImportCanvas = useCallback(async () => { await onShowImportCanvas?.(paneId); }, [onShowImportCanvas, paneId]);
@@ -302,7 +357,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
 
   if (resource.kind === 'blockdoc') {
     return <div className="study-pane-content" onPointerDownCapture={onFocus} onFocusCapture={onFocus}>
-      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing} />
+      <BlockDocumentPane workspaceId={workspaceId} paneId={paneId} resource={resource} readOnly={readOnly || previewing}
+        onImportMedia={!readOnly && !previewing ? onImportMedia : undefined} />
     </div>;
   }
   if (resource.kind === 'video' || resource.kind === 'image' || resource.kind === 'web') {
@@ -316,7 +372,16 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
   if (resource.kind === 'pdf' || resource.kind === 'docx') {
     const kindLabel = resource.kind === 'pdf' ? 'PDF' : 'DOCX';
     if (!doc?.sourceSha256) {
-      return <div className="study-pane-content study-pane-status" role="alert">找不到文档源文件</div>;
+      return <div className="study-pane-content pdf-empty">
+        {retryingMissing
+            ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label={resource.kind === 'pdf' ? translate('reader.recovery.loadingPdf') : translate('reader.recovery.loadingDocx')}><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+          : <DocumentErrorCard
+            title={resource.kind === 'pdf' ? translate('reader.recovery.pdfTitle') : translate('reader.recovery.docxTitle')}
+            message={translate('reader.recovery.missingSource')}
+            onRetry={retryMissing}
+            onRelink={canRelink ? (resource.kind === 'pdf' ? relinkPdf : relinkDocx) : undefined}
+          />}
+      </div>;
     }
     if (!blob?.source) {
       return <div className="study-pane-content">
@@ -330,7 +395,7 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
           {resource.kind === 'pdf' ? <PdfWorkspace key={docId} source={blob.source}
             readOnly={readOnly || previewing} paneId={paneId}
             zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
-            registerFit={fit} onOpen={noop}
+            registerFit={fit} onRetry={retry} onRelink={canRelink ? relinkPdf : undefined}
             embeddedInMultiPane isFocusedPane={isFocused} organizerOpen={organizerOpen}
             onOrganizerChange={onOrganizerToggle} docLabel={resource.label}
             onFocusPane={onFocus} onPageChange={changePage} onOpenPageNotes={onOpenPageNotes}
@@ -343,7 +408,8 @@ const PaneContent = memo(function PaneContent({ workspaceId, paneId, tabId, read
             thumbnailConcurrency={thumbnailConcurrency} />
             : <DocxWorkspace key={docId} source={'bytes' in blob.source && blob.source.bytes ? { ...blob.source, bytes: blob.source.bytes } as PdfSource & { bytes: Uint8Array } : null} zoom={doc.readingState?.zoom ?? 1} setZoom={setZoom}
                readOnly={readOnly || previewing} paneId={paneId} embeddedInMultiPane isFocusedPane={isFocused} onPageChange={changePage}
-              registerFit={fit} readingState={doc.readingState} onReadingStateChange={reading}
+              registerFit={fit} onRetry={retry} onRelink={canRelink ? relinkDocx : undefined}
+              readingState={doc.readingState} onReadingStateChange={reading}
                onPageCount={readOnly ? undefined : changePageCount}
               resolveClipTarget={resolveClipTarget} onClipSource={onClipSource} />}
         </Suspense>
@@ -496,12 +562,18 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
   const immediateCoverVisualKey = useRef<string | null>(null);
   const coverDirty = useRef(!Boolean(doc.coverDataUrl));
   const coverComposition = useRef<Promise<void> | null>(null);
+  const retryCoverAfterFreeze = useRef<() => void>(() => undefined);
 
   const saveWorkspaceCover = useCallback(async () => {
     if (!coverDirty.current || coverComposition.current) return;
+    if (isWritingFrozen()) {
+      retryCoverAfterFreeze.current();
+      return;
+    }
     const target = latestDoc.current;
     const visualKey = previousCoverVisualKey.current;
     const composition = composeWorkspaceCover(target).then((cover) => {
+      if (!cover && isWritingFrozen()) retryCoverAfterFreeze.current();
       if (!cover || visualKey !== previousCoverVisualKey.current) return;
       coverDirty.current = false;
       savedCoverVisualKey.current = visualKey;
@@ -512,6 +584,7 @@ const WorkspaceCoverSync = memo(function WorkspaceCoverSync({ config, documents,
     if (coverComposition.current === composition) coverComposition.current = null;
   }, []);
   const coverTriggers = useMemo(() => createWorkspaceCoverTriggers(saveWorkspaceCover), [saveWorkspaceCover]);
+  retryCoverAfterFreeze.current = coverTriggers.idle;
 
   useEffect(() => {
     if (!doc.coverDataUrl) {
@@ -566,6 +639,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   pptxToast, onDismissPptxToast, preloadedSource, onImport, onAttachFiles, onImportFolders, onClipSource,
   registerFit, onAuthExpired, onExportPages, readOnly: readOnlyProp = false, onCanvasZoom, renderDockTabActions, popout,
   incomingNavigation, enablePopout = false, allowedResourceIds, shareScopeKey }: StudyWorkspaceViewProps) {
+  const { t: translate } = useI18n();
   const workspaceDocs = useWorkspaceDocuments(rootDoc, allDocuments);
   const guest = useCollabStore((state) => state.mode === 'guest' && state.workspaceId === rootDoc.id);
   const activeShareToken = useCollabStore((state) => state.mode === 'guest' && state.workspaceId === rootDoc.id ? state.shareToken : null);
@@ -658,6 +732,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const [linkName, setLinkName] = useState('');
   const [restoreStatus, setRestoreStatus] = useState<TimeMachineRestoreStatus | null>(null);
   const restoring = restoreStatus?.kind === 'running';
+  const restoringPanesRef = useInertRef(restoring);
   const restoreRequest = useRef<AbortController | null>(null);
   const [previewCanvasZoom, setPreviewCanvasZoom] = useState(1);
   const fitReader = useRef<(() => void) | null>(null);
@@ -696,7 +771,10 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       const resource = config.resources.find(({ id }) => id === pane.resourceId);
       if (!resource || (resource.kind !== 'pdf' && resource.kind !== 'docx')) return [];
       const docId = resource.docId ?? resource.id;
-      return docId === preloadedSource?.id ? [] : [[docId, resource] as const];
+      const sourceDoc = documents.find((d) => d.id === docId);
+      const matchesPreloaded = docId === preloadedSource?.id
+        && (!preloadedSource.sha256 || !sourceDoc?.sourceSha256 || preloadedSource.sha256 === sourceDoc.sourceSha256);
+      return matchesPreloaded ? [] : [[docId, resource] as const];
     }));
     const requests = blobRequests.current;
     for (const [docId, request] of requests) {
@@ -809,6 +887,26 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     setBlobs((prev) => { const next = new Map(prev); next.delete(docId); return next; });
     setBlobNonce((nonce) => nonce + 1);
   }, [onAuthExpired]);
+
+  const relinkDocument = useCallback((docId: string, kind: 'pdf' | 'docx') => {
+    if (readOnly || Boolean(timeMachinePreview) || restoring || guest) return;
+    void (async () => {
+      const file = await pickRelinkFile(kind);
+      if (!file) return;
+      const expectedExt = kind === 'pdf' ? /\.pdf$/i : /\.docx$/i;
+      const expectedMime = kind === 'pdf'
+        ? 'application/pdf'
+        : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      if (!expectedExt.test(file.name) && file.type !== expectedMime) {
+        notify(kind === 'pdf' ? t('reader.recovery.choosePdf') : t('reader.recovery.chooseDocx'));
+        return;
+      }
+      await relinkDocumentSource(docId, file);
+      retryBlob(docId);
+    })().catch((error: unknown) => {
+      notify(error instanceof Error ? error.message : t('reader.recovery.relinkFailed'));
+    });
+  }, [guest, notify, readOnly, restoring, retryBlob, timeMachinePreview]);
 
   const updatePage = useCallback((docId: string, page: number) => {
     setCurrentPageByDoc((prev) => prev[docId] === page ? prev : { ...prev, [docId]: page });
@@ -1301,8 +1399,10 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     </> : active?.kind === 'canvas' && !readOnly ? <div className="study-pane-paper-tools">
       <PaperSettingsPopover target="board" document={doc} resourceId={resource?.id} align="end" showLabel={false} />
     </div> : undefined;
+    const usePreloaded = Boolean(paneDoc && preloadedSource && paneDoc.id === preloadedSource.id
+      && (!preloadedSource.sha256 || !paneDoc.sourceSha256 || preloadedSource.sha256 === paneDoc.sourceSha256));
     const content = <PaneContent key={active?.id} workspaceId={doc.id} resource={resource} doc={paneDoc}
-      blob={paneDoc && (paneDoc.id === preloadedSource?.id ? preloadedBlob : blobs.get(paneDoc.id))} canvasTarget={canvasTarget}
+      blob={paneDoc && (usePreloaded ? preloadedBlob : blobs.get(paneDoc.id))} canvasTarget={canvasTarget}
       videoNavigation={active && neighbors ? { previous: neighbors.previous.video, next: neighbors.next.video,
         nextPending: Boolean(neighbors.next.pending),
         select: (entry) => selectVideo(group.id, active, entry) } : undefined}
@@ -1313,8 +1413,11 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       onPageChange={handlePageChange} onClipSource={handleClipSource}
       onOpenPageNotes={!browseOnly && !previewing && companionId ? openPageNotes : undefined}
       onFocus={actions.focus} resolveClipTarget={resolveClipTarget}
-      onRetryBlob={retryBlob} onClosePane={handleClosePane} registerFit={registerReaderFit} thumbnailConcurrency={thumbnailConcurrency}
+      onRetryBlob={retryBlob}
+      onRelinkDocument={!readOnly && !previewing && !restoring && !guest ? relinkDocument : undefined}
+      onClosePane={handleClosePane} registerFit={registerReaderFit} thumbnailConcurrency={thumbnailConcurrency}
       onExportPages={onExportPages ? exportPanePages : undefined}
+      onImportMedia={!browseOnly && !previewing ? onImport : undefined}
       onImportPageFrames={canImportPages ? importPageFrames : undefined}
       onShowImportCanvas={canImportPages && !browseOnly && defaultImportCanvas && !visibleImportTargets.length ? showImportCanvas : undefined}
       organizerOpen={organizerOpen} onOrganizerToggle={actions.toggleOrganizer} />;
@@ -1391,7 +1494,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           focusedTarget={focusedTarget} readerId={focusedReader?.id} />
       </>}
       {popout && focusedGroup ? renderGroup(focusedGroup) : <div className="study-workspace-stage">
-        <div className="study-workspace-panes" inert={restoring}>
+        <div ref={restoringPanesRef} className="study-workspace-panes" inert={restoring}>
           {config.mode !== 'quick-pdf' && <WorkspaceExplorer workspaceId={doc.id} config={config} documents={documents} onAttach={onImport} readOnly={readOnly}
             allowExternalFolderManagement={!guest && !readOnly}
             allowedResourceIds={allowedResourceIds} onAttachFiles={onAttachFiles} onImportFolders={onImportFolders}
@@ -1408,12 +1511,15 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
                 void addNamedCanvasToWorkspace(doc.id, DEFAULT_GLOBAL_CANVAS_TITLE)
                   .then((resource) => focusOrOpenDockResource(doc.id, resource.id)).catch(() => notify('无法新建画布'));
               }}><Plus size={15} />新建画布</LiquidPillButton>
+              {!previewing && <LiquidPillButton variant="subtle" onClick={() => {
+                void createAndOpenBlockDocument(doc.id).catch(() => notify(translate('workspace.createBlockDocFailed')));
+              }}><Plus size={15} aria-hidden />{translate('topbar.newBlockDoc')}</LiquidPillButton>}
             </div>}
             </div> : <DockViewport root={config.dockRoot} preset={config.dockPreset} renderGroup={renderGroup} onResize={resize} layoutReadOnly={false} />}
         </div>
         {timeMachineOpen && <TimeMachineDrawer key={doc.id} doc={doc} restoring={restoring}
           restoreStatus={restoreStatus} onCancelRestore={cancelRestore}
-          onRestore={(snapshotId) => void restoreSnapshot('workspace', snapshotId)}
+          onRestore={(snapshotId, scope = 'workspace') => void restoreSnapshot(scope, snapshotId)}
           onClose={() => useInkStore.getState().setTimeMachineOpen(false)} />}
       </div>}
       {externalDriveOpen && !guest && !readOnly && !restoring && <ExternalDriveModal workspaceId={doc.id} onAttachFiles={onAttachFiles}

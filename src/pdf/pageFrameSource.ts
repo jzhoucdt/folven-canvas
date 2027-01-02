@@ -44,6 +44,7 @@ function evictIdleOpenSources(targetReductionBytes: number, deadlineMs = Number.
   let freed = 0;
   for (const [key, source] of idle) {
     if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+    if (source.listeners.size !== 0 || openSources.get(key) !== source) continue;
     openSources.delete(key);
     source.controller.abort();
     freed += source.estimatedBytes;
@@ -58,6 +59,10 @@ canvasMemoryGovernor.register({
     let total = 0;
     for (const source of openSources.values()) total += source.estimatedBytes;
     return total;
+  },
+  idleTrim: {
+    targetBytes: 0,
+    evictToBytes: (_targetBytes, deadlineMs) => evictIdleOpenSources(Number.POSITIVE_INFINITY, deadlineMs),
   },
   evict: (targetReductionBytes, _pressure, deadlineMs) =>
     evictIdleOpenSources(targetReductionBytes, deadlineMs),
@@ -165,7 +170,7 @@ export function subscribePageFrameSource(options: FrameSource, listener: Listene
         if (entry.controller.signal.aborted) return;
         entry.state = state;
         entry.lastUsedAt = Date.now();
-        entry.listeners.forEach((notify) => notify(state));
+        for (const notify of entry.listeners) notify(state);
       },
       (bytes) => {
         if (entry.controller.signal.aborted) return;

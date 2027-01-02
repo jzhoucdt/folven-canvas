@@ -1,5 +1,8 @@
 import type { DockTab } from '../store/dockLayout';
 import { runtimeAdapter } from './adapter';
+import { isTauriRuntime } from './tauriIpc';
+
+export { isTauriRuntime };
 
 export interface PopoutParams {
   workspaceId: string;
@@ -64,10 +67,6 @@ export function parsePopoutParams(search: string): PopoutParams | null {
   return params;
 }
 
-export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean((window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-}
-
 export function isTauriDesktopRuntime(): boolean {
   if (!isTauriRuntime()) return false;
   const { userAgent, platform, maxTouchPoints } = window.navigator;
@@ -112,6 +111,7 @@ export async function openPopoutWindow(params: PopoutParams, title: string): Pro
   }
   const popout = new WebviewWindow(winId, {
     url: `index.html${url}`, title, width: 1160, height: 820, minWidth: 640, minHeight: 480, resizable: true, focus: true,
+    dragDropEnabled: false,
   });
   return new Promise<boolean>((resolve, reject) => {
     void popout.once('tauri://created', () => resolve(true)).catch(reject);

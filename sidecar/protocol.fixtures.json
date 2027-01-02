@@ -1,0 +1,103 @@
+{
+  "requests": [
+    {
+      "clusterId": "cluster-rapidocr",
+      "engine": "rapidocr",
+      "imageBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "mode": "text"
+    },
+    {
+      "clusterId": "cluster-pix2text-eval",
+      "engine": "pix2text",
+      "imageBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "mode": "formula",
+      "evaluate": true
+    },
+    {
+      "clusterId": "cluster-rapid-latex",
+      "engine": "rapid-latex-ocr",
+      "imageBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "mode": "formula",
+      "evaluate": true
+    },
+    {
+      "clusterId": "cluster-auto",
+      "engine": "auto",
+      "imageBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "mode": "auto",
+      "evaluate": false
+    }
+  ],
+  "responses": [
+    {
+      "clusterId": "cluster-rapidocr",
+      "text": "Meeting notes"
+    },
+    {
+      "clusterId": "cluster-pix2text-eval",
+      "text": "\\int_{1}^{5} x^{2} dx =",
+      "latex": "\\int_{1}^{5} x^{2} dx =",
+      "evaluated": {
+        "exact": "124/3",
+        "numeric": "41.333333"
+      },
+      "evalStatus": "ok",
+      "evalError": null,
+      "available": true
+    },
+    {
+      "clusterId": "cluster-rapid-latex",
+      "text": "\\int_0^1 e^{-x^2} dx",
+      "latex": "\\int_0^1 e^{-x^2} dx",
+      "evaluated": {
+        "exact": "0.746824",
+        "numeric": "0.746824",
+        "latex": "\\approx 0.746824",
+        "approximate": true
+      },
+      "evalStatus": "ok",
+      "evalError": null
+    },
+    {
+      "clusterId": "cluster-eval-failed",
+      "text": "\\int_0^1 \\frac{1}{x} dx",
+      "latex": "\\int_0^1 \\frac{1}{x} dx",
+      "evalStatus": "unsolvable",
+      "evalError": "数值积分超时或发散，暂无法求值"
+    },
+    {
+      "clusterId": "cluster-unavailable",
+      "text": "",
+      "latex": null,
+      "available": false
+    }
+  ],
+  "mathEvalResults": [
+    {
+      "exact": "124/3",
+      "numeric": "41.333333",
+      "evalStatus": "ok",
+      "evalError": null
+    },
+    {
+      "exact": "x^3/3 + C",
+      "latex": "\\frac{x^{3}}{3} + C",
+      "evalStatus": "ok",
+      "evalError": null
+    },
+    {
+      "exact": "0.746824",
+      "numeric": "0.746824",
+      "latex": "\\approx 0.746824",
+      "approximate": true,
+      "evalStatus": "ok",
+      "evalError": null
+    },
+    {
+      "exact": null,
+      "numeric": null,
+      "evalStatus": "timeout",
+      "evalError": "公式求值超时，暂无法求值"
+    }
+  ]
+}

@@ -24,11 +24,15 @@ export function canvasObjectBounds(object: PositionedCanvasObject): BBox {
 }
 
 export function cullCanvasObjects<T extends PositionedCanvasObject>(objects: readonly T[], bounds: BBox,
-  alwaysInclude: ReadonlySet<string>, includeAll = false, pinnedBounds?: BBox): T[] {
+  alwaysInclude: ReadonlySet<string>, includeAll = false, pinnedBounds?: BBox,
+  hysteresis?: { keepIds?: ReadonlySet<string>; keepBounds?: BBox }): T[] {
   if (includeAll) return [...objects];
   return objects.filter((object) => {
     if (alwaysInclude.has(object.id)) return true;
     const objectBounds = canvasObjectBounds(object);
-    return boxesOverlap(objectBounds, bounds) || (pinnedBounds !== undefined && boxesOverlap(objectBounds, pinnedBounds));
+    return boxesOverlap(objectBounds, bounds) ||
+      (pinnedBounds !== undefined && boxesOverlap(objectBounds, pinnedBounds)) ||
+      (hysteresis?.keepBounds !== undefined && hysteresis.keepIds?.has(object.id) === true &&
+        boxesOverlap(objectBounds, hysteresis.keepBounds));
   });
 }

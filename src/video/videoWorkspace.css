@@ -69,16 +69,13 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--lg-outer-border);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: var(--r-pill);
-  background: rgba(16, 17, 20, 0.88);
-  --lg-outer-border: rgba(255, 255, 255, 0.14);
-  --lg-rim-mid: rgba(255, 255, 255, 0.09);
-  box-shadow: var(--lg-shadow-sm), inset 0 1px var(--lg-rim-mid);
+  background: linear-gradient(180deg, rgba(34, 37, 44, 0.88), rgba(16, 18, 22, 0.92));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
   color: #ECEDEF;
   font-size: var(--fs-xs);
-  backdrop-filter: blur(16px) saturate(125%);
-  -webkit-backdrop-filter: blur(16px) saturate(125%);
 }
 .video-source-badge svg, .video-source-notice svg {
   width: 16px;
@@ -193,7 +190,7 @@
   border-radius: var(--r-well);
   background: rgb(25 26 30 / 85%);
   pointer-events: none;
-  transition: bottom 200ms var(--ease-settling);
+  transition: transform 200ms var(--ease-settling);
 }
 .video-osd {
   position: absolute;
@@ -241,10 +238,10 @@
   backdrop-filter: blur(16px) saturate(125%);
   -webkit-backdrop-filter: blur(16px) saturate(125%);
   z-index: 3;
-  transition: bottom 200ms var(--ease-settling);
+  transition: transform 200ms var(--ease-settling);
 }
-.video-workspace:not([data-controls-hidden]) .video-resume-toast { bottom: calc(var(--space-2) + 84px); }
-.video-workspace:not([data-controls-hidden]) .video-feedback { bottom: calc(var(--space-2) + 84px); }
+.video-workspace:not([data-controls-hidden]) .video-resume-toast { transform: translateY(-84px); }
+.video-workspace:not([data-controls-hidden]) .video-feedback { transform: translateY(calc(var(--space-1) - var(--space-2) - 84px)); }
 .video-resume-restart {
   display: inline-flex;
   align-items: center;
@@ -305,21 +302,19 @@
   margin: 0;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--r-pane);
-  border: 1px solid var(--lg-outer-border);
-  box-shadow: var(--lg-shadow-md), inset 0 1px var(--lg-rim-mid);
-  background: rgba(16, 17, 20, 0.88);
-  --lg-outer-border: rgba(255, 255, 255, 0.14);
-  --lg-rim-mid: rgba(255, 255, 255, 0.09);
-  backdrop-filter: blur(16px) saturate(125%);
-  -webkit-backdrop-filter: blur(16px) saturate(125%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  background: linear-gradient(180deg, rgba(36, 39, 46, 0.90) 0%, rgba(22, 24, 29, 0.92) 48%, rgba(14, 16, 20, 0.95) 100%);
   color: #ECEDEF;
   overflow: auto;
 }
 .video-workspace .video-controls, .video-workspace .video-source-badge {
-  transition: opacity 200ms var(--ease-settling), transform 220ms var(--ease-fluid);
+  visibility: visible;
+  transition: opacity 200ms var(--ease-settling), transform 220ms var(--ease-fluid), visibility 0s linear 0s;
 }
 .video-workspace-desktop .video-controls {
-  background: rgba(16, 17, 20, 0.94);
+  background: linear-gradient(180deg, rgba(34, 37, 44, 0.94) 0%, rgba(20, 22, 27, 0.96) 48%, rgba(12, 14, 18, 0.98) 100%);
 }
 .video-workspace .video-timeline { color: #A0A4AE; }
 .video-workspace .video-actions button { color: #ECEDEF; }
@@ -330,18 +325,23 @@
   background: rgb(126 169 255 / 24%);
   color: #dce9ff;
 }
-.video-workspace[data-controls-hidden] .video-controls {
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(6px);
-}
+.video-workspace[data-controls-hidden] .video-controls,
 .video-workspace[data-controls-hidden] .video-source-badge {
   opacity: 0;
   pointer-events: none;
+  visibility: hidden;
+  transition: opacity 200ms var(--ease-settling), transform 220ms var(--ease-fluid), visibility 0s linear 200ms;
+}
+.video-workspace[data-controls-hidden] .video-controls {
+  transform: translateY(6px);
+}
+.video-workspace[data-controls-hidden] .video-source-badge {
   transform: translateY(-4px);
 }
 @media (prefers-reduced-motion: reduce) {
-  .video-workspace .video-controls, .video-workspace .video-source-badge, .video-workspace .video-osd, .video-loading { transition: none; }
+  .video-workspace .video-controls, .video-workspace .video-source-badge, .video-workspace .video-osd,
+  .video-workspace[data-controls-hidden] .video-controls, .video-workspace[data-controls-hidden] .video-source-badge,
+  .video-workspace .video-resume-toast, .video-workspace .video-feedback, .video-loading { transition: none; }
   .video-loading[data-visible] svg { animation: none; }
 }
 .video-timeline, .video-actions, .video-loop {
@@ -430,6 +430,11 @@
   border: 1px solid rgb(255 255 255 / 24%);
   background: rgba(18, 20, 24, 0.94);
   color: #f4f4f6;
+}
+/* The shared select trigger otherwise samples the video behind the satin bar. */
+.video-controls .video-speed-select-trigger.lg-control {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 .video-workspace .video-speed-select-trigger:hover {
   background: rgba(34, 38, 46, 0.96);

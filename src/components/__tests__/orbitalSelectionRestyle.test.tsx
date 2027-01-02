@@ -99,13 +99,26 @@ function draft(): Partial<BrushPreset> | null {
   return JSON.parse(element('[data-selection-draft]').textContent!);
 }
 
-function expectHistory(original: Stroke[], edited: Stroke[]) {
-  expect(history()).toHaveLength(1);
+function expectHistory(original: Stroke[], edited: Stroke[], previousHistoryLength = 0) {
+  expect(history()).toHaveLength(previousHistoryLength + 1);
   act(() => state().undo(target));
-  expect(stored()).toEqual(original);
-  expect(history()).toHaveLength(0);
+  const restored = stored();
+  expect(history()).toHaveLength(previousHistoryLength);
   act(() => state().redo(target));
-  expect(stored()).toEqual(edited);
+  const replayed = stored();
+  expect(restored).toHaveLength(original.length);
+  expect(replayed).toHaveLength(edited.length);
+  for (const [index, stroke] of original.entries()) {
+    if (stroke === edited[index]) {
+      expect(restored[index]).toBe(stroke);
+      expect(replayed[index]).toBe(stroke);
+    } else {
+      expect(restored[index]).toEqual({ ...stroke, updatedAt: expect.any(Number) });
+      expect(restored[index].updatedAt).toBeGreaterThan(edited[index].updatedAt);
+      expect(replayed[index]).toEqual({ ...edited[index], updatedAt: expect.any(Number) });
+      expect(replayed[index].updatedAt).toBeGreaterThan(restored[index].updatedAt);
+    }
+  }
 }
 
 function scrub(attribute: 'size' | 'opacity' | 'hue', angle: number, finish = true) {
@@ -140,10 +153,14 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.matches('.ink-workspace, .ink-canvas')) return new DOMRect(0, 0, viewportWidth, viewportHeight);
     if (this.matches('.rpw-stage')) {
-      const { left, right, top, bottom, width, height } = this.style;
+      const { left, right, top, bottom, width, height, transform } = this.style;
       const w = Number.parseFloat(width), h = Number.parseFloat(height);
-      return new DOMRect(left ? Number.parseFloat(left) : viewportWidth - Number.parseFloat(right || '0') - w,
-        top ? Number.parseFloat(top) : viewportHeight - Number.parseFloat(bottom || '0') - h, w, h);
+      const translate = transform.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/);
+      const tx = translate ? Number.parseFloat(translate[1]) : 0;
+      const ty = translate ? Number.parseFloat(translate[2]) : 0;
+      return new DOMRect(
+        (left ? Number.parseFloat(left) : viewportWidth - Number.parseFloat(right || '0') - w) + tx,
+        (top ? Number.parseFloat(top) : viewportHeight - Number.parseFloat(bottom || '0') - h) + ty, w, h);
     }
     return measure.call(this);
   });
@@ -531,12 +548,7 @@ describe('shape selection styles and live canvas preview', () => {
       expect(rendered!.shape).not.toEqual(before.shape);
       release();
       expect(stored()[0].shape).toEqual(rendered!.shape);
-      expect(history()).toHaveLength(historyLength + 1);
-      const edited = stored();
-      act(() => state().undo(target));
-      expect(stored()).toEqual(original);
-      act(() => state().redo(target));
-      expect(stored()).toEqual(edited);
+      expectHistory(original, stored(), historyLength);
     }
   });
 

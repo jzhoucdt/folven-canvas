@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Profiler, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../../canvas/canvasInteraction';
+import { t } from '../../i18n';
 import { PdfWorkspace } from '../../pdf/PdfWorkspace';
 import pdfStyles from '../../pdf/pdfWorkspace.css?raw';
 import { useInkStore } from '../../store/useInkStore';
@@ -132,12 +133,15 @@ beforeEach(() => {
       return new DOMRect(pdfPane.left + (pdfPane.width - 160) / 2 + dodge, pdfPane.bottom - 14 - 36, 160, 36);
     }
     if (this.matches('.rpw-stage')) {
-      const { left, top, right, bottom, width, height } = this.style;
+      const { left, top, right, bottom, width, height, transform } = this.style;
       const w = Number.parseFloat(width);
       const h = Number.parseFloat(height);
+      const translate = transform.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/);
+      const tx = translate ? Number.parseFloat(translate[1]) : 0;
+      const ty = translate ? Number.parseFloat(translate[2]) : 0;
       return new DOMRect(
-        left ? workspace.left + Number.parseFloat(left) : workspace.right - Number.parseFloat(right || '0') - w,
-        top ? workspace.top + Number.parseFloat(top) : workspace.bottom - Number.parseFloat(bottom || '0') - h,
+        (left ? workspace.left + Number.parseFloat(left) : workspace.right - Number.parseFloat(right || '0') - w) + tx,
+        (top ? workspace.top + Number.parseFloat(top) : workspace.bottom - Number.parseFloat(bottom || '0') - h) + ty,
         w, h,
       );
     }
@@ -340,7 +344,7 @@ describe('wheel and page bar in the DOM', () => {
     expect(loadStoredWheelAnchor()).toEqual(mirrorStoredAnchor(anchor!));
     expect(obstacle().cx).toBeCloseTo(resized.left + resized.right - x);
     expect(element('.rpw-controls').style.left).toBe('164px');
-    fireEvent.click(screen.getByRole('button', { name: '更多工具与笔盒设置' }));
+    fireEvent.click(screen.getByRole('button', { name: t('toolbar.more') }));
     fireEvent.click(screen.getByText('复位笔轮位置'));
     expect(loadStoredWheelAnchor()).toBeNull();
     expect(wheel().dataset.repositioned).toBeUndefined();
@@ -574,7 +578,7 @@ describe('web pane native child webview dodging', () => {
 
     expect(wheel().dataset.positioned).toBe('true');
     expect(wheel().dataset.positionTransitionReady).toBeUndefined();
-    expect(wheelStyles).toMatch(/\.rpw-root\[data-position-transition-ready="true"\] \.rpw-stage\[data-positioned="true"\]\s*\{\s*transition:\s*left 240ms/);
+    expect(wheelStyles).toMatch(/\.rpw-root\[data-position-transition-ready="true"\] \.rpw-stage\[data-positioned="true"\]\s*\{\s*transition:\s*transform 240ms/);
     await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())); });
     expect(wheel().dataset.positionTransitionReady).toBe('true');
 

@@ -293,15 +293,15 @@ html[data-optical-tier="full"] .ink-dialog.lg-modal > .lg-refract-backdrop[data-
   backdrop-filter: blur(10px) url(#lg-refract-card) saturate(160%);
 }
 
-/* ── Tier C: Performance Satin (Zero backdrop-filter) ─────────────────────── */
-html[data-optical-tier="satin"] .lg-surface,
-html[data-optical-tier="satin"] .lg-control,
-html[data-optical-tier="satin"] .lg-lens,
-html[data-optical-tier="satin"] .lg-modal,
-html[data-optical-tier="satin"] .lg-popover-glass,
-html[data-optical-tier="satin"] .lg-sel-lens,
-html[data-optical-tier="satin"] .lg-segmented-lens,
-html[data-optical-tier="satin"] .settings-rail {
+/* Satin applies to local surface styles and modal backdrops as well as glass primitives. */
+html[data-optical-tier="satin"] {
+  --workspace-glass-backdrop: none;
+}
+html[data-optical-tier="satin"],
+html[data-optical-tier="satin"] *,
+html[data-optical-tier="satin"] *::before,
+html[data-optical-tier="satin"] *::after,
+html[data-optical-tier="satin"] *::backdrop {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
@@ -537,6 +537,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
 }
 .lg-segmented button:hover { color: var(--ink-text-primary); }
 .lg-segmented button[aria-checked="true"],
+.lg-segmented button[aria-selected="true"],
 .lg-segmented button[aria-pressed="true"],
 .lg-segmented button.is-active {
   color: var(--ink-text-primary);

@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drawStroke } from '../strokeRenderer';
 import { InkRasterCache, maxCachedRasterGeometry, maxCachedRasterStrokes, packRasterStrokes, rasterizeInkTile, trimRasterCache, type InkRasterMessage, type InkRasterRequest, type InkRasterResponse } from '../../workers/inkRaster';
+import { estimatePreparedGeometryBytes } from '../../workers/inkGeometry';
+import { getCompactPointsBacking, isCompactStrokePoints } from '../../engine/compactStrokeStore';
 
-vi.mock('../strokeRenderer', () => ({
+vi.mock('../strokeRenderer', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../strokeRenderer')>(),
   drawStroke: vi.fn(),
-  createOverviewStrokeBatch: vi.fn(() => ({ add: vi.fn(() => true), flush: vi.fn() })),
 }));
 
 class TestOffscreenCanvas {
@@ -72,8 +74,9 @@ describe('static ink raster worker', () => {
 
     const ready = client.rasterizeInkTileInWorker(request);
     const worker = TestWorker.current;
-    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: InkRasterRequest }>;
-    expect(message.request).toBe(request);
+    const message = worker.postMessage.mock.calls[0][0] as Extract<InkRasterMessage, { id: number; request: unknown }>;
+    expect(message.request).not.toBe(request);
+    expect(message.request.strokes).toEqual([]);
     worker.onmessage?.({ data: { id: message.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(ready).resolves.toBe(TestOffscreenCanvas.bitmap);
     expect(client.getInkRasterWorkerStats()).toEqual({ thread: 'worker', degraded: false, reasons: [] });
@@ -84,6 +87,31 @@ describe('static ink raster worker', () => {
     expect(worker.terminate).toHaveBeenCalledOnce();
     expect(client.rasterizeInkTileInWorker(request)).toBeUndefined();
     expect(client.getInkRasterWorkerStats()).toEqual({ thread: 'main', degraded: true, reasons: ['worker-message-error'] });
+  });
+
+  it('initializes a compact worker before rasterizing and forwards live changes to its budgets', async () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    vi.stubGlobal('Worker', TestWorker);
+    const { applyHostMemoryTier, getHostMemoryTier } = await import('../../runtime/hostMemoryTier');
+    const initial = getHostMemoryTier();
+    const client = await import('../../workers/inkRasterClient');
+    try {
+      applyHostMemoryTier('compact');
+      const ready = client.rasterizeInkTileInWorker(request);
+      const worker = TestWorker.current;
+      const [configure, render] = worker.postMessage.mock.calls.map(([message]) => message);
+      expect(configure).toMatchObject({ kind: 'budgets', tier: 'compact', strokeEntries: 16_384, geometryEntries: 1_024 });
+      expect(render).toHaveProperty('request');
+      worker.onmessage?.({ data: { id: render.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
+      await expect(ready).resolves.toBe(TestOffscreenCanvas.bitmap);
+
+      applyHostMemoryTier('high');
+      expect(worker.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        kind: 'budgets', tier: 'high', strokeEntries: 24_576, geometryEntries: 2_048,
+      }));
+    } finally {
+      applyHostMemoryTier(initial);
+    }
   });
 
   it('rasterizes prepared strokes in order with the requested transform and opacity', () => {
@@ -116,6 +144,9 @@ describe('static ink raster worker', () => {
     expect(delta.strokes[0]).not.toHaveProperty('points');
     expect([...delta.points]).toEqual([precisePoint.x, precisePoint.y, .5, 0, 0, precisePoint.timestamp]);
     expect(delta.extended?.get(0)).toEqual(precisePoint);
+    expect(delta.strokes[0]).not.toHaveProperty('transcription');
+    expect(delta.strokes[0]).not.toHaveProperty('dirty');
+    expect(delta.strokes[0]).not.toHaveProperty('createdAt');
   });
 
   it('keeps strokes in the worker cache and reports missing entries after cleanup', () => {
@@ -125,6 +156,9 @@ describe('static ink raster worker', () => {
       darkPaper: false, zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
     const delta = packRasterStrokes([stroke]);
     expect(cache.render({ kind: 'render', id: 1, tile, strokeIds: ['ink'], delta }).kind).toBe('bitmap');
+    const cached = cache as unknown as { strokes: Map<string, { stroke: typeof stroke }> };
+    expect(isCompactStrokePoints(cached.strokes.get('ink')!.stroke.points)).toBe(true);
+    expect(getCompactPointsBacking(cached.strokes.get('ink')!.stroke.points)?.data).toBeInstanceOf(Float32Array);
     cache.remove(['ink']);
     expect(cache.render({ kind: 'render', id: 2, tile, strokeIds: ['ink'] })).toEqual({ id: 2, kind: 'missing', strokeIds: ['ink'] });
   });
@@ -164,10 +198,44 @@ describe('static ink raster worker', () => {
     expect(cached.strokes.size).toBe(strokes.length);
   });
 
+  it('accounts for dropped outlines immediately and releases all geometry bytes on eviction', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const tile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+    const render = { kind: 'render' as const, id: 1, tile, strokeIds: [stroke.id] };
+    const evictions = [
+      () => cache.trim(maxCachedRasterStrokes, 0),
+      () => cache.evictToBytes(0, Number.POSITIVE_INFINITY),
+      () => cache.remove([stroke.id]),
+    ];
+
+    for (const evict of evictions) {
+      let postDropBytes = 0;
+      vi.mocked(drawStroke).mockImplementationOnce((_ctx, _stroke, _darkPaper, _cachePaths, geometry) => {
+        if (!geometry) throw new Error('Expected prepared geometry for the cached stroke');
+        const beforeDrop = estimatePreparedGeometryBytes(geometry);
+        geometry.outline = undefined;
+        geometry.outlineSubpaths = undefined;
+        const afterDrop = estimatePreparedGeometryBytes(geometry);
+        expect(afterDrop).toBeLessThan(beforeDrop);
+        postDropBytes = afterDrop + 256 + stroke.points.length * 24;
+      });
+      expect(cache.render({ ...render, delta: packRasterStrokes([stroke]) }).kind).toBe('bitmap');
+      expect(postDropBytes).toBeGreaterThan(0);
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+
+      expect(cache.render(render).kind).toBe('bitmap');
+      expect(cache.getBytes().geometryBytes).toBe(postDropBytes);
+      evict();
+      expect(cache.getBytes().geometryBytes).toBe(0);
+    }
+  });
+
   it('does not prepare or retain geometry for batched overview strokes', () => {
     vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
     const cache = new InkRasterCache();
-    const overviewStroke = { ...stroke, points: [{ ...stroke.points[0], x: 1 }, { ...stroke.points[0], x: 2 }],
+    const overviewStroke = { ...stroke, engineVersion: 1 as const, points: [{ ...stroke.points[0], x: 1 }, { ...stroke.points[0], x: 2 }],
       bbox: { minX: 1, minY: 2, maxX: 2, maxY: 3 } };
     const tile = { width: 40, height: 30, scale: .1, translateX: 0, translateY: 0, darkPaper: false,
       zoom: .1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
@@ -175,6 +243,49 @@ describe('static ink raster worker', () => {
     expect(vi.mocked(drawStroke)).not.toHaveBeenCalled();
     const cached = cache as unknown as { strokes: Map<string, { geometry?: unknown }> };
     expect(cached.strokes.get(overviewStroke.id)?.geometry).toBeUndefined();
+  });
+
+  it('trims worker geometry and strokes immediately when separate cache limits shrink', () => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const tile = { width: 40, height: 30, scale: 1, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: 1, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+    const strokes = Array.from({ length: 6 }, (_, index) => ({ ...stroke, id: `limits-${index}` }));
+    const strokeIds = strokes.map(({ id }) => id);
+    expect(cache.render({ kind: 'render', id: 1, tile, strokeIds, delta: packRasterStrokes(strokes) }).kind).toBe('bitmap');
+    const full = cache.getBytes();
+    cache.setBudgets(6, 2);
+    expect(cache.getBytes()).toEqual({ strokeBytes: full.strokeBytes, geometryBytes: full.geometryBytes / 3 });
+    cache.setBudgets(3, 2);
+    expect(cache.getBytes().strokeBytes).toBe(full.strokeBytes / 2);
+    expect(cache.render({ kind: 'render', id: 2, tile, strokeIds })).toEqual({
+      kind: 'missing', id: 2, strokeIds: strokeIds.slice(0, 3),
+    });
+  });
+
+  it.each(['fountain', 'gel', 'ballpoint'] as const)('batches V2 %s in both raster paths only below .25 zoom', (kind) => {
+    vi.stubGlobal('OffscreenCanvas', TestOffscreenCanvas);
+    const cache = new InkRasterCache();
+    const v2 = { ...stroke, engineVersion: 2 as const, brush: { ...stroke.brush, kind } };
+    const tile = { width: 40, height: 30, scale: .249, translateX: 0, translateY: 0, darkPaper: false,
+      zoom: .249, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 30 } };
+
+    expect(cache.render({ kind: 'render', id: 1, tile, strokeIds: [v2.id], delta: packRasterStrokes([v2]) }).kind)
+      .toBe('bitmap');
+    expect(cache.getBytes().geometryBytes).toBe(0);
+    expect(rasterizeInkTile({ ...tile, strokes: [{ stroke: v2 }] })).toBe(TestOffscreenCanvas.bitmap);
+    expect(TestOffscreenCanvas.context.stroke).toHaveBeenCalledTimes(2);
+    expect(drawStroke).not.toHaveBeenCalled();
+
+    const normal = { ...tile, scale: .25, zoom: .25 };
+    expect(cache.render({ kind: 'render', id: 2, tile: normal, strokeIds: [v2.id] }).kind).toBe('bitmap');
+    expect(cache.getBytes().geometryBytes).toBeGreaterThan(0);
+    expect(rasterizeInkTile({ ...normal, strokes: [{ stroke: v2 }] })).toBe(TestOffscreenCanvas.bitmap);
+    expect(TestOffscreenCanvas.context.stroke).toHaveBeenCalledTimes(2);
+    expect(drawStroke).toHaveBeenCalledTimes(2);
+    for (const call of vi.mocked(drawStroke).mock.calls) {
+      expect(call[4]).toMatchObject({ outlineMode: 'polyline' });
+    }
   });
 
   it('resends missing strokes from the client without resending unchanged strokes', async () => {
@@ -207,6 +318,7 @@ describe('static ink raster worker', () => {
     expect(firstMessage.delta?.strokes).toHaveLength(1);
     worker.onmessage?.({ data: { id: firstMessage.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await first;
+    expect(client.getInkRasterWorkerMemoryBytes().strokeBytes).toBeGreaterThan(0);
 
     const unchanged = client.rasterizeInkTileIncrementally({ tile, strokes: [stroke] })!;
     const unchangedMessage = worker.postMessage.mock.calls[1][0] as Extract<InkRasterMessage, { kind: 'render' }>;
@@ -222,7 +334,8 @@ describe('static ink raster worker', () => {
     await updated;
 
     client.releaseRasterStrokes([changed]);
-    expect(worker.postMessage.mock.calls[3][0]).toEqual({ kind: 'delete', strokeIds: ['ink'] });
+    expect(worker.postMessage.mock.calls[3][0]).toMatchObject({ kind: 'delete', strokeIds: ['ink'] });
+    expect(client.getInkRasterWorkerMemoryBytes()).toEqual({ strokeBytes: 0, geometryBytes: 0 });
   });
 
   it('drops an older bitmap when a newer stroke version is already in flight', async () => {
@@ -273,7 +386,9 @@ describe('static ink raster worker', () => {
     expect(bitmapB.close).not.toHaveBeenCalled();
 
     const revisit = client.rasterizeInkTileIncrementally({ tile, strokes: [paneA[0]] })!;
-    const revisitMsg = worker.postMessage.mock.calls[2][0] as Extract<InkRasterMessage, { kind: 'render' }>;
+    const revisitMsg = worker.postMessage.mock.calls.map(([message]) => message as InkRasterMessage)
+      .filter((message) => 'kind' in message && message.kind === 'render' && message.strokeIds.includes('a-0')).at(-1) as
+        Extract<InkRasterMessage, { kind: 'render' }>;
     expect(revisitMsg.delta?.strokes.map((item) => item.id)).toEqual(['a-0']);
     worker.onmessage?.({ data: { id: revisitMsg.id, kind: 'bitmap', bitmap: TestOffscreenCanvas.bitmap } });
     await expect(revisit).resolves.toBe(TestOffscreenCanvas.bitmap);

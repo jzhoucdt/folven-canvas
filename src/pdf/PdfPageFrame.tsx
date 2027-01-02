@@ -1,11 +1,12 @@
 import { Link2, LoaderCircle, Palette, Trash2 } from 'lucide-react';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { InkCanvas } from '../canvas/InkCanvas';
-import { renderRegionCopyPng } from '../canvas/clipboard';
+import type { SelectionSubstrate } from '../canvas/clipboard';
 import { isDarkPaper, renderPaper, resolveVirtualPagePaper } from '../canvas/paperRenderer';
 import { useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
+import { isTouchBlockedBySettings, readStylusSeenSession } from '../canvas/palmRejection';
 import { stopFollowingViewport } from '../canvas/collabViewport';
 import { ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { useCollabStore } from '../store/collabStore';
@@ -17,6 +18,8 @@ import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import type { BBox, CanvasTargetId, PaperConfig, PdfClipCard, ReadingState } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { useEntityImageUrl } from '../sync/clipBlobStorage';
+import { getHostMemoryBudgets, getHostMemoryTier, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
 import { clampMarginPx, MAX_PDF_MARGIN_PX } from './margin';
 import type { OrderedPdfPage } from './pdfPageOrder';
 import { capturePdfRegionToDataUrl, releaseCanvas } from './pdfClipCapture';
@@ -87,7 +90,6 @@ interface PdfPageFrameProps {
 const LINK_CLICK_SIZE = { width: 140, height: 60 };
 
 type Point = { x: number; y: number };
-type SubstrateRegion = { imageDataUrl: string; bounds: BBox; opacity?: number };
 interface ClipDrag {
   start: Point;
   lastLocal: Point;
@@ -208,16 +210,18 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     minX: -margin / zoom, minY: 0, maxX: (frameWidth - margin) / zoom, maxY: frameHeight / zoom,
   }), [frameWidth, frameHeight, margin, zoom]);
   const viewport = useMemo(() => page?.getViewport({ scale: zoom }), [page, zoom]);
-  const baseDensity = useMemo(() => viewport ? pdfRasterSize(viewport.width, viewport.height, deviceDpr).density : 0, [viewport, deviceDpr]);
+  const pixelLimit = getHostMemoryBudgets(useSyncExternalStore(subscribeHostMemoryTier, getHostMemoryTier)).pdfPagePixels;
+  const baseDensity = useMemo(() => viewport ? pdfRasterSize(viewport.width, viewport.height, deviceDpr, pixelLimit).density : 0,
+    [viewport, deviceDpr, pixelLimit]);
   const detailEnabled = !resolvedPaper && !!viewport && baseVisible && ready && !rasterEvicted &&
     rasterPriority >= PdfRasterPriority.Visible;
   const previousDetail = useRef<{ viewport: NonNullable<typeof viewport>; deviceDpr: number; tile: PdfDetailTile } | null>(null);
   const detailTile = useMemo(() => detailEnabled && viewport ? computePdfDetailTile({
     contentLeft: frameLeft + margin, contentTop: frame.top, contentWidth: frame.contentWidth, contentHeight: frameHeight,
-    scrollViewport, deviceDpr, baseDensity,
+    scrollViewport, deviceDpr, baseDensity, pixelLimit,
     previous: previousDetail.current?.viewport === viewport && previousDetail.current.deviceDpr === deviceDpr
       ? previousDetail.current.tile : undefined,
-  }) : null, [baseDensity, detailEnabled, deviceDpr, frame.contentWidth, frame.top, frameHeight, frameLeft, margin, scrollViewport, viewport]);
+  }) : null, [baseDensity, detailEnabled, deviceDpr, frame.contentWidth, frame.top, frameHeight, frameLeft, margin, pixelLimit, scrollViewport, viewport]);
   useLayoutEffect(() => {
     previousDetail.current = viewport && detailTile ? { viewport, deviceDpr, tile: detailTile } : null;
   }, [detailTile, deviceDpr, viewport]);
@@ -227,7 +231,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   const linkContext = useSpatialLinkContext();
   const picking = !readOnly && (reboxing || (linkMode && Boolean(onLinkRegion)));
 
-  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SubstrateRegion | null> => {
+  const captureSubstrateRegion = useCallback(async (worldRect: BBox, signal: AbortSignal): Promise<SelectionSubstrate | null> => {
     if (paper || !page || !baseVisible) return null;
     const viewport = page.getViewport({ scale: 1 });
     const clampedRect = {
@@ -315,7 +319,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     if (!host || (!page && !resolvedPaper)) return;
     const controller = new AbortController();
     const { width, height, density } = pdfRasterSize(viewport?.width ?? paperWidth,
-      viewport?.height ?? paperHeight, deviceDpr);
+      viewport?.height ?? paperHeight, deviceDpr, pixelLimit);
     const revision = `${width}x${height}:${paper ?? 'pdf'}:${JSON.stringify(paperConfig ?? null)}`;
     const backend: RasterBackend | undefined = resolvedPaper ? undefined : rasterBackend(pdf, pageId);
     const metadata: PreviewBitmapMetadata = { page: pageId, zoom, sourceSha, revision, backend };
@@ -413,7 +417,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
       }
     });
     return () => controller.abort();
-  }, [pdf, docId, sourceSha, pageId, page, zoom, viewport, deviceDpr, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface]);
+  }, [pdf, docId, sourceSha, pageId, page, zoom, viewport, deviceDpr, pixelLimit, showRaster, rasterEvicted, resolvedPaper, paper, paperConfig, paperMargin, paperWidth, paperHeight, surface]);
 
   useLayoutEffect(() => () => pdfRasterPool.release(detailSurface), [detailEnabled, detailSurface, deviceDpr, viewport]);
 
@@ -492,7 +496,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     setMarginHandleSide(null);
     setMarginPreview(null);
     onMarginPreview?.(null);
-    if (resize.handle.hasPointerCapture(resize.pointerId)) resize.handle.releasePointerCapture(resize.pointerId);
+    releasePointerSafely(resize.handle, resize.pointerId);
   }, [onMarginPreview]);
 
   useEffect(() => {
@@ -560,14 +564,15 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
   }
 
   function startClip(event: PointerEvent<HTMLDivElement>) {
-    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current || (event.pointerType === 'touch' && (palmRejection || !allowTouch))) return;
+    if (readOnly || (!ready && !picking) || event.button !== 0 || drag.current ||
+      (event.pointerType === 'touch' && isTouchBlockedBySettings({ palmRejection, allowMouseAndTouchDraw: allowTouch }, readStylusSeenSession()))) return;
     event.preventDefault();
     setClipError(false);
     setActiveTarget(targetId);
     const start = point(event);
     drag.current = { start, lastLocal: start, overlay: event.currentTarget, pointerId: event.pointerId };
     setSelection(clipBox(start, start));
-    event.currentTarget.setPointerCapture(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
   }
 
   function cancelClip(event: PointerEvent<HTMLDivElement>) {
@@ -656,7 +661,7 @@ export const PdfPageFrame = memo(function PdfPageFrame({ pdf, docId, sourceSha, 
     if (event.button !== 0 || marginDrag.current) return;
     event.stopPropagation();
     event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    capturePointerSafely(event.currentTarget, event.pointerId);
     marginDrag.current = {
       startX: event.clientX,
       startMarginPx: marginPx,

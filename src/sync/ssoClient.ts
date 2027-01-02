@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauriRuntime as isTauri } from '../runtime/tauriIpc';
 import { useEffect, useSyncExternalStore } from 'react';
 import type { AliyunCaptchaConfig } from '../auth/useAliyunCaptcha';
 import type { SuiteExtensionConfig } from '../config/suiteConfig';

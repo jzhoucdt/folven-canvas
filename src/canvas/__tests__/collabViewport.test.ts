@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useCollabStore, type RemoteViewportEvent } from '../../store/collabStore';
 import {
   canvasViewport, documentViewport, fitCanvasViewport, fitDocumentViewport,
-  followedScrollTop, pageOffsetRatio, useDocumentFollow, useFollowCamera,
+  followedScrollTop, isPresentationLocked, pageOffsetRatio, useDocumentFollow, useFollowCamera,
 } from '../collabViewport';
 
 afterEach(() => {
@@ -131,7 +131,13 @@ it('defers reader motion under ink, ignores subpixel drift, pauses on manual scr
   expect(useCollabStore.getState().followPaused).toBe(false);
 
   // Locked presentation mode must NOT detach on manual wheel/scroll (and restores camera)
-  useCollabStore.setState({ presentationMode: true, presenterClientId: 'peer', presentationDetached: false });
+  useCollabStore.setState({
+    connectionStatus: 'connected',
+    participants: [{ clientId: 'peer', nickname: 'Peer', color: '#527d9a', role: 'owner' }],
+    presentationMode: true,
+    presenterClientId: 'peer',
+    presentationDetached: false,
+  });
   pane.current.scrollTop = 500;
   result.current();
   expect(useCollabStore.getState().followPaused).toBe(false);
@@ -142,4 +148,56 @@ it('defers reader motion under ink, ignores subpixel drift, pauses on manual scr
   pane.current.scrollTop = 400;
   result.current();
   expect(useCollabStore.getState()).toMatchObject({ followingClientId: 'peer', followPaused: true });
+});
+
+it('only reports isPresentationLocked when connected and presenter is in participants', () => {
+  const peer = { clientId: 'host', nickname: 'Host', color: '#527d9a', role: 'owner' as const };
+  useCollabStore.setState({
+    connectionStatus: 'connected',
+    participants: [peer],
+    presentationMode: true,
+    presenterClientId: 'host',
+    presentationDetached: false,
+    followingClientId: 'host',
+  });
+  expect(isPresentationLocked()).toBe(true);
+
+  useCollabStore.setState({ connectionStatus: 'connecting' });
+  expect(isPresentationLocked()).toBe(false);
+
+  useCollabStore.setState({ connectionStatus: 'connected', participants: [] });
+  expect(isPresentationLocked()).toBe(false);
+
+  useCollabStore.setState({ participants: [peer], presentationDetached: true });
+  expect(isPresentationLocked()).toBe(false);
+});
+
+it('snaps scroll coordinates immediately when a follow-driven zoom change alters target.zoom or rendered zoom', () => {
+  followPeer();
+  let camera = { x: 0, y: 0, zoom: 1 };
+  const { rerender } = renderHook(
+    ({ target, readZoom }: { target: { x: number; y: number; zoom: number }; readZoom: number }) =>
+      useFollowCamera('peer', target, () => ({ ...camera, zoom: readZoom }), (next) => { camera = next; }, () => false, true, 'pdf-page:doc:1'),
+    { initialProps: { target: { x: 100, y: 200, zoom: 1 }, readZoom: 1 } },
+  );
+  act(() => vi.advanceTimersByTime(24));
+  expect(camera).toEqual({ x: 100, y: 200, zoom: 1 });
+
+  // Normal pan at same zoom damps smoothly
+  rerender({ target: { x: 100, y: 400, zoom: 1 }, readZoom: 1 });
+  act(() => vi.advanceTimersByTime(16));
+  expect(camera.y).toBeGreaterThan(200);
+  expect(camera.y).toBeLessThan(400);
+  act(() => vi.advanceTimersByTime(500));
+  expect(camera.y).toBe(400);
+
+  // Follow-driven zoom change alters target.zoom -> snaps immediately
+  rerender({ target: { x: 120, y: 450, zoom: 2 }, readZoom: 1 });
+  act(() => vi.advanceTimersByTime(16));
+  expect(camera).toEqual({ x: 120, y: 450, zoom: 2 });
+
+  // Subsequent render commits the new layout zoom (readZoom = 2) with rescaled coordinates -> snaps immediately
+  rerender({ target: { x: 240, y: 900, zoom: 2 }, readZoom: 2 });
+  act(() => vi.advanceTimersByTime(16));
+  expect(camera).toEqual({ x: 240, y: 900, zoom: 2 });
 });

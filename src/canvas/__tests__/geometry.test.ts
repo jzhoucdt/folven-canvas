@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import type { CanvasPageFrame, Stroke } from '../../types/ink';
+import { describe, expect, it, vi } from 'vitest';
+import type { CanvasPageFrame, InkSelection, Stroke } from '../../types/ink';
 import { applyMatrix, boxCorners, center, emptySelection, flipMatrix, getSelectionBounds, objectCorners,
   polygonBoxIntersectionArea, rotateAround, scaleAround, snapRotationRadians, strokeDisplayBounds, transformSelection, translate } from '../geometry';
 
@@ -25,9 +25,9 @@ describe('selection transforms', () => {
   it('translates, scales, and rotates a PDF page frame while preserving its source and paint order', () => {
     const selection = { ...emptySelection, pageFrames: [frame] };
     const [translated] = transformSelection(selection, translate(10, -5)).pageFrames;
-    expect(translated).toEqual({ ...frame, x: 20, y: 15 });
+    expect(translated).toEqual({ ...frame, x: 20, y: 15, updatedAt: expect.any(Number) });
     const [scaled] = transformSelection(selection, scaleAround({ x: 0, y: 0 }, 2, 3)).pageFrames;
-    expect(scaled).toEqual({ ...frame, x: 20, y: 60, w: 120, h: 240, rotation: 0 });
+    expect(scaled).toEqual({ ...frame, x: 20, y: 60, w: 120, h: 240, rotation: 0, updatedAt: expect.any(Number) });
     const [rotated] = transformSelection(selection, rotateAround({ x: 0, y: 0 }, Math.PI / 2)).pageFrames;
     expect(rotated.x).toBeCloseTo(-20);
     expect(rotated.y).toBeCloseTo(10);
@@ -35,6 +35,46 @@ describe('selection transforms', () => {
     expect(rotated.h).toBeCloseTo(80);
     expect(rotated.rotation).toBeCloseTo(Math.PI / 2);
     expect(rotated.z).toBe(frame.z);
+  });
+
+  it.each([
+    ['translation', translate(10, -5)],
+    ['scale', scaleAround({ x: 0, y: 0 }, 2, 3)],
+    ['rotation', rotateAround({ x: 0, y: 0 }, Math.PI / 3)],
+    ['skew', { a: 1, b: 0, c: .4, d: 1, e: 0, f: 0 }],
+    ['flip', flipMatrix({ x: 30, y: 60 }, 'horizontal')],
+  ] as const)('advances all six entity timestamps for repeated %s in one millisecond', (_name, matrix) => {
+    const now = 1000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const position = { targetId: frame.targetId, x: 10, y: 20, width: 240, height: 144, createdAt: now };
+      const selection: InkSelection = {
+        strokes: [{
+          id: 'stroke', targetId: frame.targetId, layerId: 'main', cluster_id: null, dirty: true, createdAt: now, updatedAt: now,
+          bbox: { minX: 1, minY: 2, maxX: 3, maxY: 4 },
+          points: [{ x: 1, y: 2, pressure: 1, tiltX: 0, tiltY: 0, timestamp: now }],
+          brush: { id: 'gel', name: 'Gel', kind: 'gel', color: '#000', size: 2, opacity: 1, smoothing: 0 },
+        }],
+        notes: [{ ...position, id: 'note', content: 'Test', collapsed: false, updatedAt: now }],
+        clips: [{ ...position, id: 'clip', sourceDocId: 'pdf', sourcePage: 2,
+          sourceRect: { minX: 0, minY: 0, maxX: 20, maxY: 10 }, imageDataUrl: '' }],
+        docRefs: [{ ...position, id: 'doc-ref', docId: 'pdf', titleSnapshot: 'PDF', updatedAt: now }],
+        images: [{ ...position, id: 'image', imageDataUrl: '' }],
+        pageFrames: [{ ...frame, createdAt: now }],
+      };
+      const once = transformSelection(selection, matrix);
+      const twice = transformSelection(once, matrix);
+      clock.mockReturnValue(now + 100);
+      const later = transformSelection(twice, matrix);
+
+      for (const key of ['strokes', 'notes', 'clips', 'docRefs', 'images', 'pageFrames'] as const) {
+        expect(once[key]?.[0], key).toMatchObject({ createdAt: now, updatedAt: now + 1 });
+        expect(twice[key]?.[0], key).toMatchObject({ createdAt: now, updatedAt: now + 2 });
+        expect(later[key]?.[0], key).toMatchObject({ createdAt: now, updatedAt: now + 100 });
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('includes rotated page corners in mixed selection bounds', () => {

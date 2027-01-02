@@ -1,7 +1,8 @@
 import { strokeBounds } from '../canvas/geometry';
 import { useCollabStore } from '../store/collabStore';
-import type { ShareAuthHeaders } from '../sync/syncClient';
+import { isSameTrustedOrigin, type ShareAuthHeaders } from '../sync/syncClient';
 import type { BBox, BrushPreset, CanvasTargetId, LayerId, Stroke } from '../types/ink';
+import { isCompactStrokePoints, materializeStrokePoints } from './compactStrokeStore';
 import { answerGlyphs, glyphs, type Glyph } from './handwrittenGlyphs';
 import { createLocalOcrProvider, getWorkspaceMathEvalEndpoints, isGuestMathAvailable, reportGuestMathServiceResponse, type getWorkspaceOcrBackend,
   type OcrCluster, type OcrTranscription } from './localOcr';
@@ -98,8 +99,9 @@ function fitLine(points: readonly Point[], axis: 'x' | 'y') {
 
 function horizontalLine(stroke: Stroke) {
   if (!isPotentialEqualsStroke(stroke)) return null;
-  const points = stroke.snappedShape?.points ?? stroke.points;
-  const box = stroke.snappedShape ? computePointsBBox(points) : pointBounds(stroke.points);
+  const points = stroke.snappedShape?.points ?? (isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points);
+  const box = stroke.snappedShape ? computePointsBBox(points) : pointBounds(
+    isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points);
   const span = width(box);
   if (span < Math.max(2, stroke.brush.size * .8)
     || height(box) > Math.max(span * .65, stroke.brush.size * 1.35)) return null;
@@ -379,7 +381,10 @@ function addToGroup(group: CharacterGroup, other: CharacterGroup): void {
 
 export function segmentExpressionStrokes(strokes: readonly Stroke[]) {
   const pieces = strokes.filter(isHandwritten)
-    .map((stroke) => ({ box: computePointsBBox(stroke.points), points: stroke.points, stroke }))
+    .map((stroke) => {
+      const points = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
+      return { box: computePointsBBox(points), points, stroke };
+    })
     .sort((a, b) => a.box.minX - b.box.minX);
   const heights = pieces.map(({ box }) => height(box)).filter((span) => span > 0);
   const cap = Math.max(percentile(heights, .7), 1);
@@ -804,7 +809,11 @@ export async function evaluateMathWithBackend(
     let payload: unknown;
     try {
       const headers = new Headers({ ...guestHeaders, 'Content-Type': 'application/json' });
-      if (!guest && !guestHeaders && index === 0 && authToken) headers.set('Authorization', 'Bearer ' + authToken);
+      if (!guest && !guestHeaders && index === 0 && authToken) {
+        headers.set('Authorization', 'Bearer ' + authToken);
+      } else if (guest && configured.authToken && configured.trustedServerUrl && isSameTrustedOrigin(endpoint, configured.trustedServerUrl)) {
+        headers.set('Authorization', 'Bearer ' + configured.authToken);
+      }
       const timeout = AbortSignal.timeout(10_000);
       const response = await fetchImpl(endpoint, {
         method: 'POST', headers, body: JSON.stringify({ latex }), credentials: 'omit', redirect: 'error',

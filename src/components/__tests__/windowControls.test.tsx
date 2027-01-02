@@ -58,7 +58,7 @@ describe('Native window controls', () => {
     { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', platform: 'iPhone', maxTouchPoints: 5 },
     { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)', platform: 'MacIntel', maxTouchPoints: 5 },
   ])('omits native chrome on mobile Tauri ($platform)', (mobile) => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     mockNavigator(mobile.platform, mobile.userAgent, mobile.maxTouchPoints);
     const { container } = render(<><WindowDragRegion /><WindowControls /></>);
     expect(container.childElementCount).toBe(0);
@@ -66,7 +66,7 @@ describe('Native window controls', () => {
   });
 
   it('provides a dedicated drag surface and invokes native button actions', async () => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     mockNavigator('Win32', windowsUserAgent);
     const { container } = render(<header><WindowDragRegion /><WindowControls /></header>);
     expect(container.querySelector('header > [data-window-drag-mode="native-region"]')).not.toBeNull();
@@ -144,7 +144,7 @@ describe('Native window controls', () => {
   });
 
   it('renders workspace controls as a direct header child beside the drag region', async () => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     const { container } = render(<header className="ink-top-bar"><WindowDragRegion /><WindowControls className="ws-window-controls" /></header>);
     const header = container.querySelector('header.ink-top-bar');
     expect(header?.querySelector(':scope > .folven-window-drag-region')).not.toBeNull();
@@ -176,7 +176,7 @@ describe('Native window controls', () => {
   });
 
   it('updates on native resize and removes the listener when the header unmounts', async () => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     const unlisten = vi.fn();
     nativeWindow.onResized.mockResolvedValue(unlisten);
     nativeWindow.isMaximized.mockResolvedValue(true);
@@ -194,7 +194,7 @@ describe('Native window controls', () => {
     { source: 'platform', platform: 'Win32', userAgent: 'Mozilla/5.0' },
     { source: 'user agent', platform: '', userAgent: windowsUserAgent },
   ])('lets WebView2 handle dragging and double-click on Windows ($source)', ({ platform, userAgent }) => {
-    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('isTauri', true);
     mockNavigator(platform, userAgent);
     const { container } = render(<WindowDragRegion />);
     const region = container.querySelector('.folven-window-drag-region')!;
@@ -218,7 +218,7 @@ describe('Native window controls', () => {
     { os: 'Linux', platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' },
   ])('Tauri drag fallback on $os', ({ platform, userAgent }) => {
     beforeEach(() => {
-      vi.stubGlobal('__TAURI_INTERNALS__', {});
+      vi.stubGlobal('isTauri', true);
       mockNavigator(platform, userAgent);
     });
 
