@@ -3,6 +3,7 @@ import { inkDb, type InkOSDB } from './inkDb';
 import { hasLegacyTranscriptionStrokeIds, stripLegacyTranscriptionStrokeIds } from '../engine/transcriptionFingerprint';
 import { toPlainStroke } from '../engine/compactStrokeStore';
 import { hasLegacyStrokeIdsInSyncOp, stripSyncOperationLegacyPayload } from '../sync/legacySyncPayload';
+import { isInteractionActive, waitForInteractionIdle } from '../runtime/interactionActivity';
 
 const BATCH_SIZE = 32;
 const SWEEP_PAGE_SIZE = 32;
@@ -41,7 +42,7 @@ function deferIdle(callback: () => void, delayMs = BATCH_YIELD_MS): ReturnType<t
   return setTimeout(() => {
     const idle = (globalThis as typeof globalThis & { requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number }).requestIdleCallback;
     if (idle) {
-      idle(callback, { timeout: 250 });
+      idle(callback);
       return;
     }
     callback();
@@ -95,11 +96,14 @@ async function cleanSyncOpBatch(db: InkOSDB, ids: string[]): Promise<void> {
 }
 
 async function drain(db: InkOSDB, state: CleanupState): Promise<void> {
+  while (isInteractionActive()) await waitForInteractionIdle();
   if (!db.isOpen()) return;
   const strokeIds = takeBatch(state.queuedStrokeIds, state.inFlightStrokeIds);
   const opIds = takeBatch(state.queuedOpIds, state.inFlightOpIds);
   try {
     await cleanStrokeBatch(db, strokeIds);
+    while (isInteractionActive()) await waitForInteractionIdle();
+    if (!db.isOpen()) return;
     await cleanSyncOpBatch(db, opIds);
   } catch {
     // A database switch or close cancels this best-effort maintenance pass.
@@ -125,6 +129,7 @@ export function enqueueLegacySyncOpIdsForCleanup(db: InkOSDB = inkDb, opIds: rea
 async function sweepStrokes(db: InkOSDB): Promise<void> {
   let lastKey: string | undefined;
   for (;;) {
+    while (isInteractionActive()) await waitForInteractionIdle();
     if (!db.isOpen()) return;
     const ids: string[] = [];
     let read = 0;
@@ -137,6 +142,8 @@ async function sweepStrokes(db: InkOSDB): Promise<void> {
       if (hasLegacyTranscriptionStrokeIds(row)) ids.push(row.id);
     });
     if (read === 0) break;
+    while (isInteractionActive()) await waitForInteractionIdle();
+    if (!db.isOpen()) return;
     await cleanStrokeBatch(db, ids);
     if (read < SWEEP_PAGE_SIZE) break;
     await idlePause();
@@ -146,6 +153,7 @@ async function sweepStrokes(db: InkOSDB): Promise<void> {
 async function sweepSyncOps(db: InkOSDB): Promise<void> {
   let lastKey: string | undefined;
   for (;;) {
+    while (isInteractionActive()) await waitForInteractionIdle();
     if (!db.isOpen()) return;
     const ids: string[] = [];
     let read = 0;
@@ -158,6 +166,8 @@ async function sweepSyncOps(db: InkOSDB): Promise<void> {
       if (hasLegacyStrokeIdsInSyncOp(row)) ids.push(row.opId);
     });
     if (read === 0) break;
+    while (isInteractionActive()) await waitForInteractionIdle();
+    if (!db.isOpen()) return;
     await cleanSyncOpBatch(db, ids);
     if (read < SWEEP_PAGE_SIZE) break;
     await idlePause();
@@ -181,6 +191,7 @@ export function scheduleLegacyDiskSweep(db: InkOSDB = inkDb): void {
   state.sweepTimer = setTimeout(() => {
     state.sweepTimer = undefined;
     void (async () => {
+      while (isInteractionActive()) await waitForInteractionIdle();
       if (!db.isOpen() || state.sweeping) return;
       const marker = await db.kv.get(CLEANUP_MARKER).catch(() => undefined);
       if (marker?.value === true) return;

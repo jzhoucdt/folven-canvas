@@ -1,4 +1,4 @@
-import { createOverviewStrokeBatch, drawStroke } from '../canvas/strokeRenderer';
+import { canBatchOverviewStroke, createOverviewStrokeBatch, drawStroke } from '../canvas/strokeRenderer';
 import { strokeGeometryCache } from '../canvas/strokeGeometryCache';
 import { StrokeSegmentCache } from '../canvas/strokeSegmentCache';
 import { compactPackedStrokePoints, createBrushInterner, createCompactStrokePoints, getCompactPointsBacking,
@@ -61,6 +61,7 @@ export interface StrokeDelta {
 export type InkRasterMessage =
   | { id: number; request: InkRasterLegacyRequest }
   | { kind: 'delete'; id: number; strokeIds: string[] }
+  | { kind: 'budgets'; id: number; tier: import('../runtime/hostMemoryTier').HostMemoryTier; strokeEntries: number; geometryEntries: number }
   | { kind: 'render'; id: number; tile: InkRasterTile; strokeIds: string[]; delta?: StrokeDelta };
 export interface RasterCacheBytes {
   strokeBytes: number;
@@ -74,7 +75,7 @@ export type InkRasterResponse = { id: number; cacheBytes?: RasterCacheBytes } & 
   | { kind: 'error' });
 
 const pointStride = 6;
-export const maxCachedRasterStrokes = 16384;
+export const maxCachedRasterStrokes = 24_576;
 export const maxCachedRasterGeometry = 2048;
 
 export function trimRasterCache<Value>(
@@ -218,6 +219,14 @@ export class InkRasterCache {
   private readonly internBrush = createBrushInterner();
   private strokeBytes = 0;
   private geometryBytes = 0;
+  private maxStrokeEntries = maxCachedRasterStrokes;
+  private maxGeometryEntries = maxCachedRasterGeometry;
+
+  setBudgets(strokeEntries: number, geometryEntries: number): void {
+    this.maxStrokeEntries = strokeEntries;
+    this.maxGeometryEntries = geometryEntries;
+    this.trim(strokeEntries, geometryEntries);
+  }
 
   getBytes(): RasterCacheBytes {
     return { strokeBytes: this.strokeBytes, geometryBytes: this.geometryBytes };
@@ -352,24 +361,21 @@ export class InkRasterCache {
       this.strokes.set(strokeId, entry);
       entries.push(entry);
     }
-    this.trim(maxCachedRasterStrokes, maxCachedRasterGeometry, new Set(strokeIds));
+    this.trim(this.maxStrokeEntries, this.maxGeometryEntries, new Set(strokeIds));
     if (missing.length) return { id, kind: 'missing', strokeIds: missing };
     const { bounds, zoom, opacities, previewLegacyWithV2 = false } = tile;
     const overviewZoom = zoom < .25;
     const strokes = entries.map((entry, index) => {
       const { stroke } = entry;
-      const batchableOverview = overviewZoom && stroke.points.length > 0 && !stroke.shape && !stroke.snappedShape &&
-        stroke.brush.kind !== 'highlighter' && stroke.brush.kind !== 'neon';
-      if (batchableOverview) {
+      if (overviewZoom && canBatchOverviewStroke(stroke, zoom)) {
         this.deleteGeometry(entry);
         this.geometryOrder.delete(stroke.id);
         return { stroke, geometry: undefined, opacity: opacities?.[index] };
       }
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
       let geometry = this.segments.get(stroke, zoom, bounds);
       if (!geometry) {
-        const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
-        const sharedZoom = strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2);
-        const geometryZoom = sharedZoom === 1 ? 1 : geometryZoomBucket(sharedZoom);
+        const geometryZoom = engineV2 ? strokeGeometryZoomBucket(stroke, zoom, previewLegacyWithV2) : geometryZoomBucket(zoom);
         if (entry.zoom !== geometryZoom || entry.engineV2 !== engineV2) {
           this.deleteGeometry(entry);
           entry.geometry = prepareStrokeGeometry(stroke, geometryZoom, { previewLegacyWithV2 });
@@ -380,7 +386,7 @@ export class InkRasterCache {
           entry.engineV2 = engineV2;
           this.geometryOrder.delete(stroke.id);
           this.geometryOrder.add(stroke.id);
-          while (this.geometryOrder.size > maxCachedRasterGeometry) {
+          while (this.geometryOrder.size > this.maxGeometryEntries) {
             const oldestId = this.geometryOrder.values().next().value;
             if (oldestId === undefined) break;
             this.geometryOrder.delete(oldestId);
@@ -452,8 +458,9 @@ export function rasterizeInkTile(request: InkRasterRequest, cachePaths = false):
   for (const { stroke, geometry, opacity = 1 } of strokes) {
     if (opacity > 0) {
       if (overview?.add(stroke, opacity)) continue;
-      const prepared = geometry ?? (previewLegacyWithV2 && stroke.engineVersion === undefined && shouldUseInkEngineV2(stroke, true)
-        ? prepareStrokeGeometry(stroke, 1, { previewLegacyWithV2 }) : undefined);
+      const engineV2 = shouldUseInkEngineV2(stroke, previewLegacyWithV2);
+      const prepared = geometry ?? (engineV2 && (zoom !== undefined || previewLegacyWithV2)
+        ? prepareStrokeGeometry(stroke, zoom ?? 1, { previewLegacyWithV2 }) : undefined);
       drawStroke(ctx, stroke, darkPaper, cachePaths, prepared, opacity, false, false, previewLegacyWithV2, cachePaths);
     }
   }

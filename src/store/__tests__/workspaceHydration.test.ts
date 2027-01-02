@@ -227,7 +227,11 @@ it('flushes buffered rows before LRU eviction and restores them from IndexedDB w
   expect(state().notesByTarget[target][0].id).toBe('note');
   expect(state().imagesByTarget[target][0].id).toBe('image');
   expect(state().clipsByTarget[target][0].id).toBe('clip');
-  expect(state().spatialLinks).toEqual([expect.objectContaining({ id: 'clip-link:clip' }), link('link')]);
+  const explicitLink = link('link');
+  expect(state().spatialLinks).toEqual([
+    expect.objectContaining({ id: 'clip-link:clip', updatedAt: expect.any(Number) }),
+    { ...explicitLink, updatedAt: explicitLink.createdAt },
+  ]);
 });
 
 it('maintains MRU order and protects active, pinned and explicitly protected workspaces', async () => {

@@ -526,17 +526,32 @@ export function createSyncPatchOperation(
   return stripSyncOperationLegacyPayload({ ...operation, opId: randomUuid(), action: 'patch', value });
 }
 
-/** Coalesces adjacent writes without allowing an OCR patch to erase an unsent stroke put. */
+/** Coalesces adjacent writes without allowing an OCR patch to erase an unsent stroke put or resurrect a delete. */
 export function coalesceSyncOperation(previous: SyncOperation | undefined, next: SyncOperation): SyncOperation {
   if (!previous || previous.collection !== next.collection || previous.entityId !== next.entityId ||
-      previous.documentId !== next.documentId || next.action === 'delete' || previous.action === 'delete') return next;
-  if (previous.action === 'put' && next.action === 'patch' && isOperationRecord(previous.value) && isOperationRecord(next.value)) {
-    return { ...next, action: 'put', value: { ...previous.value, ...next.value } };
+      previous.documentId !== next.documentId || next.action === 'delete') return next;
+  if (previous.action === 'delete') return next.action === 'patch' ? previous : next;
+  if (previous.action === 'put' && next.action === 'patch' && isOperationRecord(previous.value)) {
+    return {
+      ...next,
+      action: 'put',
+      value: isOperationRecord(next.value) ? { ...previous.value, ...next.value } : { ...previous.value },
+    };
   }
   if (previous.action === 'patch' && next.action === 'patch' && isOperationRecord(previous.value) && isOperationRecord(next.value)) {
     return { ...next, value: { ...previous.value, ...next.value } };
   }
   return next;
+}
+
+/** Folds two operations for the same entity in chronological (timestamp, opId) order regardless of arrival order. */
+export function foldSyncOperation(previous: SyncOperation | undefined, candidate: SyncOperation): SyncOperation {
+  if (!previous) return candidate;
+  const candidateIsNewer = candidate.timestamp > previous.timestamp ||
+    (candidate.timestamp === previous.timestamp && candidate.opId > previous.opId);
+  return candidateIsNewer
+    ? coalesceSyncOperation(previous, candidate)
+    : coalesceSyncOperation(candidate, previous);
 }
 
 function isOperationRecord(value: unknown): value is Record<string, unknown> {

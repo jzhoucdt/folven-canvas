@@ -107,12 +107,16 @@ describe('resource-scoped layer actions', () => {
 
     get().undo(sourcePage);
     expect(layer(sourceId, 'tool:gel')).toBeDefined();
-    expect(get().strokesByTarget[sourcePage]).toEqual([pageInk]);
-    expect(get().strokesByTarget[companionPage]).toEqual([companionInk]);
+    const restoredPage = get().strokesByTarget[sourcePage];
+    const restoredCompanion = get().strokesByTarget[companionPage];
+    expect(restoredPage).toEqual([{ ...pageInk, updatedAt: expect.any(Number) }]);
+    expect(restoredCompanion).toEqual([{ ...companionInk, updatedAt: expect.any(Number) }]);
+    expect(restoredPage[0].updatedAt).toBeGreaterThan(pageInk.updatedAt);
+    expect(restoredCompanion[0].updatedAt).toBeGreaterThan(companionInk.updatedAt);
     await get().flushPersistence();
     expect((await inkDb.documents.get(sourceId))?.layers?.some(({ id }) => id === 'tool:gel')).toBe(true);
-    expect(await inkDb.strokes.get(pageInk.id)).toEqual(pageInk);
-    expect(await inkDb.strokes.get(companionInk.id)).toEqual(companionInk);
+    expect(await inkDb.strokes.get(pageInk.id)).toEqual(restoredPage[0]);
+    expect(await inkDb.strokes.get(companionInk.id)).toEqual(restoredCompanion[0]);
 
     get().redo(companionPage);
     expect(layer(sourceId, 'tool:gel')).toBeUndefined();

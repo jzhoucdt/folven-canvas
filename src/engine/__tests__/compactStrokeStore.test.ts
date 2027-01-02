@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import type { BrushPreset, Stroke } from '../../types/ink';
 import { isStrokeMetadataOnlyUpdate } from '../../sync/strokeMetadataPatch';
-import { CompactStrokeStore, compactStroke, createStrokeInterner, estimateStrokeHeapBytes, isCompactStrokePoints,
+import { CompactStrokeStore, compactStroke, compactStrokePoints, createStrokeInterner, estimateStrokeHeapBytes, getCompactPointsBacking, isCompactStrokePoints,
   materializeStrokePoints, toPlainStroke } from '../compactStrokeStore';
 import { createEraserSegmentIndex, sliceStrokeByEraserBatch, StrokeSpatialIndex } from '../spatialIndex';
 
@@ -62,6 +62,35 @@ function makeStroke(
 }
 
 describe('CompactStrokeStore', () => {
+  it('packs ordinary point fields into exact four- and six-field strides regardless of property order', () => {
+    for (const tiltX of [0, 12]) {
+      const points = Array.from({ length: 6 }, (_, i) => ({
+        timestamp: 1_735_392_000_000 + i * 8, pressure: 0.5, y: i * 2, tiltY: 0, x: i, tiltX,
+      }));
+      const compact = compactStrokePoints(points);
+      expect(getCompactPointsBacking(compact)?.stride).toBe(tiltX ? 6 : 4);
+      expect(getCompactPointsBacking(compact)?.data).toBeInstanceOf(Float32Array);
+      expect(materializeStrokePoints(compact)).toEqual(points);
+    }
+  });
+
+  it('keeps original points and their custom fields, including inherited fields and six-key objects', () => {
+    const makePoints = () => makeStroke('extras', 0, 0, 6, 100).points;
+    const own = makePoints();
+    Object.assign(own[4], { custom: true });
+    expect(compactStrokePoints(own)).toBe(own);
+
+    const inherited = makePoints();
+    Object.setPrototypeOf(inherited[4], { custom: true });
+    expect(compactStrokePoints(inherited)).toBe(inherited);
+
+    const sameCount = makePoints();
+    Object.defineProperty(sameCount[4], 'timestamp', { enumerable: false });
+    Object.assign(sameCount[4], { custom: true });
+    expect(Object.keys(sameCount[4])).toHaveLength(6);
+    expect(compactStrokePoints(sameCount)).toBe(sameCount);
+  });
+
   it('compacts committed points while preserving array, JSON, metadata update, and clone behavior', () => {
     const original = makeStroke('compact', 0.3, 1.7, 16, 1_735_392_000_000);
     const originalHeapBytes = estimateStrokeHeapBytes(original);
