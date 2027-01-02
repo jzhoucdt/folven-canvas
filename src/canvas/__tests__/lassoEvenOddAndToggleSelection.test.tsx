@@ -3,6 +3,9 @@ import 'fake-indexeddb/auto';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerChunkStoreEngine, waitForChunkTarget } from '../../boardStore/chunkClientBridge';
+import { ChunkStoreEngine } from '../../boardStore/chunkStoreEngine';
+import { setChunkedBoardEngineEnabledForTests } from '../../boardStore/featureFlags';
 import { shapeStrokePoints } from '../../engine/shapeStroke';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
@@ -76,10 +79,11 @@ describe('lasso evenodd preview and modifier selection', () => {
     vi.unstubAllGlobals();
   });
 
-  async function render(tool: InkTool = 'select-lasso') {
+  async function render(tool: InkTool = 'select-lasso', finite = false) {
     useInkStore.setState({ activeTool: tool });
     await act(() => root.render(<CanvasInteractionProvider onOpenPdf={noop}>
-      <InkCanvas targetId={targetId} zoom={1} initialOrigin={{ x: 0, y: 0 }} />
+      <InkCanvas targetId={targetId} zoom={1} initialOrigin={{ x: 0, y: 0 }} finite={finite}
+        finiteSize={finite ? { width: 200, height: 200 } : undefined} />
     </CanvasInteractionProvider>));
     const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
     Object.assign(canvas, { setPointerCapture: noop, hasPointerCapture: () => true, releasePointerCapture: noop });
@@ -102,6 +106,40 @@ describe('lasso evenodd preview and modifier selection', () => {
   }
 
   const selected = () => useInkStore.getState().selectionByTarget[targetId] ?? [];
+
+  it('selects registered chunk ink through the mounted lasso and moves the selected rows', async () => {
+    setChunkedBoardEngineEnabledForTests(true);
+    const engine = new ChunkStoreEngine({ targetId });
+    const unregister = registerChunkStoreEngine(engine);
+    try {
+      await engine.createStroke({ ...stroke, id: 'chunk-only', layerId: 'tool:gel' });
+      engine.evictAllResident();
+      const canvas = await render('select-lasso', true);
+      await act(async () => {
+        pointer(canvas, 'pointerdown', 5, 5);
+        pointer(canvas, 'pointermove', 25, 5);
+        pointer(canvas, 'pointermove', 25, 25);
+        pointer(canvas, 'pointermove', 5, 25);
+        pointer(canvas, 'pointerup', 5, 5);
+        await waitForChunkTarget(targetId);
+      });
+      expect(selected()).toEqual(['chunk-only']);
+      const interior = mount.querySelector<HTMLElement>('.ink-selection-interior')!;
+      expect(interior).toBeTruthy();
+      Object.assign(interior, { setPointerCapture: noop, hasPointerCapture: () => true, releasePointerCapture: noop });
+      await act(async () => {
+        pointer(interior, 'pointerdown', 15, 15);
+        pointer(canvas, 'pointermove', 45, 15);
+        pointer(canvas, 'pointerup', 45, 15);
+        await waitForChunkTarget(targetId);
+      });
+      expect(engine.getStroke('chunk-only')?.points[0].x).toBe(40);
+      expect(useInkStore.getState().strokesByTarget[targetId]).toEqual([stroke, shape]);
+    } finally {
+      await act(async () => { unregister(); });
+      setChunkedBoardEngineEnabledForTests(undefined);
+    }
+  });
 
   it('fills the mounted lasso overlay with the evenodd rule', async () => {
     const canvas = await render();

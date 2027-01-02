@@ -11,6 +11,8 @@ import {
 	useState,
 } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { enqueueChunkTargetOperation, getChunkStoreEngineForTarget, getChunkTargetRevision } from "../boardStore/chunkClientBridge";
+import { useChunkViewport } from "./useChunkViewport";
 import {
 	BlockQuoteLayer,
 	embedCanvasSelection,
@@ -271,6 +273,7 @@ import { handlePoint, SelectionBox } from "./SelectionBox";
 import {
 	applyModifierSelection,
 	areaSelectionIds,
+	chunkAreaStrokeIds,
 	areaSpatialAnchorIds,
 	backgroundCardsInPaintOrder,
 	foregroundSelectionIds,
@@ -698,13 +701,20 @@ function readSelection(
 		items?.filter(({ id }) => selected.has(id)) ?? [];
 	const docRefs = filter(state.docRefsByTarget[targetId]);
 	return {
-		strokes: filter(state.strokesByTarget[targetId]),
+		strokes: getChunkStoreEngineForTarget(targetId) ? noStrokes : filter(state.strokesByTarget[targetId]),
 		notes: filter(state.notesByTarget[targetId]),
 		images: filter(state.imagesByTarget[targetId]),
 		clips: filter(state.clipsByTarget[targetId]),
 		pageFrames: filter(state.pageFramesByTarget[targetId]),
 		...(docRefs.length ? { docRefs } : {}),
 	};
+}
+
+async function readChunkSelection(targetId: CanvasTargetId, ids: readonly string[], visible: (stroke: Stroke) => boolean): Promise<InkSelection> {
+	const content = readSelection(targetId, ids);
+	const rows = await enqueueChunkTargetOperation(targetId, (engine) =>
+		Promise.all(ids.filter((id) => engine.hasStroke(id)).map((id) => engine.getStroke(id))), false);
+	return { ...content, strokes: rows?.filter((stroke): stroke is Stroke => Boolean(stroke && visible(stroke))) ?? [] };
 }
 
 function readSelectedAnchors(targetId: CanvasTargetId, ids: readonly string[]) {
@@ -991,7 +1001,7 @@ function InkCanvasTarget({
 		const timer = window.setTimeout(() => setBlockedLayerNotice(null), 8000);
 		return () => window.clearTimeout(timer);
 	}, [blockedLayerNotice, layers]);
-	const storedStrokes =
+	const legacyStrokes =
 		useInkStore((s) => s.strokesByTarget[targetId]) ?? noStrokes;
 	const liveNotes =
 		useInkStore((s) => s.notesByTarget[targetId]) ?? emptySelection.notes;
@@ -1011,43 +1021,11 @@ function InkCanvasTarget({
 			? state.erasePreviewByTarget[targetId]
 			: undefined,
 	);
-	const sourceStrokes = useMemo(() => {
-		if (!timeMachinePreview && sync?.state.phase === "CATCHING_UP") {
-			const { previousIds } = sync.state;
-			return storedStrokes.filter(({ id }) => previousIds.has(id));
-		}
-		if (!timeMachinePreview) return storedStrokes;
-		const saved =
-			timeMachinePreview.snapshot.payload.strokesByTarget[targetId] ??
-			noStrokes;
-		if (!timeMachinePreview.showDiff) return saved;
-		// A read-only snapshot can open while an eraser gesture is still ending.
-		const live = strokesWithErasePreview(storedStrokes, snapshotErasePreview);
-		const { addedIds, removedStrokes } = computeTargetStrokeDiff(live, saved);
-		const tint = (stroke: Stroke, color: string, opacity: number): Stroke => ({
-			...stroke,
-			brush: { ...stroke.brush, color, opacity },
-		});
-		return [
-			...removedStrokes.map((stroke) => tint(stroke, DIFF_REMOVED_COLOR, 0.72)),
-			...live.map((stroke) =>
-				addedIds.has(stroke.id) ? tint(stroke, DIFF_ADDED_COLOR, 0.45) : stroke,
-			),
-		];
-	}, [snapshotErasePreview, storedStrokes, targetId, timeMachinePreview, sync]);
 	const hiddenAuthorIds = useInkStore((state) => state.hiddenAuthorIds);
 	const highlightedAuthorId = useInkStore((state) => state.highlightedAuthorId);
 	const authorVisible = useMemo(
 		() => authorFilterHelper(hiddenAuthorIds, layers),
 		[hiddenAuthorIds, layers],
-	);
-	// Feed the same source to the tile renderer and the spatial hit-test index.
-	const strokes = useMemo(
-		() =>
-			hiddenAuthorIds.length
-				? sourceStrokes.filter(authorVisible)
-				: sourceStrokes,
-		[sourceStrokes, hiddenAuthorIds, authorVisible],
 	);
 	const previewPayload =
 		timeMachinePreview && !timeMachinePreview.showDiff
@@ -1409,6 +1387,8 @@ function InkCanvasTarget({
 	} | null>(null);
 	const motion = useRef<PointerMotionSample<PointerEvent> | null>(null);
 	const pendingStrokes = useRef<Stroke[]>([]);
+	const selectionRequest = useRef(0);
+	useEffect(() => () => { selectionRequest.current++; }, [targetId]);
 	const laserTrails = useRef<LaserTrail[]>([]);
 	const paintedLive = useRef(false);
 	const paintedFeedback = useRef(false);
@@ -1565,6 +1545,7 @@ function InkCanvasTarget({
 			next: string[] | ((previous: string[]) => string[]),
 			options?: SelectionOptions,
 		) => {
+			selectionRequest.current++;
 			const state = useInkStore.getState();
 			const ids =
 				typeof next === "function"
@@ -1685,6 +1666,41 @@ function InkCanvasTarget({
 		visibleLayersRef.current = next;
 		return next;
 	}, [layers]);
+	const finiteViewport = finite ? (finiteWindow ?? finiteSize) : undefined;
+	const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
+	const { width: viewportWidth, height: viewportHeight } = finiteViewport ?? measuredSize;
+	const { engine: chunkEngine, strokes: chunkStrokes, previewTransform: previewChunkTransform } = useChunkViewport(
+		targetId, camera, viewportWidth, viewportHeight, offscreen,
+	);
+	const storedStrokes = chunkEngine ? chunkStrokes : legacyStrokes;
+	const sourceStrokes = useMemo(() => {
+		if (!timeMachinePreview && sync?.state.phase === "CATCHING_UP") {
+			const { previousIds } = sync.state;
+			return storedStrokes.filter(({ id }) => previousIds.has(id));
+		}
+		if (!timeMachinePreview) return storedStrokes;
+		const saved =
+			timeMachinePreview.snapshot.payload.strokesByTarget[targetId] ??
+			noStrokes;
+		if (!timeMachinePreview.showDiff) return saved;
+		// A read-only snapshot can open while an eraser gesture is still ending.
+		const live = strokesWithErasePreview(storedStrokes, snapshotErasePreview);
+		const { addedIds, removedStrokes } = computeTargetStrokeDiff(live, saved);
+		const tint = (stroke: Stroke, color: string, opacity: number): Stroke => ({
+			...stroke,
+			brush: { ...stroke.brush, color, opacity },
+		});
+		return [
+			...removedStrokes.map((stroke) => tint(stroke, DIFF_REMOVED_COLOR, 0.72)),
+			...live.map((stroke) =>
+				addedIds.has(stroke.id) ? tint(stroke, DIFF_ADDED_COLOR, 0.45) : stroke,
+			),
+		];
+	}, [snapshotErasePreview, storedStrokes, targetId, timeMachinePreview, sync]);
+	const strokes = useMemo(
+		() => hiddenAuthorIds.length ? sourceStrokes.filter(authorVisible) : sourceStrokes,
+		[sourceStrokes, hiddenAuthorIds, authorVisible],
+	);
 	const [canvasStrokes] = useState(() => new CanvasStrokeIndex());
 	const { index, order } = canvasStrokes;
 	useMemo(
@@ -1695,8 +1711,9 @@ function InkCanvasTarget({
 					? undefined
 					: useInkStore.getState().getPublishedErasePreview(targetId),
 				previewLegacyWithV2,
+				Boolean(chunkEngine),
 			),
-		[canvasStrokes, previewing, previewLegacyWithV2, strokes, targetId],
+		[canvasStrokes, chunkEngine, previewing, previewLegacyWithV2, strokes, targetId],
 	);
 	const { objects, noteLayers, cardLayers, pdfLayers } = useMemo(() => {
 		const noteLayers = new Set<LayerId>();
@@ -1998,16 +2015,12 @@ function InkCanvasTarget({
 		Number(!!paper) +
 		Number(hasSelection) +
 		1;
-	const finiteViewport = finite ? (finiteWindow ?? finiteSize) : undefined;
-	const [measuredSize, setMeasuredSize] = useState({ width: 0, height: 0 });
 	const [deviceDpr, setDeviceDpr] = useState(
 		() => window.devicePixelRatio || 1,
 	);
 	// InkCanvasTarget is keyed by targetId, so each target starts with a fresh DPR latch.
 	const [reduceBackingDpr, setReduceBackingDpr] = useState(false);
 	useEffect(() => subscribeCanvasBackingDprPressure(setReduceBackingDpr), []);
-	const { width: viewportWidth, height: viewportHeight } =
-		finiteViewport ?? measuredSize;
 	const viewport = useMemo(
 		() => ({
 			width: viewportWidth,
@@ -3713,6 +3726,10 @@ function InkCanvasTarget({
 	useLayoutEffect(() => {
 		// Both canvases update in this layout pass so a released stroke is painted once.
 		if (
+			chunkEngine && pendingStrokes.current.length
+		) {
+			pendingStrokes.current = pendingStrokes.current.filter((stroke) => !canvasStrokes.getCommitted(stroke.id));
+		} else if (
 			pendingStrokes.current.length &&
 			storedStrokes ===
 				(useInkStore.getState().strokesByTarget[targetId] ?? noStrokes)
@@ -3740,6 +3757,8 @@ function InkCanvasTarget({
 		)
 			renderActive();
 	}, [
+		canvasStrokes,
+		chunkEngine,
 		camera.x,
 		camera.y,
 		zoom,
@@ -3763,11 +3782,12 @@ function InkCanvasTarget({
 		const state = useInkStore.getState();
 		return state.subscribeErasePreview(targetId, (changes) => {
 			const sourceIsCurrent =
+				Boolean(chunkEngine) ||
 				(useInkStore.getState().strokesByTarget[targetId] ?? noStrokes) ===
 				storedStrokes;
 			// During a concurrent commit, invalidate these tiles now and let layout install the new index.
 			const delta = sourceIsCurrent
-				? canvasStrokes.applyErasePreview(changes)
+				? canvasStrokes.applyErasePreview(changes, Boolean(chunkEngine))
 				: {
 						removed: changes.flatMap(({ removed }) => removed),
 						inserted: changes.flatMap(({ inserted }) => inserted),
@@ -3813,6 +3833,7 @@ function InkCanvasTarget({
 	}, [
 		bandContent,
 		canvasStrokes,
+		chunkEngine,
 		hasSelection,
 		liveStrokes,
 		paintForeground,
@@ -3935,18 +3956,17 @@ function InkCanvasTarget({
 			)
 				return;
 			const state = useInkStore.getState();
+			const scaleStrokeWidth = !state.selectionLockStrokeWidth && next.scale !== null && next.scale !== 1;
+			const chunk = getChunkStoreEngineForTarget(targetId);
+			if (chunk) previewChunkTransform(ids, matrix, scaleStrokeWidth);
 			state.transformSelection(
 				targetId,
-				transformSelection(readSelection(targetId, ids), matrix, {
-					scaleStrokeWidth:
-						!state.selectionLockStrokeWidth &&
-						next.scale !== null &&
-						next.scale !== 1,
-				}),
+				transformSelection(readSelection(targetId, ids), matrix, { scaleStrokeWidth }),
 				transformSpatialSelection(readSelectedAnchors(targetId, ids), matrix),
+				chunk ? { ids, matrix, scaleStrokeWidth } : undefined,
 			);
 		},
-		[targetId],
+		[previewChunkTransform, targetId],
 	);
 
 	const flushWheelTransform = useCallback(
@@ -4098,10 +4118,10 @@ function InkCanvasTarget({
 				if (!burst) {
 					beginSelectionWheelEdit(flushWheelTransform);
 					const pivot = center(
-						getSpatialSelectionBounds(
+						(chunkEngine ? box : getSpatialSelectionBounds(
 							readSelection(targetId, selectionIds),
 							readSelectedAnchors(targetId, selectionIds),
-						) ?? box,
+						)) ?? box,
 					);
 					burst = {
 						selectionIds,
@@ -4171,6 +4191,7 @@ function InkCanvasTarget({
 	}, [
 		animateMaskPeeks,
 		box,
+		chunkEngine,
 		disabled,
 		finite,
 		flushWheelTransform,
@@ -4231,6 +4252,16 @@ function InkCanvasTarget({
 	function writeSelection(requireSystem: boolean) {
 		copyAbortRef.current?.abort();
 		const options = selectionCopyOptions();
+		if (chunkEngine) {
+			const controller = new AbortController();
+			copyAbortRef.current = controller;
+			return readChunkSelection(targetId, selectionIds, (stroke) => canEdit(resolveLayer(stroke)) && authorVisible(stroke))
+				.then((content) => {
+					controller.signal.throwIfAborted();
+					return copySelection(content, { ...options, captureSubstrate: onCaptureSubstrateRegion, signal: controller.signal }, requireSystem);
+				})
+				.finally(() => { if (copyAbortRef.current === controller) copyAbortRef.current = null; });
+		}
 		if (!onCaptureSubstrateRegion)
 			return copySelection(selection, options, requireSystem);
 		const controller = new AbortController();
@@ -4280,6 +4311,7 @@ function InkCanvasTarget({
 			return false;
 		const cutIds = [...selectionIds];
 		const cutSnapshot = JSON.stringify(selection);
+		const chunkRevision = getChunkTargetRevision(targetId);
 		cutting.current = true;
 		void writeSelection(true)
 			.then(
@@ -4293,10 +4325,11 @@ function InkCanvasTarget({
 						editsBlockedRef.current ||
 						JSON.stringify(state.selectionByTarget[targetId] ?? []) !==
 							JSON.stringify(cutIds) ||
-						JSON.stringify(readSelection(targetId, cutIds)) !== cutSnapshot
+						(chunkEngine ? getChunkTargetRevision(targetId) !== chunkRevision :
+							JSON.stringify(readSelection(targetId, cutIds)) !== cutSnapshot)
 					)
 						return;
-					state.deleteSelection(targetId, selectedElementIds(selection));
+					state.deleteSelection(targetId, chunkEngine ? cutIds : selectedElementIds(selection));
 					setSelectionIds([], { recordHistory: false });
 					notify("已剪切");
 				},
@@ -4347,6 +4380,16 @@ function InkCanvasTarget({
 
 	function duplicate(): void {
 		if (!box || editsBlockedRef.current) return;
+		if (chunkEngine) {
+			const request = ++selectionRequest.current;
+			void readChunkSelection(targetId, selectionIds, (stroke) => canEdit(resolveLayer(stroke)) && authorVisible(stroke))
+				.then((content) => {
+					if (request !== selectionRequest.current || editsBlockedRef.current) return;
+					const moved = transformSelection(content, translate(18 / zoom, 18 / zoom));
+					setSelectionIds(useInkStore.getState().duplicateSelection(targetId, moved), { recordHistory: false });
+				}).catch((error: unknown) => console.error("Chunk board duplication failed", error));
+			return;
+		}
 		const moved = transformSelection(
 			selection,
 			translate(18 / zoom, 18 / zoom),
@@ -4361,7 +4404,7 @@ function InkCanvasTarget({
 		if (!box || editsBlockedRef.current) return;
 		useInkStore.getState().deleteSelection(
 			targetId,
-			selectedElementIds(selection),
+			chunkEngine ? selectionIds : selectedElementIds(selection),
 			selectedAnchors.map(({ link }) => link.id),
 		);
 		setSelectionIds([], { recordHistory: false });
@@ -4784,19 +4827,32 @@ function InkCanvasTarget({
 	}
 
 	function selectAt(end: Point, options?: SelectionOptions): void {
+		const radius = 6 / liveCamera.current.zoom;
+		if (!chunkEngine) {
+			selectFromPointHits(end, index.hitTestPoint(end.x, end.y, radius), options);
+			return;
+		}
+		const request = ++selectionRequest.current;
+		const layerIds = layers.filter(isWritableLayer).map(({ id }) => id);
+		void enqueueChunkTargetOperation(targetId, () => canvasStrokes.hitTestPoint(targetId, end.x, end.y, radius, layerIds), false)
+			.then((hits) => {
+				if (hits && request === selectionRequest.current && !editsBlockedRef.current) selectFromPointHits(end, hits, options);
+			}).catch((error: unknown) => console.error("Chunk board point query failed", error));
+	}
+
+	function selectFromPointHits(end: Point, strokeHits: Stroke[], options?: SelectionOptions): void {
 		const hits = entityIndex.queryPoint(end);
 		const note = topObject(
 			hits.notes.filter((item) => canEdit(noteLayer(item))),
 			end,
 			noteLayer,
 		);
-		const stroke = index
-			.hitTestPoint(end.x, end.y, 6 / liveCamera.current.zoom)
-			.filter((item) => canEdit(resolveLayer(item)))
+		const stroke = strokeHits
+			.filter((item) => canEdit(resolveLayer(item)) && authorVisible(item))
 			.sort(
 				(a, b) =>
 					layerRank(resolveLayer(b)) - layerRank(resolveLayer(a)) ||
-					order.get(b.id)! - order.get(a.id)!,
+					(order.get(b.id) ?? b.createdAt) - (order.get(a.id) ?? a.createdAt),
 			)[0];
 		const foreground =
 			note &&
@@ -4857,34 +4913,42 @@ function InkCanvasTarget({
 			return;
 		}
 		const region = g.rect ? computePointsBBox([start, end]) : travelBounds;
-		const candidates = index
-			.queryViewport(region)
-			.filter((stroke) => canEdit(resolveLayer(stroke)));
 		const polygon = g.rect ? boxCorners(region) : points;
-		const elementIds = areaSelectionIds(
+		const commit = (elementIds: string[]) => setSelectionIds(
+			[...elementIds, ...areaSpatialAnchorIds(polygon, elementIds, targetAnchors, {
+				entityIndex, region, isRect: g.rect,
+			})],
+			options,
+		);
+		const elementIds = readAreaSelectionIds(polygon, region, g.rect);
+		if (elementIds instanceof Promise) {
+			const request = ++selectionRequest.current;
+			void elementIds.then((ids) => {
+				if (ids && request === selectionRequest.current && !editsBlockedRef.current) commit(ids);
+			}).catch((error: unknown) => console.error("Chunk board lasso query failed", error));
+		} else commit(elementIds);
+	}
+
+	function readAreaSelectionIds(polygon: Point[], region: BBox, isRect: boolean): string[] | Promise<string[] | undefined> {
+		const calculate = (preselectedStrokeIds?: string[]) => areaSelectionIds(
 			polygon,
 			region,
-			candidates,
+			preselectedStrokeIds ? noStrokes : index.queryViewport(region).filter((stroke) => canEdit(resolveLayer(stroke))),
 			editableObjects,
 			{
 				getCardLayerRank: (card) => layerOrder.get(imageLayer(card)) ?? -1,
 				entityIndex,
 				filterNote: (note) => canEdit(noteLayer(note)),
 				filterCard: (card) => canEdit(imageLayer(card)),
-				isRect: g.rect,
+				isRect,
+				preselectedStrokeIds,
 			},
 		);
-		setSelectionIds(
-			[
-				...elementIds,
-				...areaSpatialAnchorIds(polygon, elementIds, targetAnchors, {
-					entityIndex,
-					region,
-					isRect: g.rect,
-				}),
-			],
-			options,
-		);
+		if (!chunkEngine) return calculate();
+		const layerIds = layers.filter(isWritableLayer).map(({ id }) => id);
+		return enqueueChunkTargetOperation(targetId, (engine) => chunkAreaStrokeIds(
+			engine, polygon, region, layerIds, hiddenAuthorIds.length ? authorVisible : undefined,
+		), false).then((ids) => ids && calculate(ids));
 	}
 
 	function showMathAnswer(answer: MathAnswer): void {
@@ -6083,23 +6147,9 @@ function InkCanvasTarget({
 			() => origin,
 			async (signal) => {
 				const polygon = boxCorners(region);
-				const candidates = index
-					.queryViewport(region)
-					.filter((stroke) => canEdit(resolveLayer(stroke)));
-				const ids = areaSelectionIds(
-					polygon,
-					region,
-					candidates,
-					editableObjects,
-					{
-						getCardLayerRank: (card) => layerOrder.get(imageLayer(card)) ?? -1,
-						entityIndex,
-						filterNote: (note) => canEdit(noteLayer(note)),
-						filterCard: (card) => canEdit(imageLayer(card)),
-						isRect: true,
-					},
-				);
-				const content = readSelection(targetId, ids);
+				const ids = await readAreaSelectionIds(polygon, region, true) ?? [];
+				const content = chunkEngine ? await readChunkSelection(targetId, ids, (stroke) =>
+					canEdit(resolveLayer(stroke)) && authorVisible(stroke)) : readSelection(targetId, ids);
 				const substrate = await captureDragSubstrate(region, signal);
 				signal.throwIfAborted();
 				if (!substrate && !selectedElementIds(content).length)
@@ -6172,7 +6222,7 @@ function InkCanvasTarget({
 			action === null
 		) {
 			const startWorld = world(p, liveCamera.current);
-			const currentBox = getSpatialSelectionBounds(
+			const currentBox = chunkEngine ? box : getSpatialSelectionBounds(
 				readSelection(targetId, selectionIds),
 				readSelectedAnchors(targetId, selectionIds),
 			);
@@ -6199,6 +6249,7 @@ function InkCanvasTarget({
 	}
 
 	function down(e: ReactPointerEvent<HTMLDivElement>): void {
+		selectionRequest.current++;
 		cameraMotionRef.current?.cancel();
 		resetNibLocate(nibLocate.current);
 		const selectionPan =
@@ -6719,7 +6770,7 @@ function InkCanvasTarget({
 		)
 			return;
 		flushWheelTransform();
-		const currentBox = getSpatialSelectionBounds(
+		const currentBox = chunkEngine ? box : getSpatialSelectionBounds(
 			readSelection(targetId, selectionIds),
 			readSelectedAnchors(targetId, selectionIds),
 		);
@@ -6770,7 +6821,9 @@ function InkCanvasTarget({
 					};
 					const substrate = await captureDragSubstrate(paddedBox, signal);
 					signal.throwIfAborted();
-					return renderSelectionCopyPng(selection, {
+					const content = chunkEngine ? await readChunkSelection(targetId, selectionIds, (stroke) =>
+						canEdit(resolveLayer(stroke)) && authorVisible(stroke)) : selection;
+					return renderSelectionCopyPng(content, {
 						...options,
 						signal,
 						substrate: substrate ?? undefined,
@@ -6796,15 +6849,17 @@ function InkCanvasTarget({
 		flushWheelTransform();
 		const selected = readSelection(targetId, selectionIds);
 		const anchors = readSelectedAnchors(targetId, selectionIds);
-		const bounds = getSpatialSelectionBounds(selected, anchors);
+		const bounds = chunkEngine ? box : getSpatialSelectionBounds(selected, anchors);
 		if (bounds) {
 			const matrix = flipMatrix(center(bounds), axis);
+			if (chunkEngine) previewChunkTransform(selectionIds, matrix);
 			useInkStore
 				.getState()
 				.transformSelection(
 					targetId,
 					transformSelection(selected, matrix),
 					transformSpatialSelection(anchors, matrix),
+					chunkEngine ? { ids: selectionIds, matrix } : undefined,
 				);
 		}
 	}

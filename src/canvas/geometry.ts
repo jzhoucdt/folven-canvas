@@ -242,10 +242,25 @@ export function applyStrokeBrushPatch(stroke: Stroke, patch: Partial<BrushPreset
   return next;
 }
 
+export function transformSelectionStroke(stroke: Stroke, m: Matrix,
+  { scaleStrokeWidth = false, now = Date.now() }: { scaleStrokeWidth?: boolean; now?: number } = {}): Stroke {
+  const widthScale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
+  const shape = stroke.shape && transformShapeStroke(stroke.shape, m, widthScale, scaleStrokeWidth);
+  const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) :
+    stroke.points.map((p) => ({ ...p, ...applyMatrix(p, m) }));
+  const preserveTranscription = isTranslationOrUniformScale(m) && Boolean(stroke.transcription);
+  const next = { ...stroke, shape, points,
+    snappedShape: stroke.snappedShape && transformShape(stroke.snappedShape, m),
+    rulerSnap: stroke.rulerSnap && { start: applyMatrix(stroke.rulerSnap.start, m), end: applyMatrix(stroke.rulerSnap.end, m) },
+    brush: scaleStrokeWidth ? { ...stroke.brush, size: Math.max(.25, stroke.brush.size * widthScale) } : stroke.brush,
+    cluster_id: preserveTranscription ? stroke.cluster_id : null,
+    transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: nextEntityUpdatedAt(stroke, now) };
+  return { ...next, bbox: strokeBounds(next) };
+}
+
 export function transformSelection(selection: InkSelection, m: Matrix, { scaleStrokeWidth = false }: { scaleStrokeWidth?: boolean } = {}): InkSelection {
   const now = Date.now();
   const determinant = m.a * m.d - m.b * m.c;
-  const widthScale = Math.sqrt(Math.abs(determinant));
   function object<T extends Positioned>(value: T): T {
     const [origin, right, opposite, down] = objectCorners(value).map((p) => applyMatrix(p, m));
     let u = { x: right.x - origin.x, y: right.y - origin.y };
@@ -263,19 +278,7 @@ export function transformSelection(selection: InkSelection, m: Matrix, { scaleSt
       skew: Math.atan((u.x * v.x + u.y * v.y) / (width * height)) };
   }
   return {
-    strokes: selection.strokes.map((stroke) => {
-      const shape = stroke.shape && transformShapeStroke(stroke.shape, m, widthScale, scaleStrokeWidth);
-      const points = shape ? shapeStrokePoints(shape, stroke.points[0]?.timestamp ?? 0) :
-        stroke.points.map((p) => ({ ...p, ...applyMatrix(p, m) }));
-      const preserveTranscription = isTranslationOrUniformScale(m) && Boolean(stroke.transcription);
-      const next = { ...stroke, shape, points,
-        snappedShape: stroke.snappedShape && transformShape(stroke.snappedShape, m),
-        rulerSnap: stroke.rulerSnap && { start: applyMatrix(stroke.rulerSnap.start, m), end: applyMatrix(stroke.rulerSnap.end, m) },
-        brush: scaleStrokeWidth ? { ...stroke.brush, size: Math.max(.25, stroke.brush.size * widthScale) } : stroke.brush,
-        cluster_id: preserveTranscription ? stroke.cluster_id : null,
-        transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: nextEntityUpdatedAt(stroke, now) };
-      return { ...next, bbox: strokeBounds(next) };
-    }),
+    strokes: selection.strokes.map((stroke) => transformSelectionStroke(stroke, m, { scaleStrokeWidth, now })),
     notes: selection.notes.map((note) => ({ ...object(note), updatedAt: nextEntityUpdatedAt(note, now) })),
     clips: selection.clips.map((clip) => ({ ...object(clip), updatedAt: nextEntityUpdatedAt(clip, now) })),
     ...(selection.docRefs && { docRefs: selection.docRefs.map((card) => {

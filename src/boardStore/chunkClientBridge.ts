@@ -1,0 +1,109 @@
+import type { CanvasTargetId } from '../types/ink';
+import type { ChunkStoreEngine, ChunkStoreEngineOptions } from './chunkStoreEngine';
+import { isChunkedBoardEngineEnabled } from './featureFlags';
+
+export type ClientChunkStoreEngine = Pick<ChunkStoreEngine<ChunkStoreEngineOptions>,
+  'targetId' | 'undoManager' | 'undo' | 'redo' | 'hasStroke' | 'getStroke' | 'editStrokes' | 'deleteStrokes' |
+  'mutateStroke' | 'chunkTransform' | 'hitTestPoint' | 'hitTestSegment' | 'queryRect' | 'queryLassoPolygon' |
+  'selectionStrokeIds' | 'resolveSelection'>;
+
+interface Registration {
+  engine: ClientChunkStoreEngine;
+  tail: Promise<void>;
+  writeError?: unknown;
+}
+
+const registrations = new Map<CanvasTargetId, Registration>();
+const listeners = new Map<CanvasTargetId, Set<() => void>>();
+const revisions = new WeakMap<Registration, number>();
+let revision = 0;
+
+function publish(targetId: CanvasTargetId): void {
+  const registered = registrations.get(targetId);
+  if (registered) revisions.set(registered, ++revision);
+  for (const listener of listeners.get(targetId) ?? []) listener();
+}
+
+/** Attach a loaded engine for the lifetime of its workspace or account. */
+export function registerChunkStoreEngine(engine: ClientChunkStoreEngine): () => void {
+  const targetId = engine.targetId;
+  const registered = { engine, tail: Promise.resolve() };
+  registrations.set(targetId, registered);
+  publish(targetId);
+  return () => {
+    if (registrations.get(targetId) !== registered) return;
+    registrations.delete(targetId);
+    publish(targetId);
+  };
+}
+
+export function clearChunkStoreEngineRegistrations(): void {
+  const targets = [...registrations.keys()];
+  registrations.clear();
+  for (const target of targets) publish(target);
+}
+
+function registration(targetId: CanvasTargetId): Registration | undefined {
+  return isChunkedBoardEngineEnabled() ? registrations.get(targetId) : undefined;
+}
+
+export function getChunkStoreEngineForTarget(targetId: CanvasTargetId): ClientChunkStoreEngine | undefined {
+  return registration(targetId)?.engine;
+}
+
+export function getChunkTargetRevision(targetId: CanvasTargetId): number {
+  const registered = registration(targetId);
+  return registered ? revisions.get(registered) ?? 0 : 0;
+}
+
+export function subscribeChunkTarget(targetId: CanvasTargetId, listener: () => void): () => void {
+  let targetListeners = listeners.get(targetId);
+  if (!targetListeners) {
+    targetListeners = new Set();
+    listeners.set(targetId, targetListeners);
+  }
+  targetListeners.add(listener);
+  return () => {
+    targetListeners.delete(listener);
+    if (!targetListeners.size) listeners.delete(targetId);
+  };
+}
+
+export function waitForChunkTarget(targetId: CanvasTargetId): Promise<void> {
+  return registration(targetId)?.tail ?? Promise.resolve();
+}
+
+export function flushChunkTargetOperations(): Promise<void> | undefined {
+  if (!registrations.size || !isChunkedBoardEngineEnabled()) return undefined;
+  return Promise.all([...registrations.values()].map(async (registered) => {
+    let tail: Promise<void>;
+    do {
+      tail = registered.tail;
+      await tail;
+    } while (tail !== registered.tail);
+    if (registered.writeError !== undefined) throw registered.writeError;
+  })).then(() => undefined);
+}
+
+/** Serialize gestures and history replay in the same order as the legacy synchronous store. */
+export function enqueueChunkTargetOperation<T>(targetId: CanvasTargetId,
+  operation: (engine: ClientChunkStoreEngine) => T | Promise<T>, changed = true): Promise<T | undefined> {
+  const registered = registration(targetId);
+  if (!registered) return Promise.resolve(undefined);
+  const result = registered.tail.then(async () => {
+    if (registration(targetId) !== registered) return undefined;
+    const value = await operation(registered.engine);
+    if (changed && registration(targetId) === registered) {
+      registered.writeError = undefined;
+      publish(targetId);
+    }
+    return value;
+  });
+  registered.tail = result.then(() => undefined, (error: unknown) => {
+    if (changed) {
+      registered.writeError = error;
+      if (registration(targetId) === registered) publish(targetId);
+    }
+  });
+  return result;
+}
