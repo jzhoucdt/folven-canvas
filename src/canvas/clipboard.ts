@@ -2,6 +2,7 @@ import { getSelectionBounds, objectCorners, type Point } from './geometry';
 import { groupLayerContent, visibleLayerContent } from './layerContent';
 import { escapeHtml, renderMarkdownAsync } from './markdown';
 import { isDarkPaper, renderPaper } from './paperRenderer';
+import { readBlobBytes, validateSelectionPng } from './selectionPngValidation';
 import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { computePointsBBox } from '../engine/spatialIndex';
 import { cachedPageFrameCanvas } from '../pdf/previewBitmapCache';
@@ -9,6 +10,8 @@ import { DOC_REF_TITLE_HEIGHT, docRefPreviewHeight } from '../store/docRefCards'
 import { resolveEntityImageUrl } from '../sync/clipBlobStorage';
 import { setPngResolution, StreamingPngEncoder } from '../export/streamingPng';
 import type { BBox, CanvasImage, CanvasPageFrame, CanvasTargetId, InkSelection, LayerMeta, MarkdownNote, PaperConfig, PdfClipCard, Stroke } from '../types/ink';
+
+export { validateSelectionPng } from './selectionPngValidation';
 
 const storageKey = 'inkos-clipboard-v1';
 const attribute = 'data-inkos-clipboard';
@@ -30,6 +33,10 @@ interface ImageFingerprint {
 
 let lastCopied: { selection: InkSelection; bytes: string; pixels: ImageFingerprint | null } | undefined;
 
+export const SELECTION_COPY_PADDING = 18;
+
+export type SelectionSubstrate = { imageDataUrl: string; bounds: BBox; opacity?: number };
+
 export interface CopyOptions {
   layers?: readonly LayerMeta[];
   darkPaper?: boolean;
@@ -41,7 +48,9 @@ export interface CopyOptions {
   docRefCover?: (docId: string) => string | null | undefined;
   pageFramePreview?: (frame: CanvasPageFrame) => string | null | undefined;
   resolveImageSource?: (object: CanvasImage | PdfClipCard) => Promise<string | null | undefined> | string | null | undefined;
-  substrate?: { imageDataUrl: string; bounds: BBox; opacity?: number };
+  substrate?: SelectionSubstrate;
+  captureSubstrate?: (region: BBox, signal: AbortSignal) => Promise<SelectionSubstrate | null>;
+  signal?: AbortSignal;
 }
 
 export interface SelectionRenderOptions extends CopyOptions {
@@ -50,7 +59,6 @@ export interface SelectionRenderOptions extends CopyOptions {
   strictSize?: boolean;
   opacity?: number;
   dpi?: number;
-  signal?: AbortSignal;
   onProgress?: (progress: number) => void;
   /** Cap dimensions to fit inside a single canvas (downscaling if needed) for clipboard/cover thumbnails. */
   fitSingleCanvas?: boolean;
@@ -269,6 +277,23 @@ function objectCullBox(object: { x: number; y: number; width: number; height: nu
   return expandBox(computePointsBBox(objectCorners(object)), 16);
 }
 
+function drawSubstrate(context: CanvasRenderingContext2D, substrate: SelectionSubstrate, image: HTMLImageElement,
+  x: number, y: number, scale: number, includeBackground: boolean, tileX = 0, tileY = 0) {
+  const { bounds, opacity } = substrate;
+  const dx = (bounds.minX + x) * scale - tileX;
+  const dy = (bounds.minY + y) * scale - tileY;
+  const dw = (bounds.maxX - bounds.minX) * scale;
+  const dh = (bounds.maxY - bounds.minY) * scale;
+  context.save();
+  if (!includeBackground) {
+    context.fillStyle = '#ffffff';
+    context.fillRect(dx, dy, dw, dh);
+  }
+  context.globalAlpha = opacity ?? 1;
+  context.drawImage(image, dx, dy, dw, dh);
+  context.restore();
+}
+
 async function renderTiledPng(
   groups: readonly PaintGroup[],
   bounds: BBox,
@@ -330,16 +355,7 @@ async function renderTiledPng(
         }
 
         if (options.substrate && substrateImage) {
-          context.save();
-          context.globalAlpha = options.substrate.opacity ?? 1;
-          context.drawImage(
-            substrateImage,
-            (options.substrate.bounds.minX + x) * scale - colX,
-            (options.substrate.bounds.minY + y) * scale - stripY,
-            (options.substrate.bounds.maxX - options.substrate.bounds.minX) * scale,
-            (options.substrate.bounds.maxY - options.substrate.bounds.minY) * scale,
-          );
-          context.restore();
+          drawSubstrate(context, options.substrate, substrateImage, x, y, scale, includeBackground, colX, stripY);
         }
 
         context.save();
@@ -395,9 +411,20 @@ async function renderTiledPng(
 
 async function renderPng(selection: InkSelection, options: SelectionRenderOptions, coverScale?: number, sliceMs?: number): Promise<Blob> {
   options.signal?.throwIfAborted();
-  const bounds = options.bounds ?? selectionBounds(selection, options.layers);
+  const bounds = options.bounds ?? getSelectionRenderBounds(selection, options.layers);
   if (!bounds) throw new Error('No objects selected');
   const padding = options.padding ?? 6;
+  if (!options.substrate && options.captureSubstrate) {
+    const signal = options.signal ?? new AbortController().signal;
+    let substrate: SelectionSubstrate | null = null;
+    try {
+      substrate = await options.captureSubstrate(expandBox(bounds, padding), signal);
+    } catch {
+      // A failed backdrop capture still leaves the editable ink available to render.
+    }
+    signal.throwIfAborted();
+    options = { ...options, substrate: substrate ?? undefined, signal };
+  }
   const width = Math.max(1, bounds.maxX - bounds.minX + padding * 2);
   const height = Math.max(1, bounds.maxY - bounds.minY + padding * 2);
   const requestedScale = options.scale ?? 2;
@@ -417,7 +444,8 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
   const scale = options.fitSingleCanvas
     ? Math.min(requestedScale, maxDim / Math.max(width, height), Math.sqrt(maxPixels / (width * height)))
     : requestedScale;
-  const canvas = await renderSelectionCanvas(groups, bounds, padding, scale, dark, options, coverScale, sliceMs);
+  const canvas = await renderSelectionCanvas(groups, bounds, padding, scale, dark, options,
+    coverScale === undefined ? undefined : scale, sliceMs);
   try {
     options.signal?.throwIfAborted();
     let blob = await canvasBlob(canvas);
@@ -443,7 +471,8 @@ async function renderSelectionCanvas(groups: readonly PaintGroup[], bounds: BBox
     if (!context) throw new Error('Unable to render selection');
     const x = padding - bounds.minX;
     const y = padding - bounds.minY;
-    if (options.includePaperBackground ?? Boolean(options.paper)) {
+    const includeBackground = options.includePaperBackground ?? Boolean(options.paper);
+    if (includeBackground) {
       if (options.paper) {
         renderPaper(context, options.paper, { x: x * scale, y: y * scale, zoom: scale }, 1);
       } else {
@@ -454,12 +483,7 @@ async function renderSelectionCanvas(groups: readonly PaintGroup[], bounds: BBox
     if (options.substrate) {
       const substrate = await decodeImage(options.substrate.imageDataUrl);
       options.signal?.throwIfAborted();
-      context.save();
-      context.globalAlpha = options.substrate.opacity ?? 1;
-      context.drawImage(substrate, (options.substrate.bounds.minX + x) * scale, (options.substrate.bounds.minY + y) * scale,
-        (options.substrate.bounds.maxX - options.substrate.bounds.minX) * scale,
-        (options.substrate.bounds.maxY - options.substrate.bounds.minY) * scale);
-      context.restore();
+      drawSubstrate(context, options.substrate, substrate, x, y, scale, includeBackground);
     }
     context.scale(scale, scale);
     context.translate(x, y);
@@ -493,7 +517,7 @@ export function renderSelectionCopyPng(selection: InkSelection, options: CopyOpt
   return selectionPng(selection, {
     ...options,
     includePaperBackground: options.includePaperBackground ?? true,
-    padding: options.padding ?? 18,
+    padding: options.padding ?? SELECTION_COPY_PADDING,
     fitSingleCanvas: true,
   });
 }
@@ -509,7 +533,7 @@ export function renderRegionCopyPng(region: BBox, content: InkSelection, options
   });
 }
 
-function selectionBounds(selection: InkSelection, layers?: readonly LayerMeta[]) {
+export function getSelectionRenderBounds(selection: InkSelection, layers?: readonly LayerMeta[]) {
   const visible = layers ? visibleLayerContent(selection, layers) : selection;
   return getSelectionBounds({ ...visible, notes: visible.notes.map((note) => note.collapsed ? { ...note, height: 32 } : note) });
 }
@@ -793,19 +817,10 @@ function legacyCopy(html: string, text: string): boolean {
   }
 }
 
-let pendingCopy: InkSelection | null = null;
+let pendingCopy: { selection: InkSelection; controller: AbortController } | null = null;
 
 async function blobHash(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await new Promise<ArrayBuffer>((resolve, reject) => {
-    if (typeof blob.arrayBuffer === 'function') {
-      blob.arrayBuffer().then(resolve, reject);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(blob);
-  }));
+  const bytes = new Uint8Array(await readBlobBytes(blob));
   let hash = 2166136261;
   for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619);
   return `${bytes.length}:${(hash >>> 0).toString(16)}`;
@@ -845,10 +860,13 @@ async function decodedFingerprint(blob: Blob): Promise<ImageFingerprint | null> 
 }
 
 export async function copySelection(selection: InkSelection, options: CopyOptions = {}, requireSystem = false): Promise<boolean> {
+  if (!document.hasFocus() || document.visibilityState !== 'visible' || options.signal?.aborted) return false;
   const serialized = JSON.stringify({ version: 1, selection });
   const text = textFromSelection(selection);
   const html = `<div ${attribute}="${escapeHtml(serialized)}">${escapeHtml(text)}</div>`;
   if (!requireSystem) mirror(serialized, text);
+  pendingCopy?.controller.abort();
+  pendingCopy = null;
   function fallbackCopy() {
     if (!legacyCopy(html, text)) return false;
     lastCopied = undefined;
@@ -856,26 +874,38 @@ export async function copySelection(selection: InkSelection, options: CopyOption
     return true;
   }
   if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
-    return fallbackCopy();
+    return !options.signal?.aborted && fallbackCopy();
   }
-  pendingCopy = selection;
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+  const request = { selection, controller };
+  pendingCopy = request;
+  window.addEventListener('blur', () => controller.abort(), { signal });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') controller.abort();
+  }, { signal });
+  const isCurrent = () => pendingCopy === request && !signal.aborted && document.hasFocus() && document.visibilityState === 'visible';
   try {
-    const png = await renderSelectionCopyPng(selection, options);
+    const png = await renderSelectionCopyPng(selection, { ...options, signal });
+    if (!isCurrent()) return false;
+    await validateSelectionPng(png, signal);
+    if (!isCurrent()) return false;
     const [bytes, pixels] = await Promise.all([blobHash(png), decodedFingerprint(png)]);
-    if (pendingCopy !== selection) return false;
+    if (!isCurrent()) return false;
     await navigator.clipboard.write([new ClipboardItem({
       'text/html': new Blob([html], { type: 'text/html' }),
       'text/plain': new Blob([text], { type: 'text/plain' }),
       'image/png': png,
     })]);
-    if (pendingCopy !== selection) return false;
+    if (!isCurrent()) return false;
     lastCopied = { selection, bytes, pixels };
     if (requireSystem) mirror(serialized, text);
     return true;
   } catch {
-    return pendingCopy === selection && fallbackCopy();
+    return isCurrent() && fallbackCopy();
   } finally {
-    if (pendingCopy === selection) pendingCopy = null;
+    controller.abort();
+    if (pendingCopy === request) pendingCopy = null;
   }
 }
 
@@ -1001,7 +1031,7 @@ function readMirror(): InkSelection | null {
 
 export async function readClipboard(data: DataTransfer | null): Promise<ClipboardContent | null> {
   // The system may still expose the previous item while the PNG is being encoded.
-  if (pendingCopy) return { kind: 'inkos', selection: pendingCopy };
+  if (pendingCopy) return { kind: 'inkos', selection: pendingCopy.selection };
   const html = data?.getData('text/html') ?? '';
   const text = data?.getData('text/plain') ?? '';
   const native = nativeSelection(html);

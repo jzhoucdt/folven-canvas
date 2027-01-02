@@ -10,7 +10,8 @@ import { generateSamplePdfBytes } from '../engine/samplePdf';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
 import { multiWindowSync } from '../sync/multiWindowSync';
-import { createSyncOperation, documentIdForTarget } from '../sync/syncClient';
+import { readEntitySyncTimestamps, syncEntityKey } from '../sync/entitySyncTimestamps';
+import { createSyncOperation, documentIdForTarget, type SyncOperation } from '../sync/syncClient';
 import { allDocumentBlobHashes, documentBlobHashes, hasLocalCoverSources, type BlobUploadOwner } from '../sync/workspaceBlobReferences';
 import { cancelBlobUploadsForDocuments } from '../sync/smartBlobUpload';
 import { AUTO_CLOUD_MEDIA_MAX_BYTES, MAX_CLOUD_BLOB_BYTES } from '../sync/transferConstants';
@@ -28,6 +29,7 @@ import type { CanvasTargetId, ExternalFileOrigin, ExternalFolderMount, Folder, I
   ReadingState, RemoteSessionState, StudyWorkspaceConfig, WorkspaceDockSession, WorkspaceResource,
   WorkspaceResourceGroup } from '../types/ink';
 import { defaultReadingState, type WorkspaceSession } from './libraryState';
+import { nextEntityUpdatedAt } from './entityTimestamps';
 import { readCanvasCamera, saveCanvasCamera } from './canvasCameraStore';
 import {
   activateTab, applyLayoutPreset, closeTab as closeDockTreeTab, findGroup, findTabLocation, listAllGroups, openTabInGroup,
@@ -1640,6 +1642,34 @@ export async function hashSource(bytes: ArrayBuffer): Promise<string> {
   return sha256Bytes(bytes);
 }
 
+/**
+ * Replaces the underlying binary source for an existing PDF or DOCX document
+ * while preserving its document ID, dock tabs, reading state, and annotations.
+ */
+export async function relinkDocumentSource(docId: string, file: Blob): Promise<string> {
+  if (!canEditWorkspaceContent()) throw new Error('当前为只读模式，无法重新关联文件');
+  const db = inkDb;
+  const generation = accountSessionGeneration();
+  const assertCurrentSession = () => {
+    if (db !== inkDb || (db === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration()))) {
+      throw new DOMException('账号会话已切换', 'AbortError');
+    }
+  };
+  await flushLibrary();
+  const hash = await hashImportContent(file);
+  await assertDocumentReadable(docId);
+  assertCurrentSession();
+  if (!store.getState().documents.some((doc) => doc.id === docId)) throw new Error('找不到目标文档');
+  await enqueue(async () => {
+    const exists = await db.blobs.get(hash);
+    assertCurrentSession();
+    if (!exists) await db.blobs.put({ sha256: hash, blob: file });
+  });
+  assertCurrentSession();
+  await updateDocument(docId, { sourceSha256: hash });
+  return hash;
+}
+
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,
   sourceType: 'pdf' | 'docx' | 'pptx' = kind, originalSourceSha256?: string,
   options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string } = {}): Promise<InkDocument> {
@@ -1887,9 +1917,13 @@ async function saveWorkspaceCopy(
     announceWorkspaceChange(document.id, Dexie.currentTransaction);
     const operations = documents.map((doc) => createSyncOperation('documents', doc.id, doc.id, doc, doc.updatedAt));
     for (const key of ['strokes', 'notes', 'images', 'clips', 'docRefs', 'pageFrames'] as const) {
-      for (const item of content[key] ?? []) operations.push(createSyncOperation(key, documentIdForTarget(item.targetId), item.id, item));
+      for (const item of content[key] ?? []) {
+        operations.push(createSyncOperation(key, documentIdForTarget(item.targetId), item.id, item, item.updatedAt ?? item.createdAt));
+      }
     }
-    for (const link of spatialLinks) operations.push(createSyncOperation('spatialLinks', document.id, link.id, link));
+    for (const link of spatialLinks) {
+      operations.push(createSyncOperation('spatialLinks', document.id, link.id, link, link.updatedAt ?? link.createdAt));
+    }
     await Promise.all([
       inkDb.strokes.bulkAdd(content.strokes.map(toPlainStroke)), inkDb.notes.bulkAdd(content.notes), inkDb.images.bulkAdd(content.images),
       inkDb.clips.bulkAdd(content.clips), inkDb.docRefs.bulkAdd(content.docRefs ?? []), inkDb.spatialLinks.bulkAdd(spatialLinks),
@@ -1914,7 +1948,7 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
   await flushLibrary();
   const documentsBeforeDelete = store.getState().documents;
   const tables = [inkDb.documents, inkDb.blobs, inkDb.blob_chunks, inkDb.strokes, inkDb.notes, inkDb.clips, inkDb.images, inkDb.docRefs, inkDb.pageFrames, inkDb.syncOps,
-    inkDb.ftsEntries, inkDb.kv, inkDb.spatialLinks, inkDb.workspaceSnapshots];
+    inkDb.syncVersions, inkDb.ftsEntries, inkDb.kv, inkDb.spatialLinks, inkDb.workspaceSnapshots];
   const deletedWorkspaces: string[] = [];
   await enqueue(() => inkDb.transaction('rw', tables, async () => {
     const docs = await inkDb.documents.toArray();
@@ -1926,11 +1960,14 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
     const localOnlyIds = new Set(selected.filter((doc) => doc.syncState === 'local-only')
       .flatMap((doc) => isTopLevelWorkspace(doc) ? collectWorkspaceDocIds(doc.id, docs) : [doc.id]));
     const owners = new Map(visible.map(({ id, ownerAccountId }) => [id, ownerAccountId]));
-    const enqueueDeletes = (documentId: string, operations: ReturnType<typeof createSyncOperation>[]) =>
-      remotePurged || localOnlyIds.has(documentId) ? Promise.resolve() : putCoalescedSyncOps(operations.map((operation) => ({
-        ...operation, ownerAccountId: owners.get(documentId),
-      })));
-    if (docIds.size) await inkDb.syncOps.where('documentId').anyOf([...docIds]).delete();
+    const deletes: SyncOperation[] = [];
+    const createDelete = (collection: SyncOperation['collection'], documentId: string,
+      row: { id: string; createdAt?: number; updatedAt?: number }) =>
+      createSyncOperation(collection, documentId, row.id, undefined, nextEntityUpdatedAt(row));
+    const queueDeletes = (documentId: string, operations: SyncOperation[]) => {
+      if (remotePurged || localOnlyIds.has(documentId)) return;
+      for (const operation of operations) deletes.push({ ...operation, ownerAccountId: owners.get(documentId) });
+    };
     for (const root of selected.filter(isTopLevelWorkspace)) {
       const [links, snapshots] = await Promise.all([
         inkDb.spatialLinks.where('workspaceId').equals(root.id).toArray(),
@@ -1939,7 +1976,7 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
       await inkDb.spatialLinks.bulkDelete(links.map(({ id }) => id));
       await removeWorkspaceSnapshotIds(snapshots as string[]);
       deletedWorkspaces.push(root.id);
-      await enqueueDeletes(root.id, links.map(({ id }) => createSyncOperation('spatialLinks', root.id, id)));
+      queueDeletes(root.id, links.map((link) => createDelete('spatialLinks', root.id, link)));
     }
     for (const doc of docs.filter(({ id }) => docIds.has(id))) {
       const scope = workspaceContentScope(doc.id, []);
@@ -1952,16 +1989,16 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
       for (const collection of ['strokes', 'notes', 'clips', 'images', 'docRefs', 'pageFrames'] as const) {
         const entities = content[collection];
         await inkDb[collection].bulkDelete(entities.map(({ id }) => id));
-        await enqueueDeletes(doc.id, entities.map(({ id }) => createSyncOperation(collection, doc.id, id)));
+        queueDeletes(doc.id, entities.map((entity) => createDelete(collection, doc.id, entity)));
       }
       const docRefLinks = (await inkDb.spatialLinks.bulkGet(docRefs.map(({ id }) => docRefLinkId(id))))
         .filter((link) => link !== undefined);
       await inkDb.spatialLinks.bulkDelete(docRefLinks.map(({ id }) => id));
-      await enqueueDeletes(doc.id, docRefLinks.map((link) => createSyncOperation('spatialLinks', link.workspaceId, link.id)));
+      queueDeletes(doc.id, docRefLinks.map((link) => createDelete('spatialLinks', link.workspaceId, link)));
       await inkDb.documents.delete(doc.id);
       await inkDb.ftsEntries.where('docId').equals(doc.id).delete();
       await inkDb.kv.delete(`pdf-fts:${doc.id}`);
-      await enqueueDeletes(doc.id, [createSyncOperation('documents', doc.id, doc.id)]);
+      queueDeletes(doc.id, [createDelete('documents', doc.id, doc)]);
       const hashes = allDocumentBlobHashes(doc);
       await inkDb.kv.delete('pdf-chunk-cache-bytes');
       for (const hash of hashes) {
@@ -1970,6 +2007,13 @@ export async function deleteForever(ids: string[], remotePurged = false): Promis
           await inkDb.blob_chunks.where('[sha256+chunkIndex]').between([hash, 0], [hash, Infinity]).delete();
         }
       }
+    }
+    const versions = await readEntitySyncTimestamps(inkDb, deletes);
+    if (docIds.size) await inkDb.syncOps.where('documentId').anyOf([...docIds]).delete();
+    if (deletes.length) {
+      await putCoalescedSyncOps(deletes.map((operation) => ({
+        ...operation, timestamp: Math.max(operation.timestamp, (versions.get(syncEntityKey(operation)) ?? 0) + 1),
+      })));
     }
   }));
   await Promise.all(deletedWorkspaces.map((workspaceId) => store.getState().evictWorkspaceFromMemory(workspaceId, {

@@ -111,7 +111,7 @@ export function computeFiniteInkWindow({
 
 export function computePdfDetailTile({
   contentLeft, contentTop, contentWidth, contentHeight, scrollViewport, deviceDpr, baseDensity,
-  overscanPx = DEFAULT_OVERSCAN, hysteresisPx = DEFAULT_HYSTERESIS, previous,
+  overscanPx = DEFAULT_OVERSCAN, hysteresisPx = DEFAULT_HYSTERESIS, previous, pixelLimit,
 }: WindowOptions & {
   contentLeft: number;
   contentTop: number;
@@ -119,6 +119,7 @@ export function computePdfDetailTile({
   contentHeight: number;
   baseDensity: number;
   previous?: PdfDetailTile;
+  pixelLimit?: number;
 }): PdfDetailTile | null {
   if (baseDensity >= deviceDpr - DPR_TOLERANCE || contentWidth <= 0 || contentHeight <= 0 ||
     scrollViewport.width <= 0 || scrollViewport.height <= 0) return null;
@@ -126,14 +127,15 @@ export function computePdfDetailTile({
   const [top, bottom] = visibleAxis(scrollViewport.top, scrollViewport.height, contentTop, contentHeight);
   if (left >= right || top >= bottom) return null;
   const visible = { left, top, width: right - left, height: bottom - top };
-  const targetDensity = Math.min(deviceDpr, pdfRasterSize(visible.width, visible.height, deviceDpr).density);
+  const targetDensity = Math.min(deviceDpr, pdfRasterSize(visible.width, visible.height, deviceDpr, pixelLimit).density);
   if (targetDensity <= baseDensity + 0.05) return null;
-  if (previous && previous.density >= targetDensity - DPR_TOLERANCE &&
+  if (previous && (pixelLimit === undefined || previous.pixelWidth * previous.pixelHeight <= pixelLimit) &&
+    previous.density >= targetDensity - DPR_TOLERANCE &&
     covers(previous, visible, contentWidth, contentHeight, hysteresisPx)) return previous;
 
   const rect = fitOverscan(visible, contentWidth, contentHeight, overscanPx,
-    ({ width, height }) => pdfRasterSize(width, height, deviceDpr).density >= targetDensity - 1e-6);
-  const { width: pixelWidth, height: pixelHeight, density } = pdfRasterSize(rect.width, rect.height, deviceDpr);
+    ({ width, height }) => pdfRasterSize(width, height, deviceDpr, pixelLimit).density >= targetDensity - 1e-6);
+  const { width: pixelWidth, height: pixelHeight, density } = pdfRasterSize(rect.width, rect.height, deviceDpr, pixelLimit);
   if (density <= baseDensity + 0.05) return null;
   if (previous && sameRect(previous, rect) && Math.abs(previous.density - density) < 1e-6) return previous;
   return { ...rect, pixelWidth, pixelHeight, density, transform: [density, 0, 0, density, -rect.left * density, -rect.top * density] };

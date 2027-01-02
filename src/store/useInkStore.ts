@@ -25,6 +25,7 @@ import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFre
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { revertBatch } from '../sync/aclClient';
 import { coalesceSyncOperation, createSyncOperation, createSyncPatchOperation, documentIdForTarget, setActiveSyncAccountResolver, type SyncOperation } from '../sync/syncClient';
+import { readEntitySyncTimestamps, syncEntityKey } from '../sync/entitySyncTimestamps';
 import { isStrokeMetadataOnlyUpdate, strokeMetadataPatchValue } from '../sync/strokeMetadataPatch';
 import { putCoalescedSyncOps } from '../sync/pendingSyncOps';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary, type LibraryState } from './libraryState';
@@ -37,6 +38,7 @@ import { clipLinkId, createClipSpatialLink, createDocRefSpatialLink, docRefLinkI
   type SpatialAnchorTransform } from './spatialLinks';
 import { spatialAnchorSelectionId } from '../canvas/selection';
 import { DOC_REF_SIZES, normalizeDocRefCard } from './docRefCards';
+import { nextEntityUpdatedAt } from './entityTimestamps';
 import { normalizePageFrame } from './pageFrames';
 import { invalidateAnchorPreviewCache } from './spatialLinkPreview';
 import { extractInlineImageToBlob } from '../sync/clipBlobStorage';
@@ -148,6 +150,7 @@ interface InkCollections {
 type InkCollection = keyof InkCollections;
 export type InkTargetChanges = Partial<Record<InkCollection, ReadonlySet<CanvasTargetId>>>;
 type InkEntity<K extends InkCollection> = InkCollections[K][CanvasTargetId][number];
+type VersionedEntity = InkEntity<InkCollection> | SpatialLink;
 type RemoteWorkspaceRows = {
   strokes: Stroke; notes: MarkdownNote; clips: PdfClipCard; images: CanvasImage;
   docRefs: DocRefCard; pageFrames: CanvasPageFrame; spatialLinks: SpatialLink;
@@ -238,6 +241,10 @@ function pdfPagesSnapshot(originalCount: number, pages: Partial<PdfPagesSnapshot
 }
 
 const inkCollections = ['strokesByTarget', 'notesByTarget', 'clipsByTarget', 'docRefsByTarget', 'pageFramesByTarget', 'imagesByTarget'] as const;
+const syncRowCollections = {
+  strokes: 'strokesByTarget', notes: 'notesByTarget', clips: 'clipsByTarget', docRefs: 'docRefsByTarget',
+  pageFrames: 'pageFramesByTarget', images: 'imagesByTarget', spatialLinks: 'spatialLinks',
+} as const;
 
 function editTarget(edit: TargetBatchEdit): CanvasTargetId | undefined {
   return 'targetId' in edit ? edit.targetId : undefined;
@@ -251,9 +258,9 @@ type PendingEntities = {
 };
 
 type NotePatch = Partial<Omit<MarkdownNote, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
-type ClipPatch = Partial<Omit<PdfClipCard, 'id' | 'targetId' | 'createdAt'>>;
+type ClipPatch = Partial<Omit<PdfClipCard, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
 type DocRefPatch = Partial<Omit<DocRefCard, 'id' | 'targetId' | 'docId' | 'createdAt' | 'updatedAt'>>;
-type PageFramePatch = Partial<Omit<CanvasPageFrame, 'id' | 'targetId' | 'createdAt'>>;
+type PageFramePatch = Partial<Omit<CanvasPageFrame, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>;
 
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -371,7 +378,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
 
   addSpatialLink(link: SpatialLink, options?: { recordHistory?: boolean }): void;
   addResourceCard(card: CanvasImage | MarkdownNote, link: SpatialLink): boolean;
-  updateSpatialLink(id: string, patch: Partial<Omit<SpatialLink, 'id' | 'workspaceId'>>): void;
+  updateSpatialLink(id: string, patch: Partial<Omit<SpatialLink, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>): void;
   deleteSpatialLink(id: string): void;
   updateSpatialAnchorOffset(linkId: string, side: 'from' | 'to', offset?: SpatialAnchor['badgeOffset']): void;
   renameSpatialLink(linkId: string, label: string): void;
@@ -393,7 +400,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   saveCurrentAsToolSet(name: string): ToolSet | undefined;
   renameToolSet(id: string, name: string): void;
   deleteToolSet(id: string): void;
-  setTimeMachineOpen(open: boolean): void;
+  setTimeMachineOpen(open: boolean, options?: { keepPreview?: boolean }): void;
   enterTimeMachinePreview(snapshot: WorkspaceSnapshotEntry): Promise<void>;
   toggleTimeMachineDiff(): void;
   exitTimeMachinePreview(): void;
@@ -468,13 +475,14 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setActivePressureGamma(pressureGamma: number): void;
   setShapeConfig(patch: Partial<ShapeToolConfig>): void;
   setLaserConfig(patch: Partial<LaserToolConfig>): void;
-  setWorkspaceSettings(patch: Partial<WorkspaceSettings>): void;
+  setWorkspaceSettings(patch: Partial<WorkspaceSettings>, options?: { persist?: boolean }): void;
   replaceRefreshedTokens(tokens: {
     authToken: string;
     refreshToken?: string;
     expectedAuthToken?: string;
     expectedAccountId?: string;
     expectedServerUrl?: string;
+    persist?: boolean;
   }): boolean;
 
   addStroke(stroke: Stroke, explicitLayerId?: LayerId): boolean;
@@ -500,7 +508,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   deleteClipCard(targetId: CanvasTargetId, clipId: string): void;
   addImage(image: CanvasImage): boolean;
   addImagesBatch(targetId: CanvasTargetId, images: readonly CanvasImage[]): boolean;
-  updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt'>>): void;
+  updateImage(targetId: CanvasTargetId, id: string, patch: Partial<Omit<CanvasImage, 'id' | 'targetId' | 'createdAt' | 'updatedAt'>>): void;
   transformSelection(targetId: CanvasTargetId, selection: InkSelection, linkTransforms?: SpatialAnchorTransform[]): void;
   updateSelectedStrokesBrush(targetId: CanvasTargetId, strokeIds: Iterable<string>, patch: Partial<BrushPreset>): void;
   recolorStrokes(targetId: CanvasTargetId, ids: Iterable<string>, color: string): void;
@@ -1675,7 +1683,12 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   let pendingClipCreations = new Map<string, PdfClipCard>();
   let pendingLinkWorkspaces = new Set<string>();
   let pendingOps = new Map<string, SyncOperation>();
+  // Keep rebased timestamps and tombstones available to history entries without replacing live row objects.
+  const entityTimestampFloors = new WeakMap<VersionedEntity, number>();
   let pendingPreferences: Partial<InkPreferences> = {};
+  let pendingWorkspaceSettingsPatch: Partial<WorkspaceSettings> | undefined;
+  let pendingWorkspaceSettingsAuthWrite = false;
+  let workspaceSettingsAuthRevision = 0;
   let pendingSettingsMigration = false;
   let pendingToolWheel: WorkspaceToolWheel | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1917,24 +1930,50 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     }).catch(() => undefined);
   }
 
-  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>): void {
+  function savePreferences(patch: Partial<InkPreferences>, staged?: Partial<InkStore>, workspaceSettingsAuthWrite?: boolean): void {
     const previous = staged ? { ...get(), ...staged } : get();
+    const { workspaceSettings: workspaceSettingsPatch, ...otherPreferences } = patch;
+    const writesAuthTokens = workspaceSettingsAuthWrite ?? (workspaceSettingsPatch !== undefined &&
+      ('authToken' in workspaceSettingsPatch || 'refreshToken' in workspaceSettingsPatch));
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    const normalizedPatch: Partial<InkPreferences> = workspaceSettingsPatch
+      ? { ...otherPreferences, workspaceSettings: { ...previous.workspaceSettings, ...workspaceSettingsPatch } as WorkspaceSettings }
+      : otherPreferences;
     const wheelChanged = 'wheelSlots' in patch || 'brushSlots' in patch || 'activeTool' in patch ||
       'activeBrushPreset' in patch || 'activeWheelSlotIndex' in patch;
-    pendingPreferences = { ...pendingPreferences, ...patch };
+    if (Object.keys(otherPreferences).length) pendingPreferences = { ...pendingPreferences, ...otherPreferences };
+    if (workspaceSettingsPatch) {
+      pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...workspaceSettingsPatch };
+      pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    }
     if (wheelChanged) {
-      const wheel = buildToolWheelFromStore({ ...previous, ...patch });
+      const wheel = buildToolWheelFromStore({ ...previous, ...normalizedPatch });
       if (wheel.activeTool === 'clip' && previous.activeTool !== 'clip') {
         const { activeTool, activeWheelSlotIndex, activeBrushPreset, wheelSlots } = previous;
         toolBeforeClip = { activeTool, activeBrushPreset, slotId: wheelSlots[activeWheelSlotIndex]?.slotId };
       } else if (wheel.activeTool !== 'clip') toolBeforeClip = undefined;
-      const fields = { ...patch, ...wheelStateFields(wheel) };
+      const fields = { ...normalizedPatch, ...wheelStateFields(wheel) };
       if (staged) Object.assign(staged, fields);
       else set(fields);
       persistToolWheel(wheel, staged);
-    } else if (staged) Object.assign(staged, patch);
-    else set(patch);
+    } else if (staged) Object.assign(staged, normalizedPatch);
+    else set(normalizedPatch);
     schedulePersistence();
+  }
+
+  function queueWorkspaceSettingsPatch(patch: Partial<WorkspaceSettings>, writesAuthTokens: boolean): void {
+    if (writesAuthTokens) workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), ...patch };
+    pendingWorkspaceSettingsAuthWrite ||= writesAuthTokens;
+    schedulePersistence();
+  }
+
+  function clearPendingWorkspaceTokenWrite(): void {
+    workspaceSettingsAuthRevision += 1;
+    pendingWorkspaceSettingsAuthWrite = false;
+    if (!pendingWorkspaceSettingsPatch) return;
+    const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = pendingWorkspaceSettingsPatch;
+    pendingWorkspaceSettingsPatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
   }
 
   function persistToolWheel(wheel = buildToolWheelFromStore(get()), staged?: Partial<InkStore>): void {
@@ -2016,11 +2055,29 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     savePreferences({ ...extra, wheelSlots: wheelSlots.map((candidate, index) => index === activeWheelSlotIndex ? slot : candidate) });
   }
 
-  function queueSpatialLink(link: SpatialLink, remove = false): void {
+  function timestampAfter(entity: VersionedEntity, key: string, now: number): number {
+    return Math.max(nextEntityUpdatedAt(entity, now), (entityTimestampFloors.get(entity) ?? -1) + 1,
+      (pendingOps.get(key)?.timestamp ?? -1) + 1);
+  }
+
+  function stampEntity<T extends VersionedEntity>(entity: T, previous: T | undefined, key: string, now: number): T {
+    const reinsertedAfter = Math.max(pendingOps.get(key)?.timestamp ?? -1, entityTimestampFloors.get(entity) ?? -1);
+    const timestamp = Math.max(entity.updatedAt ?? entity.createdAt,
+      previous ? timestampAfter(previous, key, now) : reinsertedAfter + 1);
+    return entity.updatedAt === timestamp ? entity : { ...entity, updatedAt: timestamp };
+  }
+
+  function queueSpatialLink(link: SpatialLink, remove = false, previous?: SpatialLink): SpatialLink {
+    const key = `spatialLinks:${link.id}`;
+    const now = Date.now();
+    const row = remove ? link : stampEntity(link, previous, key, now);
+    const timestamp = remove ? timestampAfter(previous ?? link, key, now) : row.updatedAt ?? row.createdAt;
     streamLocalEdits.get(link.workspaceId)?.add(`spatialLinks:${link.id}`);
     pendingLinkWorkspaces.add(link.workspaceId);
-    pendingEntities.spatialLinks.set(link.id, remove ? null : link);
-    pendingOps.set(`spatialLinks:${link.id}`, createSyncOperation('spatialLinks', link.workspaceId, link.id, remove ? undefined : link));
+    pendingEntities.spatialLinks.set(link.id, remove ? null : row);
+    pendingOps.set(key, createSyncOperation('spatialLinks', link.workspaceId, link.id, remove ? undefined : row, timestamp));
+    if (remove) entityTimestampFloors.set(link, timestamp);
+    return row;
   }
 
   function saveSpatialLink(link: SpatialLink, remove = false, recordHistory = true): void {
@@ -2174,45 +2231,58 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     return next.length === current.length && next.every((item, index) => item === current[index]) ? {} : { recentColors: next };
   }
 
-  function applyEdit(state: InkCollections, targetId: CanvasTargetId, input: TargetEdit, reverse: boolean): Partial<InkCollections> {
-    const edit = input.collection === 'strokesByTarget' ? {
-      ...input,
-      removed: input.removed.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
-      inserted: input.inserted.map(({ entity, index }) => ({ entity: normalizeCommittedStroke(entity), index })),
-    } : input;
-    const [before, after] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+  function applyEdit(state: InkCollections, targetId: CanvasTargetId, input: TargetEdit, reverse: boolean,
+    now = Date.now()): Partial<InkCollections> {
+    const collection = input.collection.slice(0, -'ByTarget'.length) as Exclude<keyof RemoteWorkspaceRows, 'spatialLinks'>;
+    const [removals, insertions] = reverse ? [input.inserted, input.removed] : [input.removed, input.inserted];
+    const current = state[input.collection][targetId] ?? [];
+    let currentById: Map<string, InkEntity<InkCollection>> | undefined;
+    const before = removals.map(({ entity, index }) => {
+      const atIndex = current[index];
+      let row = atIndex;
+      if (row?.id !== entity.id) {
+        currentById ??= new Map(current.map((item) => [item.id, item]));
+        row = currentById.get(entity.id) ?? entity;
+      }
+      return { entity: input.collection === 'strokesByTarget' ? normalizeCommittedStroke(row as Stroke) : row, index };
+    });
+    const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
+    const after = insertions.map(({ entity, index }) => {
+      const row = stampEntity(entity, previousById.get(entity.id), `${collection}:${entity.id}`, now);
+      return { entity: input.collection === 'strokesByTarget' ? normalizeCommittedStroke(row as Stroke) : row, index };
+    });
+    const edit = { ...input, removed: before, inserted: after } as TargetEdit;
     pendingTargets.add(targetId);
-    const collection = edit.collection === 'strokesByTarget' ? 'strokes' :
-      edit.collection === 'notesByTarget' ? 'notes' : edit.collection === 'imagesByTarget' ? 'images' :
-      edit.collection === 'docRefsByTarget' ? 'docRefs' : edit.collection === 'pageFramesByTarget' ? 'pageFrames' : 'clips';
     const docId = documentIdForTarget(targetId);
     if (docId && inkDb.syncOps) {
       const owner = get().documents.find(({ id }) => id === docId)?.parentWorkspaceId ?? docId;
       const localEdits = streamLocalEdits.get(owner);
       for (const { entity } of before) localEdits?.add(`${collection}:${entity.id}`);
       for (const { entity } of after) localEdits?.add(`${collection}:${entity.id}`);
-      const previousById = new Map(before.map(({ entity }) => [entity.id, entity]));
+      const insertedIds = new Set(after.map(({ entity }) => entity.id));
       const metadataOnlyIds = new Set(collection === 'strokes' ? after.flatMap(({ entity }) => {
         const previous = previousById.get(entity.id) as Stroke | undefined;
         return previous && isStrokeMetadataOnlyUpdate(previous, entity as Stroke) ? [entity.id] : [];
       }) : []);
-      for (const { entity } of before) {
-        if (metadataOnlyIds.has(entity.id)) continue;
-        const operation = createSyncOperation(collection, docId, entity.id);
+      for (const [position, { entity }] of before.entries()) {
+        if (insertedIds.has(entity.id)) continue;
         const key = `${collection}:${entity.id}`;
+        const operation = createSyncOperation(collection, docId, entity.id, undefined, timestampAfter(entity, key, now));
         pendingOps.set(key, coalesceSyncOperation(pendingOps.get(key), operation));
+        entityTimestampFloors.set(removals[position].entity, operation.timestamp);
       }
       for (const { entity } of after) {
         const value = collection === 'strokes' ? stripLegacyTranscriptionStrokeIds(entity as Stroke) : entity;
         const key = `${collection}:${entity.id}`;
+        const timestamp = entity.updatedAt ?? entity.createdAt;
         const operation = collection === 'strokes' && metadataOnlyIds.has(entity.id)
-          ? createSyncPatchOperation(collection, docId, entity.id, strokeMetadataPatchValue(entity as Stroke))
-          : createSyncOperation(collection, docId, entity.id, value);
+          ? createSyncPatchOperation(collection, docId, entity.id, strokeMetadataPatchValue(entity as Stroke), timestamp)
+          : createSyncOperation(collection, docId, entity.id, value, timestamp);
         pendingOps.set(key, coalesceSyncOperation(pendingOps.get(key), operation));
       }
     }
     if (edit.collection === 'strokesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.strokesByTarget, removed, inserted);
       const previous = state.strokesByTarget[targetId];
       let next: Stroke[];
@@ -2232,7 +2302,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       };
     }
     if (edit.collection === 'notesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.notesByTarget, removed, inserted);
       return {
         notesByTarget: {
@@ -2242,7 +2312,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       };
     }
     if (edit.collection === 'imagesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.imagesByTarget, removed, inserted);
       return { imagesByTarget: {
         ...state.imagesByTarget,
@@ -2250,7 +2320,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } };
     }
     if (edit.collection === 'docRefsByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.docRefsByTarget, removed, inserted);
       return { docRefsByTarget: {
         ...state.docRefsByTarget,
@@ -2258,14 +2328,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       } };
     }
     if (edit.collection === 'pageFramesByTarget') {
-      const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+      const { removed, inserted } = edit;
       queueChanges(pendingEntities.pageFramesByTarget, removed, inserted);
       return { pageFramesByTarget: {
         ...state.pageFramesByTarget,
         [targetId]: applyChanges(state.pageFramesByTarget[targetId], removed, inserted),
       } };
     }
-    const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
+    const { removed, inserted } = edit;
     const removedIds = new Set(removed.map(({ entity }) => entity.id));
     const insertedIds = new Set(inserted.map(({ entity }) => entity.id));
     for (const id of removedIds) if (!insertedIds.has(id)) pendingClipCreations.delete(id);
@@ -2285,7 +2355,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     return compactStroke(stripLegacyTranscriptionStrokeIds(stroke), strokeInterner);
   }
 
-  function applyBatch(targetId: CanvasTargetId | undefined, batch: TargetBatchEdit[], reverse = false): Partial<InkStore> {
+  function applyBatch(targetId: CanvasTargetId | undefined, batch: TargetBatchEdit[], reverse = false, now = Date.now()): Partial<InkStore> {
     const { strokesByTarget, notesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget, imagesByTarget, spatialLinks } = get();
     const content: InkCollections = { strokesByTarget, notesByTarget, clipsByTarget, docRefsByTarget, pageFramesByTarget, imagesByTarget };
     const staged: Partial<InkStore> = {};
@@ -2314,7 +2384,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (edit.collection === 'selection') continue;
       const editedTarget = edit.targetId ?? targetId;
       if (!editedTarget) continue;
-      Object.assign(content, applyEdit(content, editedTarget, edit, reverse));
+      Object.assign(content, applyEdit(content, editedTarget, edit, reverse, now));
       if (inkDb.syncOps) affectedDocs.add(documentIdForTarget(editedTarget));
       let changedIds = changedIdsByTarget.get(editedTarget);
       if (!changedIds) {
@@ -2329,18 +2399,20 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const documents = staged.documents ?? get().documents;
       const ownerDocId = documentIdForTarget(editedTarget);
       const workspaceId = documents.find(({ id }) => id === ownerDocId)?.parentWorkspaceId ?? ownerDocId;
+      const linksById = new Map(links.map((link) => [link.id, link]));
       if (edit.collection === 'docRefsByTarget') {
         for (const { entity: card } of reverse ? edit.removed : edit.inserted) {
-          if (links.some(({ id }) => id === docRefLinkId(card.id))) continue;
-          const link = createDocRefSpatialLink(workspaceId, card);
-          queueSpatialLink(link);
-          links = [...links, link];
+          if (linksById.has(docRefLinkId(card.id))) continue;
+          const link = queueSpatialLink(createDocRefSpatialLink(workspaceId, card));
+          linksById.set(link.id, link);
         }
+        if (linksById.size > links.length) links = [...linksById.values()];
         continue;
       }
       const previousClips = new Map((reverse ? edit.inserted : edit.removed).map(({ entity }) => [entity.id, entity]));
+      let replaced = false;
       for (const { entity: clip } of reverse ? edit.removed : edit.inserted) {
-        const existing = links.find(({ id }) => id === clipLinkId(clip.id));
+        const existing = linksById.get(clipLinkId(clip.id));
         const previous = previousClips.get(clip.id);
         if (existing && previous?.sourceDocId === clip.sourceDocId && previous.sourcePage === clip.sourcePage &&
           previous.sourceRect === clip.sourceRect && previous.sourceLabel === clip.sourceLabel) continue;
@@ -2354,9 +2426,11 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           next.from.badgeOffset = existing.from.badgeOffset;
           next.to.badgeOffset = existing.to.badgeOffset;
         }
-        queueSpatialLink(next);
-        links = existing ? links.map((entry) => entry === existing ? next : entry) : [...links, next];
+        const link = queueSpatialLink(next, false, existing);
+        linksById.set(link.id, link);
+        replaced = true;
       }
+      if (replaced) links = [...linksById.values()];
     }
     for (const [target, changedIds] of changedIdsByTarget) {
       invalidateAnchorPreviewCache(target);
@@ -2366,25 +2440,33 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const removed = new Set(result.deletedIds);
         for (const link of links) if (removed.has(link.id)) queueSpatialLink(link, true);
       }
-      for (const link of result.updated) queueSpatialLink(link);
-      if (result.deletedIds.length || result.updated.length) links = result.nextLinks;
+      if (result.updated.length) {
+        const previous = new Map(links.map((link) => [link.id, link]));
+        const updated = new Map(result.updated.map((link) => [link.id, queueSpatialLink(link, false, previous.get(link.id))]));
+        links = result.nextLinks.map((link) => updated.get(link.id) ?? link);
+      } else if (result.deletedIds.length) links = result.nextLinks;
     }
     for (const edit of ordered) {
       if (edit.collection !== 'spatialLinks') continue;
       const [removed, inserted] = reverse ? [edit.inserted, edit.removed] : [edit.removed, edit.inserted];
       const insertedIds = new Set(inserted.map(({ entity }) => entity.id));
       const affectedIds = new Set(removed.map(({ entity }) => entity.id));
-      for (const { entity } of removed) if (!insertedIds.has(entity.id)) queueSpatialLink(entity, true);
-      for (const { entity } of inserted) {
-        affectedIds.add(entity.id);
-        queueSpatialLink(entity);
+      for (const id of insertedIds) affectedIds.add(id);
+      const current = links.flatMap((entity, index) => affectedIds.has(entity.id) ? [{ entity, index }] : []);
+      const currentById = new Map(current.map(({ entity }) => [entity.id, entity]));
+      for (const { entity } of removed) {
+        if (insertedIds.has(entity.id)) continue;
+        queueSpatialLink(entity, true, currentById.get(entity.id));
       }
+      const stamped = inserted.map(({ entity, index }) => ({
+        entity: queueSpatialLink(entity, false, currentById.get(entity.id)), index,
+      }));
       for (const { entity } of [...removed, ...inserted]) {
         invalidateAnchorPreviewCache(entity.from.targetId);
         invalidateAnchorPreviewCache(entity.to.targetId);
       }
       // Reconciliation may have changed an anchor as its contents moved. The explicit edit owns its final region.
-      links = applyChanges(links, links.flatMap((entity, index) => affectedIds.has(entity.id) ? [{ entity, index }] : []), inserted);
+      links = applyChanges(links, current, stamped);
     }
     Object.assign(staged, content, { spatialLinks: links });
     const documents = staged.documents ?? get().documents;
@@ -2603,13 +2685,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
   function copySelectionToTarget(targetId: CanvasTargetId, selection: InkSelection): InkSelection {
     const now = Date.now();
-    const copy = <T extends { id: string; targetId: CanvasTargetId; createdAt: number }>(entity: T): T =>
-      ({ ...entity, id: crypto.randomUUID(), targetId, createdAt: now });
+    const copy = <T extends InkEntity<InkCollection>>(entity: T): T =>
+      ({ ...entity, id: crypto.randomUUID(), targetId, createdAt: now, updatedAt: now });
     return {
-      strokes: selection.strokes.map((stroke) => ({ ...copy(stroke), cluster_id: null, transcription: undefined, dirty: true, updatedAt: now })),
-      notes: selection.notes.map((note) => ({ ...copy(note), updatedAt: now })),
+      strokes: selection.strokes.map((stroke) => ({ ...copy(stroke), cluster_id: null, transcription: undefined, dirty: true })),
+      notes: selection.notes.map(copy),
       clips: selection.clips.map(copy),
-      docRefs: selection.docRefs?.map((card) => normalizeDocRefCard({ ...copy(card), updatedAt: now })),
+      docRefs: selection.docRefs?.map((card) => normalizeDocRefCard(copy(card))),
       pageFrames: selection.pageFrames.map(copy),
       images: selection.images.map(copy),
     };
@@ -2703,16 +2785,26 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           workspaceSettings: {
             ...defaultWorkspaceSettings,
             ...stored?.workspaceSettings,
-            ...pendingPreferences.workspaceSettings,
-            singleKeyShortcutsEnabled: pendingPreferences.workspaceSettings?.singleKeyShortcutsEnabled
+            ...(pendingWorkspaceSettingsAuthWrite
+              ? pendingWorkspaceSettingsPatch
+              : (() => {
+                const { authToken: _authToken, refreshToken: _refreshToken, ...workspaceSettings } =
+                  pendingWorkspaceSettingsPatch ?? {};
+                return workspaceSettings;
+              })()),
+            singleKeyShortcutsEnabled: pendingWorkspaceSettingsPatch?.singleKeyShortcutsEnabled
               ?? stored?.workspaceSettings?.singleKeyShortcutsEnabled
               ?? defaultWorkspaceSettings.singleKeyShortcutsEnabled,
           },
         };
+        if (pendingWorkspaceSettingsPatch && 'accountProfile' in pendingWorkspaceSettingsPatch &&
+            pendingWorkspaceSettingsPatch.accountProfile === undefined) {
+          delete preferences.workspaceSettings.accountProfile;
+        }
         const healedServerUrl = healTauriServerUrl(preferences.workspaceSettings.serverUrl, suiteConfig.cloud?.defaultServerUrl);
         if (healedServerUrl !== preferences.workspaceSettings.serverUrl) {
           preferences.workspaceSettings.serverUrl = healedServerUrl;
-          pendingPreferences = { ...pendingPreferences, workspaceSettings: preferences.workspaceSettings };
+          pendingWorkspaceSettingsPatch = { ...(pendingWorkspaceSettingsPatch ?? {}), serverUrl: healedServerUrl };
           schedulePersistence();
         }
         if (preferences.penBoxStyle !== 'wheel' && preferences.penBoxStyle !== 'capsule') preferences.penBoxStyle = defaultPreferences.penBoxStyle;
@@ -3220,7 +3312,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
   }
 
   async function writeBatch(entities: PendingEntities, preferences: Partial<InkPreferences>, ops: Map<string, SyncOperation>,
-    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint): Promise<void> {
+    migrateSettings: boolean, toolWheel?: WorkspaceToolWheel, checkpoint?: PopoutInkCheckpoint,
+    workspaceSettingsPatch?: Partial<WorkspaceSettings>, writeWorkspaceSettingsAuth = false,
+    authRevision = workspaceSettingsAuthRevision): Promise<void> {
     const db = inkDb;
     const imageMetadata = new Map<string, ReturnType<typeof extractInlineImageToBlob>>();
     async function storedImage<T extends { imageDataUrl: string }>(entity: T): Promise<T> {
@@ -3245,41 +3339,85 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           !operation.value || typeof operation.value !== 'object' || Array.isArray(operation.value)) return operation;
       return { ...operation, value: await storedImage(operation.value as { imageDataUrl: string }) };
     }));
-    const tables = [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks, db.toolSets, db.syncOps].filter(Boolean);
-    await db.transaction('rw', tables, async () => {
-      if (checkpoint && await isPopoutBatchCommitted(checkpoint)) return false;
+    const tables = [db.strokes, db.notes, db.clips, db.docRefs, db.pageFrames, db.images, db.kv, db.spatialLinks,
+      db.toolSets, db.syncOps, db.syncVersions].filter(Boolean);
+    const rebased = await db.transaction('rw', tables, async () => {
+      if (checkpoint && await isPopoutBatchCommitted(checkpoint)) return;
+      const entityOps = persistedOps.filter((op) => Object.hasOwn(syncRowCollections, op.collection));
+      const durableHeads = db.syncOps && db.syncVersions ? await readEntitySyncTimestamps(db, entityOps) : new Map<string, number>();
+      const timestamps = new Map<string, number>();
+      const overrides = new Map<VersionedEntity, number>();
+      const queuedOps = persistedOps.map((op) => {
+        const key = syncEntityKey(op);
+        const head = durableHeads.get(key);
+        if (head === undefined || op.timestamp > head) return op;
+        const timestamp = head + 1;
+        timestamps.set(key, timestamp);
+        const collection = syncRowCollections[op.collection as keyof typeof syncRowCollections];
+        const row = entities[collection].get(op.entityId);
+        if (row) overrides.set(row, timestamp);
+        if (op.action === 'delete') return { ...op, timestamp };
+        const value = op.action === 'patch' && collection === 'strokesByTarget' && row
+          ? strokeMetadataPatchValue({ ...row as Stroke, updatedAt: timestamp })
+          : { ...op.value as object, updatedAt: timestamp };
+        return { ...op, timestamp, value };
+      });
       const writes: PromiseLike<unknown>[] = [];
-      function writeEntities<T>(table: { bulkPut(rows: T[]): PromiseLike<unknown>; bulkDelete(keys: string[]): PromiseLike<unknown> }, changes: Map<string, T | null>): void {
+      function writeEntities<T extends { updatedAt?: number }>(
+        table: { bulkPut(rows: T[]): PromiseLike<unknown>; bulkDelete(keys: string[]): PromiseLike<unknown> },
+        changes: Map<string, T | null>, collection: string, prepare?: (row: T) => T,
+      ): void {
         const puts: T[] = [];
         const deletes: string[] = [];
         for (const [id, value] of changes) {
           if (value === null) deletes.push(id);
-          else puts.push(value);
+          else {
+            const timestamp = timestamps.get(`${collection}:${id}`);
+            const row = timestamp === undefined ? value : { ...value, updatedAt: timestamp };
+            puts.push(prepare ? prepare(row) : row);
+          }
         }
         if (puts.length > 0) writes.push(table.bulkPut(puts));
         if (deletes.length > 0) writes.push(table.bulkDelete(deletes));
       }
-      writeEntities(db.strokes, new Map([...entities.strokesByTarget].map(([targetId, stroke]) =>
-        [targetId, stroke ? toPlainStroke(stripLegacyTranscriptionStrokeIds(stroke)) : null])));
-      writeEntities(db.notes, entities.notesByTarget);
-      writeEntities(db.clips, persistedEntities.clipsByTarget);
-      writeEntities(db.docRefs, entities.docRefsByTarget);
-      writeEntities(db.pageFrames, entities.pageFramesByTarget);
-      writeEntities(db.images, persistedEntities.imagesByTarget);
-      writeEntities(db.spatialLinks, entities.spatialLinks);
-      writeEntities(db.toolSets, entities.toolSets);
+      writeEntities(db.strokes, entities.strokesByTarget, 'strokes', (stroke) => toPlainStroke(stripLegacyTranscriptionStrokeIds(stroke)));
+      writeEntities(db.notes, entities.notesByTarget, 'notes');
+      writeEntities(db.clips, persistedEntities.clipsByTarget, 'clips');
+      writeEntities(db.docRefs, entities.docRefsByTarget, 'docRefs');
+      writeEntities(db.pageFrames, entities.pageFramesByTarget, 'pageFrames');
+      writeEntities(db.images, persistedEntities.imagesByTarget, 'images');
+      writeEntities(db.spatialLinks, entities.spatialLinks, 'spatialLinks');
+      writeEntities(db.toolSets, entities.toolSets, 'toolPresets');
       if (toolWheel) writes.push(db.kv.put({ key: LAST_ACTIVE_TOOL_WHEEL_KEY, value: toolWheel }));
-      if (migrateSettings || Object.keys(preferences).length > 0) {
+      if (migrateSettings || Object.keys(preferences).length > 0 || workspaceSettingsPatch) {
         const stored = await db.kv.get(settingsKey);
         const existing = migrateStoredPreferences(stored?.value as Partial<InkPreferences> | undefined);
-        const value = { settingsVersion: CURRENT_SETTINGS_VERSION, ...existing, ...preferences };
+        const existingWorkspaceSettings = existing?.workspaceSettings ?? defaultWorkspaceSettings;
+        const nextWorkspaceSettings = workspaceSettingsPatch
+          ? { ...existingWorkspaceSettings, ...workspaceSettingsPatch }
+          : existingWorkspaceSettings;
+        const canWriteAuthTokens = writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
+        if (workspaceSettingsPatch && !canWriteAuthTokens) {
+          nextWorkspaceSettings.authToken = existingWorkspaceSettings.authToken;
+          nextWorkspaceSettings.refreshToken = existingWorkspaceSettings.refreshToken;
+        }
+        if (workspaceSettingsPatch && 'accountProfile' in workspaceSettingsPatch && workspaceSettingsPatch.accountProfile === undefined) {
+          delete nextWorkspaceSettings.accountProfile;
+        }
+        const value = {
+          settingsVersion: CURRENT_SETTINGS_VERSION,
+          ...existing,
+          ...preferences,
+          ...(workspaceSettingsPatch && { workspaceSettings: nextWorkspaceSettings }),
+        };
         writes.push(db.kv.put({ key: settingsKey, value }));
       }
       if (checkpoint) writes.push(markPopoutBatchCommitted(checkpoint));
       await Promise.all(writes);
-      if (persistedOps.length && db.syncOps) await putCoalescedSyncOps(persistedOps, db.syncOps);
-      return true;
+      if (queuedOps.length && db.syncOps) await putCoalescedSyncOps(queuedOps, db.syncOps);
+      return overrides;
     });
+    if (rebased) for (const [row, timestamp] of rebased) entityTimestampFloors.set(row, timestamp);
   }
 
   function hasPendingInkWork(): boolean {
@@ -3293,6 +3431,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       pendingEntities.toolSets.size > 0 ||
       Boolean(pendingToolWheel) ||
       Object.keys(pendingPreferences).length > 0 ||
+      Boolean(pendingWorkspaceSettingsPatch) ||
       pendingSettingsMigration;
   }
 
@@ -3307,6 +3446,9 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         const clips = pendingClipCreations;
         const linkWorkspaces = pendingLinkWorkspaces;
         const preferences = pendingPreferences;
+        const workspaceSettingsPatch = pendingWorkspaceSettingsPatch;
+        const writeWorkspaceSettingsAuth = pendingWorkspaceSettingsAuthWrite;
+        const authRevision = workspaceSettingsAuthRevision;
         const ops = pendingOps;
         const migrateSettings = pendingSettingsMigration;
         const toolWheel = pendingToolWheel;
@@ -3320,10 +3462,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         pendingClipCreations = new Map();
         pendingLinkWorkspaces = new Set();
         pendingPreferences = {};
+        pendingWorkspaceSettingsPatch = undefined;
+        pendingWorkspaceSettingsAuthWrite = false;
         pendingOps = new Map();
         pendingSettingsMigration = false;
         try {
-          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint));
+          await withIdbQuotaRetry(() => writeBatch(entities, preferences, ops, migrateSettings, toolWheel, checkpoint,
+            workspaceSettingsPatch, writeWorkspaceSettingsAuth, authRevision));
           contentRevision++;
         } catch (error) {
           pendingEntities = {
@@ -3344,7 +3489,16 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
             if (clip) pendingClipCreations.set(id, clip);
             else pendingClipCreations.delete(id);
           }
+          let retryWorkspacePatch = workspaceSettingsPatch;
+          if (authRevision !== workspaceSettingsAuthRevision && retryWorkspacePatch) {
+            const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = retryWorkspacePatch;
+            retryWorkspacePatch = Object.keys(nonTokenPatch).length ? nonTokenPatch : undefined;
+          }
+          if (retryWorkspacePatch) {
+            pendingWorkspaceSettingsPatch = { ...retryWorkspacePatch, ...(pendingWorkspaceSettingsPatch ?? {}) };
+          }
           pendingPreferences = { ...preferences, ...pendingPreferences };
+          pendingWorkspaceSettingsAuthWrite ||= writeWorkspaceSettingsAuth && authRevision === workspaceSettingsAuthRevision;
           pendingOps = new Map([...ops, ...pendingOps]);
           pendingSettingsMigration ||= migrateSettings;
           pendingToolWheel ??= toolWheel;
@@ -3693,9 +3847,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (!canEditWorkspaceContent()) return null;
       const { linkingDraft } = get();
       if (!linkingDraft) return null;
+      const now = Date.now();
       const link: SpatialLink = {
         id: crypto.randomUUID(), workspaceId: linkingDraft.workspaceId, from: linkingDraft.source, to: target,
-        label: label ?? linkingDraft.suggestedLabel, kind: 'link', createdAt: Date.now(),
+        label: label ?? linkingDraft.suggestedLabel, kind: 'link', createdAt: now, updatedAt: now,
       };
       get().addSpatialLink(link);
       set({ linkingDraft: null });
@@ -3763,9 +3918,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       saveToolSet(toolSet, true);
     },
-    setTimeMachineOpen: (timeMachineOpen) => {
-      if (!timeMachineOpen) previewRequest++;
-      set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+    setTimeMachineOpen: (timeMachineOpen, options) => {
+      const clearPreview = !timeMachineOpen && !options?.keepPreview;
+      if (clearPreview) previewRequest++;
+      set({ timeMachineOpen, ...(clearPreview && { timeMachinePreview: null }) });
       if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
@@ -3827,21 +3983,35 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setWorkspaceMode: (workspaceMode) => savePreferences({ workspaceMode }),
     toggleWorkspaceSidebar: () => savePreferences({ workspaceSidebarOpen: !get().workspaceSidebarOpen }),
     setWorkspaceSidebarWidth: (width) => savePreferences({ workspaceSidebarWidth: clampWorkspaceSidebarWidth(width) }),
-    setWorkspaceSettings: (patch) => {
+    setWorkspaceSettings: (patch, options) => {
       const { workspaceSettings: previous, recentAiBatch } = get();
       const workspaceSettings = { ...previous, ...patch };
+      const identityChanged = workspaceSettings.serverUrl !== previous.serverUrl ||
+        workspaceSettings.authToken !== previous.authToken ||
+        workspaceSettings.accountId !== previous.accountId;
       if (inkDb === personalInkDb && !accountCacheBlocked() && previous.authToken &&
           (previous.authToken !== workspaceSettings.authToken || previous.serverUrl !== workspaceSettings.serverUrl)) invalidateAccountWork();
       if (inkDb === personalInkDb && previous.authToken && previous.accountId &&
           (!workspaceSettings.authToken || workspaceSettings.accountId !== previous.accountId)) clearAccountWorkspaceMemory();
-      if (workspaceSettings.serverUrl !== previous.serverUrl || workspaceSettings.authToken !== previous.authToken ||
-          workspaceSettings.accountId !== previous.accountId) {
+      if (identityChanged) {
         delete workspaceSettings.accountProfile;
         if (recentAiBatch) set({ recentAiBatch: null });
       }
-      savePreferences({ workspaceSettings });
+      const persistPatch: Partial<WorkspaceSettings> = identityChanged
+        ? { ...patch, accountProfile: undefined }
+        : { ...patch };
+      set({ workspaceSettings });
+      if (options?.persist === false) {
+        clearPendingWorkspaceTokenWrite();
+        const { authToken: _authToken, refreshToken: _refreshToken, ...nonTokenPatch } = persistPatch;
+        if (Object.keys(nonTokenPatch).length) queueWorkspaceSettingsPatch(nonTokenPatch, false);
+        else if (hasPendingInkWork()) schedulePersistence();
+      } else {
+        queueWorkspaceSettingsPatch(persistPatch, 'authToken' in patch || 'refreshToken' in patch);
+      }
     },
-    replaceRefreshedTokens: ({ authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl }) => {
+    replaceRefreshedTokens: (tokens) => {
+      const { authToken, refreshToken, expectedAuthToken, expectedAccountId, expectedServerUrl, persist = true } = tokens;
       const nextAccess = authToken.trim();
       if (!nextAccess) return false;
       const previous = get().workspaceSettings;
@@ -3849,9 +4019,14 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       if (expectedAuthToken !== undefined && previous.authToken.trim() !== expectedAuthToken.trim()) return false;
       if (expectedAccountId !== undefined && previous.accountId !== expectedAccountId) return false;
       if (expectedServerUrl !== undefined && previous.serverUrl !== expectedServerUrl) return false;
-      const nextRefresh = refreshToken?.trim();
-      const workspaceSettings = { ...previous, authToken: nextAccess, ...(nextRefresh ? { refreshToken: nextRefresh } : {}) };
-      savePreferences({ workspaceSettings });
+      const tokenPatch: Partial<WorkspaceSettings> = {
+        authToken: nextAccess,
+        ...('refreshToken' in tokens ? { refreshToken: refreshToken?.trim() || undefined } : {}),
+      };
+      const workspaceSettings = { ...previous, ...tokenPatch };
+      set({ workspaceSettings });
+      if (persist) queueWorkspaceSettingsPatch(tokenPatch, true);
+      else clearPendingWorkspaceTokenWrite();
       return true;
     },
     setZenMode: (zenMode) => savePreferences({ zenMode }),
@@ -4247,7 +4422,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       const index = strokes.findIndex(({ id }) => id === strokeId);
       const stroke = strokes[index];
       if (!stroke?.shape?.maskReveal) return;
-      const entity = { ...stroke, shape: { ...stroke.shape, revealed: !stroke.shape.revealed }, updatedAt: Date.now() };
+      const entity = { ...stroke, shape: { ...stroke.shape, revealed: !stroke.shape.revealed } };
       commit(targetId, { collection: 'strokesByTarget', removed: [{ entity: stroke, index }], inserted: [{ entity, index }] });
     },
     saveLocalTranscription: (strokes, transcription) => {
@@ -4263,6 +4438,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       source.forEach((stroke, index) => {
         if (requested.has(stroke)) positions.set(stroke, index);
       });
+      const now = Date.now();
       const accepted = new Map<number, InkTranscription>();
       for (const { strokes, transcription } of updates) {
         const indexes: number[] = [];
@@ -4281,7 +4457,13 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           saved.geometryHash === sanitized.geometryHash && saved.bbox.minX === sanitized.bbox.minX &&
           saved.bbox.minY === sanitized.bbox.minY && saved.bbox.maxX === sanitized.bbox.maxX &&
           saved.bbox.maxY === sanitized.bbox.maxY)) continue;
-        for (const index of indexes) accepted.set(index, sanitized);
+        let updatedAt = Math.max(now, sanitized.updatedAt);
+        for (const index of indexes) {
+          const stroke = source[index];
+          updatedAt = timestampAfter(stroke, `strokes:${stroke.id}`, updatedAt);
+        }
+        const next = updatedAt === sanitized.updatedAt ? sanitized : { ...sanitized, updatedAt };
+        for (const index of indexes) accepted.set(index, next);
       }
       if (!accepted.size) return false;
       const removed: Positioned<Stroke>[] = [];
@@ -4292,7 +4474,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
         inserted.push({ entity: { ...entity, transcription, cluster_id: transcription.clusterId, dirty: false,
           updatedAt: transcription.updatedAt }, index });
       }
-      set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }]));
+      set(applyBatch(targetId, [{ collection: 'strokesByTarget', removed, inserted }], false, now));
       schedulePersistence();
       return true;
     },
@@ -4322,7 +4504,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     addNote: (note, explicitId) => insertEntity('notesByTarget', note, note.layerId === 'ai-notes' ? 'ai-notes' : 'tool:text', explicitId),
     updateNote: (targetId, noteId, patch) => changeSingle(
       'notesByTarget', targetId, noteId,
-      (note) => note && { ...note, ...patch, updatedAt: Date.now() },
+      (note) => note && { ...note, ...patch },
     ),
     deleteNote: (targetId, noteId) => changeSingle('notesByTarget', targetId, noteId, () => undefined),
     addClipCard: (clip) => insertEntity('clipsByTarget', clip, 'tool:images'),
@@ -4372,7 +4554,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     updateDocRefCard: (targetId, id, patch) => changeSingle('docRefsByTarget', targetId, id, (card) => {
       if (!card) return undefined;
       const next = normalizeDocRefCard({ ...card, ...(patch.preset && DOC_REF_SIZES[patch.preset]), ...patch });
-      return sameValue(card, next) ? card : { ...next, updatedAt: Date.now() };
+      return sameValue(card, next) ? card : next;
     }),
     deleteDocRefCard: (targetId, id) => changeSingle('docRefsByTarget', targetId, id, () => undefined),
     addPageFrame: (frame) => insertEntity('pageFramesByTarget', normalizePageFrame(frame), 'tool:images', frame.layerId),
@@ -4462,7 +4644,6 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
 
       const { color, size, opacity } = patch;
       const shapePatch = { color, size, opacity };
-      const updatedAt = Date.now();
       const removed: Positioned<Stroke>[] = [];
       const inserted: Positioned<Stroke>[] = [];
       const state = get();
@@ -4477,7 +4658,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           shape.strokeColor === patched.shape.strokeColor && shape.fillColor === patched.shape.fillColor &&
           shape.strokeWidth === patched.shape.strokeWidth && shape.opacity === patched.shape.opacity)) return;
 
-        const next = { ...patched, dirty: true, updatedAt };
+        const next = { ...patched, dirty: true };
         next.layerId = resolveStrokeLayerId(stroke, selectDocumentLayers(state, documentIdForTarget(targetId)));
         removed.push({ entity: stroke, index });
         inserted.push({ entity: { ...next, bbox: strokeBounds(next) }, index });

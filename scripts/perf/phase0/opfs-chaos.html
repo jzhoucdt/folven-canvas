@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Phase 0 OPFS hard-kill recovery</title>
+  </head>
+  <body>
+    <output id="status">Waiting for the OPFS worker</output>
+    <script type="module">
+      const params = new URLSearchParams(location.search);
+      const stage = params.get('stage');
+      const count = Number(params.get('frames'));
+      const timeoutMs = Number(params.get('timeoutMs'));
+      const worker = new Worker('./opfs-chaos-worker.mjs', { type: 'module' });
+      window.opfsChaosWorker = worker;
+      worker.onmessage = ({ data }) => {
+        window.opfsChaosState = data;
+        document.querySelector('#status').value = data.error || `${stage} complete`;
+      };
+      worker.onerror = (error) => {
+        window.opfsChaosState = { error: error.message || 'Could not start the OPFS worker' };
+      };
+      worker.postMessage({ stage, count, timeoutMs });
+    </script>
+  </body>
+</html>

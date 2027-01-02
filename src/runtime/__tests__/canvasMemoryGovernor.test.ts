@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from '../../canvas/canvasBackingDpr';
 import { StrokeGeometryCache } from '../../canvas/strokeGeometryCache';
-import { PdfRasterPool, PdfRasterPriority, type PdfRasterSurface } from '../../pdf/pdfRasterPool';
+import { pdfRasterPool, PdfRasterPool, PdfRasterPriority, type PdfRasterSurface } from '../../pdf/pdfRasterPool';
 import type { BrushPreset, Stroke } from '../../types/ink';
 import { InkRasterCache } from '../../workers/inkRaster';
-import { CanvasMemoryGovernor, type MemoryPressureLevel } from '../canvasMemoryGovernor';
+import { canvasMemoryGovernor, CanvasMemoryGovernor, type MemoryPressureLevel } from '../canvasMemoryGovernor';
+import { strokeGeometryCache } from '../../canvas/strokeGeometryCache';
+import { applyHostMemoryInfo, applyHostMemoryTier, getHostMemoryBudgets, getHostMemoryTier, resolveHostMemoryTier } from '../hostMemoryTier';
 import { enterWritingFreeze, resetWritingFreezeForTest } from '../writingFreeze';
 
 const BRUSH: BrushPreset = {
@@ -37,21 +39,47 @@ function makeStroke(id: string): Stroke {
 
 describe('CanvasMemoryGovernor', () => {
   it('scales desktop budgets down on low-memory devices', () => {
-    vi.stubGlobal('navigator', { deviceMemory: 8 });
+    const previous = getHostMemoryTier();
     try {
+      applyHostMemoryTier('standard');
       expect(new CanvasMemoryGovernor().snapshot()).toMatchObject({
         softBudgetBytes: 640 * 1024 ** 2, hardBudgetBytes: 896 * 1024 ** 2,
       });
-      vi.stubGlobal('navigator', { deviceMemory: 2 });
-      expect(new CanvasMemoryGovernor().snapshot()).toMatchObject({
-        softBudgetBytes: 320 * 1024 ** 2, hardBudgetBytes: 448 * 1024 ** 2,
+      applyHostMemoryInfo({ totalBytes: 5.86 * 1024 ** 3, availableBytes: 512 * 1024 ** 2 });
+      expect(canvasMemoryGovernor.snapshot()).toMatchObject({
+        softBudgetBytes: 220 * 1024 ** 2, hardBudgetBytes: 320 * 1024 ** 2,
       });
+      expect(strokeGeometryCache.stats().maxBytes).toBe(48 * 1024 ** 2);
+      expect(pdfRasterPool.maxPixels).toBe(16_000_000);
+      expect(getHostMemoryBudgets()).toMatchObject({
+        tilePixels: 12_000_000, globalTilePixels: 16_000_000, idleTilePixels: 6_000_000,
+        idlePdfPixels: 6_000_000, workerStrokes: 16_384, workerGeometry: 1_024,
+      });
+      applyHostMemoryInfo({ totalBytes: 32 * 1024 ** 3, availableBytes: 512 * 1024 ** 2 });
+      expect(canvasMemoryGovernor.snapshot()).toMatchObject({
+        softBudgetBytes: 640 * 1024 ** 2, hardBudgetBytes: 896 * 1024 ** 2,
+      });
+      expect(strokeGeometryCache.stats().maxBytes).toBe(192 * 1024 ** 2);
+      expect(pdfRasterPool.maxPixels).toBe(48_000_000);
     } finally {
-      vi.unstubAllGlobals();
+      applyHostMemoryTier(previous);
     }
   });
 
-  it('evicts subsystems in tier order before publishing pressure', () => {
+  it('uses inclusive physical memory thresholds and a capped browser estimate', () => {
+    const GiB = 1024 ** 3;
+    expect(resolveHostMemoryTier(undefined, 4)).toBe('compact');
+    expect(resolveHostMemoryTier(undefined, 8)).toBe('standard');
+    expect(resolveHostMemoryTier()).toBe('standard');
+    expect(resolveHostMemoryTier(8.5 * GiB, 8)).toBe('compact');
+    expect(resolveHostMemoryTier(8.5 * GiB + 1, 2)).toBe('standard');
+    expect(resolveHostMemoryTier(16.5 * GiB)).toBe('standard');
+    expect(resolveHostMemoryTier(16.5 * GiB + 1)).toBe('high');
+  });
+
+  it('evicts subsystems in tier order before publishing pressure', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const governor = new CanvasMemoryGovernor({
       softBudgetBytes: 100,
       hardBudgetBytes: 150,
@@ -170,8 +198,9 @@ describe('CanvasMemoryGovernor', () => {
     let geometryBytes = 109;
     governor.register({ id: 'geometry', tier: 1, getBytes: () => geometryBytes, evict: evictGeometry });
     governor.register({ id: 'raster', tier: 2, getBytes: () => 40, evict: evictRaster });
-    enterWritingFreeze();
+    vi.useFakeTimers({ toFake: ['performance'] });
     try {
+      enterWritingFreeze();
       governor.enforceBudget(0);
       governor.triggerPressure('critical', undefined, 1);
       expect(evictGeometry).not.toHaveBeenCalled();
@@ -183,6 +212,7 @@ describe('CanvasMemoryGovernor', () => {
       expect(governor.getPressure()).toBe('critical');
     } finally {
       resetWritingFreezeForTest();
+      vi.useRealTimers();
     }
   });
 
@@ -264,6 +294,80 @@ describe('CanvasMemoryGovernor', () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       resetWritingFreezeForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('trims after 15 seconds hidden even if allocations move the regular idle deadline', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor();
+    const pageWindow = new EventTarget();
+    const pageDocument = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const stop = governor.observePageLifecycle(pageWindow as unknown as Window, pageDocument as unknown as Document);
+    const trim = vi.fn(() => 0);
+    governor.register({
+      id: 'cache', tier: 1, getBytes: () => 200, evict: () => 0,
+      idleTrim: { targetBytes: 0, evictToBytes: trim },
+    });
+    try {
+      pageDocument.visibilityState = 'hidden';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(10_000);
+      governor.scheduleIdleTrim();
+      vi.advanceTimersByTime(4999);
+      expect(trim).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(trim).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('trims after 60 seconds of continuous blur and cancels on focus, visibility restore, or teardown', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const governor = new CanvasMemoryGovernor();
+    const pageWindow = new EventTarget();
+    const pageDocument = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const stop = governor.observePageLifecycle(pageWindow as unknown as Window, pageDocument as unknown as Document);
+    const trim = vi.fn(() => 0);
+    governor.register({
+      id: 'cache', tier: 1, getBytes: () => 200, evict: () => 0,
+      idleTrim: { targetBytes: 0, evictToBytes: trim },
+    });
+    try {
+      pageWindow.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(59_999);
+      expect(trim).not.toHaveBeenCalled();
+      pageWindow.dispatchEvent(new Event('focus'));
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(trim).not.toHaveBeenCalled();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      pageDocument.visibilityState = 'hidden';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(10_000);
+      pageDocument.visibilityState = 'visible';
+      pageDocument.dispatchEvent(new Event('visibilitychange'));
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(60_000);
+      expect(trim).not.toHaveBeenCalled();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(59_999);
+      pageWindow.dispatchEvent(new Event('blur'));
+      expect(trim).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(trim).toHaveBeenCalledOnce();
+
+      pageWindow.dispatchEvent(new Event('blur'));
+      stop();
+      pageWindow.dispatchEvent(new Event('blur'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
       vi.useRealTimers();
     }
   });

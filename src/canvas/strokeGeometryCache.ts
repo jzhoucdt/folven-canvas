@@ -1,4 +1,5 @@
 import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import type { Stroke } from '../types/ink';
 import {
@@ -29,16 +30,6 @@ export interface StrokeGeometryCacheStats {
 }
 
 const DEFAULT_MAX_VARIANTS_PER_STROKE = 2;
-
-function defaultMaxBytes(): number {
-  const deviceMemory = typeof navigator === 'undefined' ? undefined :
-    (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  if (deviceMemory !== undefined) {
-    if (deviceMemory <= 2) return 64 * 1024 * 1024;
-    if (deviceMemory <= 4) return 96 * 1024 * 1024;
-  }
-  return 192 * 1024 * 1024;
-}
 
 function cacheKey(strokeId: string, zoomBucket: number, previewLegacyWithV2: boolean): string {
   return `${strokeId}|${zoomBucket}|${previewLegacyWithV2 ? 1 : 0}`;
@@ -94,7 +85,7 @@ export class StrokeGeometryCache {
   private readonly maxVariantsPerStroke: number;
 
   constructor(
-    maxBytes = defaultMaxBytes(),
+    maxBytes = getHostMemoryBudgets().geometryBytes,
     maxVariantsPerStroke = DEFAULT_MAX_VARIANTS_PER_STROKE,
     private readonly scheduleIdleTrim?: () => void,
   ) {
@@ -490,6 +481,7 @@ export const strokeGeometryCache = new StrokeGeometryCache(
   undefined,
   typeof window !== 'undefined' ? () => canvasMemoryGovernor.scheduleIdleTrim() : undefined,
 );
+subscribeHostMemoryTier((tier) => strokeGeometryCache.setMaxBytes(getHostMemoryBudgets(tier).geometryBytes));
 
 canvasMemoryGovernor.register({
   id: 'stroke-geometry-cache',

@@ -10,11 +10,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from server.app.services.acl_service import PermissionDeniedError
+from server.app.services.privacy_service import is_layer_visible, is_private_layer, is_private_layer_owned_by
 from server.app.services.spatial_index import element_bbox, normalize_bbox
 from ..ink_render import open_pdf_page, pdf_text
 from ..ink_store import (
-    _components, append_operations, as_bbox, cached_clusters, find_cluster, live_entities, make_operation, millis, parse_target,
-    pdf_source_for_target, read_blob, resolve_workspace,
+    append_operations, as_bbox, cached_clusters, cluster_components, find_cluster, live_entities, make_operation,
+    millis, parse_target, pdf_source_for_target, read_blob, resolve_workspace,
 )
 from .common import (Box, Canvas, Id, UNTRUSTED_CONTENT_NOTICE, ai_layer, batch_id,
                      box_value, check_document, frame_untrusted_fields, frame_untrusted_strings, frame_untrusted_text,
@@ -42,9 +43,7 @@ def manage_layers(canvasTargetId: Id, operation: Literal["list", "get", "create"
             layer = LayerFields.model_validate(layer)
         canvas = Canvas(store, owner, canvasTargetId, write=write)
         all_layers = list(canvas.document.get("layers") or [])
-        visible_layers = [item for item in all_layers if not (
-            item.get("visibility") == "private" and
-            item.get("ownerUserId", item.get("owner_user_id")) != store.actor.user_id)]
+        visible_layers = [item for item in all_layers if is_layer_visible(item, store.actor.user_id)]
         if operation == "list":
             return {"layers": visible_layers}
         key = layerId or ai_layer(store)
@@ -53,8 +52,7 @@ def manage_layers(canvasTargetId: Id, operation: Literal["list", "get", "create"
             raise ValueError("Unknown layer")
         if operation == "get":
             return {"layer": previous if previous in visible_layers else None}
-        owns_private_layer = previous is not None and previous.get("visibility") == "private" and \
-            previous.get("ownerUserId", previous.get("owner_user_id")) == store.actor.user_id
+        owns_private_layer = is_private_layer_owned_by(previous, store.actor.user_id)
         if operation != "create" and key != ai_layer(store) and "write_any_layer" not in store.actor.scopes and not owns_private_layer:
             raise PermissionDeniedError("write_any_layer is required")
         fields = layer.model_dump(exclude_none=True) if layer else {}
@@ -76,7 +74,7 @@ def manage_layers(canvasTargetId: Id, operation: Literal["list", "get", "create"
         elif operation == "delete":
             layers = [item for item in visible_layers if item is not previous]
         else:
-            if previous.get("visibility") == "private" and previous.get("ownerUserId", previous.get("owner_user_id")) != store.actor.user_id:
+            if is_private_layer(previous) and not is_private_layer_owned_by(previous, store.actor.user_id):
                 raise PermissionDeniedError("Only the private layer owner can update this layer")
             if fields.get("ownerUserId") not in (None, store.actor.user_id) and "write_any_layer" not in store.actor.scopes:
                 raise PermissionDeniedError("Only the private layer owner can assign this layer")
@@ -99,7 +97,7 @@ class Annotation(BaseModel):
 
 
 def _annotation(canvas, operation, item):
-    from ..ink_mcp_server import _new_vector
+    from ..ink_mcp_server import new_vector
 
     key = item.entityId or uuid4().hex
     box = box_value(item.bbox)
@@ -139,8 +137,8 @@ def _annotation(canvas, operation, item):
             shape = {"kind": "rect", "x1": x, "y1": y, "x2": right, "y2": bottom,
                      "fillMode": "fill" if mask else "stroke", "strokeColor": color, "fillColor": color,
                      "strokeWidth": width, "opacity": 1, "maskReveal": mask, "revealed": False}
-        value = _new_vector(canvas.target, key, vertices, millis(), kind=brush, color=color,
-                            width=width, opacity=opacity, shape=shape)
+        value = new_vector(canvas.target, key, vertices, millis(), kind=brush, color=color,
+                           width=width, opacity=opacity, shape=shape)
         value.update(id=key, annotationType=operation, text=item.text, bbox=ink_box(box))
     value["layerId"] = item.layerId or ai_layer(canvas.store)
     return Create(operation="create", collection=collection, entityId=key, value=value)
@@ -327,7 +325,7 @@ def _bounded_text(value, budget):
 
 
 def _cluster_spatial_refs(rows, notes):
-    components = sorted(_components(rows), key=lambda item: (item[1][1], item[1][0], item[0]))
+    components = sorted(cluster_components(rows), key=lambda item: (item[1][1], item[1][0], item[0]))
     for number, (cluster_id, (left, top, right, bottom), members) in enumerate(components, 1):
         group, representative = members[0]
         layers = sorted({member["layerId"] for _, member in members})

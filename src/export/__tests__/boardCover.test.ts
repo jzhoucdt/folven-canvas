@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import * as raster from '../../canvas/strokeRenderer';
+import { markCameraActivity } from '../../runtime/interactionActivity';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasImage, PdfClipCard, Stroke } from '../../types/ink';
@@ -66,4 +67,79 @@ it('bounds cover work before rendering strokes or decoding images', async () => 
   decoded.mockClear();
   await captureBoardCover(board);
   expect(decoded).not.toHaveBeenCalled();
+});
+
+it.each([3200, 1280])('uses the actual board cover scale for V2 batching with a %spx artboard', async (width) => {
+  const initial = useInkStore.getInitialState();
+  const targetId = 'board:v2-cover';
+  const board = { ...newDocument('board', 'V2 cover', 'v2-cover'), paper: { ...initial.boardPaper, pattern: 'blank' as const },
+    artboard: { preset: 'custom' as const, width, height: width / 2 } };
+  const stroke: Stroke = {
+    id: 'ink', targetId, layerId: 'main', engineVersion: 2,
+    brush: { ...initial.activeBrushPreset, kind: 'fountain', smoothing: .5 },
+    points: [{ x: 10, y: 10, pressure: .5, tiltX: 0, tiltY: 0, timestamp: 0 },
+      { x: 50, y: 30, pressure: .7, tiltX: 5, tiltY: 7, timestamp: 8 }],
+    bbox: { minX: 8, minY: 8, maxX: 52, maxY: 32 },
+    cluster_id: null, dirty: true, createdAt: 0, updatedAt: 0,
+  };
+  useInkStore.setState({ documents: [board], strokesByTarget: { [targetId]: [stroke] } });
+
+  const paint = {
+    clearRect: vi.fn(), fillRect: vi.fn(), scale: vi.fn(), translate: vi.fn(), save: vi.fn(), restore: vi.fn(),
+    beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fill: vi.fn(),
+  };
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    return { ...paint, canvas: this } as unknown as CanvasRenderingContext2D;
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => {
+    callback(new Blob(['cover'], { type: 'image/png' }));
+  });
+  vi.stubGlobal('Path2D', class {
+    moveTo = vi.fn();
+    lineTo = vi.fn();
+    closePath = vi.fn();
+  });
+
+  await expect(captureBoardCover(board)).resolves.toMatch(/^data:image\/png;base64,/);
+  expect(paint.scale).toHaveBeenCalledWith(320 / width, 320 / width);
+  if (width > 1280) {
+    expect(paint.stroke).toHaveBeenCalledOnce();
+    expect(paint.moveTo).toHaveBeenCalledWith(10, 10);
+    expect(paint.lineTo).toHaveBeenLastCalledWith(50, 30);
+    expect(paint.fill).not.toHaveBeenCalled();
+  } else {
+    expect(paint.stroke).not.toHaveBeenCalled();
+    expect(paint.fill).toHaveBeenCalledExactlyOnceWith(expect.any(Path2D), 'nonzero');
+  }
+});
+
+it('defers board cover capture during camera motion and discards a capture interrupted by motion', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  try {
+    const initial = useInkStore.getInitialState();
+    const board = { ...newDocument('board', 'Moving camera', 'moving'),
+      paper: { ...initial.boardPaper, pattern: 'blank' as const },
+      artboard: { preset: 'custom' as const, width: 1600, height: 900 } };
+    useInkStore.setState({ documents: [board] });
+    const noop = () => undefined;
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      return { canvas: this, clearRect: noop, fillRect: noop, scale: noop, translate: noop } as unknown as CanvasRenderingContext2D;
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => {
+      markCameraActivity();
+      callback(new Blob(['cover'], { type: 'image/png' }));
+    });
+
+    markCameraActivity();
+    await expect(captureBoardCover(board)).resolves.toBeNull();
+    expect(context).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(captureBoardCover(board)).resolves.toBeNull();
+    expect(context).toHaveBeenCalledOnce();
+    expect(HTMLCanvasElement.prototype.toBlob).toHaveBeenCalledOnce();
+  } finally {
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+  }
 });

@@ -4,13 +4,14 @@ import { emptySelection } from '../canvas/geometry';
 import { groupLayerContent, visibleLayerContent } from '../canvas/layerContent';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { listPdfPages } from '../pdf/pdfPageOrder';
-import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
+import { isInteractionActive, subscribeInteractionActivity } from '../runtime/interactionActivity';
 import { normalizeLayers } from '../store/layers';
 import { documentContent as readDocumentContent, documentSourceForExport, workspaceTransfer } from '../store/library';
 import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInkStore } from '../store/useInkStore';
 import { resolveBoardCanvasTarget } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { CanvasTargetId, InkDocument, InkSelection, LayerMeta, WorkspaceResource } from '../types/ink';
+import { downloadBlob } from '../utils/downloadBlob';
 import { belongsToDocument, makeWorkspacePackage } from './backupFormat';
 import { loadPageFramePreviews } from './pageFramePreviews';
 import { generateAnnotatedDocxPdf, generateAnnotatedPdf, generateCanvasPdf } from './pdfExport';
@@ -107,12 +108,12 @@ export function getTargetContent(targetId: CanvasTargetId, includeHidden = false
 }
 
 export async function captureBoardCover(document: InkDocument, externalSignal?: AbortSignal): Promise<string | null> {
-  if (isWritingFrozen() || externalSignal?.aborted) return null;
+  if (isInteractionActive() || externalSignal?.aborted) return null;
   const controller = new AbortController();
   const abort = () => { if (!controller.signal.aborted) controller.abort(); };
   const onExternalAbort = () => abort();
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-  const unsubscribeWriting = subscribeWritingFreeze(() => { if (isWritingFrozen()) abort(); });
+  const unsubscribeActivity = subscribeInteractionActivity(() => { if (isInteractionActive()) abort(); });
   try {
     const state = useInkStore.getState();
     const targetId = resolveBoardCanvasTarget(document);
@@ -129,12 +130,13 @@ export async function captureBoardCover(document: InkDocument, externalSignal?: 
     if (controller.signal.aborted) return null;
     const blob = await renderBoardCoverPng(content, { bounds, scale, paper, layers, pageFramePreview, signal: controller.signal });
     if (controller.signal.aborted) return null;
-    return await dataUrl(blob);
+    const cover = await dataUrl(blob);
+    return controller.signal.aborted ? null : cover;
   } catch {
     return null;
   } finally {
     externalSignal?.removeEventListener('abort', onExternalAbort);
-    unsubscribeWriting();
+    unsubscribeActivity();
   }
 }
 
@@ -426,11 +428,6 @@ export async function exportDocuments(documents: InkDocument[], options: ExportO
   return { name: `${safeName(batch?.folderName ?? '素幅')}.zip`, blob };
 }
 
-export function downloadExport({ name, blob }: ExportFile) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+export async function downloadExport({ name, blob }: ExportFile): Promise<void> {
+  await downloadBlob(blob, name, blob.type || undefined);
 }

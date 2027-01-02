@@ -19,6 +19,8 @@ it.each([
   const root = createRoot(mount);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   useInkStore.setState({ ...useInkStore.getInitialState(), documents: [doc], activeTabId: doc.id,
     activePdfDocId: kind === 'pdf' ? doc.id : null, activeTool: 'note' });

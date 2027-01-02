@@ -25,13 +25,14 @@ function ensureClassicWorkerPorts(): boolean {
   return Boolean(GlobalWorkerOptions.rendererPorts?.length);
 }
 
-export function loadPdf(source: Uint8Array | PDFDataRangeTransport) {
+export function loadPdf(source: Uint8Array | PDFDataRangeTransport, password?: string) {
   const hasRendererPort = ensureClassicWorkerPorts();
   const input = source instanceof PDFDataRangeTransport
     ? { range: source, rangeChunkSize: RANGE_CHUNK_SIZE, disableAutoFetch: true, disableStream: true }
     : { data: source };
   return getDocument({
     ...input,
+    ...(password !== undefined ? { password } : {}),
     BinaryDataFactory: LocalPdfResources,
     enableHWA: true,
     useWasm: supportsPdfWasm(),
