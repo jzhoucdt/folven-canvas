@@ -1380,8 +1380,8 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
           {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /> : <Moon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />}
           <span>{themeMode === 'dark' ? t('library.lightMode') : t('library.darkMode')}</span>
         </GlassAction>
-        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label={t('library.aboutTitle')} title={t('library.aboutTitle')}>
-          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>{t('library.about')}</span>
+        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label={t('help.title')} title={t('help.title')}>
+          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>{t('help.label')}</span>
         </GlassAction>}
       </div>
     </LiquidSurface>
