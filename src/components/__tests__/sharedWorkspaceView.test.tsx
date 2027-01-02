@@ -177,6 +177,8 @@ describe('SharedWorkspaceView', () => {
     await render();
     await enter();
     expect(host.querySelector('[data-testid="study-workspace"]')).toBeTruthy();
+    expect(Array.from(host.querySelectorAll('h1'), (heading) => heading.textContent)).toEqual([workspace.title]);
+    expect(document.title).toBe(`${workspace.title} · 素幅 · Folven Canvas`);
     expect(host.querySelector('[role="status"]')?.textContent).toContain('正在载入共享墨迹');
     expect(applyIncremental).not.toHaveBeenCalled();
     expect(connect).not.toHaveBeenCalled();

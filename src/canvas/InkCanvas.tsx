@@ -7538,8 +7538,9 @@ function InkCanvasTarget({
 						: "snapshot"
 					: undefined
 			}
+			role="region"
 			tabIndex={disabled ? -1 : 0}
-			aria-label="墨迹画布"
+			aria-label={t("canvas.inkRegion")}
 			onPointerEnter={(e) => {
 				trackZoomPointer(e);
 				updateMaskHover(e);

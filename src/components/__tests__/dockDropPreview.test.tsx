@@ -73,7 +73,7 @@ describe('video pane docking preview', () => {
         </DockGroup>
       </div>
     </div>);
-    const body = view.getByRole('tabpanel');
+    const body = view.getByRole('region', { name: '线性代数.pdf' });
     const stage = body.querySelector<HTMLElement>('.pdf-scroll-stage')!;
     // Full-bleed body starts at x=0 behind the 270px sidebar, while visible PDF stage starts at x=270.
     vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 480));
@@ -159,7 +159,7 @@ describe('video pane docking preview', () => {
         </DockGroup>
       </div>
     </div>);
-    const body = view.getByRole('tabpanel');
+    const body = view.getByRole('region', { name: video.label });
     vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(370, 146, 322, 346));
     const dragOver = new MouseEvent('dragover', { bubbles: true, cancelable: true, clientX: x, clientY: y });
     Object.defineProperty(dragOver, 'dataTransfer', {

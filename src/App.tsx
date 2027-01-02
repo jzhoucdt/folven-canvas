@@ -16,7 +16,8 @@ import { PdfImportDialog, rememberedPdfMode, savePdfMode, type PdfImportMode } f
 import { DocRefDestinationDialog } from './components/DocRefDestinationDialog';
 import { FloatingPenBox } from './components/FloatingPenBox';
 import type { HelpModalTab } from './components/helpCatalog';
-import { InkMark, LibraryView, type LibraryFilter } from './components/LibraryView';
+import { getLibraryFilterTitle, InkMark, LibraryView, type LibraryFilter } from './components/LibraryView';
+import { announceLiveMessage, LiveAnnouncer } from './components/LiveAnnouncer';
 import { MobileReaderCapture, useMobileReader } from './components/MobileReaderCapture';
 import { PopoutWindowView } from './components/PopoutWindowView';
 import { StudyWorkspaceView } from './components/StudyWorkspaceView';
@@ -50,6 +51,7 @@ import { isInteractionActive, subscribeInteractionActivity } from './runtime/int
 import { PerformanceSatinPrompt } from './components/PerformanceSatinPrompt';
 import { subscribeMainPopoutLifecycle } from './runtime/popoutTabs';
 import { useDesktopUpdater } from './runtime/useDesktopUpdater';
+import { useDocumentTitle } from './runtime/useDocumentTitle';
 import { parsePopoutParams } from './runtime/windowManager';
 import { useCollabStore } from './store/collabStore';
 import { isPresentationLocked } from './canvas/collabViewport';
@@ -309,6 +311,7 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const [mobileReader, showDesktop] = useMobileReader();
   const [databaseUpgradeBlocked, setDatabaseUpgradeBlocked] = useState(false);
   const documents = useInkStore((state) => state.documents);
+  const folders = useInkStore((state) => state.folders);
   const settings = useInkStore((state) => state.workspaceSettings);
   const canonicalOriginProbes = useRef(new Set<string>());
   const quotaNotice = useCloudQuotaNotice((state) => state.notice);
@@ -317,6 +320,13 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const page = useInkStore((state) => state.pdfCurrentPage);
   const activePdfDocId = useInkStore((state) => state.activePdfDocId);
   const error = useInkStore((state) => state.persistenceError);
+  const pageTitle = !libraryReady ? null
+    : doc ? doc.title.trim() || t('library.untitledWorkspace') : getLibraryFilterTitle(filter, folders, t);
+  useDocumentTitle(pageTitle);
+  const persistenceError = error && (libraryReady || !startupError) ? t('app.persistenceError', { error }) : null;
+  useEffect(() => {
+    if (persistenceError) announceLiveMessage(persistenceError, 'assertive');
+  }, [persistenceError]);
   const { setActiveTarget, status, fitCanvas, getActiveTarget, getCanvasCamera, getCanvasCenter, zoomCanvas, getSelection,
     notify, revealSearchResult } = useCanvasInteraction();
   const [modal, setModal] = useState<WorkspaceModal>(null);
@@ -1513,8 +1523,8 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
         pptxToast={pptxToast} onDismissPptxToast={onDismissPptxToast} />}
       {doc && wheelTarget && <FloatingPenBox historyTarget={wheelTarget} clipAvailable={clipAvailable} />}
       <StylusHud open={stylusHudOpen} />
-      {(status || (error && (libraryReady || !startupError))) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status" role="status">
-        {status || `无法保存工作区 · ${error}`}
+      {(status || persistenceError) && <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-workspace-status">
+        {status || persistenceError}
       </LiquidSurface>}
     </main>
     {updater.available && updater.showBanner && !modal && !shouldShowCloudAuth && !exportRequest &&
@@ -1618,13 +1628,15 @@ export function App({ pathname = typeof window === 'undefined' ? '' : window.loc
   // Keep the destination across the account guard's sign-out screen.
   const [switchLoginServer, setSwitchLoginServer] = useState<string>();
   const route = parsePathname(pathname);
-  if (route.kind === 'share') return <><PublicShare token={route.token} /><WorkspaceExpandOverlay /></>;
-  const popout = typeof window !== 'undefined' ? parsePopoutParams(window.location.search) : null;
+  const popout = route.kind !== 'share' && typeof window !== 'undefined' ? parsePopoutParams(window.location.search) : null;
   return <>
-    <AccountSessionBoundary>{popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
-      switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}</AccountSessionBoundary>
+    <LiveAnnouncer />
+    {route.kind === 'share' ? <PublicShare token={route.token} /> : <AccountSessionBoundary>
+      {popout ? <PopoutWindowView params={popout} /> : <PersonalApp initialPathname={pathname}
+        switchLoginServer={switchLoginServer} setSwitchLoginServer={setSwitchLoginServer} />}
+    </AccountSessionBoundary>}
     <WorkspaceExpandOverlay />
-    <OcrProgressPill />
+    {route.kind !== 'share' && <OcrProgressPill />}
   </>;
 }
 
@@ -1735,10 +1747,10 @@ function AccountSessionBoundary({ children }: { children: ReactNode }) {
       </Suspense>
     </ModalErrorBoundary>}
   </>;
-  if (!started || guard === 'signing-out') return <main className="ink-launch-overlay folven-window-drag-host" role="status">
+  if (!started || guard === 'signing-out') return <main className="ink-launch-overlay folven-window-drag-host">
     <WindowDragRegion />
     <WindowControls className="ink-launch-window-controls" />
-    {guard === 'signing-out' ? t('app.signingOut') : t('app.loadingWorkspace')}
+    <span role="status">{guard === 'signing-out' ? t('app.signingOut') : t('app.loadingWorkspace')}</span>
   </main>;
   return children;
 }

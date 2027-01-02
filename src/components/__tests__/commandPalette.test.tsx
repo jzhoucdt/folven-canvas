@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { indexFtsEntries, isSearchableFtsQuery, type FtsEntry } from '../../db/ftsIndex';
 import * as pdfTextIndex from '../../db/pdfTextIndex';
@@ -28,6 +28,77 @@ afterEach(async () => {
   await flushLibrary();
   await inkDb.delete();
   vi.unstubAllGlobals();
+});
+
+it('keeps focus on the search input while navigating and running a result', () => {
+  const runFirst = vi.fn();
+  const runSecond = vi.fn();
+  render(<CommandPalette
+    actions={[{ label: 'First action', run: runFirst }, { label: 'Second action', run: runSecond }]}
+    onFilter={noop} onJump={noop} onClose={noop}
+  />);
+
+  const search = screen.getByRole('combobox');
+  const list = screen.getByRole('listbox', { name: '结果' });
+  const [first, second] = within(list).getAllByRole('option');
+  expect(search.getAttribute('aria-controls')).toBe(list.id);
+  expect(search.getAttribute('aria-expanded')).toBe('true');
+  expect(search.getAttribute('aria-activedescendant')).toBe(first.id);
+  expect(list.querySelector('button, a, input, [tabindex]')).toBeNull();
+
+  fireEvent.keyDown(search, { key: 'ArrowDown' });
+  expect(document.activeElement).toBe(search);
+  expect(search.getAttribute('aria-activedescendant')).toBe(second.id);
+  expect(second.getAttribute('aria-selected')).toBe('true');
+  fireEvent.keyDown(search, { key: 'Enter' });
+  expect(runFirst).not.toHaveBeenCalled();
+  expect(runSecond).toHaveBeenCalledOnce();
+
+  fireEvent.change(search, { target: { value: 'no-matches' } });
+  expect(screen.queryByRole('listbox')).toBeNull();
+  expect(search.getAttribute('aria-expanded')).toBe('false');
+  expect(search.hasAttribute('aria-activedescendant')).toBe(false);
+});
+
+it('wraps Tab between the tabbable controls when the dialog has no results', () => {
+  const rect = new DOMRect(0, 0, 24, 24);
+  vi.spyOn(Element.prototype, 'getClientRects')
+    .mockReturnValue(Object.assign([rect], { item: (index: number) => index === 0 ? rect : null }));
+  render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
+
+  const search = screen.getByRole('combobox');
+  const source = screen.getByRole('radio', { checked: true });
+  expect(document.activeElement).toBe(search);
+  fireEvent.keyDown(search, { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(source);
+  fireEvent.keyDown(source, { key: 'Tab' });
+  expect(document.activeElement).toBe(search);
+});
+
+it('keeps recent actions outside the listbox and on the same document after pinning', async () => {
+  const first = newDocument('board', 'First recent', 'first');
+  const second = newDocument('board', 'Second recent', 'second');
+  await inkDb.documents.bulkPut([first, second]);
+  useInkStore.setState({ documents: [first, second], recentIds: [first.id, second.id] });
+
+  render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
+  const search = screen.getByRole('combobox');
+  fireEvent.keyDown(search, { key: 'ArrowDown' });
+  const list = screen.getByRole('listbox');
+  const actions = screen.getByRole('group', { name: 'Second recent 的最近打开操作' });
+  expect(list.contains(actions)).toBe(false);
+
+  fireEvent.click(within(actions).getByRole('button', { name: '固定' }));
+  expect(within(actions).getByRole('button', { name: '取消固定' })).toBeTruthy();
+  const selected = within(list).getByRole('option', { selected: true });
+  expect(selected.textContent).toContain(second.title);
+  expect(search.getAttribute('aria-activedescendant')).toBe(selected.id);
+
+  const remove = within(actions).getByRole('button', { name: '移出最近打开' });
+  remove.focus();
+  fireEvent.click(remove);
+  expect(useInkStore.getState().recentIds).toEqual([first.id]);
+  expect(document.activeElement).toBe(search);
 });
 
 it('shows live OCR indexing hint only for an active multi-cluster run', async () => {
@@ -67,7 +138,7 @@ it('opens the child PDF from a title search using its dock resource ID', async (
 
   const onClose = vi.fn();
   render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={onClose} />);
-  const search = screen.getByRole('textbox', { name: '搜索文档和内容' });
+  const search = screen.getByRole('combobox', { name: '搜索文档和内容' });
   fireEvent.change(search, { target: { value: child.title } });
   fireEvent.keyDown(search, { key: 'Enter' });
 
@@ -96,7 +167,7 @@ it('keeps indexed hits for a live child and omits title and content hits for una
 
   const onJump = vi.fn();
   render(<CommandPalette actions={[]} onFilter={noop} onJump={onJump} onClose={noop} />);
-  const search = screen.getByRole('textbox', { name: '搜索文档和内容' });
+  const search = screen.getByRole('combobox', { name: '搜索文档和内容' });
   fireEvent.change(search, { target: { value: 'spectral' } });
   await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
   expect(screen.getAllByText(live.title)).toHaveLength(3);
@@ -122,7 +193,7 @@ it('indexes workspace PDFs while searching inside a workspace tab', async () => 
   useInkStore.setState({ documents: [workspace, pdf], activeTabId: workspace.id, openTabIds: [workspace.id] });
   const index = vi.spyOn(pdfTextIndex, 'indexPdfDocument').mockResolvedValue();
   render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
-  fireEvent.change(screen.getByRole('textbox', { name: '搜索文档和内容' }), { target: { value: 'theorem' } });
+  fireEvent.change(screen.getByRole('combobox', { name: '搜索文档和内容' }), { target: { value: 'theorem' } });
   await waitFor(() => expect(index).toHaveBeenCalledWith(pdf.id, 'pdf-hash', pdf.updatedAt));
 });
 
@@ -137,12 +208,12 @@ it('returns and jumps to handwriting FTS entries for a one character CJK query',
   useInkStore.setState({ documents: [doc] });
   const onJump = vi.fn();
   render(<CommandPalette actions={[]} onFilter={noop} onJump={onJump} onClose={noop} />);
-  const search = screen.getByRole('textbox', { name: '搜索文档和内容' });
+  const search = screen.getByRole('combobox', { name: '搜索文档和内容' });
   fireEvent.change(search, { target: { value: '秩' } });
   await screen.findByText('秩序保持映射');
   await screen.findByText('秩序连续性');
   const handwritingOption = screen.getAllByRole('option').find((option) => option.textContent?.includes('秩序保持映射'))!;
-  fireEvent.click(handwritingOption.querySelector('button')!);
+  fireEvent.click(handwritingOption);
   expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ targetId: entry.targetId, bbox: entry.bbox }));
 });
 
@@ -154,11 +225,11 @@ it('searches workspace resources and opens a matched resource in its workspace d
   await inkDb.documents.put(workspace);
   useInkStore.setState({ documents: [workspace], activeTabId: workspace.id });
   render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
-  const search = screen.getByRole('textbox', { name: '搜索文档和内容' });
+  const search = screen.getByRole('combobox', { name: '搜索文档和内容' });
   fireEvent.change(search, { target: { value: 'linear-algebra' } });
   const option = await screen.findByRole('option', { name: /Lecture · video/ });
   expect(option.textContent).toContain('Media workspace');
-  fireEvent.click(option.querySelector('button')!);
+  fireEvent.click(option);
   await waitFor(() => {
     const saved = useInkStore.getState().documents.find(({ id }) => id === workspace.id)!;
     expect(resolveStudyWorkspace(saved, useInkStore.getState().documents).dockRoot).toBeTruthy();
@@ -179,10 +250,10 @@ it('searches spatial link labels and opens the linked anchor resource', async ()
   await inkDb.spatialLinks.put(link);
   useInkStore.setState({ documents: [workspace, activeWorkspace], activeTabId: activeWorkspace.id, openTabIds: [activeWorkspace.id], spatialLinks: [link] });
   render(<CommandPalette actions={[]} onFilter={noop} onJump={noop} onClose={noop} />);
-  const search = screen.getByRole('textbox', { name: '搜索文档和内容' });
+  const search = screen.getByRole('combobox', { name: '搜索文档和内容' });
   fireEvent.change(search, { target: { value: 'theorem' } });
   const option = await screen.findByRole('option', { name: /Important theorem/ });
   expect(option.textContent).toContain('Linked workspace');
-  fireEvent.click(option.querySelector('button')!);
+  fireEvent.click(option);
   await waitFor(() => expect(useInkStore.getState().activeTabId).toBe(workspace.id));
 });

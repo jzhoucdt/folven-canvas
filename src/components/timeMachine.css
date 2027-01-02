@@ -509,12 +509,11 @@
 
 .tm-drawer button:focus-visible,
 .tm-preview-banner button:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: -2px;
+  box-shadow: inset 0 0 0 4px var(--fv-focus-inner);
 }
 
 .tm-drawer .ink-glass-input:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
