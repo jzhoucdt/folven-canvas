@@ -71,10 +71,17 @@ export interface MerkleMipmapOptions<Image> {
   /** Return overlapping dependencies for this layer and base tile. */
   getBaseDependencies(coordinate: TileCoordinate, bounds: BBox): BaseTileDependencies;
   /** Capture any mutable geometry before yielding. Brush kinds determine the cache cost. */
-  rasterize(key: TileKey, bounds: BBox): MaybePromise<MipmapPixels<Image> & { readonly brushKinds?: readonly string[] }>;
+  rasterize(key: TileKey, bounds: BBox, isCurrent: () => boolean): MaybePromise<MipmapPixels<Image | null> & { readonly brushKinds?: readonly string[] }>;
+  /** Build a cold overview from its regional chunk dependencies and low-zoom brush geometry. */
+  readonly overview?: {
+    getDependencies(coordinate: TileCoordinate, bounds: BBox): BaseTileDependencies;
+    readonly minRasterLevel?: number;
+    rasterize: MerkleMipmapOptions<Image>['rasterize'];
+  };
   /** Children are ordered top-left, top-right, bottom-left, bottom-right. */
-  downsample(key: TileKey, children: Quad<MipmapTile<Image>>): MaybePromise<MipmapPixels<Image>>;
+  downsample(key: TileKey, children: Quad<MipmapTile<Image>>): MaybePromise<MipmapPixels<Image | null>>;
   readonly persistence?: MipmapPersistence<Image>;
+  retainTile?(key: TileKey): boolean;
 }
 
 export function shouldBuildCoarseMipmaps(strokeCount: number): boolean {
@@ -142,7 +149,7 @@ export function mipmapTileBounds({ level, tx, ty }: TileCoordinate): BBox {
   return { minX: tx * size, minY: ty * size, maxX: (tx + 1) * size, maxY: (ty + 1) * size };
 }
 
-function* tilesInBounds(targetId: string, layerId: string, level: number, bounds: BBox): Iterable<TileCoordinate> {
+export function* mipmapTilesInBounds(targetId: string, layerId: string, level: number, bounds: BBox): Iterable<TileCoordinate> {
   const size = BASE_TILE_SIZE / 2 ** level;
   const minX = Math.floor(bounds.minX / size);
   const minY = Math.floor(bounds.minY / size);
@@ -176,10 +183,13 @@ export class MerkleMipmapPyramid<Image> {
   private readonly pending = new Map<string, PendingTile<Image>>();
   private readonly pins = new Map<string, number>();
   private readonly emptyTiles = new Set<string>();
+  private readonly invalidatedRasters = new Set<string>();
   private readonly packs?: MipmapPacks<Image>;
   private bytes = 0;
+  private rasterVersion: number;
 
   constructor(private readonly options: MerkleMipmapOptions<Image>) {
+    this.rasterVersion = options.rasterVersion;
     if (options.persistence) this.packs = new MipmapPacks(options.persistence);
   }
 
@@ -196,14 +206,27 @@ export class MerkleMipmapPyramid<Image> {
       targetId, layerId, level, tx, ty,
       depsDigest: this.getDigest(coordinate),
       adaptVersion: this.options.adaptVersion,
-      rasterVersion: this.options.rasterVersion,
+      rasterVersion: this.rasterVersion,
     };
   }
 
   /** Invalidate the affected layer's old and/or new dependency bounds after an edit. */
   invalidateRegion(targetId: string, layerId: string, bounds: BBox): void {
+    const columns = Math.ceil(bounds.maxX / BASE_TILE_SIZE) - Math.floor(bounds.minX / BASE_TILE_SIZE) + 1;
+    const rows = Math.ceil(bounds.maxY / BASE_TILE_SIZE) - Math.floor(bounds.minY / BASE_TILE_SIZE) + 1;
+    if (columns * rows > DIGEST_CACHE_LIMIT) {
+      // Oversized geometry can cross more tiles than the entire dependency cache holds.
+      for (const id of new Set([...this.digests.keys(), ...this.pending.keys()])) {
+        const [target, layer, level, tx, ty] = JSON.parse(id) as [string, string, number, number, number];
+        if (target !== targetId || layer !== layerId || !intersect(bounds, mipmapTileBounds({ targetId, layerId, level, tx, ty }))) continue;
+        this.digests.delete(id);
+        const job = this.pending.get(id);
+        if (job) this.finishJob(id, job);
+      }
+      return;
+    }
     const invalidated = new Set<string>();
-    for (const base of tilesInBounds(targetId, layerId, 0, bounds)) {
+    for (const base of mipmapTilesInBounds(targetId, layerId, 0, bounds)) {
       for (let tile = base; tile.level >= MIN_LEVEL; tile = parent(tile)) {
         const id = coordinateId(tile);
         if (invalidated.has(id)) break;
@@ -215,12 +238,35 @@ export class MerkleMipmapPyramid<Image> {
     }
   }
 
+  setRasterVersion(version: number): void {
+    if (this.rasterVersion === version) return;
+    this.rasterVersion = version;
+    for (const [id, job] of this.pending) this.finishJob(id, job);
+  }
+
+  invalidateRaster(coordinate: TileCoordinate): void {
+    const id = coordinateId(coordinate);
+    if (this.tiles.has(id)) this.invalidatedRasters.add(id);
+    const job = this.pending.get(id);
+    if (job) this.finishJob(id, job);
+  }
+
+  getCurrentTile(coordinate: TileCoordinate): MipmapTile<Image> | undefined {
+    const key = this.getTileKey(coordinate);
+    if (!key) return undefined;
+    const id = coordinateId(coordinate);
+    if (this.invalidatedRasters.has(id)) return undefined;
+    const tile = this.useTile(id);
+    if (tile?.key.depsDigest === key.depsDigest && tile.key.rasterVersion === key.rasterVersion) return tile;
+    if (this.isEmpty(key)) return { key, image: null, byteLength: 0, costClass: 'normal' };
+  }
+
   requestTile(coordinate: TileCoordinate): Promise<MipmapTile<Image> | undefined> {
     const key = this.getTileKey(coordinate);
     if (!key) return Promise.resolve(undefined);
     const id = coordinateId(key);
     const cached = this.useTile(id);
-    if (cached?.key.depsDigest === key.depsDigest && cached.key.adaptVersion === key.adaptVersion &&
+    if (!this.invalidatedRasters.has(id) && cached?.key.depsDigest === key.depsDigest && cached.key.adaptVersion === key.adaptVersion &&
         cached.key.rasterVersion === key.rasterVersion) return Promise.resolve(cached);
     const running = this.pending.get(id);
     if (running) return running.result;
@@ -239,7 +285,9 @@ export class MerkleMipmapPyramid<Image> {
     const bounds = mipmapTileBounds(coordinate);
     const id = coordinateId(coordinate);
     const exact = this.useTile(id);
-    if (exact) return [{ tile: exact, tileBounds: bounds, clipBounds: bounds }];
+    if (exact && (exact.image !== null || this.getCurrentTile(coordinate))) {
+      return [{ tile: exact, tileBounds: bounds, clipBounds: bounds }];
+    }
 
     for (let ancestor = parent(coordinate); ancestor.level >= MIN_LEVEL; ancestor = parent(ancestor)) {
       const tile = this.useTile(coordinateId(ancestor));
@@ -252,7 +300,7 @@ export class MerkleMipmapPyramid<Image> {
     const finer: MipmapTilePlacement<Image>[] = [];
     this.collectFinerTiles(coordinate, finer);
     for (const { tile } of finer) this.pinFallback(id, tile.key);
-    return finer;
+    return finer.length || !exact ? finer : [{ tile: exact, tileBounds: bounds, clipBounds: bounds }];
   }
 
   /** Evict in LRU order within each cost class, keeping in-flight replacements usable. */
@@ -263,10 +311,11 @@ export class MerkleMipmapPyramid<Image> {
         if (freed >= targetReductionBytes || performance.now() >= deadlineMs) return freed;
         if (this.pending.has(id) || this.pins.has(id)) continue;
         const tile = this.tiles.get(id);
-        if (!tile) continue;
+        if (!tile || this.options.retainTile?.(tile.key)) continue;
         this.tiles.delete(id);
         order.delete(id);
         this.emptyTiles.delete(id);
+        this.invalidatedRasters.delete(id);
         this.trackAncestors(tile.key, -1);
         freed += tile.byteLength;
         this.bytes -= tile.byteLength;
@@ -275,11 +324,24 @@ export class MerkleMipmapPyramid<Image> {
     return freed;
   }
 
+  clear(): void {
+    for (const [id, job] of this.pending) this.finishJob(id, job);
+    this.digests.clear();
+    this.tiles.clear();
+    this.lru.normal.clear();
+    this.lru.high.clear();
+    this.descendantCounts.clear();
+    this.emptyTiles.clear();
+    this.invalidatedRasters.clear();
+    this.bytes = 0;
+  }
+
   private getDigest(coordinate: TileCoordinate): string {
     const id = coordinateId(coordinate);
     let value = this.digests.get(id);
     if (value !== undefined) this.digests.delete(id);
     else if (coordinate.level === 0) value = baseDigest(this.options.getBaseDependencies(coordinate, mipmapTileBounds(coordinate)));
+    else if (this.options.overview) value = baseDigest(this.options.overview.getDependencies(coordinate, mipmapTileBounds(coordinate)));
     else value = digest(children(coordinate).map((child) => this.getDigest(child)));
     this.digests.set(id, value);
     if (this.digests.size > DIGEST_CACHE_LIMIT) {
@@ -291,7 +353,7 @@ export class MerkleMipmapPyramid<Image> {
 
   private async build(key: TileKey, id: string, job: PendingTile<Image>): Promise<MipmapTile<Image> | undefined> {
     if (this.pending.get(id) !== job || this.levelForBoard(key.targetId, key.level) !== key.level) return undefined;
-    if (key.depsDigest === emptyDigests[-key.level]) {
+    if (this.isEmpty(key)) {
       const tile = { key, image: null, byteLength: 0, costClass: 'normal' } as const;
       this.saveTile(id, tile);
       return tile;
@@ -304,8 +366,14 @@ export class MerkleMipmapPyramid<Image> {
     }
 
     let tile: MipmapTile<Image> | undefined;
-    if (key.level === 0) {
-      const { image, byteLength, brushKinds } = await this.options.rasterize(key, mipmapTileBounds(key));
+    const readyChildren = key.level < 0 && this.options.overview ? this.getWarmOverviewChildren(key) : undefined;
+    const overview = this.options.overview;
+    const rasterize = key.level === 0 ? this.options.rasterize :
+      overview && key.level >= (overview.minRasterLevel ?? MIN_LEVEL) ? overview.rasterize : undefined;
+    if (readyChildren) {
+      tile = { ...await this.options.downsample(key, readyChildren), key, costClass: 'normal' };
+    } else if (rasterize) {
+      const { image, byteLength, brushKinds } = await rasterize(key, mipmapTileBounds(key), () => this.pending.get(id) === job);
       tile = { key, image, byteLength, costClass: brushKinds?.some((kind) => HIGH_COST_BRUSHES.has(kind)) ? 'high' : 'normal' };
     } else {
       tile = await this.buildFromChildren(key, id, job);
@@ -314,6 +382,17 @@ export class MerkleMipmapPyramid<Image> {
     this.saveTile(id, tile);
     await this.packs?.save(tile).catch(() => undefined);
     return this.pending.get(id) === job ? tile : undefined;
+  }
+
+  private isEmpty(key: TileKey): boolean {
+    return key.depsDigest === emptyDigests[this.options.overview ? 0 : -key.level];
+  }
+
+  private getWarmOverviewChildren(key: TileKey): Quad<MipmapTile<Image>> | undefined {
+    const [a, b, c, d] = children(key).map((child) => this.getCurrentTile(child));
+    if (a?.costClass === 'normal' && b?.costClass === 'normal' && c?.costClass === 'normal' && d?.costClass === 'normal') {
+      return [a, b, c, d];
+    }
   }
 
   private async buildFromChildren(key: TileKey, id: string, job: PendingTile<Image>): Promise<MipmapTile<Image> | undefined> {
@@ -363,6 +442,7 @@ export class MerkleMipmapPyramid<Image> {
   }
 
   private saveTile(id: string, tile: MipmapTile<Image>): void {
+    this.invalidatedRasters.delete(id);
     const old = this.tiles.get(id);
     if (old) {
       this.bytes -= old.byteLength;
@@ -383,6 +463,7 @@ export class MerkleMipmapPyramid<Image> {
           this.emptyTiles.delete(oldest.value);
           this.tiles.delete(oldest.value);
           this.lru.normal.delete(oldest.value);
+          this.invalidatedRasters.delete(oldest.value);
           if (oldEmpty) this.trackAncestors(oldEmpty.key, -1);
         }
       }
@@ -445,7 +526,7 @@ export function compositeVisibleLayers<Image>(
   for (const layer of layers) {
     if (!layer.visible || layer.opacity <= 0) continue;
     const composite = { opacity: Math.min(1, layer.opacity), blendMode: layer.blendMode ?? 'source-over' };
-    for (const coordinate of tilesInBounds(targetId, layer.id, displayLevel, bounds)) {
+    for (const coordinate of mipmapTilesInBounds(targetId, layer.id, displayLevel, bounds)) {
       for (const placement of pyramid.resolveTileForDisplay(coordinate)) {
         const clipBounds = intersect(bounds, placement.clipBounds);
         if (clipBounds && placement.tile.image !== null) drawTile({ ...placement, clipBounds }, composite);

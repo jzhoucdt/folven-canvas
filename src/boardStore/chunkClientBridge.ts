@@ -1,16 +1,20 @@
+import { type CanvasMemoryGovernor, canvasMemoryGovernor, registerChunkGeometryMemory } from '../runtime/canvasMemoryGovernor';
 import type { CanvasTargetId } from '../types/ink';
 import type { ChunkStoreEngine, ChunkStoreEngineOptions } from './chunkStoreEngine';
-import { isChunkedBoardEngineEnabled } from './featureFlags';
+import { isChunkedBoardEngineEnabled, subscribeChunkedBoardEngineEnabled } from './featureFlags';
 
 export type ClientChunkStoreEngine = Pick<ChunkStoreEngine<ChunkStoreEngineOptions>,
   'targetId' | 'undoManager' | 'undo' | 'redo' | 'hasStroke' | 'getStroke' | 'editStrokes' | 'deleteStrokes' |
   'mutateStroke' | 'chunkTransform' | 'hitTestPoint' | 'hitTestSegment' | 'queryRect' | 'queryLassoPolygon' |
-  'selectionStrokeIds' | 'resolveSelection'>;
+  'selectionStrokeIds' | 'resolveSelection' | 'queryTileDrawList' | 'getTileDependencies' | 'strokeCount' |
+  'currentLsn' | 'subscribeTileChanges' | 'pinSelectionChunks' | 'residency' | 'residentChunkBytes' |
+  'evictResidentBytes' | 'subscribeChunkResidency'>;
 
 interface Registration {
   engine: ClientChunkStoreEngine;
   tail: Promise<void>;
   writeError?: unknown;
+  dispose(): void;
 }
 
 const registrations = new Map<CanvasTargetId, Registration>();
@@ -25,20 +29,36 @@ function publish(targetId: CanvasTargetId): void {
 }
 
 /** Attach a loaded engine for the lifetime of its workspace or account. */
-export function registerChunkStoreEngine(engine: ClientChunkStoreEngine): () => void {
+export function registerChunkStoreEngine(engine: ClientChunkStoreEngine, governor: CanvasMemoryGovernor = canvasMemoryGovernor): () => void {
   const targetId = engine.targetId;
-  const registered = { engine, tail: Promise.resolve() };
+  registrations.get(targetId)?.dispose();
+  let unregisterMemory: (() => void) | undefined;
+  const connectMemory = () => {
+    unregisterMemory?.();
+    unregisterMemory = isChunkedBoardEngineEnabled() ? registerChunkGeometryMemory(governor, engine) : undefined;
+  };
+  connectMemory();
+  const unsubscribeActivation = subscribeChunkedBoardEngineEnabled(() => { connectMemory(); publish(targetId); });
+  const unsubscribeChanges = engine.subscribeTileChanges(() => {
+    if (isChunkedBoardEngineEnabled()) publish(targetId);
+  });
+  const registered = {
+    engine, tail: Promise.resolve(),
+    dispose: () => { unsubscribeActivation(); unsubscribeChanges(); unregisterMemory?.(); },
+  };
   registrations.set(targetId, registered);
   publish(targetId);
   return () => {
     if (registrations.get(targetId) !== registered) return;
     registrations.delete(targetId);
+    registered.dispose();
     publish(targetId);
   };
 }
 
 export function clearChunkStoreEngineRegistrations(): void {
   const targets = [...registrations.keys()];
+  for (const registered of registrations.values()) registered.dispose();
   registrations.clear();
   for (const target of targets) publish(target);
 }
@@ -92,10 +112,11 @@ export function enqueueChunkTargetOperation<T>(targetId: CanvasTargetId,
   if (!registered) return Promise.resolve(undefined);
   const result = registered.tail.then(async () => {
     if (registration(targetId) !== registered) return undefined;
+    const previousLsn = registered.engine.currentLsn;
     const value = await operation(registered.engine);
     if (changed && registration(targetId) === registered) {
       registered.writeError = undefined;
-      publish(targetId);
+      if (registered.engine.currentLsn === previousLsn) publish(targetId);
     }
     return value;
   });

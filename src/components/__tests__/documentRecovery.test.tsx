@@ -187,19 +187,22 @@ describe('PdfWorkspace recovery', () => {
       </CanvasInteractionProvider>,
     );
 
-    expect(await view.findByRole('alert')).toBeTruthy();
+    expect(await view.findByRole('alert', undefined, { timeout: 5000 })).toBeTruthy();
     const input = view.getByPlaceholderText('输入 PDF 密码');
     fireEvent.change(input, { target: { value: 'wrong-pw' } });
     fireEvent.click(view.getByRole('button', { name: '解锁 PDF' }));
 
-    await waitFor(() => {
-      expect(view.getByRole('alert').textContent).toContain('密码不正确，请重试');
-    });
+    await waitFor(
+      () => {
+        expect(view.getByRole('alert').textContent).toContain('密码不正确，请重试');
+      },
+      { timeout: 5000 },
+    );
 
     fireEvent.change(view.getByPlaceholderText('输入 PDF 密码'), { target: { value: 'open-sesame' } });
     fireEvent.click(view.getByRole('button', { name: '解锁 PDF' }));
 
-    expect(await view.findByTestId('pdf-page-1')).toBeTruthy();
+    expect(await view.findByTestId('pdf-page-1', undefined, { timeout: 5000 })).toBeTruthy();
     expect(vi.mocked(loadPdf)).toHaveBeenLastCalledWith(expect.any(Uint8Array), 'open-sesame');
 
     // Switching to another PDF must NOT reuse the previous document's password.

@@ -22,7 +22,7 @@ export function writeChunkSnapshot(live: Stroke[], tombstones: ChunkTombstone[],
   const liveChunk = encodeFchkChunk(live, options);
   if (tombstones.length === 0) return { snapshot: { live: liveChunk }, bytes: new Uint8Array(liveChunk.buffer) };
 
-  const deadChunk = encodeFchkChunk(tombstones.map(({ stroke }) => stroke), options);
+  const deadChunk = encodeFchkChunk(tombstones.map(({ stroke }) => stroke), { ...options, hashLayers: false });
   const deletedAt = Float64Array.from(tombstones, (row) => row.deletedAt);
   const bytes = new Uint8Array(HEADER_BYTES + liveChunk.buffer.byteLength + deadChunk.buffer.byteLength + deletedAt.byteLength);
   const view = new DataView(bytes.buffer);
