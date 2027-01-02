@@ -1338,17 +1338,24 @@ function AppWorkspace({ onImport, prepareSource, pptxToast, onDismissPptxToast, 
   const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={closeCloudAuth}>
     <Suspense fallback={null}>
       <CloudAuthModal serverUrl={switchLoginServer} onClose={closeCloudAuth} onSuccess={() => {
-        const { serverUrl, authToken, accountId } = useInkStore.getState().workspaceSettings;
+        const { libraryReady, workspaceSettings } = useInkStore.getState();
+        const { serverUrl, authToken, accountId } = workspaceSettings;
         checkedSession.current = { serverUrl, authToken, accountId };
         setInitialSyncAttempt(undefined);
         closeCloudAuth();
-        const settings = useInkStore.getState().workspaceSettings;
-        void prepareAccountCache(settings).then(async () => {
-          await initializeLibrary();
-          await refreshLibrary();
-          await runSync('lifecycle');
-        }).catch(() => {
-          if (mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings)) {
+        const isCurrent = () => mounted.current && matchesSyncConnection({ serverUrl, authToken }, useInkStore.getState().workspaceSettings);
+        void (async () => {
+          if (libraryReady) {
+            await prepareAccountCache(workspaceSettings);
+            if (isCurrent()) await refreshLibrary();
+          } else {
+            await initializeLibrary();
+            // An initialization already in flight may have captured the previous account.
+            if (isCurrent() && !useInkStore.getState().libraryReady) await initializeLibrary();
+          }
+          if (isCurrent()) await runSync('lifecycle');
+        })().catch(() => {
+          if (isCurrent()) {
             setInitialSyncAttempt({ serverUrl, authToken });
             notify('无法载入本机账号缓存');
           }

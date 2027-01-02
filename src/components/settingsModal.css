@@ -318,7 +318,7 @@
 .ink-desktop-updater .ink-update-endpoint .ink-glass-input { border: 0.5px solid var(--ink-hairline-strong); border-radius: 8px; background: var(--lg-well-bg); }
 .ink-desktop-updater .ink-update-endpoint .ink-glass-input[aria-invalid="true"] { border-color: var(--danger); }
 
-@media (width < 40rem) {
+@media (max-width: 39.999rem) {
   .settings-window {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);

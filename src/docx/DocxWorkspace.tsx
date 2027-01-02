@@ -22,6 +22,7 @@ import type { CanvasTargetId, ReadingState } from '../types/ink';
 import { ClipModeBanner } from '../components/DocumentClip';
 import { DocxClipOverlay } from './DocxClipOverlay';
 import { LiquidSurface } from '../ui/glass';
+import { observeResize } from '../utils/domCompat';
 import '../pdf/pdfWorkspace.css';
 import './docxWorkspace.css';
 
@@ -383,9 +384,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
     };
     window.addEventListener('blur', flushReading);
     window.addEventListener('pagehide', flushReading);
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(scheduleUpdate);
-    if (observer) observer.observe(element);
-    else window.addEventListener('resize', scheduleUpdate);
+    const stopResize = observeResize(element, scheduleUpdate);
     function wheel(event: WheelEvent) {
       if (event.defaultPrevented) return;
       if (isPresentationLocked()) {
@@ -413,8 +412,7 @@ function DocxDocumentViewport({ source, document, zoom, setZoom, registerFit, re
       element.removeEventListener('wheel', wheel);
       element.removeEventListener('pointerdown', cancelOnInput, true);
       element.removeEventListener('touchstart', cancelOnInput, true);
-      if (observer) observer.disconnect();
-      else window.removeEventListener('resize', scheduleUpdate);
+      stopResize();
       cancelAnimationFrame(pendingFrame.current);
       pendingFrame.current = 0;
     };

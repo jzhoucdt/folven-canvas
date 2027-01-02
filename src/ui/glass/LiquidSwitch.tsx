@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode, type PointerEvent as ReactPointerEvent } from 'react';
+import { capturePointerSafely } from '../../utils/pointerCapture';
 
 export interface LiquidSwitchProps {
   id?: string;
@@ -42,11 +43,7 @@ export function LiquidSwitch({ id, checked, onChange, label, ariaLabel, disabled
     suppressClick.current = false;
     setIsInteracting(true);
     pointerStart.current = { id: event.pointerId, x: event.clientX, checked, dragged: false };
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Some synthetic pointer events and older WebViews do not support capture.
-    }
+    capturePointerSafely(event.currentTarget, event.pointerId);
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLInputElement>) => {

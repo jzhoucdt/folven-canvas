@@ -30,6 +30,7 @@ import type { MathAutoMode, PaperPattern, PaperTone, PenBoxStyle, StylusButtonAc
 import { getOpticalTier, mountSpringLens, setOpticalTier, subscribeGlassTelemetry } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
+import { matchesMedia, safeMatchMedia, subscribeMediaQuery } from '../utils/domCompat';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSlider } from '../ui/glass/LiquidSlider';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
@@ -1058,11 +1059,10 @@ interface SettingsModalProps {
   externalDriveWorkspace?: ExternalDriveWorkspace;
 }
 
-const MOBILE_SETTINGS_QUERY = '(width < 40rem)';
+const MOBILE_SETTINGS_QUERY = '(max-width: 39.999rem)';
 
 function readIsMobileSettings(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia(MOBILE_SETTINGS_QUERY).matches;
+  return matchesMedia(MOBILE_SETTINGS_QUERY);
 }
 
 export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, syncStatus, onAbout, onOpenShortcuts, stylusHudOpen, onToggleStylusHud, updater,
@@ -1073,12 +1073,11 @@ export function SettingsModal({ onClose, onCloudAuth, onBackupExport, onSync, sy
   const [serverSwitch, setServerSwitch] = useState<ServerSwitch>();
   const [isMobile, setIsMobile] = useState(readIsMobileSettings);
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia(MOBILE_SETTINGS_QUERY);
+    const mql = safeMatchMedia(MOBILE_SETTINGS_QUERY);
+    if (!mql) return;
     setIsMobile(mql.matches);
     const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
-    mql.addEventListener?.('change', onChange);
-    return () => { mql.removeEventListener?.('change', onChange); };
+    return subscribeMediaQuery(mql, onChange);
   }, []);
   const [selectedId, setSelectedId] = useState<SettingsSectionId>(() => resolveInitialSettingsSection(initialTab, visibleSections));
   useEffect(() => {

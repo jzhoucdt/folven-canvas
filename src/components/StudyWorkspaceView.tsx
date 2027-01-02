@@ -36,6 +36,7 @@ import { resolveBoardPaper, resolveScratchpadPaper, selectDocumentLayers, useInk
 import { setCurrentReaderPage } from '../store/focusedContext';
 import { readCanvasCamera, saveCanvasCamera } from '../store/canvasCameraStore';
 import { applyRemoteSessionState } from '../sync/sessionHandoff';
+import { useInertRef } from '../utils/useInert';
 import { multiWindowSync } from '../sync/multiWindowSync';
 import { registerWorkspacePreview, WorkspaceSyncContext, WorkspaceSyncStateMachine } from '../sync/workspaceSyncUiState';
 import { createSyncClient, documentIdForTarget, SyncHttpError, type BlobDownloadProgress } from '../sync/syncClient';
@@ -731,6 +732,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const [linkName, setLinkName] = useState('');
   const [restoreStatus, setRestoreStatus] = useState<TimeMachineRestoreStatus | null>(null);
   const restoring = restoreStatus?.kind === 'running';
+  const restoringPanesRef = useInertRef(restoring);
   const restoreRequest = useRef<AbortController | null>(null);
   const [previewCanvasZoom, setPreviewCanvasZoom] = useState(1);
   const fitReader = useRef<(() => void) | null>(null);
@@ -1492,7 +1494,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
           focusedTarget={focusedTarget} readerId={focusedReader?.id} />
       </>}
       {popout && focusedGroup ? renderGroup(focusedGroup) : <div className="study-workspace-stage">
-        <div className="study-workspace-panes" inert={restoring}>
+        <div ref={restoringPanesRef} className="study-workspace-panes" inert={restoring}>
           {config.mode !== 'quick-pdf' && <WorkspaceExplorer workspaceId={doc.id} config={config} documents={documents} onAttach={onImport} readOnly={readOnly}
             allowExternalFolderManagement={!guest && !readOnly}
             allowedResourceIds={allowedResourceIds} onAttachFiles={onAttachFiles} onImportFolders={onImportFolders}

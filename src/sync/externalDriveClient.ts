@@ -1,5 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isTauriLocalOrigin } from '../config/tauriOrigin';
+import { invokeTauri, isTauriRuntime } from '../runtime/tauriIpc';
 import { useInkStore } from '../store/useInkStore';
 import { normalizeSyncUrl } from './syncClient';
 
@@ -128,7 +128,7 @@ export class ExternalDriveError extends Error {
 }
 
 function isDesktop(): boolean {
-  return typeof window !== 'undefined' && (isTauri() || isTauriLocalOrigin(window.location.href));
+  return typeof window !== 'undefined' && (isTauriRuntime() || isTauriLocalOrigin(window.location.href));
 }
 
 export function resolveIntegrationsConfig(): IntegrationsConfig {
@@ -265,7 +265,7 @@ async function downloadFile(config: IntegrationsConfig, path: string, filename: 
 }
 
 async function downloadDirectLink(link: ExternalDirectLink, url: string, filename: string, options?: DownloadOptions): Promise<File> {
-  const registered = await invoke<{ streamId: string; localUrl: string }>('register_direct_stream', {
+  const registered = await invokeTauri('register_direct_stream', {
     request: {
       url,
       headers: link.headers,
@@ -276,7 +276,7 @@ async function downloadDirectLink(link: ExternalDirectLink, url: string, filenam
     },
   });
   if (!registered?.streamId || !registered.localUrl) {
-    if (registered?.streamId) await invoke('unregister_direct_stream', { streamId: registered.streamId }).catch(() => undefined);
+    if (registered?.streamId) await invokeTauri('unregister_direct_stream', { streamId: registered.streamId }).catch(() => undefined);
     throw new ExternalDriveError(0, 'DESKTOP_DIRECT_STREAM', 'Desktop direct download could not be registered');
   }
 
@@ -312,7 +312,7 @@ async function downloadDirectLink(link: ExternalDirectLink, url: string, filenam
     }
     return new File(parts, filename, { type });
   } finally {
-    await invoke('unregister_direct_stream', { streamId: registered.streamId }).catch(() => undefined);
+    await invokeTauri('unregister_direct_stream', { streamId: registered.streamId }).catch(() => undefined);
   }
 }
 

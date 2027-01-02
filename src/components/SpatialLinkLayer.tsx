@@ -9,6 +9,7 @@ import {
 import { collectWorkspaceDocIds } from '../store/workspaceModel';
 import type { BBox, CanvasTargetId, InkDocument, SpatialAnchor, SpatialLink, WorkspaceResource } from '../types/ink';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { placePeekCard, SpatialLinkHoverPeek } from './SpatialLinkHoverPeek';
 import './spatialLink.css';
 
@@ -301,7 +302,7 @@ export const SpatialLinkLayer = memo(function SpatialLinkLayer({
           window.addEventListener('lostpointercapture', (event) => {
             if (event.target === element || !element.isConnected) cancelDrag(event);
           }, options);
-          try { element.setPointerCapture?.(pointerId); } catch { /* Window listeners still follow the pointer. */ }
+          capturePointerSafely(element, pointerId);
           element.focus({ preventScroll: true });
           dismissPeek();
         }}

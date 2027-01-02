@@ -1,4 +1,4 @@
-﻿import { invoke, isTauri } from '@tauri-apps/api/core';
+import { invokeTauri, isTauriRuntime } from './tauriIpc';
 
 export async function openExternalUrl(url: string): Promise<void> {
   let parsed: URL;
@@ -12,8 +12,8 @@ export async function openExternalUrl(url: string): Promise<void> {
     throw new Error('??????????? HTTPS ??');
   }
 
-  if (isTauri()) {
-    await invoke('open_external_url', { url });
+  if (isTauriRuntime()) {
+    await invokeTauri('open_external_url', { url });
     return;
   }
 

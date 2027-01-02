@@ -1,9 +1,9 @@
-import { invoke } from '@tauri-apps/api/core';
 import { AppWindow, Check, ChevronDown, CircleUserRound, LogOut, RefreshCw, Settings } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { defaultDaySuiteApp, suiteAppDestination, suiteConfig } from '../config/suiteConfig';
 import { useI18n } from '../i18n';
+import { invokeTauri } from '../runtime/tauriIpc';
 import { isTauriRuntime } from '../runtime/windowManager';
 import { useInkStore } from '../store/useInkStore';
 import { fetchLifeosIdConfig, isAccountAvatar, isInternalAccountId, lifeosIdPageUrl, refreshActiveSuiteProfile, useActiveSuiteProfile } from '../sync/ssoClient';
@@ -116,7 +116,7 @@ export function AppSwitcher({ align = 'start', onSettings }: { align?: 'start' |
   async function launchDesktop(url: string) {
     setLaunchFailed(false);
     try {
-      await invoke('open_suite_desktop_url', { url });
+      await invokeTauri('open_suite_desktop_url', { url });
       close(true);
     } catch {
       setLaunchFailed(true);
