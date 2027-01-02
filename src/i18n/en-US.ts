@@ -484,6 +484,8 @@ export const enUS: Record<MessageKey, string> = {
   'settings.input.stylusStatusConnected': 'Windows Ink connected',
   'settings.input.stylusStatusNoSignal': 'Tablet detected, no Windows Ink signal',
   'settings.input.stylusStatusNotDetected': 'No external tablet detected',
+  'settings.input.experimentalNativeInkOverlay': 'Native Low-Latency Ink Overlay (Experimental)',
+  'settings.input.experimentalNativeInkOverlayDesc': 'Uses a dedicated Windows native overlay to capture and render opaque handwriting immediately under heavy load such as screen sharing; takes effect immediately without restart',
   'settings.input.smoothing': 'Stroke Smoothing',
   'settings.input.palmRejection': 'Prevent Accidental Touches',
   'settings.input.palmRejectionDesc': 'Turns on after a stylus is detected and uses single-finger touch to pan the canvas, helping prevent accidental palm touches',

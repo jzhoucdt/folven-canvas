@@ -31,6 +31,7 @@ export const defaultWorkspaceSettings: WorkspaceSettings = {
   onDemandCacheMaxBytes: 2 * 1024 * 1024 * 1024, onDemandCacheTtlDays: 14,
   handedness: 'right', thumbnailConcurrency: 3, syncEnabled: false,
   wheelZoomSensitivity: 'normal', copyWithPaperBackground: true, singleKeyShortcutsEnabled: true,
+  experimentalNativeInkOverlay: false,
   minimizeToTray: true,
   serverUrl: '', authToken: '', snapshotInterval: 30, ocrProvider: 'disabled', mathAutoEval: true,
   mathAutoMode: 'silent-suggest', mathResultFormat: 'exact', autoLearnHandwriting: true,

@@ -268,7 +268,9 @@ describe('Settings migration v9 to v10', () => {
   it('adds the wheel and clipboard defaults while preserving previous workspace preferences', async () => {
     await inkDb.kv.put({ key: 'settings', value: { settingsVersion: 9, workspaceSettings: { handedness: 'left' } } });
     await useInkStore.getState().hydrateFromDb();
-    const workspaceSettings = { handedness: 'left', wheelZoomSensitivity: 'normal', copyWithPaperBackground: true };
+    const workspaceSettings = {
+      handedness: 'left', wheelZoomSensitivity: 'normal', copyWithPaperBackground: true, experimentalNativeInkOverlay: false,
+    };
     expect(useInkStore.getState().workspaceSettings).toMatchObject(workspaceSettings);
     await useInkStore.getState().flushPersistence();
     expect(await inkDb.kv.get('settings')).toMatchObject({ value: { settingsVersion: CURRENT_SETTINGS_VERSION, workspaceSettings } });
@@ -321,5 +323,28 @@ describe('Settings migration v10 to v11', () => {
     useInkStore.setState(useInkStore.getInitialState(), true);
     await useInkStore.getState().hydrateFromDb();
     expect(useInkStore.getState().magneticSnapEnabled).toBe(false);
+  });
+});
+
+describe('Native ink overlay workspace setting', () => {
+  beforeEach(async () => {
+    await inkDb.open();
+  });
+
+  afterEach(async () => {
+    await useInkStore.getState().flushPersistence();
+    await inkDb.delete();
+    useInkStore.setState(useInkStore.getInitialState(), true);
+  });
+
+  it.each([undefined, false, true])('hydrates a saved value of %s', async (experimentalNativeInkOverlay) => {
+    await inkDb.kv.put({
+      key: 'settings',
+      value: { settingsVersion: CURRENT_SETTINGS_VERSION, workspaceSettings: { experimentalNativeInkOverlay } },
+    });
+
+    await useInkStore.getState().hydrateFromDb();
+
+    expect(useInkStore.getState().workspaceSettings.experimentalNativeInkOverlay).toBe(experimentalNativeInkOverlay ?? false);
   });
 });

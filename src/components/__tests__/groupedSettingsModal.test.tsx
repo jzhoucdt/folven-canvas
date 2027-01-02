@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { runtimeAdapter } from '../../runtime/adapter';
@@ -15,9 +15,17 @@ vi.mock('../McpTokensSection', () => ({ McpTokensSection: () => <div data-testid
 
 describe('grouped SettingsModal section registry and existing confirmation routes', () => {
   const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(runtimeAdapter, 'platform');
+  const nativeInkOverlayLabel = '原生低延迟落墨叠层（实验性）';
 
   function setPlatform(platform: 'web' | 'tauri') {
     Object.defineProperty(runtimeAdapter, 'platform', { configurable: true, value: platform });
+  }
+
+  function mockNativeStylusPlatform(platform: string) {
+    setPlatform('tauri');
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+      invoke: vi.fn().mockResolvedValue({ tabletHardwareDetected: false, wintabInstalled: false, platform }),
+    });
   }
 
   beforeEach(async () => {
@@ -80,6 +88,31 @@ describe('grouped SettingsModal section registry and existing confirmation route
     expect(desktopTab).toBeTruthy();
     fireEvent.click(desktopTab);
     expect(screen.getByText('关闭窗口时最小化到系统托盘')).toBeTruthy();
+  });
+
+  it.each(['web', 'macos', 'linux'])('hides the native ink overlay setting on %s', async (platform) => {
+    if (platform !== 'web') mockNativeStylusPlatform(platform);
+    await act(async () => {
+      render(<SettingsModal initialTab="input" onClose={vi.fn()} />);
+    });
+
+    expect(screen.queryByRole('switch', { name: nativeInkOverlayLabel })).toBeNull();
+  });
+
+  it('shows the unchecked native ink overlay setting on Windows and updates the workspace setting', async () => {
+    mockNativeStylusPlatform('windows');
+    render(<SettingsModal initialTab="input" onClose={vi.fn()} />);
+
+    const toggle = await screen.findByRole<HTMLInputElement>('switch', { name: nativeInkOverlayLabel });
+    expect(toggle.checked).toBe(false);
+    expect(useInkStore.getState().workspaceSettings.experimentalNativeInkOverlay).toBe(false);
+
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(useInkStore.getState().workspaceSettings.experimentalNativeInkOverlay).toBe(true);
+
+    fireEvent.click(toggle);
+    expect(useInkStore.getState().workspaceSettings.experimentalNativeInkOverlay).toBe(false);
   });
 
   it.each([

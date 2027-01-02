@@ -482,6 +482,8 @@ export const zhCN = {
   'settings.input.stylusStatusConnected': '已接入 Windows Ink',
   'settings.input.stylusStatusNoSignal': '检测到数位板但未收到 Windows Ink 信号',
   'settings.input.stylusStatusNotDetected': '未检测到外接数位板',
+  'settings.input.experimentalNativeInkOverlay': '原生低延迟落墨叠层（实验性）',
+  'settings.input.experimentalNativeInkOverlayDesc': '在会议投屏等高负载场景下，通过 Windows 原生独立叠层直采笔迹并立即落墨（仅加速不透明书写笔触）；即时生效，无需重启',
   'settings.input.smoothing': '笔迹防抖平滑',
   'settings.input.palmRejection': '书写防误触',
   'settings.input.palmRejectionDesc': '检测到触控笔后自动启用，将单指触摸转为平移画布以防手掌误触',
