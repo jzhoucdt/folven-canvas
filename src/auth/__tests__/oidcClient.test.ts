@@ -86,6 +86,7 @@ describe('OIDC', () => {
     const modal = () => createElement(CloudAuthModal, { onClose: vi.fn(), onSuccess: vi.fn() });
     const view = render(modal());
     await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(request).toHaveBeenCalledWith(window.location.origin + '/api/auth/oidc/config', expect.objectContaining({ method: 'GET' }));
     expect(screen.getByRole('button', { name: /OIDC/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('radio', { name: '邮箱密码' }));
     expect(screen.getByLabelText('密码')).toBeTruthy();
@@ -125,5 +126,34 @@ describe('OIDC', () => {
     expect(assertAccount).toHaveBeenCalledBefore(save);
     expect(save).toHaveBeenCalledWith({ syncEnabled: true, serverUrl: base, authToken: 'session', accountId: 'account', syncMode: 'cloud' });
     expect(window.location.href).toBe(window.location.origin + '/');
+  });
+
+  it('reports blocked sessionStorage during authorize and callback reads', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    await expect(startOidcAuthorize(base, redirectUri)).rejects.toThrow(/会话存储/);
+    setItemSpy.mockRestore();
+
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    expect(() => consumeOidcRedirect(new URL(redirectUri + '?code=code&state=request-id'), 'web')).toThrow(/会话存储/);
+    getItemSpy.mockRestore();
+  });
+
+  it('does not fail a verified callback when sessionStorage cleanup is blocked', async () => {
+    const redirectUri = resolveOidcRedirectUri('web');
+    request.mockResolvedValueOnce(Response.json(authorization));
+    await startOidcAuthorize(base, redirectUri);
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Blocked cleanup', 'SecurityError');
+    });
+    const result = consumeOidcRedirect(new URL(redirectUri + '?code=code&state=request-id'), 'web');
+    expect(result.serverUrl).toBe(base);
+    expect(result.payload.codeVerifier).toBe(authorization.codeVerifier);
+    removeItemSpy.mockRestore();
   });
 });

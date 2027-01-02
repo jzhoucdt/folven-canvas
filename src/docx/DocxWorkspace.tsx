@@ -1,12 +1,14 @@
 import { BookOpen, LoaderCircle } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { InkCanvas } from '../canvas/InkCanvas';
+import { useI18n } from '../i18n';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
 import { documentViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta } from '../canvas/wheelRouter';
 import { CompanionScratchpad, ScratchpadExpandTab } from '../components/CompanionScratchpad';
+import { DocumentErrorCard } from '../components/DocumentErrorCard';
 import { createScratchpadCameraMemory } from '../components/scratchpadCamera';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import { convertDocx, DOCX_PAGE_HEIGHT, DOCX_PAGE_WIDTH, type ConvertedDocx } from '../engine/docxConverter';
@@ -41,6 +43,8 @@ interface DocxWorkspaceProps {
   onPageChange?: (page: number) => void;
   onClipSource?: (docId: string, page: number) => void;
   resolveClipTarget?: (docId: string, page: number) => CanvasTargetId;
+  onRetry?: () => void;
+  onRelink?: () => void;
 }
 
 const pageGap = 42;
@@ -66,9 +70,13 @@ function readDocument(source: DocxSource): Promise<ConvertedDocx> {
   return converted;
 }
 
-export function DocxWorkspace({ source, isFocusedPane = true, ...props }: DocxWorkspaceProps) {
+export function DocxWorkspace({ source, isFocusedPane = true, onRetry, onRelink, ...props }: DocxWorkspaceProps) {
+  const { t } = useI18n();
   const [load, setLoad] = useState<{ source: DocxSource; document?: ConvertedDocx; error?: boolean } | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retryCount intentionally re-triggers DOCX conversion.
   useEffect(() => {
+    setLoad(null);
     if (!source) return;
     let active = true;
     void readDocument(source).then((document) => {
@@ -77,7 +85,7 @@ export function DocxWorkspace({ source, isFocusedPane = true, ...props }: DocxWo
       if (active) setLoad({ source, error: true });
     });
     return () => { active = false; };
-  }, [source]);
+  }, [source, retryCount]);
 
   useEffect(() => {
     if (!source || !isFocusedPane) return;
@@ -85,19 +93,28 @@ export function DocxWorkspace({ source, isFocusedPane = true, ...props }: DocxWo
     if (state.activePdfDocId !== source.id) state.setActivePdf(source.name, source.id);
   }, [source, isFocusedPane]);
 
+  const handleRetry = useCallback(() => {
+    setLoad(null);
+    setRetryCount((count) => count + 1);
+    onRetry?.();
+  }, [onRetry]);
+
   const current = load?.source === source ? load : null;
   if (source && current?.document) {
     return <DocxDocumentViewport key={source.id} source={source} document={current.document} isFocusedPane={isFocusedPane} {...props} />;
   }
   return <div className="pdf-empty">
     {source && !current?.error
-      ? <div className="pdf-empty-mark" role="status" aria-label="正在打开 DOCX"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} /></div>
-      : <div className="pdf-empty-body">
-        <div className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></div>
-        <h1>DOCX 精读</h1>
-        <p role={current?.error ? 'alert' : undefined}>
-          {current?.error ? '无法打开 DOCX，请重新选择文件。' : '打开 DOCX 以开始阅读。'}
-        </p>
+      ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label={t('reader.recovery.loadingDocx')}><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+      : current?.error ? <DocumentErrorCard
+        title={t('reader.recovery.docxTitle')}
+        message={t('reader.recovery.docxOpenFailed')}
+        onRetry={handleRetry}
+        onRelink={!props.readOnly ? onRelink : undefined}
+      /> : <div className="pdf-empty-body">
+        <LiquidSurface tier="control" className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
+        <h1>{t('reader.recovery.docxTitle')}</h1>
+        <p>{t('reader.recovery.openDocx')}</p>
       </div>}
   </div>;
 }

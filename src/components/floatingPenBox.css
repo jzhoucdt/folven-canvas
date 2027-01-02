@@ -21,8 +21,41 @@
 .ink-pen-tools > :not(.lg-refract-backdrop) { position: relative; z-index: 1; }
 .ink-capsule-lens { border: 1px solid var(--lg-outer-border); }
 
+.ink-capsule-readout,
+.ink-capsule-wheel-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--ink-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-surface) 82%, transparent);
+  color: var(--ink-text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.ink-capsule-readout { max-width: 136px; margin-inline-end: 2px; }
+.ink-capsule-readout-dot { flex: none; width: 9px; height: 9px; stroke: var(--ink-border); }
+.ink-capsule-readout-text { overflow: hidden; text-overflow: ellipsis; }
+.ink-capsule-wheel-pill {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--ink-border));
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+.ink-capsule-wheel-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ink-capsule-wheel-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 @media (max-width: 480px) {
   :root { --pen-dock-inset: max(12px, env(safe-area-inset-bottom)); }
+  .ink-capsule-wheel-pill > span { display: none; }
 }
 
 /* ── Shared pen UI: selection badge, ink color row, floating panels ───────── */

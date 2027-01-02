@@ -22,6 +22,8 @@ import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { LiquidSelect } from '../ui/glass/LiquidSelect';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { LiquidSwitch } from '../ui/glass/LiquidSwitch';
+import { t } from '../i18n';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { CollaboratorInitial, collaboratorRole } from './CollabPresence';
 import { Dialog } from './Dialog';
 import './shareWorkspaceModal.css';
@@ -227,11 +229,10 @@ function WorkspacePolicyModal(props: ShareWorkspaceModalProps & {
 
   async function copyLink(link: string) {
     if (!link) return;
-    try {
-      await navigator.clipboard.writeText(link);
+    if (await copyTextToClipboard(link)) {
       setCopyState('copied');
       window.setTimeout(() => setCopyState(null), 1800);
-    } catch {
+    } else {
       linkRef?.focus();
       linkRef?.select();
       setCopyState('select');
@@ -331,10 +332,10 @@ function WorkspacePolicyModal(props: ShareWorkspaceModalProps & {
               <input className="ink-glass-input" aria-label="分享链接" ref={setLinkRef} value={shareLink} readOnly
                 onFocus={(event) => event.currentTarget.select()} placeholder="保存分享设置后生成链接" />
               <LiquidPillButton size="sm" variant="prominent" disabled={!linkActive} aria-live="polite" onClick={() => void copyLink(shareLink)}>
-                {copyState === 'copied' ? <><Check size={14} aria-hidden="true" />已复制</> : <><Clipboard size={14} aria-hidden="true" />复制链接</>}
+                {copyState === 'copied' ? <><Check size={14} aria-hidden="true" />{t('topbar.copiedLink')}</> : <><Clipboard size={14} aria-hidden="true" />{t('topbar.copyLink')}</>}
               </LiquidPillButton>
             </div>
-            {copyState === 'select' && <p className="apple-row-desc" role="status">链接已选中，请使用系统复制快捷键。</p>}
+            {copyState === 'select' && <p className="apple-row-desc" role="status">{t('share.copyLinkSelected')}</p>}
           </ShareSection>
 
           <ShareSection title="协作权限控制">
@@ -361,7 +362,7 @@ function WorkspacePolicyModal(props: ShareWorkspaceModalProps & {
               <LiquidSelect<'viewer' | 'editor'> aria-label="邀请角色" size="sm" align="end" value={memberRole}
                 options={[{ value: 'viewer', label: '查看者' }, { value: 'editor', label: '编辑者' }]} onChange={setMemberRole} disabled={busy} />
               <LiquidPillButton type="submit" size="sm" disabled={!contact.trim() || busy}>邀请</LiquidPillButton>
-              <LiquidPillButton type="button" size="sm" disabled={!shareLink} onClick={() => void copyLink(shareLink)}>复制专属邀请链接</LiquidPillButton>
+              <LiquidPillButton type="button" size="sm" disabled={!shareLink} onClick={() => void copyLink(shareLink)}>{t('share.copyInviteLink')}</LiquidPillButton>
             </form>
             <ul className="share-policy-members">
               {policy.members.map((member) => {
@@ -527,11 +528,11 @@ function AclModal(props: ShareWorkspaceModalProps & {
           <input className="ink-glass-input" aria-label="永久链接" ref={linkInput} value={link} readOnly
             onFocus={(event) => event.currentTarget.select()} />
           <LiquidPillButton size="sm" variant="prominent" onClick={() => void copyLink()} aria-live="polite">
-            {copyState === 'copied' ? <><Check size={14} aria-hidden="true" />已复制</>
-              : <><Clipboard size={14} aria-hidden="true" />复制链接</>}
+            {copyState === 'copied' ? <><Check size={14} aria-hidden="true" />{t('topbar.copiedLink')}</>
+              : <><Clipboard size={14} aria-hidden="true" />{t('topbar.copyLink')}</>}
           </LiquidPillButton>
         </div>
-        {copyState === 'select' && <p className="apple-row-desc" role="status">已选中链接，请使用系统复制快捷键。</p>}
+        {copyState === 'select' && <p className="apple-row-desc" role="status">{t('share.copyLinkSelected')}</p>}
         {separate && <p className="apple-row-desc share-acl-override">已单独设置 · <button type="button"
           disabled={busy} onClick={() => inherit(true)}>恢复继承上级</button></p>}
         {expanded && <fieldset className="share-acl-options" disabled={busy}>
@@ -586,10 +587,9 @@ function useCopyLink(link: string) {
   const copyState = copyNotice?.link === link ? copyNotice.state : undefined;
 
   async function copyLink() {
-    try {
-      await navigator.clipboard.writeText(link);
+    if (await copyTextToClipboard(link)) {
       if (linkInput.current?.value === link) setCopyNotice({ link, state: 'copied' });
-    } catch {
+    } else {
       const input = linkInput.current;
       if (!input || input.value !== link) return;
       input.focus();
@@ -887,11 +887,11 @@ function ShareSettings({ share, token, config, linkOrigin, workspaceId, busy, se
           <input ref={linkInput} className="ink-glass-input" aria-label="公开链接" type="text" value={link} spellCheck={false} readOnly
             onFocus={(event) => event.currentTarget.select()} />
           <LiquidPillButton variant="subtle" onClick={() => void copyLink()} disabled={busy}>
-            {copyState === 'copied' ? <><Check size={15} strokeWidth={1.5} aria-hidden="true" />已复制</> : <><Clipboard size={15} strokeWidth={1.5} aria-hidden="true" />复制链接</>}
+            {copyState === 'copied' ? <><Check size={15} strokeWidth={1.5} aria-hidden="true" />{t('topbar.copiedLink')}</> : <><Clipboard size={15} strokeWidth={1.5} aria-hidden="true" />{t('topbar.copyLink')}</>}
           </LiquidPillButton>
         </div> : <div className="apple-row"><p className="apple-row-desc">服务器仅保存链接的加密哈希。此浏览器会话中没有原链接，可以重置链接生成新的访问地址。</p></div>}
-        {copyState === 'select' && <div className="apple-row"><p className="apple-row-desc" role="status">已选中链接，请使用系统复制快捷键。</p></div>}
-        <span className="sr-only" role="status">{copyState === 'copied' && '已复制链接'}</span>
+        {copyState === 'select' && <div className="apple-row"><p className="apple-row-desc" role="status">{t('share.copyLinkSelected')}</p></div>}
+        <span className="sr-only" role="status">{copyState === 'copied' && t('share.linkCopied')}</span>
       </ShareSection>
       <ShareSection title={<><Users size={14} strokeWidth={1.5} aria-hidden="true" />在线协作者 <span className="share-workspace-status">{share.activeCount}</span></>}>
         {share.participants.length ? <ul className="share-workspace-people">{share.participants.map((participant) => <li className="apple-row" key={participant.clientId}>
