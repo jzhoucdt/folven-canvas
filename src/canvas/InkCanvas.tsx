@@ -80,6 +80,7 @@ import { applyModifierSelection, areaSelectionIds, areaSpatialAnchorIds, backgro
 import { BlockQuoteLayer, embedCanvasSelection } from '../blocknote/blockWorkspace';
 import { handlePoint, SelectionBox } from './SelectionBox';
 import type { Handle } from './SelectionBox';
+import { clampCropActionBarTop } from './selectionToolbarPlacement';
 import { clearMaskShapePeek, setMaskShapePeek } from './shapePaint';
 import { computeSelectionProxySpec, drawSelectionProxy, LARGE_SELECTION_PROXY_THRESHOLD, rasterizeSelectionProxy, releaseSelectionProxy,
   shouldUseSelectionProxy } from './selectionProxy';
@@ -4521,7 +4522,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         <polygon points={cropPolygon.map((p) => `${p.x},${p.y}`).join(' ')} className="ink-crop-region" />
       </svg>
       <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="ink-selection-actions"
-        style={{ left: viewport.width / 2, top: Math.max(48, Math.min(...cropCorners.map((p) => p.y)) - 10) }}>
+        style={{ left: viewport.width / 2, top: clampCropActionBarTop(Math.min(...cropCorners.map((p) => p.y)) - 10, viewport.height) }}>
         <button type="button" onClick={applyCrop}>应用裁剪</button>
         <button type="button" onClick={() => setCrop(null)}>取消</button>
       </LiquidSurface>

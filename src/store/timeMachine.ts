@@ -412,9 +412,17 @@ export async function deleteWorkspaceSnapshot(snapshotId: string): Promise<void>
   if (deleted && deleted.kind !== 'auto' && !isBundleSnapshot(deleted)) scheduleWorkspaceDiskSnapshotSync(deleted.workspaceId, true);
 }
 
+export function isCloudSnapshotSyncActive(
+  settings: { syncEnabled: boolean; serverUrl: string; authToken: string },
+  collabMode: 'idle' | 'owner' | 'guest',
+): boolean {
+  return collabMode !== 'guest' && settings.syncEnabled && Boolean(settings.serverUrl.trim()) && Boolean(settings.authToken.trim());
+}
+
 function activeDiskSnapshotConfig(): SyncConfig | undefined {
-  const { syncEnabled, serverUrl, authToken, accountId } = useInkStore.getState().workspaceSettings;
-  if (useCollabStore.getState().mode === 'guest' || !syncEnabled || !serverUrl.trim() || !authToken.trim()) return;
+  const settings = useInkStore.getState().workspaceSettings;
+  if (!isCloudSnapshotSyncActive(settings, useCollabStore.getState().mode)) return;
+  const { serverUrl, authToken, accountId } = settings;
   return { serverUrl, authToken, accountId };
 }
 
