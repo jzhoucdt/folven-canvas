@@ -445,6 +445,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   const workspaceId = linkContext?.workspaceId;
   const targetPrefix = `pdf-page:${source.id}:`;
   const roomConnected = useCollabStore((state) => state.workspaceId === workspaceId && state.connectionStatus === 'connected');
+  const broadcastFocused = useCollabStore((state) => state.presentationMode && state.selfClientId && state.presenterClientId === state.selfClientId &&
+    state.stagePinnedPaneId ? state.stagePinnedPaneId === paneId : isFocusedPane);
   const follow = useCollabStore((state) => state.workspaceId === workspaceId &&
     state.followedViewport?.activeTargetId.startsWith(targetPrefix) ? state.followedViewport : null);
   const focused = useRef(isFocusedPane);
@@ -801,24 +803,26 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
 
   useEffect(() => {
     const element = pane.current;
-    if (!element || !roomConnected || !isFocusedPane || follow || liveMarginRef.current !== null) return;
+    if (!element || !roomConnected || !broadcastFocused || follow || liveMarginRef.current !== null) return;
     const index = currentPage - 1;
     const page = pages[index];
     const frame = layout.frames[index];
     if (!page || !frame || element.clientWidth <= 0 || element.clientHeight <= 0) return;
     publishRoomViewport(workspaceId, `pdf-page:${source.id}:${page.id}`, {
       paneId,
+      signalTier: 'medium',
       ...documentViewport(element.scrollLeft, element.scrollTop, element.clientWidth, element.clientHeight, zoom,
         frame, Math.max(layout.width, element.clientWidth)),
     }, index + 1);
-  }, [currentPage, follow, isFocusedPane, layout, pages, paneId, roomConnected, scroll, source.id, workspaceId, zoom]);
+  }, [broadcastFocused, currentPage, follow, layout, pages, paneId, roomConnected, scroll, source.id, workspaceId, zoom]);
 
   useEffect(() => {
     if (!workspaceId) return;
-    return registerLiveViewportCapturer(() => {
+    return registerLiveViewportCapturer((requestedPaneId) => {
       const element = pane.current;
       const room = useCollabStore.getState();
-      if (!element || !isFocusedPane || room.workspaceId !== workspaceId || element.clientWidth <= 0 || element.clientHeight <= 0) return null;
+      if (!element || (requestedPaneId ? paneId !== requestedPaneId : !isFocusedPane) || room.workspaceId !== workspaceId ||
+        element.clientWidth <= 0 || element.clientHeight <= 0) return null;
       const index = Math.max(0, Math.min(pages.length - 1, currentPage - 1));
       const page = pages[index];
       const frame = layout.frames[index];

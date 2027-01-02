@@ -11,6 +11,44 @@
   inset: 0;
 }
 
+.collab-safe-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 18;
+  overflow: hidden;
+  contain: strict;
+  pointer-events: none;
+  --safe-frame-dim: rgba(15, 23, 42, 0.05);
+  --safe-frame-edge: rgba(15, 23, 42, 0.22);
+}
+
+.collab-safe-frame[data-dark-paper] {
+  --safe-frame-dim: rgba(0, 0, 0, 0.12);
+  --safe-frame-edge: rgba(255, 255, 255, 0.32);
+}
+
+.collab-safe-frame-band,
+.collab-safe-frame-edge {
+  position: absolute;
+  inset: 0;
+  transform-origin: top left;
+}
+
+.collab-safe-frame-band { background: var(--safe-frame-dim); }
+.collab-safe-frame-edge { background: var(--safe-frame-edge); }
+
+.collab-safe-frame-badge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.74);
+  color: white;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
 .collab-ink polyline {
   fill: none;
   stroke-linecap: round;

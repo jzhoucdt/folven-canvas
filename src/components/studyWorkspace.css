@@ -67,6 +67,53 @@
 
 .study-workspace-stage { display: flex; }
 
+.collab-director-workspace {
+  position: absolute;
+  inset: 64px 0 0;
+  display: flex;
+  flex-direction: column;
+  --study-pane-chrome-top: 0px;
+}
+
+.shared-app .collab-director-workspace { inset-block-start: 46px; }
+
+.collab-director-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.collab-director-stage > .study-dock-frame { inset-inline: 0; }
+
+.collab-director-divider {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  height: 18px;
+  transform: translateY(-50%);
+  touch-action: none;
+  cursor: row-resize;
+}
+
+.collab-director-divider::before {
+  position: absolute;
+  inset-inline: 0;
+  height: 1px;
+  background: var(--ink-border);
+  content: '';
+}
+
+.collab-director-divider > span {
+  z-index: 1;
+  width: 32px;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--ink-text-secondary);
+}
+
 .collab-follow-border {
   position: absolute;
   inset: 0;

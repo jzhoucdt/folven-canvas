@@ -1,6 +1,8 @@
 import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Expand, LayoutGrid, Link2, Minus, Plus, X } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEventHandler, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, resolveDirectorStagePanes, returnToPresenter, selectManualDirectorPane,
+  setDirectorLayoutMode, setDirectorSplitRatio } from '../canvas/autoDirector';
 import { isEditing, useCanvasSurfaceCommands, useWritingState } from '../canvas/canvasInteraction';
 import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
 import { collabStyle } from './CollabPresence';
@@ -13,7 +15,7 @@ import type { PdfSource } from '../pdf/PdfWorkspace';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import { popOutDockTab, poppedOutTabOwnsAnchor, recallPoppedOutTab, routeAnchorToPopout, usePoppedOutTabs } from '../runtime/popoutTabs';
 import { focusMainWindow, focusPopoutWindow } from '../runtime/windowManager';
-import { getGuestShareAuthHeaders, useCollabStore } from '../store/collabStore';
+import { captureCurrentViewport, getGuestShareAuthHeaders, registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
 import {
   addNamedCanvasToWorkspace, closeDockTab, dropDockResource, focusDockGroup, focusOrOpenDockResource, openDockTarget, openTab, resizeDockSplit, setDockCompanionPin,
   showLibrary, convertQuickPdf, openWorkspaceResourceInNextPane, sameValue, switchWorkspaceVideo, updateDocument, updateReadingState,
@@ -52,6 +54,8 @@ import { AiBatchUndoBanner } from './AiBatchUndoBanner';
 import { CompanionNotesHeader } from './CompanionScratchpad';
 import { DockGroup } from './DockGroup';
 import { DockViewport } from './DockViewport';
+import { CollabDirectorBar } from './CollabDirectorBar';
+import { describeDirectorPane, useCompactCollabDirector } from './useCompactCollabDirector';
 import { PaneErrorBoundary } from './ErrorBoundary';
 import { PaperSettingsPopover } from './PaperSettingsPopover';
 import { SpatialLinkContext, type SpatialLinkContextValue } from './spatialLinkContext';
@@ -639,6 +643,16 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const readOnly = readOnlyProp;
   const browseOnly = readOnly || guest;
   const following = useCollabStore((state) => state.workspaceId === doc.id ? state.followingClientId : null);
+  const roomWorkspaceActive = useCollabStore((state) => state.workspaceId === doc.id && state.connectionStatus !== 'disconnected' && state.connectionStatus !== 'closed');
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const director = useCompactCollabDirector({ workspace: workspaceRef, workspaceId: doc.id, peerId: following,
+    enabled: !popout, config, documents });
+  const directorStage = director.active ? resolveDirectorStagePanes(director.state) : null;
+  const directorGroup = (paneId: string | null | undefined) => director.groups.find(({ info }) => info.paneId === paneId)?.group;
+  const directorPrimary = directorGroup(directorStage?.primaryPaneId);
+  const directorTop = directorGroup(directorStage?.topPaneId) ?? directorPrimary;
+  const directorBottom = directorGroup(directorStage?.bottomPaneId);
+  const directorSplit = Boolean(directorTop && directorBottom);
   const followColor = useCollabStore((state) => state.participants.find((peer) => peer.clientId === following)?.color);
   const pauseFollow = useCollabStore((state) => state.pauseFollow);
   const pendingHandoff = useInkStore((state) => guest ? null : state.pendingRemoteHandoff);
@@ -653,7 +667,14 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   const { getActiveTarget, setActiveTarget, notify, revealSearchResult, getCanvasCenter, getCanvasCamera, fitCanvas, zoomCanvas } = useCanvasSurfaceCommands();
   const externalTabs = usePoppedOutTabs(doc.id);
   const poppedOutTabs = allowedResourceIds == null ? externalTabs : externalTabs.filter(({ tab }) => resourceForDockTab(tab, config));
-  const visiblePanes = useMemo(() => getVisiblePanes(config), [config]);
+  const visiblePanes = useMemo(() => {
+    if (!directorTop) return getVisiblePanes(config);
+    return [directorTop, directorBottom].flatMap((group) => {
+      const tab = group?.tabs.find(({ id }) => id === group.activeTabId);
+      const resource = tab && resourceForDockTab(tab, config);
+      return group && resource ? [{ paneId: group.id, resourceId: resource.id }] : [];
+    });
+  }, [config, directorBottom, directorTop]);
 
   const [organizerPanes, setOrganizerPanes] = useState<Set<string>>(() => new Set());
   const [externalDriveOpen, setExternalDriveOpen] = useState(false);
@@ -683,6 +704,35 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
   blobsRef.current = blobs;
   const latest = useRef({ config, documents, currentPageByDoc });
   latest.current = { config, documents, currentPageByDoc };
+
+  const workspacePanes = useMemo(() => listAllGroups(config.dockRoot)
+    .map((group) => describeDirectorPane(group, config)).filter((pane) => pane !== null), [config]);
+  useEffect(() => {
+    if (!roomWorkspaceActive || popout) return;
+    return registerLiveViewportCapturer((paneId) => {
+      const room = useCollabStore.getState();
+      if (room.workspaceId !== doc.id || !paneId) return null;
+      const { config, documents, currentPageByDoc } = latest.current;
+      const group = findGroup(config.dockRoot, paneId);
+      const tab = group?.tabs.find(({ id }) => id === group.activeTabId);
+      if (!tab) return null;
+      const activeTargetId = resolveDockTabTargetId(tab, config, documents, currentPageByDoc) ?? `doc:${doc.id}`;
+      return { activeTargetId, viewport: { x: 0, y: 0, zoom: 1, paneId } };
+    }, true);
+  }, [doc.id, popout, roomWorkspaceActive]);
+
+  useEffect(() => {
+    if (!roomWorkspaceActive || popout) return;
+    const room = useCollabStore.getState();
+    const active = workspacePanes.find(({ paneId }) => paneId === config.activeGroupId) ?? null;
+    const focusChanged = room.presenterActivePane?.paneId !== active?.paneId || room.presenterActivePane?.tabId !== active?.tabId;
+    const openChanged = !sameValue(room.presenterOpenPanes, workspacePanes);
+    if (focusChanged || openChanged) room.setLocalWorkspacePanes(active, workspacePanes);
+    if (!room.presentationMode || !room.selfClientId || room.presenterClientId !== room.selfClientId) return;
+    if (room.stagePinnedPaneId && !workspacePanes.some(({ paneId }) => paneId === room.stagePinnedPaneId)) room.setStagePinnedPaneId(null);
+    else if (!room.stagePinnedPaneId && focusChanged) captureCurrentViewport('strong');
+    else if (openChanged) captureCurrentViewport('weak');
+  }, [config.activeGroupId, popout, roomWorkspaceActive, workspacePanes]);
 
   const updateBlob = useCallback((docId: string, entry: ResourceBlob) => {
     setBlobs((prev) => { const next = new Map(prev); next.set(docId, entry); return next; });
@@ -851,11 +901,11 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
     if (current.activeGroupId !== paneId) void focusDockGroup(doc.id, paneId);
   }, [doc.id, setActiveTarget]);
 
-  const focusedGroup = findGroup(config.dockRoot, config.activeGroupId);
+  const focusedGroup = directorPrimary ?? findGroup(config.dockRoot, config.activeGroupId);
   const focusedTab = focusedGroup?.tabs.find(({ id }) => id === focusedGroup.activeTabId);
   const focusedReader = (focusedTab?.kind === 'pdf' || focusedTab?.kind === 'docx')
     ? documents.find(({ id }) => id === focusedTab.docId) : undefined;
-  const panePage = panePages[config.activeGroupId];
+  const panePage = panePages[focusedGroup?.id ?? config.activeGroupId];
   const readerPage = focusedReader && panePage?.docId === focusedReader.id ? panePage.page : undefined;
   const focusedTarget = focusedTab && resolveDockTabTargetId(focusedTab, config, documents,
     focusedReader && readerPage ? { [focusedReader.id]: readerPage } : currentPageByDoc);
@@ -1273,7 +1323,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
 
   const renderGroup = (group: DockTabGroupNode, isLowerPane = false) => {
     const active = group.tabs.find(({ id }) => id === group.activeTabId);
-    const focused = config.activeGroupId === group.id;
+    const focused = (directorPrimary?.id ?? config.activeGroupId) === group.id;
     const resource = active && resourceForDockTab(active, config);
     const paneDoc = active?.kind === 'pdf' || active?.kind === 'docx' ? documents.find(({ id }) => id === active.docId) : undefined;
     const canvasTarget = active && !paneDoc ? resolveDockTabTargetId(active, config, documents, currentPageByDoc) ?? undefined : undefined;
@@ -1380,7 +1430,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
 
   return <WorkspaceSyncProvider machine={machine}><SpatialLinkContext value={linkContext}>
     {allowedResourceIds == null && <WorkspaceCoverSync key={doc.id} config={config} documents={documents} currentPageByDoc={currentPageByDoc} />}
-    <div className={popout ? 'study-workspace ink-popout-workspace' : 'study-workspace'} data-linking={linkingDraft ? 'true' : undefined} data-following={following ? 'true' : undefined}
+    <div ref={workspaceRef} className={popout ? 'study-workspace ink-popout-workspace' : 'study-workspace'} data-linking={linkingDraft ? 'true' : undefined} data-following={following ? 'true' : undefined}
       data-time-machine-open={timeMachineOpen ? 'true' : undefined}
       onDragOver={(event) => {
         if (!restoring && !browseOnly && onImportFolders && hasWorkspaceFileDrag(event.dataTransfer)) event.preventDefault();
@@ -1395,8 +1445,8 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
       }}>
       {following && <>
         <div data-testid="follow-border" className="collab-follow-border" aria-hidden="true" style={collabStyle(followColor)} />
-        <FollowDockTarget workspaceId={doc.id} peerId={following} workspaceDocIds={workspaceDocIds}
-          focusedTarget={focusedTarget} readerId={focusedReader?.id} />
+        {!director.active && <FollowDockTarget workspaceId={doc.id} peerId={following} workspaceDocIds={workspaceDocIds}
+          focusedTarget={focusedTarget} readerId={focusedReader?.id} />}
       </>}
       {popout && focusedGroup ? renderGroup(focusedGroup) : <div className="study-workspace-stage">
         <div className="study-workspace-panes" inert={restoring}>
@@ -1404,7 +1454,40 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
             allowExternalFolderManagement={!guest && !readOnly}
             allowedResourceIds={allowedResourceIds} onAttachFiles={onAttachFiles} onImportFolders={onImportFolders}
             onOpenExternalDrive={!guest && !readOnly ? () => setExternalDriveOpen(true) : undefined} onError={notify} />}
-          {config.mode === 'quick-pdf' && !guest && focusedGroup ? renderGroup(focusedGroup)
+          {director.active && directorTop ? <div className="collab-director-workspace">
+            <CollabDirectorBar state={director.state}
+              onSelectPane={(paneId) => director.update((state) => selectManualDirectorPane(state, paneId))}
+              onReturnToPresenter={() => director.update(returnToPresenter)}
+              onToggleSplit={() => director.update((state) => setDirectorLayoutMode(state, state.layoutMode === 'single' ? 'split-1-1' : 'single'))} />
+            <div className="collab-director-stage" data-testid={directorSplit ? 'director-split-stage' : 'director-single-stage'}>
+              <div key={directorTop.id} className="study-dock-frame" style={{ top: 0, height: directorSplit ? `${director.state.splitRatio * 100}%` : '100%' }}>
+                {renderGroup(directorTop)}
+              </div>
+              {directorSplit && directorBottom && <div key={directorBottom.id} className="study-dock-frame"
+                style={{ bottom: 0, height: `${(1 - director.state.splitRatio) * 100}%` }}>
+                {renderGroup(directorBottom, true)}
+              </div>}
+              {directorSplit && <div className="collab-director-divider" data-testid="director-split-divider" role="separator"
+                tabIndex={0} aria-label="调整上下窗格" aria-orientation="horizontal"
+                aria-valuemin={MIN_SPLIT_RATIO * 100} aria-valuemax={MAX_SPLIT_RATIO * 100} aria-valuenow={Math.round(director.state.splitRatio * 100)}
+                style={{ top: `${director.state.splitRatio * 100}%` }}
+                onPointerDown={(event) => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); }}
+                onPointerMove={(event) => {
+                  if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                  const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
+                  if (bounds?.height) director.update((state) => setDirectorSplitRatio(state, (event.clientY - bounds.top) / bounds.height));
+                }}
+                onDoubleClick={() => director.update((state) => setDirectorLayoutMode(state, 'single'))}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') director.update((state) => setDirectorLayoutMode(state, 'single'));
+                  else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+                    event.preventDefault();
+                    const delta = event.key === 'ArrowUp' ? -.05 : .05;
+                    director.update((state) => setDirectorSplitRatio(state, state.splitRatio + delta));
+                  }
+                }}><span aria-hidden="true" /></div>}
+            </div>
+          </div> : config.mode === 'quick-pdf' && !guest && focusedGroup ? renderGroup(focusedGroup)
             : config.resources.length === 0 ? <div className="study-pane-status study-empty-workspace">
             <h2>当前工作区暂无资料或画布</h2>
             {!browseOnly && <div className="flex flex-wrap justify-center gap-2">

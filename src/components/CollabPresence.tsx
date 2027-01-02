@@ -1,5 +1,6 @@
 import { Eye, Presentation, X } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
+import { isSmallScreenScale, type SafeFrameAspect } from '../canvas/collabViewportSync';
 import { captureCurrentViewport, getCollabRoomClient, useCollabStore } from '../store/collabStore';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import type { CollabParticipant } from '../sync/collabClient';
@@ -158,6 +159,14 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
   const stopPresentation = useCollabStore((state) => state.stopPresentation);
   const detachPresentation = useCollabStore((state) => state.detachPresentation);
   const rejoinPresentation = useCollabStore((state) => state.rejoinPresentation);
+  const safeFrameEnabled = useCollabStore((state) => state.safeFrameEnabled);
+  const safeFrameAspect = useCollabStore((state) => state.safeFrameAspect);
+  const stagePinnedPaneId = useCollabStore((state) => state.stagePinnedPaneId);
+  const presenterActivePane = useCollabStore((state) => state.presenterActivePane);
+  const followerScales = useCollabStore((state) => state.followerScalesByClient);
+  const followCameraMode = useCollabStore((state) => state.followCameraMode);
+  const setFollowCameraMode = useCollabStore((state) => state.setFollowCameraMode);
+  const setStagePinnedPaneId = useCollabStore((state) => state.setStagePinnedPaneId);
   useEffect(() => {
     if (!spotlight || !active) return;
     const timer = setTimeout(() => {
@@ -177,6 +186,11 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
   const followingIds = new Set(followingPeers.map((peer) => peer.clientId));
   const freePeers = otherPeers.filter((peer) => !followingIds.has(peer.clientId));
   const followerCount = Math.max(followers.length, followingPeers.length);
+  const smartFocus = followCameraMode === 'smart-focus';
+  const followModeToggle = <button type="button" data-testid="follow-mode-toggle" data-mode={followCameraMode}
+    aria-pressed={smartFocus} onClick={() => setFollowCameraMode(smartFocus ? 'contain' : 'smart-focus')}>
+    {smartFocus ? '追笔尖' : '看全局'}
+  </button>;
 
   if (!active || (!followed && !spotlight && !followerCount && !isSelfPresenting && !isGuestInPresentation)) return null;
 
@@ -191,6 +205,7 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
       <span className="collab-follow-label">
         {presentationDetached ? `${presenterTitle}正在演示 · 自由浏览中` : `${presenterTitle}正在演示 · 视角已同步`}
       </span>
+      {!presentationDetached && followModeToggle}
       {presentationDetached
         ? <button type="button" data-testid="presentation-rejoin" onClick={rejoinPresentation}>回到演示</button>
         : <button type="button" data-testid="presentation-detach" onClick={detachPresentation}>暂时自由浏览</button>}
@@ -199,6 +214,7 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
       data-testid="follow-pill" data-paused={paused} style={collabStyle(followed.color)}>
       <CollaboratorAvatar participant={followed} size={20} ring="following" />
       <span className="collab-follow-label" title={label}>{label}</span>
+      {followModeToggle}
       {paused && <button type="button" data-testid="follow-resume" onClick={resumeFollow}
         title={`回到 ${followed.nickname} 视角`}>回到 <span className="collab-follow-label">{followed.nickname}</span> 视角</button>}
       <button type="button" data-testid="follow-exit" onClick={() => setFollowingId(null)} aria-label="退出跟随" title="退出跟随">
@@ -216,6 +232,25 @@ export function CollabFollowStatus({ workspaceId }: { workspaceId: string }) {
       <span className="collab-live-dot" aria-hidden="true" />
       <span className="collab-follow-label">演示模式中</span>
       <FollowerStatusPopover followingPeers={followingPeers} freePeers={freePeers} />
+      <select data-testid="safe-frame-aspect-toggle" aria-label="安全构图比例"
+        value={safeFrameEnabled ? safeFrameAspect : 'off'} onChange={(event) => {
+          const { setSafeFrameAspect, setSafeFrameEnabled } = useCollabStore.getState();
+          const value = event.currentTarget.value;
+          if (value !== 'off') setSafeFrameAspect(value as SafeFrameAspect);
+          setSafeFrameEnabled(value !== 'off');
+        }}>
+        <option value="16:10">16:10</option>
+        <option value="4:3">4:3</option>
+        <option value="auto-min-aspect">自适应</option>
+        <option value="off">关闭安全框</option>
+      </select>
+      <button type="button" data-testid="stage-pin-toggle" aria-pressed={Boolean(stagePinnedPaneId)}
+        disabled={!stagePinnedPaneId && !presenterActivePane}
+        onClick={() => setStagePinnedPaneId(stagePinnedPaneId ? null : presenterActivePane?.paneId ?? null)}>
+        {stagePinnedPaneId ? '已锁定窗格' : '锁定演示窗格'}
+      </button>
+      {followingPeers.some((peer) => isSmallScreenScale(followerScales[peer.clientId])) &&
+        <span className="collab-small-screen-hint" data-testid="small-screen-viewer-hint">当前有小屏观众</span>}
       <button type="button" data-testid="presentation-stop" onClick={stopPresentation}>结束演示</button>
     </LiquidSurface>}
     {!isSelfPresenting && followerCount > 0 && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
