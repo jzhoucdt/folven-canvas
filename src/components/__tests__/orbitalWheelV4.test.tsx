@@ -199,7 +199,9 @@ describe('orbital wheel geometry', () => {
   });
 
   it('retains optical surfaces during writing and lets ink through every gap', () => {
-    for (const styles of [wheelStyles, popoverStyles]) {
+    const collapsedRibbon = /\.orb-plane\[data-ribbon-expanded="false"\]\s*>\s*\.orb-ribbon-backdrop\s*\{[^}]*\}/;
+    expect(wheelStyles.match(collapsedRibbon)?.[0]).toMatch(/backdrop-filter:\s*none/);
+    for (const styles of [wheelStyles.replace(collapsedRibbon, ''), popoverStyles]) {
       expect(styles).not.toMatch(/backdrop-filter\s*:\s*none|\.lg-refract-backdrop[^{}]*\{[^}]*(?:display:\s*none|visibility:\s*hidden|opacity:\s*0\b)/i);
       for (const rule of styles.matchAll(/[^{}]*(?:is-writing|data-ink-lock|is-dragging|is-scrolling|is-syncing)[^{}]*\{([^}]*)\}/g)) {
         expect(rule[1]).not.toMatch(/opacity|background|filter|visibility|display/);

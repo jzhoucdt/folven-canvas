@@ -1,7 +1,8 @@
 import { ArrowRight, BookOpen, FileUp, Grid2X2, LoaderCircle } from 'lucide-react';
 import { ClipModeBanner, addDocumentClip } from '../components/DocumentClip';
 import type { PDFDataRangeTransport, PDFDocumentProxy } from 'pdfjs-dist';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
@@ -378,6 +379,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     onSpatialLinkJump?: (link: import('../types/ink').SpatialLink, remoteAnchor: import('../types/ink').SpatialAnchor) => void;
     onPdfLinkRegion?: (anchor: import('../types/ink').SpatialAnchor) => void;
   }) {
+  const paneOffscreen = useContext(CanvasPaneOffscreenContext);
   const marginPx = useInkStore((state) => effectiveMarginPx(readingState, state.pdfMarginPx));
   const wheelZoomSensitivity = useInkStore((state) => state.workspaceSettings.wheelZoomSensitivity);
   const scratchpadOpen = useInkStore((state) => !embeddedInMultiPane && state.scratchpadOpen);
@@ -1304,7 +1306,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
             const visible = scroll.height > 0
               ? viewportFrame.top + viewportFrame.height > scroll.top && viewportFrame.top < scroll.top + scroll.height
               : isActive;
-            const rasterPriority = !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
+            const rasterPriority = paneOffscreen ? PdfRasterPriority.Background
+              : !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
               : isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.FocusedPane;
             return <PdfPageFrame key={orderedPage.id} pdf={loaded.pdf} docId={source.id} sourceSha={source.sha256} pageNumber={pageNumber} orderedPage={orderedPage} frame={frame}
               scrollViewport={scroll} layoutWidth={layout.width}

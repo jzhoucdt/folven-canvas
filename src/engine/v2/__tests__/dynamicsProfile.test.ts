@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { BrushPreset, StrokePoint } from "../../../types/ink";
-import { buildDynamicsProfile } from "../dynamicsProfile";
+import { buildDynamicsProfile, type DynamicsCheckpoint } from "../dynamicsProfile";
 import { buildEllipticalNibOutline } from "../ellipticalNibOutline";
 import { PX_PER_MM, V2_BRUSH_PROFILES } from "../profiles";
-import type { ModeledSample } from "../types";
+import { StrokeModelerV2 } from "../strokeModeler";
+import type { ModeledSample, V2BuildOptions, V2OutlineSample } from "../types";
 
 const fountain: BrushPreset = {
 	id: "fountain",
@@ -187,4 +188,52 @@ describe("v2 width dynamics", () => {
 		expect(stop.flickStrength).toBe(0);
 		expect(stop.taperLength).toBe(0);
 	});
+});
+
+describe("incremental V2 dynamics", () => {
+	const inputs = [
+		{ pointerType: "pen" },
+		{ pointerType: "mouse" },
+		{ pointerType: "pen", simulatePressure: true },
+		{ pointerType: "mouse", simulatePressure: false },
+	] as const satisfies readonly V2BuildOptions[];
+
+	it.each(["fountain", "gel", "ballpoint"] as const)(
+		"matches full %s dynamics exactly at repeated checkpoints, including the lift",
+		(kind) => {
+			const brush = { ...fountain, kind };
+			const profile = V2_BRUSH_PROFILES[kind];
+			const real = Array.from({ length: 68 }, (_, index) => ({
+				...sample(index * 1.5 + index ** 2 * 0.005, Math.floor(index / 3) * 15,
+					index < 15 ? 0.5 : index < 60 ? 0.65 + 0.2 * Math.sin(index / 7) : (67 - index) / 18),
+				y: Math.sin(index / 9) * 5,
+			}));
+			for (const options of inputs) {
+				const modeler = new StrokeModelerV2(brush, profile);
+				const stable: V2OutlineSample[] = [];
+				const continuation: { checkpoint?: DynamicsCheckpoint; frozenCount: number } = { frozenCount: 0 };
+				const check = (modeled: readonly ModeledSample[], frozenCount: number) => {
+					const from = continuation.checkpoint?.count ?? 0;
+					continuation.frozenCount = frozenCount;
+					const next = buildDynamicsProfile(modeled.slice(from), brush, profile, 1.27, options, continuation);
+					const full = buildDynamicsProfile(modeled, brush, profile, 1.27, options);
+					expect({ ...next, samples: stable.concat(next.samples) }).toStrictEqual(full);
+					expect(continuation.checkpoint?.count ?? 0).toBe(frozenCount);
+					stable.push(...next.samples.slice(0, frozenCount - from));
+				};
+				for (let index = 0; index < real.length; index++) {
+					modeler.feed(real[index]);
+					const frozen = Math.max(stable.length, modeler.getFrozenCount() - index % 5);
+					check(modeler.getPreviewSamples(), frozen);
+				}
+				const final = modeler.finish();
+				const contacts = modeler.getFrozenCount();
+				expect(final.length).toBeGreaterThan(contacts + 1);
+				check(final, contacts);
+				check(final, contacts + 1);
+				check(final, final.length);
+				check(final, final.length);
+			}
+		},
+	);
 });

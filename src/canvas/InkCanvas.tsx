@@ -90,6 +90,8 @@ import type { HeldStylusButton } from './stylusButtons';
 import { InkTileCache, registerTileCache, setTileCacheVisibility } from './tileCache';
 import { cullCanvasObjects } from './objectCulling';
 import { CanvasPaneOffscreenContext } from './canvasPaneVisibility';
+import { markCameraActivity } from '../runtime/interactionActivity';
+import { createSlowInteractionDetector } from '../runtime/slowInteraction';
 import { beginSelectionWheelEdit, computeWheelZoomScale, endSelectionWheelEdit, getLastPointerState, normalizeWheelDelta,
   resolveZoomAnchor, ROUTED_WHEEL_EVENT, type PointerPosition, type WheelInput } from './wheelRouter';
 import './inkCanvas.css';
@@ -677,6 +679,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (liftGhostUrl && !liftGhostExiting && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
   }, [liftGhostUrl, liftGhostExiting]);
   const pointerId = useRef<number | null>(null);
+  const activePointerDownButtons = useRef(0);
+  const recoverOrphanedPointerRef = useRef<(cancel?: boolean, hideNib?: boolean) => void>(() => {});
   const activeTouchPoint = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
   const lassoOwner = useRef(Symbol(targetId)).current;
   const selectionTracking = useRef<AbortController | null>(null);
@@ -701,10 +705,38 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       stopSelectionTracking();
       void endPointerDragPreview();
     };
+    const onBlur = () => {
+      cancel();
+      if (pointerId.current !== null && gesture.current?.kind !== 'select') {
+        recoverOrphanedPointerRef.current(false, true);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) return;
+      cancel();
+      if (pointerId.current !== null && gesture.current?.kind !== 'select') {
+        recoverOrphanedPointerRef.current(false, true);
+      }
+    };
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      if (pointerId.current === null || pointerId.current !== event.pointerId) return;
+      if (gesture.current?.kind === 'select' || pointerDragSessionRef.current) return;
+      if (event.target instanceof Node && root.current?.contains(event.target)) return;
+      recoverOrphanedPointerRef.current(event.type === 'pointercancel', event.type === 'pointercancel');
+    };
     const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') cancel(); };
-    window.addEventListener('blur', cancel);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pointerup', onWindowPointerEnd, true);
+    window.addEventListener('pointercancel', onWindowPointerEnd, true);
     window.addEventListener('keydown', onEscape);
-    return () => { window.removeEventListener('blur', cancel); window.removeEventListener('keydown', onEscape); };
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pointerup', onWindowPointerEnd, true);
+      window.removeEventListener('pointercancel', onWindowPointerEnd, true);
+      window.removeEventListener('keydown', onEscape);
+    };
   }, [stopSelectionTracking, dismissLiftGhost]);
   const lastPointer = useRef<Point | null>(null);
   const lastCanvasPointer = useRef<{ id: number; type: string; x: number; y: number; time: number; moved: boolean; maskId?: string } | null>(null);
@@ -1311,6 +1343,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     commitPendingCameraRef.current(includeLocalState);
   }, []);
 
+  const [recordInteractionFrame] = useState(() => createSlowInteractionDetector());
   const updateCamera = useCallback((next: Camera, userInitiated: boolean, minimumZoom = .1, immediate = false): void => {
     if (userInitiated) {
       if (isPresentationLocked()) return;
@@ -1318,13 +1351,17 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }
     next = sanitizeCamera(next, minimumZoom);
     if (finite) {
-      if (next.zoom !== liveCamera.current.zoom) onZoomChangeRef.current?.(next.zoom);
+      if (next.zoom !== liveCamera.current.zoom) {
+        markCameraActivity();
+        onZoomChangeRef.current?.(next.zoom);
+      }
       return;
     }
     const previous = liveCamera.current;
     const originChanged = previous.x !== next.x || previous.y !== next.y;
     const zoomChanged = previous.zoom !== next.zoom;
     if (!originChanged && !zoomChanged) return;
+    if (!offscreenRef.current) markCameraActivity();
     liveCamera.current = next;
     const pending = pendingCamera.current;
     pendingCamera.current = {
@@ -1338,12 +1375,15 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       return;
     }
     if (offscreenRef.current || cameraFrame.current) return;
+    const queuedAt = performance.now();
     cameraFrame.current = requestAnimationFrame(() => {
       cameraFrame.current = 0;
       if (offscreenRef.current) return;
+      const interactive = pendingCamera.current?.userInitiated;
       const continuous = !proxyBlocked.current;
       if (!continuous) {
         commitPendingCameraRef.current();
+        if (interactive) recordInteractionFrame('pan', queuedAt, performance.now());
         return;
       }
       const live = liveCamera.current;
@@ -1378,6 +1418,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
       repaintStatic.current?.(live);
       const now = performance.now();
+      if (interactive) recordInteractionFrame('pan', queuedAt, now);
       if (pendingCamera.current?.zoomChanged && now - lastZoomReport.current >= 100) {
         lastZoomReport.current = now;
         reportedZoom.current = live.zoom;
@@ -1392,7 +1433,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         if (rasterChanged) tilesReady();
       }, 120);
     });
-  }, [finite, flushCameraFrame, refreshObjectWorldElements, tilesReady]);
+  }, [finite, flushCameraFrame, recordInteractionFrame, refreshObjectWorldElements, tilesReady]);
 
   const settleCameraFrame = useCallback(() => {
     const rasterChanged = rasterZoom.current !== liveCamera.current.zoom;
@@ -1518,7 +1559,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   function pan(dx: number, dy: number): void {
     if (isPresentationLocked()) return;
     pauseFollowingViewport();
-    if (finite) onPan?.(dx, dy);
+    if (finite) {
+      markCameraActivity();
+      onPan?.(dx, dy);
+    }
     else {
       const old = liveCamera.current;
       updateCamera({ ...old, x: old.x + dx, y: old.y + dy }, true);
@@ -1894,6 +1938,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     if (offscreenRef.current) return;
     activeDirty.current = true;
     if (activeFrame.current) return;
+    let queuedAt = performance.now();
     const frame = (now: number) => {
       activeFrame.current = 0;
       if (offscreenRef.current) return;
@@ -1905,17 +1950,21 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
       paintActive(now);
       const current = gesture.current;
+      if (current?.kind === 'draw' || current?.kind === 'shape' || current?.kind === 'erase') {
+        recordInteractionFrame('write', queuedAt, performance.now());
+      }
       if (import.meta.env.VITE_INKOS_DIAGNOSTICS === '1') recordInkDiagnosticFrame(root.current, now, drawStartedAt);
       if (predicted.current.length) {
         predicted.current = [];
         activeDirty.current = true;
       }
       if (activeDirty.current || laserTrails.current.length || (current?.kind === 'draw' && (current.magnetic?.expiresAt ?? 0) > now)) {
+        queuedAt = performance.now();
         activeFrame.current = requestAnimationFrame(frame);
       }
     };
     activeFrame.current = requestAnimationFrame(frame);
-  }, [liveStrokes, paintActive, paintLive]);
+  }, [liveStrokes, paintActive, paintLive, recordInteractionFrame]);
 
   const abortMathRequest = useCallback((clearIndicator = true) => {
     const request = mathRequest.current;
@@ -3472,6 +3521,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (pen && wasHeld && contact && e.target === root.current && samples.length) begin(e, latest, p, offset, action);
       return;
     }
+    if (activePointerDownButtons.current !== 0 && e.buttons === 0 && e.pointerType !== 'touch' &&
+      current && (current.kind === 'draw' || current.kind === 'shape' || current.kind === 'erase' ||
+        current.kind === 'select' || current.kind === 'transform' || current.kind === 'pan' || current.kind === 'laser')) {
+      up(e, false);
+      return;
+    }
     if (!contact) {
       endPointer(e, event);
       return;
@@ -3493,7 +3548,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       const dx = client.x - current.lastClient.x;
       const dy = client.y - current.lastClient.y;
       panVelocityRef.current.push(dx, dy, performance.now());
-      if (finite) onPan?.(dx, dy);
+      if (finite) pan(dx, dy);
       else updateCamera({ ...liveCamera.current, x: current.startOrigin.x + client.x - current.startClient.x,
         y: current.startOrigin.y + client.y - current.startClient.y }, true);
       current.lastClient = client;
@@ -3592,8 +3647,22 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     scheduleTransform(current.preview);
   }
 
+  function recoverOrphanedPointer(cancel = false, hideNib = false): void {
+    const staleId = pointerId.current;
+    if (staleId === null) return;
+    pointerId.current = null;
+    activePointerDownButtons.current = 0;
+    finish(undefined, cancel);
+    if (hideNib) setNibVisible(false);
+    if (root.current?.hasPointerCapture?.(staleId)) {
+      try { root.current.releasePointerCapture(staleId); } catch { /* ignore stale capture */ }
+    }
+  }
+  recoverOrphanedPointerRef.current = recoverOrphanedPointer;
+
   function endPointer(e: ReactPointerEvent, event: PointerEvent | null, cancel = false): void {
     pointerId.current = null;
+    activePointerDownButtons.current = 0;
     const p = event ? local(event) : null;
     const at = p ? world(p, liveCamera.current) : undefined;
     const current = gesture.current;
@@ -3976,6 +4045,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   const objectsByLayer = useMemo(() => {
     const sameItems = <T,>(a: readonly T[], b: readonly T[]) => a.length === b.length && a.every((item, index) => item === b[index]);
     const groups = new Map<string, Required<InkSelection>>();
+    if (!worldOverscanBounds) return groups;
     const group = (kind: 'notes' | 'pdf' | 'cards', id: LayerId) => {
       const key = `${kind}:${id}`;
       const existing = groups.get(key);
@@ -3984,7 +4054,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       groups.set(key, next);
       return next;
     };
-    const visibleBounds = worldOverscanBounds ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    const visibleBounds = worldOverscanBounds;
     const noteKeep = new Set(selectedIds);
     if (noteId) noteKeep.add(noteId);
     const cardKeep = new Set(selectedIds);
@@ -3996,7 +4066,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       docRefKeep.add(id);
     }
     const pinnedBounds = focus?.bbox;
-    const keepObjectsMounted = pickingLinkTarget || finite || !worldOverscanBounds;
+    const keepObjectsMounted = pickingLinkTarget || finite;
     const previous = prevObjectsByLayer.current;
     const keepIds = new Set<string>();
     if (!keepObjectsMounted) for (const layer of previous.values()) {
@@ -4128,13 +4198,27 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       if (e.target instanceof Element && e.target.closest('.ink-math-answer')) return;
       const secondTouch = e.pointerType === 'touch' && !palm.penActive && pointerId.current !== null &&
         pointerId.current !== e.pointerId && activeTouchPoint.current?.pointerId === pointerId.current;
-      if ((e.pointerType === 'touch' && palm.penActive) ||
-        (pointerId.current !== null && pointerId.current !== e.pointerId && !secondTouch)) {
+      if (e.pointerType === 'touch' && palm.penActive) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
+      if (pointerId.current !== null && pointerId.current !== e.pointerId && !secondTouch) {
+        const staleId = pointerId.current;
+        const hasCapture = typeof root.current?.hasPointerCapture === 'function'
+          ? root.current.hasPointerCapture(staleId) : false;
+        const staleIsTouch = lastCanvasPointer.current?.id === staleId && lastCanvasPointer.current.type === 'touch';
+        const singleDeviceSupersedes = (e.pointerType === 'pen' || e.pointerType === 'mouse') && !staleIsTouch;
+        if (!hasCapture || singleDeviceSupersedes) {
+          recoverOrphanedPointer(false, false);
+        } else {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
       if (secondTouch) return;
+      activePointerDownButtons.current = e.buttons;
       const maskTool = tool === 'shape' || tool === 'pan' || isSelect(tool) || (brushKinds.has(tool) && tool !== 'eraser');
       const maskTarget = e.target === root.current || (e.target instanceof Element && e.target.matches('.ink-selection-interior'));
       const maskId = !editsBlocked && maskTool && maskTarget && e.button === 0 && !spaceHeld.current && isValidCoalescedPoint(e.nativeEvent)
@@ -4248,10 +4332,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     }} onDrop={drop}>
     {paper && <canvas ref={paperCanvas} className="ink-paper-canvas" style={finiteCanvasStyle} {...canvasProps} />}
     {layerElements}
-    {showQuoteCards &&
+    {showQuoteCards && worldOverscanBounds &&
       <div className="ink-object-world" style={{ transform: worldTransform }}>
         <BlockQuoteLayer targetId={targetId} paneId={paneId} zoom={zoom} readOnly={editsBlocked || guest}
-          worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget || !worldOverscanBounds} pinnedBounds={focus?.bbox} />
+          worldBounds={worldOverscanBounds} includeAll={pickingLinkTarget} pinnedBounds={focus?.bbox} />
       </div>}
     {roomConnected && <CollabOverlay targetId={targetId} camera={camera} darkPaper={darkPaper} />}
     {palmRejectionHintVisible && palmRejectionEnabled && !readOnly && <LiquidSurface tier="control" bucket="lg-refract-pill-sm"
@@ -4296,10 +4380,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       left: camera.x + focus.bbox.minX * zoom - 3, top: camera.y + focus.bbox.minY * zoom - 3,
       width: (focus.bbox.maxX - focus.bbox.minX) * zoom + 6, height: (focus.bbox.maxY - focus.bbox.minY) * zoom + 6,
     }} onAnimationEnd={() => clearSearchFocus(focus.nonce)} />}
-    {linkContext && showSpatialLinks && <div className="ink-object-world" style={{ transform: worldTransform }}>
+    {linkContext && showSpatialLinks && worldOverscanBounds && <div className="ink-object-world" style={{ transform: worldTransform }}>
       <SpatialLinkLayer targetId={targetId} workspaceId={linkContext.workspaceId}
         resources={linkContext.resources} allDocs={linkContext.allDocs} frameWidth={viewport.width} frameHeight={viewport.height}
-        zoom={zoom} worldSpace viewportCull worldBounds={worldOverscanBounds ?? undefined} getLiveZoom={getLiveZoom} hideClipLinks
+        zoom={zoom} worldSpace viewportCull worldBounds={worldOverscanBounds} getLiveZoom={getLiveZoom} hideClipLinks
         onBadgeClick={jumpToLink} previewTransforms={anchorPreview} editable={!editsBlocked} />
     </div>}
     {pickingLinkTarget && <div className="ink-link-pick-overlay" data-link-pick-target={targetId}
