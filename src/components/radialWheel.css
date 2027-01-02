@@ -85,7 +85,6 @@
 }
 .rpw-root button:disabled { cursor: default; }
 .rpw-root button:disabled > svg { opacity: .36; }
-.rpw-root button:focus-visible { outline: 2px solid var(--orb-accent); outline-offset: 3px; }
 .rpw-root button:not(:disabled):hover { color: var(--orb-accent); }
 .rpw-root .orb-ribbon {
   background: var(--workspace-glass-bg);
@@ -216,7 +215,7 @@
 .orb-knob { width: 10px; height: 10px; background: #fff; box-shadow: 0 0 0 .5px #0f172a13, 0 1px 4px #0f172a38; }
 .orb-track { position: absolute; inset: 0; pointer-events: none; touch-action: none; }
 .orb-rail-hit { stroke: transparent; stroke-width: 24px; pointer-events: stroke; cursor: pointer; touch-action: none; }
-.orb-rail-hit:focus-visible { outline: none; stroke: var(--orb-tint); }
+.orb-rail-hit:focus-visible { stroke: var(--orb-tint); }
 .orb-rail-hit[aria-disabled="true"] { pointer-events: none; }
 .orb-plane .is-disabled { opacity: .38; }
 .orb-value { display: flex; position: absolute; gap: 5px; white-space: nowrap; font-size: 10px; line-height: 14px; color: var(--orb-ink); }
@@ -410,7 +409,6 @@
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  outline: none;
 }
 .rpw-slot-title-input:hover, .rpw-slot-title-input:focus {
   border-color: var(--ink-border);
@@ -582,7 +580,6 @@
 [data-glass-tone="dark"] .rpw-slot-tile[aria-pressed='true'] > span {
   color: var(--fv-accent-fill);
 }
-.rpw-slot-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .rpw-slot-config + .rpw-param-card,
 .rpw-slot-config + .rpw-tool-params {

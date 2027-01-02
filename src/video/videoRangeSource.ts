@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauriRuntime as isTauri } from '../runtime/tauriIpc';
 import { inkDb } from '../db/inkDb';
 import {
   createBaiduStreamTicket, createWebDavStreamTicket, ExternalDriveError, getBaiduStatus, resolveIntegrationsConfig,

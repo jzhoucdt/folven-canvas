@@ -24,7 +24,9 @@ import type { ExternalFileOrigin, InkDocument, StudyWorkspaceConfig, WorkspaceRe
 import { useImportActivityStore } from '../store/importActivity';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
 import { classifyDropFiles } from '../utils/importFileClassifier';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import { randomUuid } from '../utils/randomUuid';
+import { useInert } from '../utils/useInert';
 import { configuredCloudSync } from '../sync/workspaceCloudState';
 import { syncWorkspace, waitForWorkspaceSyncIdle } from '../sync/workspaceSync';
 import { isNativeSelectionDragActive } from '../canvas/selectionNativeDrag';
@@ -261,6 +263,7 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
   const [cloudRefreshKeys, setCloudRefreshKeys] = useState<Record<string, number>>({});
   const resize = useRef<{ pointer: number; x: number; width: number } | null>(null);
   const explorerRef = useRef<HTMLElement>(null);
+  useInert(explorerRef, !open);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const displayedWidth = previewWidth ?? width;
   const canManageExternalFolders = allowExternalFolderManagement ?? !readOnly;
@@ -654,7 +657,7 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         event.preventDefault();
-        event.currentTarget.setPointerCapture?.(event.pointerId);
+        capturePointerSafely(event.currentTarget, event.pointerId);
         resize.current = { pointer: event.pointerId, x: event.clientX, width };
         setPreviewWidth(width);
       }}

@@ -14,6 +14,8 @@ import type { BrushPreset, CanvasTargetId, LaserToolConfig, ShapeToolConfig, Too
 import { LiquidSegmented } from '../ui/glass/LiquidSegmented';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { enterWritingLock, exitWritingLock } from '../ui/glass/glassEngine';
+import { capturePointerSafely, releasePointerSafely } from '../utils/pointerCapture';
+import { useInertRef } from '../utils/useInert';
 import { CanvasEyedropper } from './CanvasEyedropper';
 import { OrbitalToolGlyph } from './OrbitalToolGlyph';
 import {
@@ -453,11 +455,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
       window.removeEventListener('pointerup', fallbackUp, true);
       window.removeEventListener('pointercancel', fallbackCancel, true);
       window.removeEventListener('blur', cancel);
-      try {
-        if (anchor.hasPointerCapture?.(pointerId) !== false) anchor.releasePointerCapture?.(pointerId);
-      } catch {
-        // Cancellation or removal may have already cleared capture.
-      }
+      releasePointerSafely(anchor, pointerId);
     };
     const cancel = () => {
       stop();
@@ -469,11 +467,7 @@ function OrbitalRail({ attribute, orientation, controller, hue, changeHue, scale
     window.addEventListener('pointerup', fallbackUp, true);
     window.addEventListener('pointercancel', fallbackCancel, true);
     window.addEventListener('blur', cancel);
-    try {
-      anchor.setPointerCapture?.(pointerId);
-    } catch {
-      // The window listeners also cover environments without pointer capture.
-    }
+    capturePointerSafely(anchor, pointerId);
     update(event, false);
   };
   const path = orbitalArc(radius, start, end, orientation);
@@ -535,7 +529,8 @@ function ExpandedOrbits({ orientation, controller, scale, onPick, open }: {
   };
   const railProps = { orientation, controller, scale, hue, changeHue, open };
   const ramp = monochrome ? [...MONOCHROME_LENS_RAMP] : buildInkLensGradient(base);
-  return <div className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
+  const expandedInertRef = useInertRef(!open);
+  return <div ref={expandedInertRef} className="orb-expanded" data-open={open} aria-hidden={!open} inert={!open ? true : undefined}>
     {attributes.map((attribute) => <OrbitalRail key={attribute} attribute={attribute} {...railProps} />)}
     <div className={colorAvailable ? undefined : 'is-disabled'}>
       <Prism orientation={orientation} angle={hue} />
@@ -1205,7 +1200,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
       window.removeEventListener('pointercancel', cancelPointer, true);
       window.removeEventListener('blur', cancel);
       orb.removeEventListener('lostpointercapture', cancelPointer);
-      if (orb.hasPointerCapture?.(pointerId)) orb.releasePointerCapture(pointerId);
+      releasePointerSafely(orb, pointerId);
     };
     orbGesture.current = { stop };
     window.addEventListener('pointermove', move, true);
@@ -1213,11 +1208,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     window.addEventListener('pointercancel', cancelPointer, true);
     window.addEventListener('blur', cancel);
     orb.addEventListener('lostpointercapture', cancelPointer);
-    try {
-      orb.setPointerCapture?.(pointerId);
-    } catch {
-      // A pointer without capture is still tracked by the window listeners.
-    }
+    capturePointerSafely(orb, pointerId);
   }
 
   function clickOrb(event: React.MouseEvent, activateOrb: () => void) {
@@ -1374,6 +1365,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     };
   };
   const editingItem = popover === 'detail' && editingSlotIndex !== null ? items[editingSlotIndex] ?? null : null;
+  const islandInertRef = useInertRef(expanded);
   const detailOpen = popover === 'detail' && Boolean(editingItem);
   const lastDetailRef = useRef<{ item: WheelItem; index: number } | null>(null);
   if (detailOpen && editingItem) lastDetailRef.current = { item: editingItem, index: editingSlotIndex };
@@ -1401,7 +1393,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
             orientation={orientation} active={index === activeWheelSlotIndex} onSelect={() => activate(item, index)}
             onConfigure={() => configure(index)} />)}
           <div className="orb-layer orb-transition-plane">
-            <div className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
+            <div ref={islandInertRef} className="orb-layer orb-island" data-open={!expanded} aria-hidden={expanded} inert={expanded ? true : undefined}
               onTransitionRun={trackRibbonMotion} onTransitionEnd={trackRibbonMotion} onTransitionCancel={trackRibbonMotion}>
               <QuickIsland controller={controller} orientation={orientation} onExpand={() => { closeAllPopovers(); setExpanded(true); }} />
             </div>
@@ -1485,7 +1477,7 @@ export function ToolSetsSection() {
     useInkStore.getState().renameToolSet(id, renameValue);
     setRenamingId(null);
   };
-  const inputClass = 'h-6 min-w-0 flex-1 rounded-[6px] border border-[var(--ink-border)] bg-[var(--ink-surface)] px-1.5 text-[12px] text-[var(--ink-text-primary)] outline-none focus:border-[var(--accent)]';
+  const inputClass = 'h-6 min-w-0 flex-1 rounded-[6px] border border-[var(--ink-border)] bg-[var(--ink-surface)] px-1.5 text-[12px] text-[var(--ink-text-primary)] focus:border-[var(--accent)]';
   return <div data-ink-pen-ui="tool-sets-section" className="grid gap-0.5">
     <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-[var(--ink-text-muted)]">笔袋预设</div>
     {toolSets.map((set) => {

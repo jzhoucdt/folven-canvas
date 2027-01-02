@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { capturePointerSafely } from '../../utils/pointerCapture';
 
 export interface LiquidSliderProps {
   value: number;
@@ -59,11 +60,7 @@ export function LiquidSlider({
   const handlePointerDown = (event: ReactPointerEvent<HTMLInputElement>) => {
     if (disabled || !event.isPrimary || event.button !== 0) return;
     setIsOpen(true);
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Native range input handling remains available if pointer capture is unsupported.
-    }
+    capturePointerSafely(event.currentTarget, event.pointerId);
   };
 
   const handlePointerEnd = () => {
@@ -116,6 +113,7 @@ export function LiquidSlider({
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerEnd}
         onPointerCancel={handlePointerEnd}
+        onLostPointerCapture={handlePointerEnd}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
         onBlur={() => {

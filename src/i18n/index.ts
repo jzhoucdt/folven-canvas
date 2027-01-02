@@ -114,6 +114,8 @@ export const useI18nStore = create<LanguageStore>()((set, get) => {
 });
 
 let i18nInitialized = false;
+let documentTitleKey: MessageKey = 'app.title';
+let documentPageTitle: string | undefined;
 
 function effectiveLocale(preference: LanguagePreference, locale: ResolvedLocale): ResolvedLocale {
   if (preference === 'system' && !i18nInitialized) {
@@ -132,6 +134,17 @@ export const getIntlLocale = getLocale;
 
 export function t(key: MessageKey, params?: MessageParams): string {
   return translate(getLocale(), key, params);
+}
+
+function syncDocumentTitle(): void {
+  if (typeof document === 'undefined') return;
+  const appTitle = t(documentTitleKey);
+  document.title = documentPageTitle ? `${documentPageTitle} · ${appTitle}` : appTitle;
+}
+
+export function setDocumentPageTitle(title?: string | null): void {
+  documentPageTitle = title?.trim();
+  syncDocumentTitle();
 }
 
 export function useI18n() {
@@ -171,13 +184,14 @@ export function applyLaunchLanguageHint(search = globalThis.location?.search ?? 
 export function initializeI18n(title: MessageKey = 'app.title'): () => void {
   if (typeof window === 'undefined') return () => {};
   i18nInitialized = true;
+  documentTitleKey = title;
   applyLaunchLanguageHint();
 
   const syncDocument = () => {
     const locale = useI18nStore.getState().locale;
     if (typeof document !== 'undefined') {
       document.documentElement.lang = locale === 'zh-CN' ? 'zh-CN' : 'en';
-      document.title = translate(locale, title);
+      syncDocumentTitle();
       const description = document.querySelector<HTMLMetaElement>('meta[name="description"]');
       if (description) description.content = translate(locale, 'app.description');
     }
@@ -211,6 +225,7 @@ export function initializeI18n(title: MessageKey = 'app.title'): () => void {
   window.addEventListener('storage', updateFromStorage);
   return () => {
     i18nInitialized = false;
+    documentTitleKey = 'app.title';
     unsubscribe();
     window.removeEventListener('languagechange', updateSystemLanguage);
     window.removeEventListener('storage', updateFromStorage);

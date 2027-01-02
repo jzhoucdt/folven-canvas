@@ -8,6 +8,7 @@ import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { useI18n } from '../i18n';
 import { selectCanRedo, selectCanUndo, useInkStore } from '../store/useInkStore';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
+import { capturePointerSafely } from '../utils/pointerCapture';
 import type { BrushKind, BrushPreset, CanvasTargetId, InkTool, PenBoxDock } from '../types/ink';
 import { OpticalColorPopover } from './OpticalColorPopover';
 import { visibleInkOnDark } from './colorWheelPalette';
@@ -152,7 +153,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
       x: bounds.left - workspace.left, y: bounds.top - workspace.top,
       maxX: workspace.width - bounds.width, maxY: workspace.height - bounds.height,
     };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    capturePointerSafely(e.currentTarget, e.pointerId);
   }
 
   function moveDock(e: PointerEvent<HTMLButtonElement>): void {
@@ -352,7 +353,9 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
       role="toolbar" aria-label="笔盒" aria-orientation={vertical ? 'vertical' : 'horizontal'}>
       <button type="button" className={`ink-pen-grip ${smallClass()} cursor-grab touch-none active:cursor-grabbing`} aria-label={`笔盒停靠：${dockLabel}，点击切换或拖到边缘`}
         title={`停靠在${dockLabel} · 点击切换 / 拖动到边缘`}
-        onPointerDown={startDock} onPointerMove={moveDock} onPointerUp={endDock} onPointerCancel={() => { drag.current = null; setMoving(null); }}
+        onPointerDown={startDock} onPointerMove={moveDock} onPointerUp={endDock}
+        onPointerCancel={() => { drag.current = null; setMoving(null); }}
+        onLostPointerCapture={() => { drag.current = null; setMoving(null); }}
         onKeyDown={(e) => {
           const next = { ArrowLeft: 'left', ArrowRight: 'right', ArrowDown: 'bottom' }[e.key] as PenBoxDock | undefined;
           if (next && next !== dock) { e.preventDefault(); captureDockRect(); state.setPenBoxDock(next); }

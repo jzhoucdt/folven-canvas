@@ -3,9 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvas/canvasInteraction';
 import { installGlobalWheelRouter } from '../canvas/wheelRouter';
 import { useAppTheme } from '../config/suiteConfig';
+import { useI18n } from '../i18n';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import { runtimeAdapter } from '../runtime/adapter';
 import { restoreHandwritingFont } from '../runtime/handwritingFont';
+import { useDocumentTitle } from '../runtime/useDocumentTitle';
 import { buildPopoutUrl, closeCurrentPopoutWindow, focusMainWindow, onPopoutCloseRequested, type PopoutParams } from '../runtime/windowManager';
 import { findTabLocation, type DockTab } from '../store/dockLayout';
 import { initializeLibrary } from '../store/library';
@@ -18,6 +20,7 @@ import { multiWindowSync, type MainDockGroup } from '../sync/multiWindowSync';
 import { LiquidSurface } from '../ui/glass/LiquidSurface';
 import { CompanionNotesHeader } from './CompanionScratchpad';
 import { FloatingPenBox } from './FloatingPenBox';
+import { announceLiveMessage } from './LiveAnnouncer';
 import { WindowControls, WindowDragRegion } from './WindowControls';
 import { StudyWorkspaceView } from './StudyWorkspaceView';
 import './popoutWindow.css';
@@ -47,6 +50,11 @@ function PopoutContent({ params }: { params: PopoutParams }) {
   const documents = useInkStore((state) => state.documents);
   const ready = useInkStore((state) => state.libraryReady);
   const error = useInkStore((state) => state.persistenceError);
+  const { t } = useI18n();
+  const persistenceError = error ? t('app.persistenceError', { error }) : null;
+  useEffect(() => {
+    if (persistenceError) announceLiveMessage(persistenceError, 'assertive');
+  }, [persistenceError]);
   const { activeTarget, status, notify } = useCanvasInteraction();
   useEffect(() => {
     const state = useInkStore.getState();
@@ -185,9 +193,7 @@ function PopoutContent({ params }: { params: PopoutParams }) {
 
   const title = tab && (tab.kind === 'companion-notes' ? tabLabels[tab.kind] :
     (config && resourceForDockTab(tab, config)?.label) ?? tab.title ?? tabLabels[tab.kind]);
-  useEffect(() => {
-    if (title) document.title = title + ' · 素幅';
-  }, [title]);
+  useDocumentTitle(title);
 
   const editCompanion = (next: DockTab) => {
     lifecycle.current.tab = next;
@@ -257,6 +263,6 @@ function PopoutContent({ params }: { params: PopoutParams }) {
       {ready ? '找不到此标签或工作区' : '正在加载独立窗口…'}
       {ready && <button type="button" className="ink-popout-button" onClick={() => void completeReturn('close')}>关闭独立窗口</button>}
     </div>}
-    {(status || error) && <div className="ink-workspace-status ink-glass" role="status">{status || '无法保存工作区 · ' + error}</div>}
+    {(status || persistenceError) && <div className="ink-workspace-status ink-glass">{status || persistenceError}</div>}
   </main>;
 }

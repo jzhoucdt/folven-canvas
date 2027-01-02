@@ -125,6 +125,9 @@ describe('VersionUpdateBanner', () => {
     const onDismiss = vi.fn();
     const updater = controller();
     await render(<VersionUpdateBanner updater={updater} onDismiss={onDismiss} />);
+    const heading = mount.querySelector('h2');
+    expect(heading?.getAttribute('role')).toBeNull();
+    expect(heading?.querySelector('[role="status"]')?.textContent).toBe('发现 素幅 新版本');
     expect(mount.textContent).toContain(`v${currentVersion} → v${update.version}`);
     expect(mount.textContent).toContain('改进稳定性');
     await click('立即更新并重启');
