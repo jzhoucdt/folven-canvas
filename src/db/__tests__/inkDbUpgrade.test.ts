@@ -68,7 +68,7 @@ it('upgrades v6 without indexing the populated legacy queue and preserves local 
 
     await db.open();
 
-    expect(db.verno).toBe(13);
+    expect(db.verno).toBe(14);
     expect(legacy.isOpen()).toBe(false);
     expect(legacyStoreChanges[0]).toBe('deleteObjectStore');
     expect(await db.documents.toArray()).toEqual(documents);
@@ -137,7 +137,7 @@ it('adds an empty indexed page frame table without rewriting v10 canvas rows', a
     for (const [collection, row] of Object.entries(rows)) await legacy.table(collection).put(row);
     legacy.close();
     await db.open();
-    expect(db.verno).toBe(13);
+    expect(db.verno).toBe(14);
     expect(db.blob_chunks.schema.primKey.keyPath).toEqual(['sha256', 'chunkIndex']);
     expect(db.blob_chunks.schema.indexes.map(({ name }) => name)).toEqual(['lastAccessedAt', 'cachedAt']);
     expect(await db.blob_chunks.count()).toBe(0);
