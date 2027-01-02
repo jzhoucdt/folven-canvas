@@ -500,7 +500,7 @@ export function mountSpringLens(container: HTMLElement, options: {
   const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => sync(true)) : null;
   const mutations = typeof MutationObserver !== 'undefined' ? new MutationObserver(() => sync(true)) : null;
   observer?.observe(container);
-  mutations?.observe(container, { subtree: true, attributes: true, attributeFilter: ['aria-pressed', 'aria-checked', 'aria-current', 'data-active', 'disabled'] });
+  mutations?.observe(container, { subtree: true, attributes: true, attributeFilter: ['aria-pressed', 'aria-checked', 'aria-selected', 'aria-current', 'data-active', 'disabled'] });
   container.addEventListener('click', onClick);
   if (trackPointer) {
     container.addEventListener('pointerdown', onPointerDown);

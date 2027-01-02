@@ -4,6 +4,7 @@ import { inkDb } from '../db/inkDb';
 import { useI18n, type MessageKey } from '../i18n';
 import { useInkStore } from '../store/useInkStore';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
+import { downloadBlob } from '../utils/downloadBlob';
 import {
   buildDiagnosticPackage,
   diagnosticFileName,
@@ -78,16 +79,9 @@ function DeviceRow({ record, browserOffline }: { record: DeviceSyncRecord; brows
   </li>;
 }
 
-function defaultDownload(pkg: DiagnosticPackage, fileName: string): void {
+async function defaultDownload(pkg: DiagnosticPackage, fileName: string): Promise<void> {
   const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  await downloadBlob(blob, fileName, 'application/json');
 }
 
 export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
@@ -118,7 +112,7 @@ export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
     const pkg = buildDiagnosticPackage({ records: listDeviceRecords() });
     const fileName = diagnosticFileName(pkg.generatedAt);
     if (onExportDiagnostics) onExportDiagnostics(pkg, fileName);
-    else defaultDownload(pkg, fileName);
+    else void defaultDownload(pkg, fileName).catch(() => { /* diagnostic export failure is non-fatal */ });
   };
 
   return <section className="sync-panel" aria-label={t('sync.panel.label')}>

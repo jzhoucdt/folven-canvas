@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inkDb } from '../../db/inkDb';
 import { createSyncOperation } from '../../sync/syncClient';
 import type { Stroke } from '../../types/ink';
@@ -22,6 +22,7 @@ describe('Web popout ink checkpoint', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await inkDb.delete();
   });
 
@@ -66,5 +67,29 @@ describe('Web popout ink checkpoint', () => {
     expect((await readPopoutInkCheckpoint(checkpoint.winId)).targets.get(targetId)).toBe('checkpoint-board');
     expect(await inkDb.strokes.get(stroke.id)).toBeUndefined();
     expect(await inkDb.syncOps.get(deletion.opId)).toEqual(deletion);
+  });
+
+  it('returns committed targets even if post-commit localStorage cleanup throws', async () => {
+    const op = createSyncOperation('strokes', 'checkpoint-board', stroke.id, stroke, 10);
+    writePopoutInkCheckpoint(checkpoint, [{ revision: 1, ops: [op], targetIds: [targetId] }]);
+
+    const removeItem = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+
+    const recovered = await readPopoutInkCheckpoint(checkpoint.winId);
+    expect(removeItem).toHaveBeenCalledOnce();
+    expect(recovered.targets.get(targetId)).toBe('checkpoint-board');
+    expect(await inkDb.strokes.get(stroke.id)).toEqual({ ...stroke, updatedAt: 10 });
+    expect(await inkDb.syncOps.get(op.opId)).toEqual({ ...op, value: { ...op.value as object, updatedAt: 10 } });
+  });
+
+  it('returns empty recovery result when initial localStorage.getItem throws', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked in private mode', 'SecurityError');
+    });
+    const recovered = await readPopoutInkCheckpoint(checkpoint.winId);
+    expect(recovered.targets.size).toBe(0);
+    expect(recovered.workspaceIds.size).toBe(0);
   });
 });

@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Profiler, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../../canvas/canvasInteraction';
+import { t } from '../../i18n';
 import { PdfWorkspace } from '../../pdf/PdfWorkspace';
 import pdfStyles from '../../pdf/pdfWorkspace.css?raw';
 import { useInkStore } from '../../store/useInkStore';
@@ -343,7 +344,7 @@ describe('wheel and page bar in the DOM', () => {
     expect(loadStoredWheelAnchor()).toEqual(mirrorStoredAnchor(anchor!));
     expect(obstacle().cx).toBeCloseTo(resized.left + resized.right - x);
     expect(element('.rpw-controls').style.left).toBe('164px');
-    fireEvent.click(screen.getByRole('button', { name: '更多工具与笔盒设置' }));
+    fireEvent.click(screen.getByRole('button', { name: t('toolbar.more') }));
     fireEvent.click(screen.getByText('复位笔轮位置'));
     expect(loadStoredWheelAnchor()).toBeNull();
     expect(wheel().dataset.repositioned).toBeUndefined();

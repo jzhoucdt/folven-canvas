@@ -60,10 +60,9 @@ describe('DockGroup native self-drop suppression', () => {
     invokeMock.mockReturnValue(nativeCall.promise);
     let started!: Promise<unknown>;
     const blob = new Blob(['png'], { type: 'image/png' });
-    Object.defineProperty(blob, 'arrayBuffer', { value: async () => new ArrayBuffer(0) });
     vi.useFakeTimers();
     await act(async () => {
-      started = startSelectionNativeDrag({ blob });
+      started = startSelectionNativeDrag({ blob, stagedId: 'staged-1', isCurrent: () => true });
       await Promise.resolve();
       await Promise.resolve();
     });

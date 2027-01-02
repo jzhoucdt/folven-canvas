@@ -28,6 +28,7 @@ import type { SyncProgressState } from '../sync/syncProgress';
 import type { ManualSyncHandler } from '../sync/syncDisplay';
 import type { Folder, InkDocument } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop, type FolderDropExtraction } from '../utils/folderDropImport';
+import { downloadBlob } from '../utils/downloadBlob';
 import { mountSpringLens } from '../ui/glass/glassEngine';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import { BrandMark } from './BrandMark';
@@ -997,14 +998,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
     try {
       const bundle = await exportDetachedPrivateDraft(shareConfig, draft.id);
       const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `${draft.workspace_title || 'private-draft'}-${draft.id.slice(0, 8)}.json`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      await downloadBlob(blob, `${draft.workspace_title || 'private-draft'}-${draft.id.slice(0, 8)}.json`, 'application/json');
     } catch (reason) {
       reportError(reason);
     } finally {
@@ -1394,8 +1388,8 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
           {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /> : <Moon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />}
           <span>{themeMode === 'dark' ? t('library.lightMode') : t('library.darkMode')}</span>
         </GlassAction>
-        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label={t('library.aboutTitle')} title={t('library.aboutTitle')}>
-          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>{t('library.about')}</span>
+        {onAbout && <GlassAction bucket="lg-refract-pill-sm" onClick={onAbout} aria-label={t('help.title')} title={t('help.title')}>
+          <CircleHelp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} /><span>{t('help.label')}</span>
         </GlassAction>}
       </div>
     </LiquidSurface>

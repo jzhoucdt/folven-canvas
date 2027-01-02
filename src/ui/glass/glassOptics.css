@@ -531,6 +531,7 @@ html.dark .lg-segmented-lens.is-liquid-open,
 }
 .lg-segmented button:hover { color: var(--ink-text-primary); }
 .lg-segmented button[aria-checked="true"],
+.lg-segmented button[aria-selected="true"],
 .lg-segmented button[aria-pressed="true"],
 .lg-segmented button.is-active {
   color: var(--ink-text-primary);

@@ -94,6 +94,22 @@ const nativeWebPane = {
     invoke<string>('web_pane_capture_region', { paneId, region }),
 };
 
+export interface NativeExportResult {
+  status: 'saved' | 'cancelled' | 'unsupported';
+  path?: string;
+}
+
+interface NativeSavedExportResponse {
+  path: string;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  saved: boolean;
+  cancelled: boolean;
+}
+
+const MAX_ANDROID_EXPORT_BYTES = 256 * 1024 * 1024;
+
 export interface RuntimeAdapter {
   readonly webPane?: typeof nativeWebPane;
   readonly platform: 'web' | 'tauri';
@@ -102,8 +118,26 @@ export interface RuntimeAdapter {
   getRuntimeInfo(): Promise<RuntimeInfo>;
   /** Open from a user gesture and return null if the picker is cancelled. */
   pickPdfFile(includeMedia?: boolean): Promise<File | null>;
+  saveExportFile(blob: Blob, filename: string, mimeType?: string): Promise<NativeExportResult>;
   setMinimizeToTray(enabled: boolean): Promise<void>;
   onTraySync(handler: () => void): Promise<() => void>;
+}
+
+function readBlobBase64(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      const separator = typeof dataUrl === 'string' ? dataUrl.lastIndexOf(',') : -1;
+      if (typeof dataUrl !== 'string' || separator < 0) {
+        reject(new Error('Failed to encode export data'));
+        return;
+      }
+      resolve(dataUrl.slice(separator + 1));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read export data'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 function pickPdfFile(includeMedia = false): Promise<File | null> {
@@ -144,6 +178,10 @@ export class WebRuntimeAdapter implements RuntimeAdapter {
     return pickPdfFile(includeMedia);
   }
 
+  async saveExportFile(_blob: Blob, _filename: string, _mimeType?: string): Promise<NativeExportResult> {
+    return { status: 'unsupported' };
+  }
+
   async setMinimizeToTray(_enabled: boolean): Promise<void> {}
 
   async onTraySync(_handler: () => void): Promise<() => void> {
@@ -155,6 +193,7 @@ export class TauriRuntimeAdapter implements RuntimeAdapter {
   readonly platform = 'tauri';
   readonly webPane = nativeWebPane;
   private capabilities: RuntimeInfo['capabilities'] = { pdfium: false, sqlite: false };
+  private runtimeInfoPromise: Promise<RuntimeInfo> | null = null;
 
   get pdfEngine(): RuntimeAdapter['pdfEngine'] {
     return this.capabilities.pdfium ? 'pdfium' : 'pdfjs';
@@ -173,6 +212,35 @@ export class TauriRuntimeAdapter implements RuntimeAdapter {
   pickPdfFile(includeMedia?: boolean): Promise<File | null> {
     // The WebView opens the OS picker and grants access to the selected file.
     return pickPdfFile(includeMedia);
+  }
+
+  async saveExportFile(blob: Blob, filename: string, mimeType?: string): Promise<NativeExportResult> {
+    this.runtimeInfoPromise ??= this.getRuntimeInfo().catch((error) => {
+      this.runtimeInfoPromise = null;
+      throw error;
+    });
+    const info = await this.runtimeInfoPromise;
+    if (info.platform !== 'android') {
+      return { status: 'unsupported' };
+    }
+
+    if (blob.size > MAX_ANDROID_EXPORT_BYTES) {
+      throw new Error(`Export payload exceeds maximum size of ${MAX_ANDROID_EXPORT_BYTES} bytes`);
+    }
+
+    // Android Tauri sends request bodies as JSON through the WebView message bridge.
+    const data = await readBlobBase64(blob);
+    const resolvedMime = mimeType || blob.type || 'application/octet-stream';
+    const response = await invoke<NativeSavedExportResponse>('plugin:android-export|save_export_file', { data }, {
+      headers: {
+        'x-file-name': encodeURIComponent(filename),
+        'x-mime-type': resolvedMime,
+      },
+    });
+    if (response.cancelled) {
+      return { status: 'cancelled' };
+    }
+    return response.saved ? { status: 'saved', path: response.path } : { status: 'unsupported' };
   }
 
   setMinimizeToTray(enabled: boolean): Promise<void> {

@@ -1,5 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { isWithinStationarySlop, selectionLiftTiming } from '../selectionLift';
+import { hasSelectionLiftCoordinates, isTrustedSelectionLiftPointer, isWithinStationarySlop, selectionLiftTiming } from '../selectionLift';
+
+describe('selection lift pointer validation', () => {
+  it('requires a browser-trusted primary mouse, pen, or touch pointer', () => {
+    const event = { isTrusted: true, isPrimary: true, pointerId: 1, pointerType: 'pen' } as PointerEvent;
+    expect(isTrustedSelectionLiftPointer(event)).toBe(true);
+    expect(isTrustedSelectionLiftPointer({ ...event, isTrusted: false })).toBe(false);
+    expect(isTrustedSelectionLiftPointer({ ...event, isPrimary: false })).toBe(false);
+    expect(isTrustedSelectionLiftPointer({ ...event, pointerId: 0 })).toBe(false);
+    expect(isTrustedSelectionLiftPointer({ ...event, pointerType: '' })).toBe(false);
+  });
+
+  it('rejects the origin and non-finite points while preserving screen edges', () => {
+    expect(hasSelectionLiftCoordinates(0, 0)).toBe(false);
+    expect(hasSelectionLiftCoordinates(Number.NaN, 5)).toBe(false);
+    expect(hasSelectionLiftCoordinates(5, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(hasSelectionLiftCoordinates(0, 12)).toBe(true);
+    expect(hasSelectionLiftCoordinates(-12, 0)).toBe(true);
+  });
+});
 
 describe('selection lift thresholds', () => {
   it('uses mouse move and hold thresholds', () => {

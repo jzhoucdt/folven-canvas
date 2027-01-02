@@ -126,14 +126,21 @@ describe('virtual cloud folder contents', () => {
     const view = render(fixture(currentWorkspace, mount, group!.id, [currentWorkspace], attach));
 
     fireEvent.click(await screen.findByRole('button', { name: 'Handout.pdf' }));
-    await waitFor(() => expect(attach).toHaveBeenCalledOnce());
+    await waitFor(() => {
+      expect(attach).toHaveBeenCalledOnce();
+      const current = useInkStore.getState().documents.find(({ id }) => id === workspace.id);
+      expect(current?.workspace?.resources.find(({ externalOrigin }) => externalOrigin)).toMatchObject({
+        kind: 'pdf',
+        externalOrigin: { provider: 'baidu', fsId: 'pdf-id', remotePath: documentFile.path },
+      });
+      expect((screen.getByRole('button', { name: 'Handout.pdf' }) as HTMLButtonElement).disabled).toBe(false);
+    });
     const [files, groupId, origins] = attach.mock.calls[0];
     expect(files[0].name).toBe('Handout.pdf');
     expect(groupId).toBe(group!.id);
     expect(origins?.[0]).toEqual(expect.objectContaining({ provider: 'baidu', fsId: 'pdf-id', remotePath: documentFile.path }));
     const saved = useInkStore.getState().documents.find(({ id }) => id === workspace.id)!;
     const materialized = saved.workspace!.resources.find(({ externalOrigin }) => externalOrigin);
-    expect(materialized).toMatchObject({ kind: 'pdf', externalOrigin: { provider: 'baidu', fsId: 'pdf-id', remotePath: documentFile.path } });
     const downloadsBeforeReuse = request.mock.calls.filter(([url]) => String(url).includes('/download/')).length;
 
     view.rerender(fixture(saved, mount, group!.id, useInkStore.getState().documents, attach));

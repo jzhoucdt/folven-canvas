@@ -150,7 +150,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
       setStage(2);
       await yieldToBrowser();
       controller.signal.throwIfAborted();
-      downloadExport(file);
+      await downloadExport(file);
       onClose();
     } catch (reason) {
       const aborted = controller.signal.aborted || (reason instanceof DOMException && reason.name === 'AbortError');
