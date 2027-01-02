@@ -14,37 +14,59 @@ const frontendSourceModules = import.meta.glob('/src/**/*.{ts,tsx}', {
 }) as Record<string, string>;
 
 function parseRustRegisteredCommands(libRs: string): string[] {
-  const start = libRs.indexOf('tauri::generate_handler![');
-  if (start === -1) {
-    throw new Error('Could not locate tauri::generate_handler![...] in src-tauri/src/lib.rs');
-  }
-  let depth = 0;
-  let bodyStart = -1;
-  let bodyEnd = -1;
-  for (let i = start; i < libRs.length; i++) {
-    const ch = libRs[i];
-    if (ch === '[') {
-      depth++;
-      if (depth === 1) bodyStart = i + 1;
-    } else if (ch === ']') {
-      depth--;
-      if (depth === 0) {
-        bodyEnd = i;
-        break;
+  const marker = 'tauri::generate_handler![';
+  const commands: string[] = [];
+  let searchFrom = 0;
+
+  while (true) {
+    const start = libRs.indexOf(marker, searchFrom);
+    if (start === -1) break;
+
+    let depth = 0;
+    let bodyStart = -1;
+    let bodyEnd = -1;
+    for (let i = start; i < libRs.length; i++) {
+      const ch = libRs[i];
+      if (ch === '[') {
+        depth++;
+        if (depth === 1) bodyStart = i + 1;
+      } else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          bodyEnd = i;
+          break;
+        }
       }
     }
+    if (bodyStart === -1 || bodyEnd === -1) {
+      throw new Error('Unterminated tauri::generate_handler![...] in src-tauri/src/lib.rs');
+    }
+
+    const body = libRs.slice(bodyStart, bodyEnd);
+    let pluginPrefix = '';
+    if (/#!\[plugin\([^)]+\)\]/.test(body)) {
+      const preceding = libRs.slice(Math.max(0, start - 200), start);
+      const pluginMatch = [...preceding.matchAll(/Builder::new\("([^"]+)"\)/g)].pop();
+      if (!pluginMatch?.[1]) {
+        throw new Error('Could not determine plugin name for #![plugin(...)] handler in src-tauri/src/lib.rs');
+      }
+      pluginPrefix = `plugin:${pluginMatch[1]}|`;
+    }
+
+    for (const rawLine of body.split('\n')) {
+      const line = rawLine.replace(/\/\/.*$/, '').trim();
+      if (!line || line.startsWith('#[') || line.startsWith('#![')) continue;
+      const cleaned = line.replace(/,$/, '').trim();
+      if (!cleaned) continue;
+      const name = cleaned.split('::').pop()?.trim();
+      if (name) commands.push(`${pluginPrefix}${name}`);
+    }
+
+    searchFrom = bodyEnd + 1;
   }
-  if (bodyStart === -1 || bodyEnd === -1) {
-    throw new Error('Unterminated tauri::generate_handler![...] in src-tauri/src/lib.rs');
-  }
-  const commands: string[] = [];
-  for (const rawLine of libRs.slice(bodyStart, bodyEnd).split('\n')) {
-    const line = rawLine.replace(/\/\/.*$/, '').trim();
-    if (!line || line.startsWith('#[')) continue;
-    const cleaned = line.replace(/,$/, '').trim();
-    if (!cleaned) continue;
-    const name = cleaned.split('::').pop()?.trim();
-    if (name) commands.push(name);
+
+  if (commands.length === 0) {
+    throw new Error('Could not locate tauri::generate_handler![...] in src-tauri/src/lib.rs');
   }
   return commands.sort();
 }

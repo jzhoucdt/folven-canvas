@@ -1,5 +1,5 @@
 import * as tauriCore from '@tauri-apps/api/core';
-import type { Channel } from '@tauri-apps/api/core';
+import type { Channel, InvokeOptions } from '@tauri-apps/api/core';
 import * as tauriEvent from '@tauri-apps/api/event';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
@@ -130,6 +130,15 @@ export interface MovePointerDragPreviewArgs {
   dpr?: number;
 }
 
+export interface NativeSavedExportResponse {
+  path: string;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  saved: boolean;
+  cancelled: boolean;
+}
+
 export interface TauriCommandMap {
   take_pending_deep_link: { args: undefined; result: string | null };
   exit_app: { args: undefined; result: void };
@@ -194,6 +203,10 @@ export interface TauriCommandMap {
     args: { endpoint?: string; version?: string };
     result: 'up-to-date' | 'restarting' | null;
   };
+  'plugin:android-export|save_export_file': {
+    args: { data: string };
+    result: NativeSavedExportResponse;
+  };
 }
 
 export type TauriCommandName = keyof TauriCommandMap;
@@ -235,6 +248,7 @@ export const TAURI_COMMANDS = {
   download_update: true,
   apply_downloaded_update: true,
   install_update: true,
+  'plugin:android-export|save_export_file': true,
 } as const satisfies Record<TauriCommandName, true>;
 
 export interface TauriEventMap {
@@ -271,13 +285,21 @@ export function createTauriChannel<T>(onMessage: (message: T) => void): Channel<
 export function invokeTauri<K extends TauriCommandName>(
   command: K,
   ...args: [TauriCommandMap[K]['args']] extends [undefined]
-    ? []
+    ? [args?: undefined, options?: InvokeOptions]
     : undefined extends TauriCommandMap[K]['args']
-      ? [args?: Exclude<TauriCommandMap[K]['args'], undefined>]
-      : [args: TauriCommandMap[K]['args']]
+      ? [args?: Exclude<TauriCommandMap[K]['args'], undefined>, options?: InvokeOptions]
+      : [args: TauriCommandMap[K]['args'], options?: InvokeOptions]
 ): Promise<TauriCommandMap[K]['result']> {
-  return args.length > 0 && args[0] !== undefined
-    ? tauriCore.invoke<TauriCommandMap[K]['result']>(command, args[0] as Record<string, unknown>)
+  const [payload, options] = args;
+  if (options !== undefined) {
+    return tauriCore.invoke<TauriCommandMap[K]['result']>(
+      command,
+      payload as Record<string, unknown> | undefined,
+      options,
+    );
+  }
+  return payload !== undefined
+    ? tauriCore.invoke<TauriCommandMap[K]['result']>(command, payload as Record<string, unknown>)
     : tauriCore.invoke<TauriCommandMap[K]['result']>(command);
 }
 

@@ -10,7 +10,7 @@
           "identifier": "android-reader",
           "platforms": ["android"],
           "windows": ["main"],
-          "permissions": ["core:default"]
+          "permissions": ["core:default", "android-export:allow-save-export-file"]
         }
       ]
     }

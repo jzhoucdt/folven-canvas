@@ -13,6 +13,7 @@ import {
   registerLifeosId, sendLifeosSmsCode, validateInviteCode, type LifeosIdConfig,
 } from '../sync/ssoClient';
 import { formatCanvasError } from '../sync/formatCanvasError';
+import { t } from '../i18n';
 import { createSyncClient, normalizeSyncUrl, SyncHttpError, type AuthSession, type PhoneAuthConfig, type StandaloneAuthConfig } from '../sync/syncClient';
 import { assertWorkspaceSyncAccount } from '../sync/workspaceSync';
 import { ensurePreCloudMergeSafetySnapshot } from '../sync/localSafetySnapshot';
@@ -48,6 +49,7 @@ function lifeosLink(value: unknown, fallback: string, serverUrl: string): string
 }
 
 function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message === t('auth.oidc.sessionStorageUnavailable')) return error.message;
   if (classifyNetworkError(error)) return formatNetworkError(error);
   if (error instanceof SyncHttpError) {
     if (error.status === 401) return '登录失败，请检查账号和凭据';

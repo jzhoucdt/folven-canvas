@@ -16,13 +16,16 @@ import {
 } from '../store/workspaceModel';
 import { documentIdForTarget } from '../sync/syncClient';
 import type { BBox, CanvasTargetId, PdfClipCard, SpatialAnchor, WorkspaceResource } from '../types/ink';
-import { BlockDocWorkspace } from './BlockDocWorkspace';
+import { BlockDocWorkspace, type BlockDocWorkspaceProps } from './BlockDocWorkspace';
 import {
-  createCanvasEmbedBlock, createQuoteCard, insertBlockAfter, removeQuoteCard, upsertQuoteCard,
+  createCanvasEmbedBlock, createQuoteCard, insertBlockAfter, removeQuoteCard, updateBlock, upsertQuoteCard,
   type BlockBounds, type BlockNode, type BlockQuoteCardData, type CanvasEmbed, type MediaRef,
 } from './blockModel';
 import { canvasAnchor, canvasSnapshot, toBounds, useCanvasPreview } from './canvasPreview';
 import { captureMedia, mediaAnchor } from './mediaCapture';
+import { t } from '../i18n';
+
+const pendingCanvasViews = new Map<string, Promise<CanvasEmbed>>();
 
 function sourceAnchor(workspaceId: string, resourceId: string, blockId: string): SpatialAnchor {
   return { kind: 'note', resourceId, elementIds: [blockId], docId: workspaceId, targetId: `doc:${workspaceId}`,
@@ -67,7 +70,8 @@ export async function embedCanvasSelection(workspaceId: string, targetId: Canvas
   await openResourceAnchor(workspaceId, sourceAnchor(workspaceId, resourceId, block.id));
 }
 
-export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: ResourcePaneProps) {
+export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly, onImportMedia }:
+  ResourcePaneProps & Pick<BlockDocWorkspaceProps, 'onImportMedia'>) {
   const { getActiveTarget, getCanvasCenter, getCanvasCamera, notify } = useCanvasSurfaceCommands();
   const context = useSpatialLinkContext();
   const pages = useFocusedPages();
@@ -110,16 +114,29 @@ export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: R
     return canvas && target ? { canvas, target } : undefined;
   }
 
-  function currentView(): CanvasEmbed | undefined {
-    const destinationCanvas = destination();
-    if (!destinationCanvas) return;
-    const { canvas, target } = destinationCanvas;
+  function buildCanvasEmbed(canvas: WorkspaceResource, target: CanvasTargetId): CanvasEmbed {
     const owner = useInkStore.getState().documents.find((doc) => doc.id === documentIdForTarget(target));
     const camera = getCanvasCamera(target) ?? readCanvasCamera(target, owner);
     const view = Array.from(document.querySelectorAll<HTMLElement>('.ink-canvas')).find((node) => node.dataset.targetId === target);
     const bounds = { x: -camera.x / camera.zoom, y: -camera.y / camera.zoom,
       width: (view?.clientWidth || 720) / camera.zoom, height: (view?.clientHeight || 480) / camera.zoom };
     return { resourceId: canvas.id, targetId: target, title: canvas.label, bounds };
+  }
+
+  function currentView(): CanvasEmbed | Promise<CanvasEmbed> {
+    const pending = pendingCanvasViews.get(workspaceId);
+    if (pending) return pending;
+    const destinationCanvas = destination();
+    if (destinationCanvas) return buildCanvasEmbed(destinationCanvas.canvas, destinationCanvas.target);
+    const prepare = (async () => {
+      const canvas = await addNamedCanvasToWorkspace(workspaceId, DEFAULT_GLOBAL_CANVAS_TITLE);
+      const target = resolveCanvasTargetId(canvas);
+      if (!target) throw new Error('Canvas target is unavailable');
+      if (blockWorkspace(workspaceId).layout === 'single') await openWorkspaceResourceInNextPane(workspaceId, canvas.id);
+      return buildCanvasEmbed(canvas, target);
+    })().finally(() => pendingCanvasViews.delete(workspaceId));
+    pendingCanvasViews.set(workspaceId, prepare);
+    return prepare;
   }
 
   function jump(anchor: SpatialAnchor) {
@@ -169,6 +186,12 @@ export function BlockDocumentPane({ workspaceId, resource, paneId, readOnly }: R
     onSendToCanvas={(block) => void send(block).catch(() => notify('无法创建画布卡片'))}
     onJumpToCard={(card) => showCanvas(card.canvasResourceId, card.bounds, card.targetId)}
     captureCanvas={currentView}
+    onResolveCanvasEmbed={(id, canvasEmbed) => {
+      void changeBlockDocument(workspaceId, resource.id, (doc) => doc.blocks.some((block) =>
+        block.id === id && block.type === 'canvasEmbed' && !block.canvasEmbed)
+        ? updateBlock(doc, id, { canvasEmbed }) : doc).catch(() => notify(t('block.canvasEmbedFailed')));
+    }}
+    onImportMedia={onImportMedia}
     renderCanvasPreview={(embed) => <CanvasPreview embed={embed} target={canvasTarget(resources, embed.resourceId, embed.targetId)} />}
     onJumpToCanvas={(embed) => showCanvas(embed.resourceId, embed.bounds, embed.targetId)}
     mediaSources={Array.from(sources, ([id, { resource: item, clip }]) => ({
