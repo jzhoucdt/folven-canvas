@@ -3,6 +3,7 @@ import type { CanvasImage, CanvasPageFrame, DocRefCard, Folder, InkDocument, Mar
 import type { SyncOperation, SyncVersion } from '../sync/syncClient';
 import type { IndexedFtsEntry } from './ftsIndex';
 import { registerSyncOpsDirtyTracking } from './syncOpsDirty';
+import type { BoardMetaV13, ChunkBlobRow, ChunkDirectoryRow } from '../boardStore/migration';
 
 export interface InkDbValue {
   key: string;
@@ -56,6 +57,11 @@ export class InkOSDB extends Dexie {
   spatialLinks!: Table<SpatialLink, string>;
   workspaceSnapshots!: Table<StoredWorkspaceSnapshotEntry, string>;
   toolSets!: Table<ToolSet, string>;
+  boardMeta!: Table<BoardMetaV13, string>;
+  chunks!: Table<ChunkDirectoryRow, [string, number, number]>;
+  dirShards!: Table<{ targetId: string; shardId: number; cx: number; cy: number; contentHash: string }, [string, number]>;
+  chunkBlobs!: Table<ChunkBlobRow, string>;
+  tileIndex!: Table<Record<string, unknown>, [string, string, number, number, number]>;
 
   constructor(name = 'InkOSDB') {
     super(name);
@@ -102,6 +108,14 @@ export class InkOSDB extends Dexie {
     });
     this.version(12).stores({ blob_chunks: '[sha256+chunkIndex], lastAccessedAt, cachedAt' });
     this.version(13).stores({ syncVersions: 'key, documentId' });
+    this.version(14).stores({
+      boardMeta: 'targetId, *workspaceIds, migrationStatus',
+      chunks: '[targetId+cx+cy], [targetId+dirtyLsn], targetId',
+      dirShards: '[targetId+shardId]',
+      chunkBlobs: 'contentHash, createdAt',
+      tileIndex: '[targetId+layerId+level+tx+ty], [targetId+layerId+level], lastAccessedAt',
+      syncOpsV2: 'opId, documentId, [collection+entityId], [targetId+lsn]',
+    });
     this.syncOps = this.table('syncOpsV2');
     registerSyncOpsDirtyTracking(this);
   }
