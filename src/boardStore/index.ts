@@ -5,3 +5,5 @@ export * from './chunkStoreEngine';
 export * from './storageAdapter';
 export * from './inkStorageClient';
 export * from './migration';
+export * from './merkleMipmap';
+export * from './webgl2StampRenderer';
