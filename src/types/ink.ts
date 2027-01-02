@@ -759,6 +759,7 @@ export interface InkPreferences {
   themeSettings: ThemeSettings;
   penBoxDock: PenBoxDock;
   penBoxStyle: PenBoxStyle;
+  wheelGuideDismissed: boolean;
   wheelPosition: WheelPosition | null;
   /** Most recent colors first, normalized `#RRGGBB`, at most six. */
   recentColors: string[];

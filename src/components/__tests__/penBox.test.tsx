@@ -4,6 +4,7 @@ import { act, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../../canvas/canvasInteraction';
+import { t, useI18nStore } from '../../i18n';
 import { useInkStore } from '../../store/useInkStore';
 import { DEFAULT_WHEEL_SLOTS } from '../../store/useInkStore';
 import { DEFAULT_SHAPE_CONFIG } from '../../store/toolSets';
@@ -118,6 +119,9 @@ describe('pen box host', () => {
   const pressedSlots = () => Array.from(mount.querySelectorAll('[data-wheel-slot][aria-pressed="true"]'),
     (slot) => Number(slot.getAttribute('data-wheel-slot')));
   const panel = () => document.querySelector('[data-ink-pen-ui="wheel-detail"]')!;
+  const wheelGuide = () => mount.querySelector('[data-ink-pen-ui="wheel-guide"]');
+  const wheelSwitch = () => mount.querySelector<HTMLButtonElement>('[data-ink-pen-ui="capsule-wheel-switch"]')!;
+  const moreButton = () => mount.querySelector<HTMLButtonElement>(`[aria-label="${t('toolbar.more')}"]`)!;
   const clickLabel = (label: string) => act(async () => {
     const button = Array.from(panel().querySelectorAll('button')).find((control) => (control.getAttribute('aria-label') ?? control.textContent?.trim()) === label);
     expect(button).toBeDefined();
@@ -127,6 +131,7 @@ describe('pen box host', () => {
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     update.mockReset();
+    useI18nStore.setState({ preference: 'zh-CN', locale: 'zh-CN' });
     // These preferences are already seeded. Background persistence must not hydrate older test preferences over them.
     useInkStore.setState({ ...useInkStore.getInitialState(), hydrated: true, updateSelectedStrokesBrush: update }, true);
     mount = document.createElement('div');
@@ -138,19 +143,60 @@ describe('pen box host', () => {
     await act(async () => root.unmount());
     await useInkStore.getState().flushPersistence();
     mount.remove();
+    useI18nStore.setState(useI18nStore.getInitialState(), true);
     vi.unstubAllGlobals();
   });
 
-  it('renders the radial wheel by default and switches to the capsule and back', async () => {
+  it('defaults to the capsule with a live readout and switches to the wheel and back', async () => {
     await render();
-    expect(mount.querySelector('[data-ink-pen-ui="wheel"]')).not.toBeNull();
-    await act(async () => (mount.querySelector('[aria-label="更多工具与笔盒设置"]') as HTMLButtonElement).click());
-    const toCapsule = Array.from(document.querySelectorAll('[role="menuitem"]')).find((item) => item.textContent?.includes('切换胶囊笔条'));
-    await act(async () => (toCapsule as HTMLButtonElement).click());
     expect(useInkStore.getState().penBoxStyle).toBe('capsule');
     expect(mount.querySelector('[data-ink-pen-ui="capsule"]')).not.toBeNull();
-    await act(async () => (mount.querySelector('[aria-label="切换为悬浮环形笔轮"]') as HTMLButtonElement).click());
+    const readout = mount.querySelector('[data-ink-pen-ui="capsule-active-readout"]')!;
+    expect(readout.textContent).toBe('签字笔 · 3.5 pt');
+    await tap(4);
+    expect(readout.textContent).toBe('橡皮擦 · 16 px');
+    expect(readout.querySelector('circle')).toBeNull();
+    await act(async () => { useI18nStore.setState({ preference: 'en-US', locale: 'en-US' }); });
+    expect(readout.textContent).toBe('Eraser · 16 px');
+    expect(wheelSwitch().textContent).toBe('Orbital Corner Wheel');
+    await act(async () => wheelSwitch().click());
     expect(useInkStore.getState().penBoxStyle).toBe('wheel');
+    expect(mount.querySelector('[data-ink-pen-ui="wheel"]')).not.toBeNull();
+    expect(wheelGuide()?.getAttribute('aria-label')).toBe('Orbital Corner Wheel guide');
+    await act(async () => moreButton().click());
+    const toCapsule = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+      .find((item) => item.textContent?.includes('Switch to Classic Capsule Bar'));
+    await act(async () => toCapsule!.click());
+    expect(useInkStore.getState().penBoxStyle).toBe('capsule');
+    expect(mount.querySelector('[data-ink-pen-ui="capsule"]')).not.toBeNull();
+  });
+
+  it('dismisses the wheel guide and keeps it dismissed after re-entry', async () => {
+    await render();
+    await act(async () => wheelSwitch().click());
+    expect(wheelGuide()?.textContent).toContain('再次点击当前笔位');
+    expect(wheelGuide()?.textContent).toContain('按住中心圆球拖动');
+    const scroll = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 32 });
+    expect(wheelGuide()?.dispatchEvent(scroll)).toBe(true);
+    const dismiss = wheelGuide()?.querySelector<HTMLButtonElement>('[aria-label="关闭引导"]');
+    await act(async () => dismiss!.click());
+    expect(wheelGuide()).toBeNull();
+    expect(document.activeElement).toBe(moreButton());
+    expect(useInkStore.getState().wheelGuideDismissed).toBe(true);
+
+    await act(async () => useInkStore.getState().setPenBoxStyle('capsule'));
+    await act(async () => wheelSwitch().click());
+    expect(wheelGuide()).toBeNull();
+  });
+
+  it('returns to the capsule from the wheel guide', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
+    await render();
+    const back = Array.from(wheelGuide()!.querySelectorAll('button'))
+      .find((button) => button.textContent === t('toolbar.switchCapsule'));
+    await act(async () => back!.click());
+    expect(wheelSwitch()).not.toBeNull();
+    expect(useInkStore.getState()).toMatchObject({ penBoxStyle: 'capsule', wheelGuideDismissed: true });
   });
 
   it.each(['wheel', 'capsule'] as const)('highlights exactly the selected duplicate gel or tool slot in the %s', async (penBoxStyle) => {
@@ -173,6 +219,7 @@ describe('pen box host', () => {
 
   it('keeps neon brush detail on the concentric category arc', async () => {
     const state = useInkStore.getState();
+    state.setPenBoxStyle('wheel');
     state.setWheelSlot(1, { kind: 'brush', brushId: 'gel' });
     await render();
     await tap(0);
@@ -184,6 +231,7 @@ describe('pen box host', () => {
 
   it('edits only the active shape and keeps laser detail on the concentric category arc', async () => {
     const state = useInkStore.getState();
+    state.setPenBoxStyle('wheel');
     state.setWheelSlot(4, { kind: 'shape', shapeConfig: { ...DEFAULT_SHAPE_CONFIG, color: '#AD2020' } });
     state.setWheelSlot(5, { kind: 'shape', shapeConfig: { ...DEFAULT_SHAPE_CONFIG, color: '#2364B3' } });
     await render();
@@ -206,6 +254,7 @@ describe('pen box host', () => {
   });
 
   it('Channel A: a pen wedge restyles the selection with the full preset and keeps it selected', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     const strokes = [stroke('a'), stroke('b')];
     await render(strokes);
     expect(mount.querySelector('[data-editing-selection="true"]')).not.toBeNull();
@@ -231,8 +280,9 @@ describe('pen box host', () => {
   });
 
   it('dismisses open panels on an outside pointerdown without swallowing it', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     await render();
-    await act(async () => (mount.querySelector('[aria-label="更多工具与笔盒设置"]') as HTMLButtonElement).click());
+    await act(async () => moreButton().click());
     for (let i = 0; i < 20 && !document.querySelector('[data-ink-pen-ui="wheel-utility"]'); i += 1) {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
     }
@@ -248,9 +298,10 @@ describe('pen box host', () => {
   });
 
   it('keeps panels open for pointerdowns inside pen UI', async () => {
+    useInkStore.setState({ penBoxStyle: 'wheel' });
     await render();
     await act(async () => {
-      mount.querySelector<HTMLButtonElement>('[aria-label="更多工具与笔盒设置"]')!.click();
+      moreButton().click();
       // Exercise the persistence flush that previously rehydrated capsule preferences and unmounted the wheel.
       await useInkStore.getState().flushPersistence();
     });

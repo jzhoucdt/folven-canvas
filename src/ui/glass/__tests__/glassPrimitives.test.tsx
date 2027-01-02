@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -40,6 +40,7 @@ vi.hoisted(() => {
 });
 
 afterEach(() => {
+  cleanup();
   resetWritingFreezeForTest();
   vi.restoreAllMocks();
   vi.useRealTimers();

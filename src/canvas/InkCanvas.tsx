@@ -54,11 +54,12 @@ import { CanvasStrokeIndex } from './canvasStrokeIndex';
 import { canvasBackingDpr, subscribeCanvasBackingDprPressure } from './canvasBackingDpr';
 import { strokeGeometryCache } from './strokeGeometryCache';
 import { createNibLocateState, resetNibLocate, shouldLocateNib } from './nibLocate';
-import { createCanvasImage, copySelection, getSelectionRenderBounds, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, SELECTION_COPY_PADDING,
+import { createCanvasImage, copySelection, getSelectionRenderBounds, readClipboard, renderRegionCopyPng, renderSelectionCopyPng, SELECTION_COPY_PADDING, validateSelectionPng,
   type SelectionSubstrate } from './clipboard';
-import { beginPointerDragPreview, copyDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
+import { beginPointerDragPreview, cancelNativeSelectionDrag, copyDragPngToClipboard, copyVerifiedDragPngToClipboard, dropPngIntoAnyWebPaneAtCursor, endPointerDragPreview, isNativeSelectionDragActive,
   movePointerDragPreview, stageSelectionNativeDrag, startSelectionNativeDrag, type StagedSelectionDrag } from './selectionNativeDrag';
-import { isWithinStationarySlop, selectionLiftTiming } from './selectionLift';
+import { hasSelectionLiftCoordinates, isTrustedSelectionLiftPointer, isWithinStationarySlop, selectionLiftTiming,
+  type SelectionLiftPointerType } from './selectionLift';
 import { isEditing, useCanvasTargetInteraction, type CanvasCommands } from './canvasInteraction';
 import { CollabOverlay, moveCollabOverlay } from './CollabOverlay';
 import { createCameraMotionController, createVelocitySampler, type CameraMotionController } from './cameraMotion';
@@ -181,10 +182,33 @@ type Gesture =
   | { kind: 'laser'; trail: LaserTrail; trailId: string; lastPublishedAt: number; lastPublishedPoint?: LaserTrail['points'][number] }
   | { kind: 'erase'; last: Point; brush: BrushPreset }
   | { kind: 'pan'; startClient: Point; lastClient: Point; startOrigin: Point }
-  | { kind: 'select'; points: Point[]; zoom: number; rect: boolean; buttonLasso: boolean; startClient?: Point; holdAnchorClient?: Point; holdAnchorWorld?: Point; lifted?: boolean }
+  | { kind: 'select'; points: Point[]; zoom: number; rect: boolean; buttonLasso: boolean }
   | { kind: 'transform'; handle: Handle; start: Point; box: BBox; moved: boolean; preview: SelectionTransform;
-      startClient?: Point; lifted?: boolean; dragRequested?: boolean; nativeStarted?: boolean }
+      startClient?: Point }
   | { kind: 'selection-outside'; startClient: Point; startWorld: Point; moved: boolean; preview: SelectionTransform };
+
+interface SelectionLiftAttempt {
+  controller: AbortController;
+  anchor: Point;
+  stageTimer: ReturnType<typeof setTimeout>;
+  liftTimer: ReturnType<typeof setTimeout>;
+  lifting: boolean;
+}
+
+interface SelectionLiftSession {
+  pointerId: number;
+  pointerType: SelectionLiftPointerType;
+  gesture: Extract<Gesture, { kind: 'select' | 'transform' }>;
+  capture: Element;
+  start: Point;
+  point: Point;
+  selectionIds: readonly string[];
+  tool: ReturnType<typeof useInkStore.getState>['activeTool'];
+  observer?: MutationObserver;
+  attempt?: SelectionLiftAttempt;
+  mouseHandoff?: boolean;
+  preview?: { blob: Blob; stagedId?: string; native: boolean; ready: boolean };
+}
 
 interface SelectionTransform { matrix: Matrix; angle: number | null; scale: number | null; snapGuides?: BoundsSnapGuides }
 interface SnapFeedback { guide: MagneticSnapGuide; point: Point; expiresAt?: number }
@@ -201,12 +225,12 @@ type StylusOverride = ReturnType<typeof resolveStylusButtonAction>;
 type SelectionOptions = NonNullable<Parameters<ReturnType<typeof useInkStore.getState>['setTargetSelection']>[2]> & { additive?: boolean };
 const identity = translate(0, 0);
 const initialTransform: SelectionTransform = { matrix: identity, angle: null, scale: null };
+const isOutsideViewport = ({ x, y }: Point) => x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight;
 const selectionWheelExclusions = 'textarea, [contenteditable], .ink-note-content, .ink-selection-actions, .ink-math-answer, [data-wheel-zone]';
 const fullCrop: Crop = { x: 0, y: 0, width: 1, height: 1 };
 const shapeNames = { line: '直线', arrow: '箭头', circle: '圆', ellipse: '椭圆', rectangle: '矩形', square: '正方形', triangle: '三角形' };
 const holdGuideDuration = 450;
 const holdGuideFade = 150;
-const liftGhostExitDuration = 160;
 const noStrokes: Stroke[] = [];
 const noSelectionIds: string[] = [];
 const noDocRefs: DocRefCard[] = [];
@@ -632,80 +656,20 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }, [writingLock]);
   const gesture = useRef<Gesture | null>(null);
   const copyAbortRef = useRef<AbortController | null>(null);
-  const liftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liftStageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liftAbort = useRef<AbortController | null>(null);
-  const liftOrigin = useRef<{ clientX: number; clientY: number; pointerType: string } | null>(null);
-  const liftSequence = useRef(0);
-  const liftCapture = useRef<Element | null>(null);
-  const liftPng = useRef<Promise<Blob> | null>(null);
-  const liftStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
+  const selectionLift = useRef<SelectionLiftSession | null>(null);
+  const selectionLiftRelease = useRef<{ cancel: () => void } | null>(null);
+  const cancelSelectionLiftRef = useRef<() => void>(() => {});
+  const selectionLiftPointerRef = useRef<(event: PointerEvent) => boolean>(() => false);
   const liftGhost = useRef<HTMLDivElement>(null);
   const [liftGhostUrl, setLiftGhostUrl] = useState<string | null>(null);
   const liftGhostUrlRef = useRef<string | null>(null);
-  liftGhostUrlRef.current = liftGhostUrl;
-  const [liftGhostExiting, setLiftGhostExiting] = useState(false);
-  const liftGhostExitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearLiftGhostNow = useCallback(() => {
-    if (liftGhostExitTimer.current) {
-      clearTimeout(liftGhostExitTimer.current);
-      liftGhostExitTimer.current = null;
-    }
-    setLiftGhostExiting(false);
-    setLiftGhostUrl(null);
-  }, []);
-  const showLiftGhost = useCallback((blob: Blob) => {
-    if (liftGhostExitTimer.current) {
-      clearTimeout(liftGhostExitTimer.current);
-      liftGhostExitTimer.current = null;
-    }
-    setLiftGhostExiting(false);
-    setLiftGhostUrl(URL.createObjectURL(blob));
-  }, []);
-  const dismissLiftGhost = useCallback(() => {
-    if (!liftGhostUrlRef.current) return;
-    const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reducedMotion) {
-      clearLiftGhostNow();
-      return;
-    }
-    if (liftGhostExitTimer.current) return;
-    setLiftGhostExiting(true);
-    liftGhostExitTimer.current = setTimeout(clearLiftGhostNow, liftGhostExitDuration);
-  }, [clearLiftGhostNow]);
-  const suppressLostCaptureRef = useRef(false);
-  const selectionHoldSequence = useRef(0);
-  const selectionHoldStageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const selectionHoldTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const selectionHoldAbort = useRef<AbortController | null>(null);
-  const selectionHoldPng = useRef<Promise<Blob> | null>(null);
-  const selectionHoldStaged = useRef<Promise<StagedSelectionDrag | null> | null>(null);
   const [selectionLifted, setSelectionLifted] = useState(false);
-  const pointerDragSessionRef = useRef<{ pointerId: number; stagedId?: string; blob: Blob;
-    captureTarget: Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
-    source: 'transform' | 'select' } | null>(null);
-  useEffect(() => () => {
-    copyAbortRef.current?.abort();
-    if (liftTimer.current) clearTimeout(liftTimer.current);
-    if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
-    if (liftGhostExitTimer.current) clearTimeout(liftGhostExitTimer.current);
-    if (selectionHoldStageTimer.current) clearTimeout(selectionHoldStageTimer.current);
-    if (selectionHoldTimer.current) clearTimeout(selectionHoldTimer.current);
-    selectionHoldAbort.current?.abort();
-    liftAbort.current?.abort();
-    liftSequence.current += 1;
-    const pointerSession = pointerDragSessionRef.current;
-    pointerDragSessionRef.current = null;
-    if (pointerSession) {
-      releasePointerSafely(pointerSession.captureTarget, pointerSession.pointerId);
-      void endPointerDragPreview();
-    }
-  }, []);
-  useEffect(() => () => { if (liftGhostUrl) URL.revokeObjectURL(liftGhostUrl); }, [liftGhostUrl]);
   useLayoutEffect(() => {
-    if (liftGhostUrl && !liftGhostExiting && liftOrigin.current) positionLiftGhost(liftOrigin.current.clientX, liftOrigin.current.clientY);
-  }, [liftGhostUrl, liftGhostExiting]);
+    const session = selectionLift.current;
+    if (liftGhostUrl && session && isSelectionLiftCurrent(session)) {
+      positionLiftGhost(session.point.x, session.point.y);
+    }
+  });
   const pointerId = useRef<number | null>(null);
   const activePointerDownButtons = useRef(0);
   const recoverOrphanedPointerRef = useRef<(cancel?: boolean, hideNib?: boolean) => void>(() => {});
@@ -721,51 +685,49 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     releaseActiveLasso(lassoOwner);
   }, [lassoOwner]);
   useEffect(() => {
-    const cancel = () => {
-      const session = pointerDragSessionRef.current;
-      if (!session) return;
-      pointerDragSessionRef.current = null;
-      releasePointerSafely(session.captureTarget, session.pointerId);
-      gesture.current = null;
-      pointerId.current = null;
-      setSelectionLifted(false);
-      dismissLiftGhost();
-      stopSelectionTracking();
-      void endPointerDragPreview();
-    };
     const onBlur = () => {
-      cancel();
+      cancelSelectionLiftRef.current();
       if (pointerId.current !== null && gesture.current?.kind !== 'select') {
         recoverOrphanedPointerRef.current(false, true);
       }
     };
     const onVisibilityChange = () => {
-      if (!document.hidden) return;
-      cancel();
-      if (pointerId.current !== null && gesture.current?.kind !== 'select') {
-        recoverOrphanedPointerRef.current(false, true);
-      }
+      if (document.visibilityState !== 'visible') onBlur();
     };
-    const onWindowPointerEnd = (event: PointerEvent) => {
-      if (pointerId.current === null || pointerId.current !== event.pointerId) return;
-      if (gesture.current?.kind === 'select' || pointerDragSessionRef.current) return;
+    const onWindowPointer = (event: PointerEvent) => {
+      if (selectionLiftPointerRef.current(event)) return;
+      if (event.type === 'pointermove' || event.type === 'lostpointercapture') return;
+      if (pointerId.current === null || pointerId.current !== event.pointerId || gesture.current?.kind === 'select') return;
       if (event.target instanceof Node && root.current?.contains(event.target)) return;
       recoverOrphanedPointerRef.current(event.type === 'pointercancel', event.type === 'pointercancel');
     };
-    const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') cancel(); };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancelSelectionLiftRef.current();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      selectionLiftRelease.current?.cancel();
+      selectionLiftRelease.current = null;
+      if (selectionLift.current?.pointerId === event.pointerId &&
+        event.button === 0 && isTrustedSelectionLiftPointer(event)) cancelSelectionLiftRef.current();
+    };
+    const pointerEvents = ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'] as const;
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('pointerup', onWindowPointerEnd, true);
-    window.addEventListener('pointercancel', onWindowPointerEnd, true);
-    window.addEventListener('keydown', onEscape);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    for (const type of pointerEvents) window.addEventListener(type, onWindowPointer, true);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('pointerup', onWindowPointerEnd, true);
-      window.removeEventListener('pointercancel', onWindowPointerEnd, true);
-      window.removeEventListener('keydown', onEscape);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      for (const type of pointerEvents) window.removeEventListener(type, onWindowPointer, true);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [stopSelectionTracking, dismissLiftGhost]);
+  }, []);
+  useLayoutEffect(() => () => {
+    copyAbortRef.current?.abort();
+    cancelSelectionLiftRef.current();
+  }, []);
   const lastPointer = useRef<Point | null>(null);
   const lastCanvasPointer = useRef<{ id: number; type: string; x: number; y: number; time: number; moved: boolean; maskId?: string } | null>(null);
   const motion = useRef<PointerMotionSample<PointerEvent> | null>(null);
@@ -1924,7 +1886,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       }
     }
     paintLaserTrails(ctx, laserTrails.current, now, dpr * z);
-    if (current?.kind === 'select' && !current.lifted) {
+    const lift = selectionLift.current;
+    if (current?.kind === 'select' && !(lift?.gesture === current && lift.attempt?.lifting)) {
       const points = current.rect ? boxCorners(computePointsBBox([current.points[0], current.points.at(-1)!])) : current.points;
       if (!points.length) return;
       let colors = lassoColorsCache.current;
@@ -2835,21 +2798,8 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     const coasting = current?.kind === 'pan' && !cancel && !finite && startPanCoast();
     if (!coasting) flushCameraFrame();
     flushTransformFrame();
-    if (current?.kind === 'select') clearSelectionHoldAtB();
-    if (liftTimer.current) clearTimeout(liftTimer.current);
-    liftTimer.current = null;
-    if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
-    liftStageTimer.current = null;
-    if (current?.kind !== 'transform' || !current.dragRequested || !current.nativeStarted) {
-      liftSequence.current += 1;
-      liftAbort.current?.abort();
-      liftAbort.current = null;
-      liftPng.current = null;
-      liftStaged.current = null;
-      liftCapture.current = null;
-      setSelectionLifted(false);
-      dismissLiftGhost();
-    }
+    const lift = resetSelectionLift();
+    if (lift?.preview?.native) void endPointerDragPreview().catch(() => undefined);
     predicted.current = [];
     const previousIds = current?.kind === 'select' && current.buttonLasso ? buttonLassoPreviousIds.current : undefined;
     gesture.current = null;
@@ -2946,7 +2896,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       setNibVisible(false);
     } else if (isSelect(activeTool)) {
       restoreOverlayCanvas(activeCanvas.current);
-      beginSelection(at, e.pointerId, activeTool === 'select-rect', false, { x: e.clientX, y: e.clientY });
+      if (beginSelection(at, e.pointerId, activeTool === 'select-rect', false) && activeTool === 'select-rect' && root.current) {
+        const current = gesture.current;
+        if (current?.kind === 'select') beginSelectionLift(current, e.nativeEvent, root.current);
+      }
     } else if (activeTool === 'note') {
       e.preventDefault();
       makeNote(at);
@@ -3113,13 +3066,13 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     capturePointerSafely(root.current, id);
   }
 
-  function beginSelection(at: Point, id: number, rect: boolean, buttonLasso: boolean, startClient?: Point): boolean {
+  function beginSelection(at: Point, id: number, rect: boolean, buttonLasso: boolean): boolean {
     if (!acquireActiveLasso(lassoOwner, id)) return false;
-    gesture.current = { kind: 'select', points: [at], zoom: liveCamera.current.zoom, rect, buttonLasso, startClient };
+    gesture.current = { kind: 'select', points: [at], zoom: liveCamera.current.zoom, rect, buttonLasso };
     const controller = new AbortController();
     selectionTracking.current = controller;
     const dispatch = (event: Event) => selectionEvent.current(event);
-    for (const type of ['pointermove', 'pointerup', 'pointercancel', 'blur']) {
+    for (const type of ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
       window.addEventListener(type, dispatch, { capture: true, signal: controller.signal });
     }
     return true;
@@ -3128,22 +3081,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   useLayoutEffect(() => {
     selectionEvent.current = (event) => {
       if (event.type === 'blur' && event.target !== event.currentTarget) return;
-      const pointerSession = pointerDragSessionRef.current;
-      if (pointerSession) {
-        const pointer = event.type === 'blur' ? null : event as PointerEvent;
-        if (!pointer || pointer.pointerId !== pointerSession.pointerId || pointer.type === 'pointercancel' || pointer.type === 'lostpointercapture') {
-          cancelPointerDragSession();
-          return;
-        }
-        pointer.stopPropagation();
-        if (pointer.type === 'pointermove') {
-          movePointerDragPreview({ clientX: pointer.clientX, clientY: pointer.clientY, viewportWidth: window.innerWidth,
-            viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
-        } else if (pointer.type === 'pointerup') {
-          void finishPointerDragSession(pointer);
-        }
-        return;
-      }
       const current = gesture.current;
       const active = getActiveLassoOwner();
       if (current?.kind !== 'select' || active?.ownerId !== lassoOwner) return;
@@ -3163,16 +3100,14 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
         const latest = samples.at(-1)?.event;
         if (latest) {
           lastPointer.current = local(latest);
-          if (current.rect && !current.buttonLasso && move) updateSelectionHoldAtB(current, latest);
-          if (current.rect && up) clearSelectionHoldAtB();
+          if (current.rect && !current.buttonLasso && move) updateSelectionHoldAtB(current, pointer);
           if (current.buttonLasso && pointer.pointerType === 'pen') {
             penButton(pointer, isPenContact(pointer, false), lastPointer.current);
           }
           renderActive();
         }
       }
-      const interrupted = !pointer || pointer.type === 'pointercancel';
-      if (interrupted) clearSelectionHoldAtB();
+      const interrupted = !pointer || pointer.type === 'pointercancel' || pointer.type === 'lostpointercapture';
       if (!interrupted && !(current.buttonLasso ? shouldFinishButtonLasso(pointer) : up)) return;
       pointerId.current = null;
       activeSideButtonRef.current = null;
@@ -3182,187 +3117,290 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     };
   });
 
-  function clearSelectionHoldAtB(): void {
-    if (selectionHoldStageTimer.current) clearTimeout(selectionHoldStageTimer.current);
-    if (selectionHoldTimer.current) clearTimeout(selectionHoldTimer.current);
-    selectionHoldStageTimer.current = null;
-    selectionHoldTimer.current = null;
-    selectionHoldAbort.current?.abort();
-    selectionHoldAbort.current = null;
-    selectionHoldPng.current = null;
-    selectionHoldStaged.current = null;
-    selectionHoldSequence.current += 1;
+  function isSelectionLiftContextCurrent(session: SelectionLiftSession): boolean {
+    const state = useInkStore.getState();
+    return Boolean(root.current?.isConnected) && document.hasFocus() && document.visibilityState === 'visible' &&
+      state.activeTool === session.tool && (state.selectionByTarget[targetId] ?? noSelectionIds) === session.selectionIds;
   }
 
-  function cancelPointerDragSession(): void {
-    const session = pointerDragSessionRef.current;
+  function isSelectionLiftCurrent(session: SelectionLiftSession): boolean {
+    return selectionLift.current === session && isSelectionLiftContextCurrent(session) &&
+      (session.mouseHandoff || (gesture.current === session.gesture && pointerId.current === session.pointerId &&
+        session.capture.isConnected && session.capture.hasPointerCapture?.(session.pointerId) === true));
+  }
+
+  function beginSelectionLift(current: SelectionLiftSession['gesture'], event: PointerEvent, capture: Element): SelectionLiftSession | null {
+    if (!isTrustedSelectionLiftPointer(event) || event.type !== 'pointerdown' || event.button !== 0 || !(event.buttons & 1) ||
+      !hasSelectionLiftCoordinates(event.clientX, event.clientY)) return null;
+    const state = useInkStore.getState();
+    const point = { x: event.clientX, y: event.clientY };
+    if (isOutsideViewport(point)) return null;
+    const session: SelectionLiftSession = { pointerId: event.pointerId, pointerType: event.pointerType, gesture: current,
+      capture, start: point, point, tool: state.activeTool, selectionIds: state.selectionByTarget[targetId] ?? noSelectionIds };
+    selectionLift.current = session;
+    if (!isSelectionLiftCurrent(session)) {
+      selectionLift.current = null;
+      return null;
+    }
+    session.observer = new MutationObserver(() => {
+      if (selectionLift.current === session && !isSelectionLiftCurrent(session)) cancelSelectionLiftRef.current();
+    });
+    session.observer.observe(document, { childList: true, subtree: true });
+    return session;
+  }
+
+  function clearLiftAttempt(session: SelectionLiftSession): void {
+    const attempt = session.attempt;
+    if (!attempt) return;
+    session.attempt = undefined;
+    clearTimeout(attempt.stageTimer);
+    clearTimeout(attempt.liftTimer);
+    attempt.controller.abort();
+  }
+
+  function resetSelectionLift(): SelectionLiftSession | null {
+    selectionLiftRelease.current?.cancel();
+    selectionLiftRelease.current = null;
+    const session = selectionLift.current;
+    if (!session) return null;
+    selectionLift.current = null;
+    session.observer?.disconnect();
+    clearLiftAttempt(session);
+    if (liftGhostUrlRef.current) URL.revokeObjectURL(liftGhostUrlRef.current);
+    liftGhostUrlRef.current = null;
+    setSelectionLifted(false);
+    setLiftGhostUrl(null);
+    return session;
+  }
+
+  function closeSelectionLiftGesture(session: SelectionLiftSession): void {
+    if (gesture.current !== session.gesture) return;
+    gesture.current = null;
+    pointerId.current = null;
+    activePointerDownButtons.current = 0;
+    if (activeTouchPoint.current?.pointerId === session.pointerId) activeTouchPoint.current = null;
+    stopSelectionTracking();
+    cancelTransformFrame();
+    setTransform(null);
+    renderActive();
+  }
+
+  function releaseLiftCapture(session: SelectionLiftSession): void {
+    releasePointerSafely(session.capture, session.pointerId);
+  }
+
+  function cancelSelectionLift(): void {
+    const session = resetSelectionLift();
     if (!session) return;
-    pointerDragSessionRef.current = null;
-    void endPointerDragPreview();
-    releasePointerSafely(session.captureTarget, session.pointerId);
-    gesture.current = null;
-    pointerId.current = null;
-    setTransform(null);
-    setSelectionLifted(false);
-    dismissLiftGhost();
-    liftPng.current = null;
-    liftStaged.current = null;
-    clearSelectionHoldAtB();
-    stopSelectionTracking();
-  }
-
-  async function finishPointerDragSession(event: PointerEvent): Promise<void> {
-    const session = pointerDragSessionRef.current;
-    if (!session || session.pointerId !== event.pointerId) return;
-    pointerDragSessionRef.current = null;
-    releasePointerSafely(session.captureTarget, session.pointerId);
-    gesture.current = null;
-    pointerId.current = null;
-    setTransform(null);
-    setSelectionLifted(false);
-    dismissLiftGhost();
-    liftPng.current = null;
-    liftStaged.current = null;
-    clearSelectionHoldAtB();
-    stopSelectionTracking();
-    try {
-      const releasePoint = await endPointerDragPreview({ clientX: event.clientX, clientY: event.clientY,
-        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
-      const point = releasePoint ?? { screenX: event.screenX, screenY: event.screenY };
-      const stagedId = session.stagedId ?? (await stageSelectionNativeDrag(session.blob))?.stagedId;
-      if (stagedId && await dropPngIntoAnyWebPaneAtCursor({ stagedId, ...point })) {
-        notify('已发送选区图片到内置浏览器');
-        return;
-      }
-      if (event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight) {
-        if (stagedId) await copyDragPngToClipboard(stagedId);
-        else if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': session.blob })]);
-        }
-        notify('已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴');
-      }
-    } catch {
-      notify('无法分享选区图片');
+    closeSelectionLiftGesture(session);
+    if (session.mouseHandoff) {
+      void cancelNativeSelectionDrag().catch(() => undefined);
+    } else {
+      releaseLiftCapture(session);
+      if (session.preview?.native) void endPointerDragPreview().catch(() => undefined);
     }
   }
 
-  async function startPointerDragSession(pointerIdValue: number, staged: StagedSelectionDrag | null, blob: Blob,
-    captureTarget: Element, source: 'transform' | 'select', clientX: number, clientY: number,
-    originClientX: number, originClientY: number, previewWidth: number, previewHeight: number): Promise<boolean> {
-    const capture = captureTarget as Element & { hasPointerCapture?: (id: number) => boolean; releasePointerCapture?: (id: number) => void };
-    const session = { pointerId: pointerIdValue, stagedId: staged?.stagedId, blob, captureTarget: capture, source };
-    pointerDragSessionRef.current = session;
-    const started = await beginPointerDragPreview({ stagedId: staged?.stagedId, blob, clientX, clientY, originClientX, originClientY,
-      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, previewWidth, previewHeight, dpr: window.devicePixelRatio || 1 });
-    if (!started && pointerDragSessionRef.current === session) {
-      pointerDragSessionRef.current = null;
+  useLayoutEffect(() => {
+    cancelSelectionLiftRef.current = cancelSelectionLift;
+    selectionLiftPointerRef.current = handleSelectionLiftPointer;
+  });
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Changes to the canvas or selection invalidate the captured input.
+  useLayoutEffect(() => {
+    cancelSelectionLiftRef.current();
+  }, [tool, selectionIds, selection, selectedAnchors, active, offscreen, editsBlocked, crop, pickingLinkTarget]);
+
+  function handleSelectionLiftPointer(event: PointerEvent): boolean {
+    const session = selectionLift.current;
+    if (session?.pointerId !== event.pointerId) return false;
+    if (session.mouseHandoff) {
+      // OLE takes ownership and cancels the WebView pointer stream after the gesture has been detached.
       return false;
     }
-    return true;
+    if (event.type === 'pointercancel' || event.type === 'lostpointercapture') {
+      cancelSelectionLift();
+      return true;
+    }
+    if (!isSelectionLiftCurrent(session) || !isTrustedSelectionLiftPointer(event) ||
+      event.pointerType !== session.pointerType || !hasSelectionLiftCoordinates(event.clientX, event.clientY) ||
+      (event.type === 'pointermove' ? !(event.buttons & 1) : event.button !== 0 || Boolean(event.buttons & 1))) {
+      cancelSelectionLift();
+      return true;
+    }
+    if (event.type === 'pointermove') {
+      session.point = { x: event.clientX, y: event.clientY };
+      if (session.preview?.native) {
+        movePointerDragPreview({ clientX: event.clientX, clientY: event.clientY, viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+      } else {
+        positionLiftGhost(event.clientX, event.clientY);
+      }
+    } else if (session.preview) {
+      event.stopPropagation();
+      void finishPointerDragSession(session, event);
+      return true;
+    }
+    return false;
   }
 
-  function updateSelectionHoldAtB(current: Extract<Gesture, { kind: 'select' }>, event: PointerEvent): void {
-    if (current.lifted) {
-      liftOrigin.current = { clientX: event.clientX, clientY: event.clientY, pointerType: event.pointerType };
-      positionLiftGhost(event.clientX, event.clientY);
+  async function finishPointerDragSession(session: SelectionLiftSession, event: PointerEvent): Promise<void> {
+    const preview = session.preview;
+    resetSelectionLift();
+    closeSelectionLiftGesture(session);
+    releaseLiftCapture(session);
+    if (!preview?.ready) {
+      if (preview?.native) void endPointerDragPreview().catch(() => undefined);
       return;
     }
-    if (!current.rect || current.buttonLasso || !current.startClient) return;
-    const screenWidth = Math.abs(event.clientX - current.startClient.x);
-    const screenHeight = Math.abs(event.clientY - current.startClient.y);
-    if (screenWidth < 16 || screenHeight < 16) {
-      if (current.holdAnchorClient) clearSelectionHoldAtB();
-      current.holdAnchorClient = undefined;
-      current.holdAnchorWorld = undefined;
-      return;
-    }
-    const timing = selectionLiftTiming(event.pointerType);
-    const clientPoint = { x: event.clientX, y: event.clientY };
-    const worldPoint = world(local(event), liveCamera.current);
-    if (current.holdAnchorClient && isWithinStationarySlop(current.holdAnchorClient, clientPoint, timing.stationarySlop)) return;
-    clearSelectionHoldAtB();
-    current.holdAnchorClient = clientPoint;
-    current.holdAnchorWorld = worldPoint;
-    const sequence = selectionHoldSequence.current;
+
     const controller = new AbortController();
-    selectionHoldAbort.current = controller;
-    const makeRegion = () => computePointsBBox([current.points[0], current.holdAnchorWorld ?? worldPoint]);
-    const startPrepare = () => {
-      if (selectionHoldPng.current) return selectionHoldPng.current;
-      const pngPromise = (async () => {
-        const region = makeRegion();
-        const polygon = boxCorners(region);
-        const candidates = index.queryViewport(region).filter((stroke) => canEdit(resolveLayer(stroke)));
-        const ids = areaSelectionIds(polygon, region, candidates, editableObjects, {
-          getCardLayerRank: (card) => layerOrder.get(imageLayer(card)) ?? -1,
-          entityIndex,
-          filterNote: (note) => canEdit(noteLayer(note)),
-          filterCard: (card) => canEdit(imageLayer(card)),
-          isRect: true,
-        });
-        const content = readSelection(targetId, ids);
-        const substrate = await captureDragSubstrate(region, controller.signal);
-        if (controller.signal.aborted || sequence !== selectionHoldSequence.current) throw new Error('aborted');
-        return renderRegionCopyPng(region, content, { ...selectionCopyOptions(), signal: controller.signal, substrate: substrate ?? undefined });
-      })();
-      void pngPromise.catch(() => undefined);
-      selectionHoldPng.current = pngPromise;
-      selectionHoldStaged.current = pngPromise.then(stageSelectionNativeDrag).catch(() => null);
-      return pngPromise;
-    };
-    selectionHoldStageTimer.current = setTimeout(() => { void startPrepare(); }, timing.stageAfterMs);
-    selectionHoldTimer.current = setTimeout(async () => {
-      if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
-      current.lifted = true;
-      setSelectionLifted(true);
-      const origin = current.holdAnchorClient ?? clientPoint;
-      positionLiftGhost(origin.x, origin.y);
-      const region = makeRegion();
-      try {
-        const blob = await startPrepare();
-        if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
-        liftOrigin.current = { clientX: origin.x, clientY: origin.y, pointerType: event.pointerType };
-        if (!isTauri()) showLiftGhost(blob);
-        const staged = await (selectionHoldStaged.current ?? stageSelectionNativeDrag(blob));
-        if (sequence !== selectionHoldSequence.current || gesture.current !== current || pointerId.current !== event.pointerId) return;
-        if (isTauri() && (event.pointerType === 'pen' || event.pointerType === 'touch')) {
-          const canvas = root.current;
-          const rectCenterX = (current.startClient!.x + origin.x) / 2;
-          const rectCenterY = (current.startClient!.y + origin.y) / 2;
-          const tip = liftOrigin.current;
-          const started = await startPointerDragSession(event.pointerId, staged, blob, canvas ?? event.target as Element, 'select',
-            tip?.clientX ?? event.clientX, tip?.clientY ?? event.clientY, rectCenterX, rectCenterY,
-            region.maxX - region.minX, region.maxY - region.minY);
-          if (!started) throw new Error('Pointer preview unavailable');
+    const release = { cancel: () => {
+      controller.abort();
+      if (preview.native) void endPointerDragPreview().catch(() => undefined);
+    } };
+    selectionLiftRelease.current = release;
+    const isCurrent = () => !controller.signal.aborted && isSelectionLiftContextCurrent(session);
+    const outside = isOutsideViewport(session.point) && isOutsideViewport({ x: event.clientX, y: event.clientY });
+    try {
+      if (preview.native) {
+        const point = await endPointerDragPreview({ clientX: event.clientX, clientY: event.clientY,
+          viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+        if (!isCurrent() || !point || !Number.isFinite(point.screenX) || !Number.isFinite(point.screenY)) return;
+        const stagedId = preview.stagedId ?? (await stageSelectionNativeDrag(preview.blob, isCurrent))?.stagedId;
+        if (!isCurrent()) return;
+        if (stagedId && await dropPngIntoAnyWebPaneAtCursor({ stagedId, ...point })) {
+          if (isCurrent()) notify('已发送选区图片到内置浏览器');
           return;
         }
-        suppressLostCaptureRef.current = true;
-        releasePointerSafely(root.current, event.pointerId);
-        current.lifted = true;
-        gesture.current = null;
-        pointerId.current = null;
-        stopSelectionTracking();
+      }
+      if (!outside || !isCurrent()) return;
+      if (preview.stagedId) await copyDragPngToClipboard(preview.stagedId, isCurrent);
+      else await copyVerifiedDragPngToClipboard(preview.blob, isCurrent);
+      if (isCurrent()) notify(preview.stagedId ? '已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴' : '已复制选区图片，可直接粘贴');
+    } catch {
+      if (isCurrent()) notify('无法分享选区图片');
+    } finally {
+      if (selectionLiftRelease.current === release) selectionLiftRelease.current = null;
+    }
+  }
+
+  function armSelectionLift(session: SelectionLiftSession, bounds: BBox, liftCenter: () => Point,
+    render: (signal: AbortSignal) => Promise<Blob>): void {
+    const width = bounds.maxX - bounds.minX;
+    const height = bounds.maxY - bounds.minY;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+    clearLiftAttempt(session);
+    const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && isSelectionLiftCurrent(session);
+    const timing = selectionLiftTiming(session.pointerType);
+    const native = isTauri();
+    let preparation: Promise<{ blob: Blob; staged: StagedSelectionDrag | null }> | undefined;
+    const prepare = () => {
+      preparation ??= (async () => {
+        if (!isCurrent()) throw new Error('Selection lift cancelled');
+        const blob = await render(controller.signal);
+        if (!isCurrent()) throw new Error('Selection lift cancelled');
+        await validateSelectionPng(blob, controller.signal);
+        if (!isCurrent()) throw new Error('Selection lift cancelled');
+        const staged = native ? await stageSelectionNativeDrag(blob, isCurrent) : null;
+        return { blob, staged };
+      })();
+      return preparation;
+    };
+    const stageTimer = setTimeout(() => {
+      if (isCurrent()) void prepare().catch(() => undefined);
+      else if (selectionLift.current === session) cancelSelectionLift();
+    }, timing.stageAfterMs);
+    const liftTimer = setTimeout(async () => {
+      if (!isCurrent()) {
+        if (selectionLift.current === session) cancelSelectionLift();
+        return;
+      }
+      if (!session.attempt) return;
+      session.attempt.lifting = true;
+      setSelectionLifted(true);
+      try {
+        const { blob, staged } = await prepare();
+        if (!isCurrent()) {
+          if (selectionLift.current === session) cancelSelectionLift();
+          return;
+        }
+        if (!native) {
+          session.preview = { blob, native: false, ready: true };
+          const url = URL.createObjectURL(blob);
+          liftGhostUrlRef.current = url;
+          setLiftGhostUrl(url);
+          return;
+        }
+
+        const origin = liftCenter();
         const dpr = window.devicePixelRatio || 1;
-        const rectCenterX = (current.startClient!.x + origin.x) / 2;
-        const rectCenterY = (current.startClient!.y + origin.y) / 2;
-        const result = await startSelectionNativeDrag({ blob, stagedId: staged?.stagedId, pointerType: event.pointerType as 'mouse' | 'pen' | 'touch',
-          originClientX: rectCenterX, originClientY: rectCenterY,
-          viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
-          originScreenX: (window.screenX + rectCenterX) * dpr, originScreenY: (window.screenY + rectCenterY) * dpr,
-          previewWidth: region.maxX - region.minX, previewHeight: region.maxY - region.minY, dpr });
-        if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
-        else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
+        const previewGeometry = { originClientX: origin.x, originClientY: origin.y, viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight, previewWidth: width, previewHeight: height, dpr };
+        if (session.pointerType !== 'mouse') {
+          const preview = { blob, stagedId: staged?.stagedId, native: true, ready: false };
+          session.preview = preview;
+          preview.ready = await beginPointerDragPreview({ ...previewGeometry, stagedId: staged?.stagedId, blob,
+            clientX: session.point.x, clientY: session.point.y, isCurrent });
+          if (!isCurrent()) {
+            if (selectionLift.current === session) cancelSelectionLift();
+          } else if (!preview.ready) {
+            resetSelectionLift();
+          }
+          return;
+        }
+
+        const result = await startSelectionNativeDrag({ ...previewGeometry, blob, stagedId: staged?.stagedId, pointerType: 'mouse',
+          isCurrent, onStart: () => {
+            session.mouseHandoff = true;
+            closeSelectionLiftGesture(session);
+          } });
+        if (isCurrent() && result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
+        if (selectionLift.current === session) {
+          if (session.mouseHandoff) resetSelectionLift();
+          else cancelSelectionLift();
+        }
       } catch {
-        if (!controller.signal.aborted) notify('无法分享选区图片');
-      } finally {
-        suppressLostCaptureRef.current = false;
-        if (pointerDragSessionRef.current?.pointerId !== event.pointerId) {
-          setSelectionLifted(false);
-          dismissLiftGhost();
-          clearSelectionHoldAtB();
+        if (isCurrent()) {
+          notify('无法分享选区图片');
+          resetSelectionLift();
+        } else if (selectionLift.current === session && !controller.signal.aborted) {
+          cancelSelectionLift();
         }
       }
     }, timing.liftAfterMs);
+    session.attempt = { controller, anchor: session.point, stageTimer, liftTimer, lifting: false };
+  }
+
+  function updateSelectionHoldAtB(current: Extract<Gesture, { kind: 'select' }>, event: PointerEvent): void {
+    const session = selectionLift.current;
+    if (!session || session.gesture !== current || session.attempt?.lifting || !isSelectionLiftCurrent(session)) return;
+    const end = world(local(event), liveCamera.current);
+    if (Math.abs(session.point.x - session.start.x) < 16 || Math.abs(session.point.y - session.start.y) < 16) {
+      clearLiftAttempt(session);
+      return;
+    }
+    const timing = selectionLiftTiming(session.pointerType);
+    if (session.attempt && isWithinStationarySlop(session.attempt.anchor, session.point, timing.stationarySlop)) return;
+    const region = computePointsBBox([current.points[0], end]);
+    const origin = { x: (session.start.x + session.point.x) / 2, y: (session.start.y + session.point.y) / 2 };
+    armSelectionLift(session, region, () => origin, async (signal) => {
+      const polygon = boxCorners(region);
+      const candidates = index.queryViewport(region).filter((stroke) => canEdit(resolveLayer(stroke)));
+      const ids = areaSelectionIds(polygon, region, candidates, editableObjects, {
+        getCardLayerRank: (card) => layerOrder.get(imageLayer(card)) ?? -1,
+        entityIndex,
+        filterNote: (note) => canEdit(noteLayer(note)),
+        filterCard: (card) => canEdit(imageLayer(card)),
+        isRect: true,
+      });
+      const content = readSelection(targetId, ids);
+      const substrate = await captureDragSubstrate(region, signal);
+      signal.throwIfAborted();
+      if (!substrate && !selectedElementIds(content).length) throw new Error('Selection region has no exportable content');
+      return renderRegionCopyPng(region, content, { ...selectionCopyOptions(), signal, substrate: substrate ?? undefined });
+    });
   }
 
   function handleButtonLasso(e: ReactPointerEvent<HTMLDivElement>): boolean {
@@ -3489,11 +3527,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       activeTouchPoint.current = { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY };
     }
     if (pointerId.current !== null && pointerId.current !== e.pointerId) return;
-    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
-      movePointerDragPreview({ clientX: e.clientX, clientY: e.clientY, viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 });
-      return;
-    }
+    if (selectionLift.current?.preview) return;
     const activeGesture = gesture.current;
     const suppressesCursor = pointerId.current === e.pointerId && (
       activeGesture?.kind === 'draw' || activeGesture?.kind === 'erase' || activeGesture?.kind === 'laser'
@@ -3629,24 +3663,10 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     } else if (current?.kind === 'transform') {
       if (current.handle === 'move' && current.startClient) {
         const clientDistance = Math.hypot(event.clientX - current.startClient.x, event.clientY - current.startClient.y);
-        if (current.lifted) liftOrigin.current = { clientX: event.clientX, clientY: event.clientY, pointerType: e.pointerType };
-        positionLiftGhost(event.clientX, event.clientY);
-        if (current.lifted) return;
-        const timing = selectionLiftTiming(e.pointerType);
-        if (isWithinStationarySlop(current.startClient, { x: event.clientX, y: event.clientY }, timing.stationarySlop) &&
-          clientDistance <= timing.moveThreshold) return;
-        if (clientDistance <= timing.moveThreshold) return;
-        if (liftTimer.current || liftStageTimer.current) {
-          if (liftTimer.current) clearTimeout(liftTimer.current);
-          if (liftStageTimer.current) clearTimeout(liftStageTimer.current);
-          liftTimer.current = null;
-          liftStageTimer.current = null;
-          liftSequence.current += 1;
-          liftAbort.current?.abort();
-          liftAbort.current = null;
-          liftPng.current = null;
-          liftStaged.current = null;
-        }
+        const session = selectionLift.current;
+        if (session?.attempt?.lifting) return;
+        if (clientDistance <= selectionLiftTiming(e.pointerType).moveThreshold) return;
+        resetSelectionLift();
       }
       current.preview = current.handle === 'move' ? moveSelection(current.start, at) : getTransform(current, at, e.shiftKey);
       current.moved = true;
@@ -3679,9 +3699,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     activePointerDownButtons.current = 0;
     finish(undefined, cancel);
     if (hideNib) setNibVisible(false);
-    if (root.current?.hasPointerCapture?.(staleId)) {
-      try { root.current.releasePointerCapture(staleId); } catch { /* ignore stale capture */ }
-    }
+    releasePointerSafely(root.current, staleId);
   }
   recoverOrphanedPointerRef.current = recoverOrphanedPointer;
 
@@ -3714,12 +3732,6 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
   }
 
   function up(e: ReactPointerEvent<HTMLDivElement>, cancel = false): void {
-    if (pointerDragSessionRef.current?.pointerId === e.pointerId) {
-      if (cancel || e.type === 'lostpointercapture') cancelPointerDragSession();
-      else void finishPointerDragSession(e.nativeEvent);
-      return;
-    }
-    if (e.type === 'lostpointercapture' && suppressLostCaptureRef.current) return;
     const wasPanningTouch = touches.end(e.pointerId);
     if (wasPanningTouch) {
       const coasted = !cancel && !finite && touches.size === 0 && startPanCoast();
@@ -3762,109 +3774,27 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
     pointerId.current = e.pointerId;
     // Keep clicks on the selection interior so it can receive a double-click.
     capturePointerSafely(e.currentTarget, e.pointerId);
-    liftSequence.current += 1;
-    if (liftTimer.current) clearTimeout(liftTimer.current);
-    liftTimer.current = null;
-    liftPng.current = null;
-    liftCapture.current = null;
-    setSelectionLifted(false);
     const current: Gesture = { kind: 'transform', handle, start: world(local(e), liveCamera.current), box: currentBox,
       preview: initialTransform, moved: false, ...(handle === 'move' && { startClient: { x: e.clientX, y: e.clientY } }) };
     gesture.current = current;
     cancelTransformFrame();
     if (handle !== 'move') setTransform(initialTransform);
-    if (handle === 'move' && current.kind === 'transform') {
-      const sequence = liftSequence.current;
-      const captured = e.currentTarget;
-      liftCapture.current = captured;
-      const timing = selectionLiftTiming(e.pointerType);
-      liftOrigin.current = { clientX: e.clientX, clientY: e.clientY, pointerType: e.pointerType };
-      const controller = new AbortController();
-      liftAbort.current = controller;
-      const startPrepare = () => {
-        if (liftPng.current) return liftPng.current;
-        const pngPromise = (async () => {
-          const options = selectionCopyOptions();
-          const bounds = getSelectionRenderBounds(selection, options.layers) ?? currentBox;
-          const padding = SELECTION_COPY_PADDING;
-          const paddedBox = {
-            minX: bounds.minX - padding, minY: bounds.minY - padding,
-            maxX: bounds.maxX + padding, maxY: bounds.maxY + padding,
-          };
-          const substrate = await captureDragSubstrate(paddedBox, controller.signal);
-          if (controller.signal.aborted || sequence !== liftSequence.current) throw new Error('aborted');
-          return renderSelectionCopyPng(selection, { ...options, signal: controller.signal, substrate: substrate ?? undefined });
-        })();
-        void pngPromise.catch(() => undefined);
-        liftPng.current = pngPromise;
-        liftStaged.current = pngPromise.then(stageSelectionNativeDrag).catch(() => null);
-        return pngPromise;
-      };
-      liftStageTimer.current = setTimeout(() => { void startPrepare(); }, timing.stageAfterMs);
-      liftTimer.current = setTimeout(async () => {
-        const active = gesture.current;
-        if (sequence !== liftSequence.current || active !== current || active.kind !== 'transform' || active.moved || pointerId.current !== e.pointerId) return;
-        active.lifted = true;
-        setSelectionLifted(true);
-        const origin = liftOrigin.current;
-        if (origin) positionLiftGhost(origin.clientX, origin.clientY);
-        try {
-          const blob = await startPrepare();
-          if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
-          if (!isTauri()) showLiftGhost(blob);
-          const staged = await (liftStaged.current ?? stageSelectionNativeDrag(blob));
-          if (sequence !== liftSequence.current || gesture.current !== current || pointerId.current !== e.pointerId) return;
-          if (isTauri() && (origin?.pointerType === 'pen' || origin?.pointerType === 'touch')) {
-            active.dragRequested = true;
-            active.nativeStarted = true;
-            const tip = liftOrigin.current ?? origin;
-            const tipX = tip?.clientX ?? e.clientX;
-            const tipY = tip?.clientY ?? e.clientY;
-            const rootRect = root.current?.getBoundingClientRect();
-            const boxMid = screen(center(currentBox), liveCamera.current);
-            const originClientX = rootRect ? rootRect.left + boxMid.x : tipX;
-            const originClientY = rootRect ? rootRect.top + boxMid.y : tipY;
-            const started = await startPointerDragSession(e.pointerId, staged, blob, liftCapture.current ?? root.current!, 'transform',
-              tipX, tipY, originClientX, originClientY,
-              currentBox.maxX - currentBox.minX, currentBox.maxY - currentBox.minY);
-            if (!started) throw new Error('Pointer preview unavailable');
-            return;
-          }
-          active.dragRequested = true;
-          suppressLostCaptureRef.current = true;
-          releasePointerSafely(liftCapture.current, e.pointerId);
-          liftCapture.current = null;
-          active.nativeStarted = true;
-          const dpr = window.devicePixelRatio || 1;
-          const rootRect = root.current?.getBoundingClientRect();
-          const boxMid = screen(center(currentBox), liveCamera.current);
-          const originClientX = rootRect ? rootRect.left + boxMid.x : origin?.clientX;
-          const originClientY = rootRect ? rootRect.top + boxMid.y : origin?.clientY;
-          const result = await startSelectionNativeDrag({ blob, stagedId: staged?.stagedId, pointerType: origin?.pointerType as 'mouse' | 'pen' | 'touch',
-            originClientX, originClientY,
-            viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
-            originScreenX: originClientX !== undefined ? (window.screenX + originClientX) * dpr : undefined,
-            originScreenY: originClientY !== undefined ? (window.screenY + originClientY) * dpr : undefined,
-            previewWidth: currentBox.maxX - currentBox.minX, previewHeight: currentBox.maxY - currentBox.minY, dpr });
-          if (result === 'dropped-webpane') notify('已发送选区图片到内置浏览器');
-          else if (result === 'copied') notify('已复制选区图片，可直接粘贴');
-        } catch {
-          if (!controller.signal.aborted) notify('无法分享选区图片');
-        } finally {
-          suppressLostCaptureRef.current = false;
-          if (pointerDragSessionRef.current?.pointerId !== e.pointerId && sequence === liftSequence.current) {
-            if (gesture.current === current) {
-              gesture.current = null;
-              if (pointerId.current === e.pointerId) pointerId.current = null;
-              setTransform(null);
-            }
-            setSelectionLifted(false);
-            dismissLiftGhost();
-            liftPng.current = null;
-            liftStaged.current = null;
-          }
-        }
-      }, timing.liftAfterMs);
+    const session = handle === 'move' ? beginSelectionLift(current, e.nativeEvent, e.currentTarget) : null;
+    if (session) {
+      armSelectionLift(session, currentBox, () => {
+        const rect = root.current?.getBoundingClientRect();
+        const midpoint = screen(center(currentBox), liveCamera.current);
+        return rect ? { x: rect.left + midpoint.x, y: rect.top + midpoint.y } : session.point;
+      }, async (signal) => {
+        const options = selectionCopyOptions();
+        const bounds = getSelectionRenderBounds(selection, options.layers) ?? currentBox;
+        const padding = SELECTION_COPY_PADDING;
+        const paddedBox = { minX: bounds.minX - padding, minY: bounds.minY - padding,
+          maxX: bounds.maxX + padding, maxY: bounds.maxY + padding };
+        const substrate = await captureDragSubstrate(paddedBox, signal);
+        signal.throwIfAborted();
+        return renderSelectionCopyPng(selection, { ...options, signal, substrate: substrate ?? undefined });
+      });
     }
   }
 
@@ -4207,6 +4137,7 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       updateMaskHover(e);
     }}
     onPointerDownCapture={(e) => {
+      if (selectionLift.current?.mouseHandoff) cancelSelectionLift();
       trackZoomPointer(e);
       if (e.pointerType === 'pen') {
         stylusHintTracker.current.penSeen = true;
@@ -4489,16 +4420,12 @@ function InkCanvasTarget({ targetId, paper: configuredPaper, artboard, initialOr
       </> : <MathAnswerConfirmation answer={mathAnswer} onToggle={toggleMathAnswerFormat} onAccept={acceptMathAnswer}
         onEdit={() => setEditingMath(true)} onDismiss={dismissMathAnswer} />}
     </LiquidSurface>}
-    {liftGhostUrl && <div ref={liftGhost} className={`ink-lift-ghost${liftGhostExiting ? ' is-exiting' : ''}`}
-      data-exiting={liftGhostExiting ? 'true' : undefined} aria-hidden="true"
-      onAnimationEnd={(event) => {
-        if (liftGhostExiting && event.target === event.currentTarget) clearLiftGhostNow();
-      }}>
-      <img src={liftGhostUrl} alt="" draggable={false} onLoad={(event) => {
+    {liftGhostUrl && selectionLift.current?.preview && <div ref={liftGhost} className="ink-lift-ghost" aria-hidden="true">
+      <img src={liftGhostUrl} alt="" draggable={false} onError={cancelSelectionLift} onLoad={(event) => {
         const image = event.currentTarget;
-        if (image.naturalWidth && image.naturalHeight) image.parentElement?.style.setProperty('aspect-ratio', `${image.naturalWidth} / ${image.naturalHeight}`);
-        const origin = liftOrigin.current;
-        if (origin) positionLiftGhost(origin.clientX, origin.clientY);
+        if (image.naturalWidth && image.naturalHeight) image.parentElement?.style.setProperty('aspect-ratio', image.naturalWidth + ' / ' + image.naturalHeight);
+        const session = selectionLift.current;
+        if (session && isSelectionLiftCurrent(session)) positionLiftGhost(session.point.x, session.point.y);
       }} />
     </div>}
     {hasSelection && box && <SelectionBox box={box} targetId={targetId} camera={camera} preview={transform?.matrix ?? identity}

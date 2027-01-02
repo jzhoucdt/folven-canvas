@@ -71,6 +71,8 @@ describe('PNG and native clipboard selection', () => {
   let write: ReturnType<typeof vi.fn<(items: TestClipboardItem[]) => Promise<void>>>;
 
   beforeEach(() => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.stubGlobal('createImageBitmap', async (blob: Blob) => Object.assign(await loadImage(new Uint8Array(await readBlob(blob))), { close() {} }));
     vi.stubGlobal('Path2D', Path2D);
     vi.stubGlobal('ClipboardItem', TestClipboardItem);
     write = vi.fn(async (items: TestClipboardItem[]) => { await items[0].formats['image/png']; });
@@ -109,6 +111,16 @@ describe('PNG and native clipboard selection', () => {
     expect(png.type).toBe('image/png');
     return { formats, png, raster: await rasterize(png) };
   }
+
+  it('does not write after a blur even if focus has returned by PNG completion', async () => {
+    let finishCapture!: (value: null) => void;
+    const captureSubstrate = vi.fn(() => new Promise<null>((resolve) => { finishCapture = resolve; }));
+    const copied = copySelection(selection, { captureSubstrate });
+    window.dispatchEvent(new Event('blur'));
+    finishCapture(null);
+    await expect(copied).resolves.toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
 
   it.each([
     { name: 'Kokuyo', options: { paper: kokuyo }, rgba: kokuyoPixel },

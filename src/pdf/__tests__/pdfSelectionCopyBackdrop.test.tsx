@@ -66,6 +66,8 @@ it.each(scenarios)('copies a PDF selection via Ctrl+C ($name)', async ({ boxes, 
   vi.stubGlobal('Image', Image);
   vi.stubGlobal('Path2D', Path2D);
   vi.stubGlobal('ClipboardItem', TestClipboardItem);
+  vi.stubGlobal('createImageBitmap', async (blob: Blob) =>
+    Object.assign(await loadImage(new Uint8Array(await readBlob(blob))), { close() {} }));
   const write = vi.fn(async (_items: TestClipboardItem[]) => undefined);
   vi.stubGlobal('navigator', { clipboard: { write } });
   const rasters = new WeakMap<HTMLCanvasElement, Canvas>();
