@@ -1,6 +1,7 @@
-import { AlertCircle, Check, Download, GitMerge, LogOut, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, Clock, Download, GitMerge, LogOut, RefreshCw, WifiOff } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { inkDb } from '../db/inkDb';
+import { useI18n, type MessageKey } from '../i18n';
 import { useInkStore } from '../store/useInkStore';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
 import {
@@ -17,13 +18,16 @@ import './transferStatusPill.css';
 import { requestAccountLogout } from './LogoutConfirmModals';
 import { LifeosAccountLink } from './SuiteControls';
 
-const statusLabels: Record<DeviceSyncStatus, string> = {
-  idle: '空闲',
-  syncing: '同步中',
-  offline: '离线',
-  error: '失败',
-  conflict: '冲突',
-};
+type DeviceBadgeStatus = DeviceSyncStatus | 'pending';
+
+const statusLabels = {
+  idle: 'sync.panel.idle',
+  syncing: 'library.card.stateSyncing',
+  offline: 'sync.panel.offline',
+  error: 'sync.panel.error',
+  conflict: 'sync.panel.conflict',
+  pending: 'library.card.statePending',
+} satisfies Record<DeviceBadgeStatus, MessageKey>;
 
 const statusIcons = {
   idle: Check,
@@ -31,7 +35,8 @@ const statusIcons = {
   offline: WifiOff,
   error: AlertCircle,
   conflict: GitMerge,
-} satisfies Record<DeviceSyncStatus, typeof Check>;
+  pending: Clock,
+} satisfies Record<DeviceBadgeStatus, typeof Check>;
 
 interface SyncPanelProps {
   /** 手动重同步：绕过退避立即 flush（由既有同步流程执行实际推送） */
@@ -44,32 +49,31 @@ function shortId(deviceId: string): string {
   return deviceId.length > 8 ? `${deviceId.slice(0, 8)}…` : deviceId;
 }
 
-function formatTime(timestamp: number | null): string {
-  if (timestamp === null) return '从未成功';
-  return new Date(timestamp).toLocaleString();
-}
-
-function DeviceRow({ record }: { record: DeviceSyncRecord }) {
-  const StatusIcon = statusIcons[record.status];
-  const statusLabel = record.status === 'idle' && record.lastSuccessAt !== null ? '已同步' : statusLabels[record.status];
-  return <li className="sync-panel-row" data-device-status={record.status} data-device-local={record.isLocal}>
+function DeviceRow({ record, browserOffline }: { record: DeviceSyncRecord; browserOffline: boolean }) {
+  const { t, intlLocale } = useI18n();
+  const status = record.isLocal && browserOffline && record.status !== 'conflict' ? 'offline' : record.status;
+  const badge = status === 'idle' && record.pendingCount > 0 ? 'pending' : status;
+  const StatusIcon = statusIcons[badge];
+  const statusLabel = badge === 'idle' && record.lastSuccessAt !== null ? 'library.card.stateSynced' : statusLabels[badge];
+  const lastSuccess = record.lastSuccessAt === null ? t('sync.panel.never') : new Date(record.lastSuccessAt).toLocaleString(intlLocale);
+  return <li className="sync-panel-row" data-device-status={status} data-device-local={record.isLocal}>
     <div className="sync-panel-row-heading">
       <span className="sync-panel-device">
         <span className="sync-panel-platform">{record.platform}</span>
         <span className="sync-panel-id font-mono-tabular" title={record.deviceId}>{shortId(record.deviceId)}</span>
-        {record.isLocal && <span className="sync-panel-local-badge">本机</span>}
+        {record.isLocal && <span className="sync-panel-local-badge">{t('sync.panel.local')}</span>}
       </span>
-      <span className="sync-panel-status" data-status={record.status} role="status">
+      <span className="sync-panel-status" data-status={badge} role="status">
         <StatusIcon size={12} strokeWidth={1.5} aria-hidden="true" />
-        <span>{statusLabel}</span>
+        <span>{t(statusLabel)}</span>
       </span>
     </div>
     <div className="sync-panel-meta font-mono-tabular">
-      <span>上次成功：{formatTime(record.lastSuccessAt)}</span>
-      <span>待推 {record.pendingCount} 条 · 重试 {record.retries} 次</span>
+      <span>{t('sync.panel.lastSuccess', { time: lastSuccess })}</span>
+      <span>{t('sync.panel.queueCounts', { pending: record.pendingCount, retries: record.retries })}</span>
     </div>
     {record.failureReason && <div className="sync-panel-reason" role="alert">
-      <span>失败原因：{record.failureReason}</span>
+      <span>{t('sync.panel.failureReason', { reason: record.failureReason })}</span>
     </div>}
   </li>;
 }
@@ -87,7 +91,9 @@ function defaultDownload(pkg: DiagnosticPackage, fileName: string): void {
 }
 
 export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
+  const { t } = useI18n();
   const [records, setRecords] = useState<DeviceSyncRecord[]>([]);
+  const [browserOffline, setBrowserOffline] = useState(() => globalThis.navigator?.onLine === false);
   const signedIn = useInkStore((state) => Boolean(state.workspaceSettings.authToken));
 
   useEffect(() => {
@@ -97,7 +103,15 @@ export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
     void registerLocalDevice(inkDb.kv)
       .then(() => { if (mounted) setRecords(listDeviceRecords()); })
       .catch(() => { /* 持久化不可用时静默退化为仅内存记录 */ });
-    return () => { mounted = false; unsubscribe(); };
+    const updateNetwork = () => setBrowserOffline(navigator.onLine === false);
+    window.addEventListener('online', updateNetwork);
+    window.addEventListener('offline', updateNetwork);
+    return () => {
+      mounted = false;
+      unsubscribe();
+      window.removeEventListener('online', updateNetwork);
+      window.removeEventListener('offline', updateNetwork);
+    };
   }, []);
 
   const exportDiagnostics = () => {
@@ -107,24 +121,24 @@ export function SyncPanel({ onResync, onExportDiagnostics }: SyncPanelProps) {
     else defaultDownload(pkg, fileName);
   };
 
-  return <section className="sync-panel" aria-label="设备同步状态">
+  return <section className="sync-panel" aria-label={t('sync.panel.label')}>
     <div className="sync-panel-header">
-      <h3>设备同步</h3>
-      <span className="sync-panel-count font-mono-tabular">{records.length} 台设备</span>
+      <h3>{t('sync.panel.title')}</h3>
+      <span className="sync-panel-count font-mono-tabular">{t('sync.panel.deviceCount', { count: records.length })}</span>
     </div>
     <ul className="sync-panel-list">
-      {records.map((record) => <DeviceRow key={record.deviceId} record={record} />)}
+      {records.map((record) => <DeviceRow key={record.deviceId} record={record} browserOffline={browserOffline} />)}
     </ul>
     <div className="sync-panel-actions">
       <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" disabled={!onResync} onClick={onResync}>
-        <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />重同步
+        <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />{t('sync.panel.resync')}
       </LiquidPillButton>
       <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" onClick={exportDiagnostics}>
-        <Download size={12} strokeWidth={1.5} aria-hidden="true" />导出诊断包
+        <Download size={12} strokeWidth={1.5} aria-hidden="true" />{t('sync.panel.exportDiagnostics')}
       </LiquidPillButton>
       <LifeosAccountLink className="sync-panel-account-link" />
       {signedIn && <LiquidPillButton size="sm" variant="danger" onClick={requestAccountLogout}>
-        <LogOut size={12} strokeWidth={1.5} aria-hidden="true" />退出登录
+        <LogOut size={12} strokeWidth={1.5} aria-hidden="true" />{t('sync.panel.signOut')}
       </LiquidPillButton>}
     </div>
   </section>;
