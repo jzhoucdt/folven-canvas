@@ -141,6 +141,17 @@ describe('optical color popover', () => {
     expect(close).toHaveBeenCalledTimes(1);
     expect(commit).not.toHaveBeenCalled();
   });
+
+  it('uses one tab stop and arrow-key navigation for color mode tabs', () => {
+    mount();
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((tab) => (tab as HTMLButtonElement).tabIndex)).toEqual([0, -1, -1]);
+    tabs[0].focus();
+    fireEvent.keyDown(tabs[0], { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    expect((tabs[1] as HTMLButtonElement).tabIndex).toBe(0);
+  });
 });
 
 describe('canvas loupe', () => {
