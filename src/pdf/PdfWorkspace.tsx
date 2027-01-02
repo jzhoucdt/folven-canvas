@@ -1,19 +1,22 @@
 import { ArrowRight, BookOpen, FileUp, Grid2X2, LoaderCircle } from 'lucide-react';
 import { ClipModeBanner, addDocumentClip } from '../components/DocumentClip';
 import type { PDFDataRangeTransport, PDFDocumentProxy } from 'pdfjs-dist';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
-import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
+import { documentViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta, ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { CompanionScratchpad, ScratchpadExpandTab } from '../components/CompanionScratchpad';
+import { DocumentErrorCard } from '../components/DocumentErrorCard';
 import { computePdfBarDodgeOffset, getPenWheelObstacle, rectsOverlap, subscribePenWheelObstacle, type PenWheelObstacle } from '../components/penWheelGeometryBus';
 import { createScratchpadCameraMemory } from '../components/scratchpadCamera';
 import { useSpatialLinkContext } from '../components/spatialLinkContext';
 import { indexPdfPageAnchors, resolveAnchorJump, scratchpadPageIdOf, scratchpadTargetId, type ScratchpadAnchor } from '../components/scratchpadAnchors';
 import { inkDb } from '../db/inkDb';
+import { useI18n } from '../i18n';
 import { registerLiveViewportCapturer, useCollabStore } from '../store/collabStore';
 import { openDockTarget } from '../store/library';
 import { useTransferStore } from '../store/transferStore';
@@ -51,7 +54,7 @@ interface PdfWorkspaceProps extends PdfDocumentOptions {
   zoom: number;
   setZoom: (zoom: number) => void;
   registerFit: (fit: (() => void) | null) => void;
-  onOpen: () => void;
+  onOpen?: () => void;
   /** When true: hides internal CompanionScratchpad and floating 页面管理 button (pane header provides them). */
   embeddedInMultiPane?: boolean;
   /** Short label for the PDF resource, used in clip-mode toggle pill. */
@@ -70,6 +73,8 @@ interface PdfWorkspaceProps extends PdfDocumentOptions {
   onSpatialLinkJump?: (link: import('../types/ink').SpatialLink, remoteAnchor: import('../types/ink').SpatialAnchor) => void;
   /** Register a PDF region as a spatial link anchor. */
   onPdfLinkRegion?: (anchor: import('../types/ink').SpatialAnchor) => void;
+  onRetry?: () => void;
+  onRelink?: () => void;
 }
 
 interface PdfDocumentOptions {
@@ -199,14 +204,24 @@ export function createLayout(pages: readonly OrderedPdfPage[], defaultSize: Page
 
 export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, registerFit, onOpen,
   embeddedInMultiPane, isFocusedPane = true, docLabel, onFocusPane, onPageChange, organizerOpen, onOrganizerChange,
-  resolveClipTarget, onSpatialLinkJump, onPdfLinkRegion, readOnly = false, ...options }: PdfWorkspaceProps) {
+  resolveClipTarget, onSpatialLinkJump, onPdfLinkRegion, onRetry, onRelink, readOnly = false, ...options }: PdfWorkspaceProps) {
+  const { t } = useI18n();
   const [load, setLoad] = useState<{
-    source: PdfSource; loaded?: LoadedPdf; error?: string; recoverable?: boolean; streamError?: string;
+    source: PdfSource;
+    loaded?: LoadedPdf;
+    error?: 'open' | 'connection' | 'passwordRequired' | 'passwordIncorrect';
+    streamError?: string;
   } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const handleReconnect = useCallback(() => setRetryNonce((n) => n + 1), []);
+  const handleReconnect = useCallback(() => setRetryNonce((nonce) => nonce + 1), []);
   const activeTask = useRef<PdfLoadTask | null>(null);
   const activeTaskSource = useRef<PdfSource | null>(null);
+  const [passwordAttempt, setPasswordAttempt] = useState<{ sourceId: string; password: string } | null>(null);
+  const sourceId = source?.id;
+  useEffect(() => {
+    setPasswordAttempt((current) => current?.sourceId === sourceId ? current : null);
+  }, [sourceId]);
+  const currentPassword = passwordAttempt?.sourceId === sourceId ? passwordAttempt : null;
   const loadedForFocus = useRef<LoadedPdf | null>(null);
   useEffect(() => {
     if (!source || (embeddedInMultiPane && !isFocusedPane)) return;
@@ -240,7 +255,7 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       controller.signal.throwIfAborted();
       // pdf.js transfers the input buffer to its worker. Sibling panes reuse the original.
       const resource: PdfLoadTask = {
-        task: start(input instanceof Uint8Array ? input.slice() : input),
+        task: start(input instanceof Uint8Array ? input.slice() : input, currentPassword?.password),
         range: input instanceof Uint8Array ? undefined : input,
       };
       pendingTask = resource;
@@ -303,15 +318,15 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       if (controller.signal.aborted) return;
       if (!opened) range?.abort();
       void destroyPendingTask();
-      const requiresPassword = requiresPdfPassword(error);
-      const recoverable = isRangeSource && !requiresPassword;
       setLoad((previous) => {
         if (isRangeSource && previous?.source === source && previous.loaded) {
           return { source, loaded: previous.loaded, streamError: pdfStreamError };
         }
-        const message = requiresPassword ? '这份 PDF 需要密码，请打开已解锁的文件。'
-          : recoverable ? '云端 PDF 连接中断，请重试连接。' : '无法打开 PDF，请重新选择文件。';
-        return { source, error: message, recoverable };
+        if (requiresPdfPassword(error)) {
+          const incorrect = currentPassword !== null || (error as { code?: number }).code === 2;
+          return { source, error: incorrect ? 'passwordIncorrect' : 'passwordRequired' };
+        }
+        return { source, error: isRangeSource ? 'connection' : 'open' };
       });
     });
     return () => {
@@ -320,23 +335,42 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
       void destroyPendingTask();
     };
   // retryNonce deliberately restarts this effect with the same source.
-  }, [source, retryNonce]);
+  }, [source, retryNonce, currentPassword]);
+
+  const handleRetry = useCallback(() => {
+    setLoad(null);
+    setPasswordAttempt(null);
+    handleReconnect();
+    onRetry?.();
+  }, [handleReconnect, onRetry]);
+
+  const handlePasswordSubmit = useCallback((password: string) => {
+    if (!source) return;
+    setLoad(null);
+    setPasswordAttempt({ sourceId: source.id, password });
+  }, [source]);
 
   const current = load?.source === source ? load : null;
+  const connectionError = current?.error === 'connection';
+  const incorrectPassword = current?.error === 'passwordIncorrect';
+  const needsPassword = current?.error === 'passwordRequired' || incorrectPassword;
+  let errorMessage: string | undefined;
+  if (current?.error === 'open') errorMessage = t('reader.recovery.pdfOpenFailed');
+  if (connectionError) errorMessage = t('reader.recovery.pdfConnectionFailed');
+  if (needsPassword) errorMessage = t('reader.recovery.pdfPasswordRequired');
   useLayoutEffect(() => {
     if (!isFocusedPane || !current) return;
-    const message = current.error ?? current.streamError;
+    const message = errorMessage ?? current.streamError;
     if (!message) return;
     const pdfOpenError = { documentId: current.source.id, sha256: current.source.sha256, message };
     useTransferStore.setState({ pdfOpenError });
     return () => {
       if (useTransferStore.getState().pdfOpenError === pdfOpenError) useTransferStore.setState({ pdfOpenError: null });
     };
-  }, [current, isFocusedPane]);
+  }, [current, errorMessage, isFocusedPane]);
   const loaded = current?.loaded;
   loadedForFocus.current = loaded ?? null;
   const loadedPdf = loaded?.pdf;
-  const sourceId = source?.id;
   useEffect(() => {
     if (!loadedPdf || !sourceId || readOnly) return;
     const controller = new AbortController();
@@ -350,15 +384,23 @@ export const PdfWorkspace = memo(function PdfWorkspace({ source, zoom, setZoom, 
     resolveClipTarget={resolveClipTarget} onSpatialLinkJump={onSpatialLinkJump} onPdfLinkRegion={onPdfLinkRegion} />;
   const loading = Boolean(source && !current?.error);
   return <div className="pdf-empty">
-    {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label="正在打开 PDF"><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface> : <div className="pdf-empty-body">
+    {loading ? <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-empty-mark" role="status" aria-label={t('reader.recovery.loadingPdf')}><LoaderCircle className="pdf-spinner" size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface> : errorMessage ? <DocumentErrorCard
+      title={t('reader.recovery.pdfTitle')}
+      message={errorMessage}
+      onRetry={connectionError ? handleReconnect : handleRetry}
+      retryLabel={connectionError ? t('reader.recovery.reconnectPdf') : undefined}
+      onRelink={!readOnly ? (onRelink ?? onOpen) : undefined}
+      relinkLabel={connectionError && !onRelink ? t('reader.recovery.openPdf') : undefined}
+      passwordPrompt={needsPassword ? {
+        resetKey: sourceId,
+        error: incorrectPassword ? t('reader.recovery.passwordIncorrect') : undefined,
+        onSubmit: handlePasswordSubmit,
+      } : undefined}
+    /> : <div className="pdf-empty-body">
       <LiquidSurface tier="control" className="pdf-empty-mark"><BookOpen size={23} strokeWidth={1.5} aria-hidden="true" /></LiquidSurface>
-      <h1>PDF 精读</h1>
-      {current?.error && <p role="alert">{current.error}</p>}
-      {(current?.recoverable || !readOnly) && <div className="pdf-empty-actions">
-        {current?.recoverable && <button type="button" className="pdf-open-button" onClick={handleReconnect}>重新连接</button>}
-        {!readOnly && <button type="button" className={current?.recoverable ? undefined : 'pdf-open-button'} onClick={onOpen}>
-          <FileUp size={16} strokeWidth={1.5} aria-hidden="true" />打开 PDF
-        </button>}
+      <h1>{t('reader.recovery.pdfTitle')}</h1>
+      {!readOnly && <div className="pdf-empty-actions">
+        <button type="button" className="pdf-open-button" onClick={onOpen}><FileUp size={16} strokeWidth={1.5} aria-hidden="true" />{t('reader.recovery.openPdf')}</button>
       </div>}
     </div>}
   </div>;
@@ -378,6 +420,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     onSpatialLinkJump?: (link: import('../types/ink').SpatialLink, remoteAnchor: import('../types/ink').SpatialAnchor) => void;
     onPdfLinkRegion?: (anchor: import('../types/ink').SpatialAnchor) => void;
   }) {
+  const paneOffscreen = useContext(CanvasPaneOffscreenContext);
   const marginPx = useInkStore((state) => effectiveMarginPx(readingState, state.pdfMarginPx));
   const wheelZoomSensitivity = useInkStore((state) => state.workspaceSettings.wheelZoomSensitivity);
   const scratchpadOpen = useInkStore((state) => !embeddedInMultiPane && state.scratchpadOpen);
@@ -877,6 +920,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
     const wheel = (event: WheelEvent) => {
       if (event.defaultPrevented) return;
+      if (isPresentationLocked()) {
+        event.preventDefault();
+        return;
+      }
       interruptNavigation();
       pauseFollowingViewport();
       if (!(event.ctrlKey || event.metaKey)) return;
@@ -886,6 +933,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const routedWheel = (event: Event) => {
       const { detail } = event as CustomEvent<WheelInput>;
       if (!detail || event.defaultPrevented) return;
+      if (isPresentationLocked()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       interruptNavigation();
       pauseFollowingViewport();
       event.preventDefault();
@@ -914,6 +966,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
 
   useEffect(() => {
     registerFit(() => {
+      if (isPresentationLocked()) return;
       pauseFollowingViewport();
       interruptNavigation();
       const element = pane.current;
@@ -945,7 +998,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   }, [loaded.firstPageSize, saveAnchor]);
 
   const pan = useCallback((dx: number, dy: number) => {
-    if (!pane.current) return;
+    if (!pane.current || isPresentationLocked()) return;
     interruptNavigation();
     pauseFollowingViewport();
     pane.current.scrollLeft -= dx;
@@ -1108,6 +1161,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   }, [canEditPages, canRedo, canUndo, document, isFocusedPane, organizerOpen, replayPages]);
 
   const jumpFromOrganizer = useCallback((page: number) => {
+    if (isPresentationLocked()) return;
     const element = pane.current;
     const frame = currentView.current.layout.frames[page - 1];
     if (!element || !frame) return;
@@ -1129,6 +1183,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   useLayoutEffect(() => {
     const element = pane.current;
     if (!jump || !element || (jump.docId && jump.docId !== source.id)) return;
+    if (isPresentationLocked()) {
+      useInkStore.getState().clearPdfJumpRequest(jump.nonce);
+      return;
+    }
     pauseFollowingViewport();
     if (isPanning.current) {
       useInkStore.getState().clearPdfJumpRequest(jump.nonce);
@@ -1291,6 +1349,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       <div className="pdf-scroll pdf-viewport" ref={pane} onScroll={() => { checkManualScroll(); handleScroll(); }} {...scrollPan} aria-label="PDF 阅读区" tabIndex={0}
         onKeyDown={(event) => {
           if (event.target === event.currentTarget && ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) {
+            if (isPresentationLocked()) {
+              event.preventDefault();
+              return;
+            }
             interruptNavigation();
             pauseFollowingViewport();
           }
@@ -1304,7 +1366,8 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
             const visible = scroll.height > 0
               ? viewportFrame.top + viewportFrame.height > scroll.top && viewportFrame.top < scroll.top + scroll.height
               : isActive;
-            const rasterPriority = !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
+            const rasterPriority = paneOffscreen ? PdfRasterPriority.Background
+              : !visible ? PdfRasterPriority.Overscan : !isFocusedPane ? PdfRasterPriority.Visible
               : isActive ? PdfRasterPriority.FocusedPage : PdfRasterPriority.FocusedPane;
             return <PdfPageFrame key={orderedPage.id} pdf={loaded.pdf} docId={source.id} sourceSha={source.sha256} pageNumber={pageNumber} orderedPage={orderedPage} frame={frame}
               scrollViewport={scroll} layoutWidth={layout.width}
@@ -1337,6 +1400,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-quick-jump" ref={quickJumpRef}>
           <form onSubmit={(event) => {
             event.preventDefault();
+            if (isPresentationLocked()) return;
             const match = /^(\d+)(?:\s*\/\s*(\d+))?$/.exec((jumpInput ?? String(currentPage)).trim());
             if (!match || (match[2] && Number(match[2]) !== pages.length)) return;
             const next = Number(match[1]);

@@ -180,12 +180,19 @@ const sampleSprings = new WeakMap<ModeledSample, SpringState>();
 export function predictStrokeEnd<T extends ModeledSample>(
 	samples: readonly T[], brush: Pick<BrushPreset, 'size' | 'smoothing'>,
 ): T[] {
+	return [...samples, ...predictStrokeEndTail(samples, brush)];
+}
+
+/** Return only the predicted extension so live rendering can reuse frozen contacts. */
+export function predictStrokeEndTail<T extends ModeledSample>(
+	samples: readonly T[], brush: Pick<BrushPreset, 'size' | 'smoothing'>,
+): T[] {
 	const last = samples.at(-1);
-	if (!last || last.isEndCatchUp || brush.smoothing <= 0) return [...samples];
+	if (!last || last.isEndCatchUp || brush.smoothing <= 0) return [];
 	const target = { x: (last.rawX ?? last.x) - last.x, y: (last.rawY ?? last.y) - last.y };
 	const gap = Math.hypot(target.x, target.y);
 	const budget = v2CatchUpArcLimit(brush.size);
-	if (gap < 0.08 || budget <= 0) return [...samples];
+	if (gap < 0.08 || budget <= 0) return [];
 	const omega = 2 / smoothingToTauMs(brush.smoothing);
 	const checkpoint = sampleSprings.get(last);
 	const tx = target.x / gap;
@@ -199,7 +206,7 @@ export function predictStrokeEnd<T extends ModeledSample>(
 	const chord = Math.hypot(dx, dy);
 	const tangentX = chord > 1e-6 ? dx / chord : speed > 0 ? vx / speed : tx;
 	const tangentY = chord > 1e-6 ? dy / chord : speed > 0 ? vy / speed : ty;
-	if (tangentX * tx + tangentY * ty <= 0) return [...samples];
+	if (tangentX * tx + tangentY * ty <= 0) return [];
 	// Projection can offset the emitted contact from the spring. Rebase its position
 	// at that contact and carry its momentum along the visible contact tangent.
 	const tangentSpeed = clamp(speed, 0.15 * omega * gap, omega * gap);
@@ -247,7 +254,7 @@ export function predictStrokeEnd<T extends ModeledSample>(
 		}
 		if (lastStep) break;
 	}
-	return [...samples, ...tail];
+	return tail;
 }
 
 function splineSpan(points: readonly StrokePoint[], index: number, outgoing?: Pick<StrokePoint, 'x' | 'y'>) {

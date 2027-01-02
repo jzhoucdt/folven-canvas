@@ -12,15 +12,16 @@ import { boundsTouch, combineBounds, mergeDirtyRects } from './dirtyRects';
 import type { Camera } from './geometry';
 import { strokeBounds, strokeDisplayBounds } from './geometry';
 import { StrokeSegmentCache } from './strokeSegmentCache';
-import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
+import { canBatchOverviewStroke, createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
-import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
-import { isWritingFrozen } from '../runtime/writingFreeze';
+import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
+import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { strokeGeometryCache } from './strokeGeometryCache';
 
 const baseTileSize = 512;
-const pixelBudget = 32_000_000;
-const globalPixelBudget = 64_000_000;
+let { tilePixels: pixelBudget, globalTilePixels: globalPixelBudget, idleTilePixels: activeIdlePixelBudget } = getHostMemoryBudgets();
+const zoomBackdropIdleMs = 2500;
 const maxBitmapSize = 4096;
 const maxBatch = 256;
 const maxTilesPerPaint = 256;
@@ -254,20 +255,29 @@ function touchMountedCache(cache: InkTileCache): void {
 export function setTileCacheVisibility(cache: InkTileCache, offscreen: boolean): void {
   const entry = mountedCaches.get(cache);
   if (!entry) return;
+  const becameOffscreen = offscreen && !entry.offscreen;
   entry.offscreen = offscreen;
   if (!offscreen) {
     entry.lastUsedAt = performance.now();
     entry.lastUsedSeq = ++cacheAccessSeq;
   }
+  if (becameOffscreen && cache.stats().bytes > 0) canvasMemoryGovernor.scheduleIdleTrim();
 }
 
 export function enforceGlobalPixelBudget(): void {
   if (isWritingFrozen()) {
     canvasMemoryGovernor.enforceBudget();
+    deferDuringWritingFreeze('ink-tile-cache-idle-trim', () => canvasMemoryGovernor.scheduleIdleTrim());
     return;
   }
-  let total = 0;
-  for (const cache of mountedCaches.keys()) total += cache.stats().bytes / 4;
+  let activePixels = 0, offscreenPixels = 0;
+  for (const [cache, entry] of mountedCaches) {
+    const pixels = cache.stats().bytes / 4;
+    if (entry.offscreen) offscreenPixels += pixels;
+    else activePixels += pixels;
+  }
+  if (offscreenPixels > 0 || activePixels > activeIdlePixelBudget) canvasMemoryGovernor.scheduleIdleTrim();
+  let total = activePixels + offscreenPixels;
   if (total <= globalPixelBudget) {
     canvasMemoryGovernor.enforceBudget();
     return;
@@ -287,59 +297,49 @@ export function enforceGlobalPixelBudget(): void {
   canvasMemoryGovernor.enforceBudget();
 }
 
-canvasMemoryGovernor.register({
-  id: 'ink-tile-caches-offscreen',
-  tier: 1,
-  getBytes: () => {
+function registerTileMemorySubsystem(offscreen: boolean): void {
+  const getBytes = () => {
     let bytes = 0;
     for (const [cache, entry] of mountedCaches) {
-      if (entry.offscreen) bytes += cache.stats().bytes;
+      if (entry.offscreen === offscreen) bytes += cache.stats().bytes;
     }
-    return bytes;
-  },
-  evict: (targetReductionBytes, _pressure, deadlineMs) => {
-    const offscreen = [...mountedCaches.entries()]
-      .filter(([, entry]) => entry.offscreen)
+    return bytes * GPU_CANVAS_MEMORY_MULTIPLIER;
+  };
+  const evict = (targetReductionBytes: number, deadlineMs: number) => {
+    const ordered = [...mountedCaches.entries()]
+      .filter(([, entry]) => entry.offscreen === offscreen)
       .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt || a.lastUsedSeq - b.lastUsedSeq);
-    let freed = 0;
-    for (const [cache] of offscreen) {
-      if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
+    let freedBytes = 0;
+    for (const [cache] of ordered) {
+      if (freedBytes >= targetReductionBytes || performance.now() >= deadlineMs) break;
       const before = cache.stats().bytes;
       if (before <= 0) continue;
-      const remaining = Math.max(0, targetReductionBytes - freed);
-      cache.evictToPixelBudget(Math.max(0, Math.floor((before - remaining) / 4)), false, deadlineMs);
-      freed += Math.max(0, before - cache.stats().bytes);
+      const remaining = (targetReductionBytes - freedBytes) / GPU_CANVAS_MEMORY_MULTIPLIER;
+      cache.evictToPixelBudget(Math.max(0, Math.floor((before - remaining) / 4)), !offscreen, deadlineMs);
+      freedBytes += Math.max(0, before - cache.stats().bytes) * GPU_CANVAS_MEMORY_MULTIPLIER;
     }
-    return freed;
-  },
-});
+    return freedBytes;
+  };
+  canvasMemoryGovernor.register({
+    id: offscreen ? 'ink-tile-caches-offscreen' : 'ink-tile-caches-active',
+    tier: offscreen ? 1 : 2,
+    getBytes,
+    evict: (targetReductionBytes, _pressure, deadlineMs) => evict(targetReductionBytes, deadlineMs),
+    idleTrim: {
+      get targetBytes() { return offscreen ? 0 : activeIdlePixelBudget * 4 * GPU_CANVAS_MEMORY_MULTIPLIER; },
+      evictToBytes: (targetBytes, deadlineMs) => evict(getBytes() - targetBytes, deadlineMs),
+    },
+  });
+}
 
-canvasMemoryGovernor.register({
-  id: 'ink-tile-caches-active',
-  tier: 2,
-  getBytes: () => {
-    let bytes = 0;
-    for (const [cache, entry] of mountedCaches) {
-      if (!entry.offscreen) bytes += cache.stats().bytes;
-    }
-    return bytes;
-  },
-  evict: (targetReductionBytes, _pressure, deadlineMs) => {
-    const active = [...mountedCaches.entries()]
-      .filter(([, entry]) => !entry.offscreen)
-      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt || a.lastUsedSeq - b.lastUsedSeq);
-    let freed = 0;
-    for (const [cache] of active) {
-      if (freed >= targetReductionBytes || performance.now() >= deadlineMs) break;
-      const before = cache.stats().bytes;
-      if (before <= 0) continue;
-      const remaining = Math.max(0, targetReductionBytes - freed);
-      // Pin active viewport tiles so on-screen ink is never evicted during pressure.
-      cache.evictToPixelBudget(Math.max(0, Math.floor((before - remaining) / 4)), true, deadlineMs);
-      freed += Math.max(0, before - cache.stats().bytes);
-    }
-    return freed;
-  },
+registerTileMemorySubsystem(true);
+registerTileMemorySubsystem(false);
+subscribeHostMemoryTier((tier) => {
+  const budgets = getHostMemoryBudgets(tier);
+  pixelBudget = budgets.tilePixels;
+  globalPixelBudget = budgets.globalTilePixels;
+  activeIdlePixelBudget = budgets.idleTilePixels;
+  enforceGlobalPixelBudget();
 });
 
 export function registerTileCache(cache: InkTileCache, invalidate: () => void, offscreen = false): () => void {
@@ -813,6 +813,7 @@ export class InkTileCache {
   private contentDirty?: BBox[];
   private frame?: PaintedFrame;
   private zoomBackdrop?: ZoomBackdrop;
+  private zoomBackdropTimer?: ReturnType<typeof setTimeout>;
   private live: LiveInk[] = [];
   private frameStats = emptyFrameStats();
   private readonly countDraw = () => { this.frameStats.drawStrokeCalls++; };
@@ -1002,6 +1003,9 @@ export class InkTileCache {
     const { width, height } = ctx.canvas;
     const oldFrame = this.frame;
     const exitingFocus = Boolean(oldFrame?.focused) && !focusedStrokes;
+    const contentChangedThisPaint = Boolean(oldFrame && oldFrame.revision !== this.contentRevision);
+    const editedVisibleContent = contentChangedThisPaint &&
+      Boolean(oldFrame?.visible.some(({ tile }) => tile.strokes.length > 0));
     const oldLive = this.live;
     this.frame = undefined;
     this.live = [];
@@ -1041,6 +1045,7 @@ export class InkTileCache {
     const maxVisible = (endX - startX) * (endY - startY);
     const maxTilePixels = Math.ceil(tilePixels) + 2 * bitmapGutter;
     const zoomSettled = camera.zoom === rasterZoom;
+    const canBatchTile = zoom < .25 && !content.fade;
     // Transient alpha stays out of worker and bitmap caches.
     let canRasterize = !content.fade && zoomSettled && maxTilePixels <= maxBitmapSize &&
       maxTilePixels ** 2 * maxVisible <= pixelBudget;
@@ -1076,7 +1081,7 @@ export class InkTileCache {
             tile = {
               key, level, size: tileSize, x, y, bounds: tileBounds, padding, strokes, glowRadius,
               scanned, hit, revision: this.contentRevision, rasterRevision: 0,
-              needsImmediateFallback: Boolean(oldFrame && oldFrame.revision !== this.contentRevision) || exitingFocus,
+              needsImmediateFallback: editedVisibleContent || exitingFocus,
             };
           } else {
             const contentChanged = tile.revision !== this.contentRevision;
@@ -1094,9 +1099,9 @@ export class InkTileCache {
               tile.pendingDeltaStrokes = undefined;
               tile.rasterRevision++;
               // Wider query padding can add edge strokes at a new scale. The old raster is still a zoom placeholder.
-              if (tile.bitmap && contentChanged) {
-                tile.stale = true;
-                tile.needsImmediateFallback = true;
+              if (contentChanged) {
+                if (tile.bitmap) tile.stale = true;
+                if (tile.bitmap || editedVisibleContent || exitingFocus) tile.needsImmediateFallback = true;
               }
               if (tile.split) releaseSplit(tile);
             }
@@ -1107,7 +1112,7 @@ export class InkTileCache {
         indexScanned += tile.scanned;
         indexHit += tile.hit;
         if (!tile.strokes.length) continue;
-        if (exitingFocus && !tile.bitmap) tile.needsImmediateFallback = true;
+        if ((exitingFocus || editedVisibleContent) && !tile.bitmap) tile.needsImmediateFallback = true;
         const placement = tilePlacement(tile, screenScale, offsetX, offsetY);
         if (!placement.width || !placement.height) continue;
         visible.push({ tile, placement });
@@ -1121,6 +1126,15 @@ export class InkTileCache {
       if (nextRow === row) break;
     }
     this.recordIndex(indexScanned, indexHit);
+    if (contentChangedThisPaint && !editedVisibleContent) {
+      let visibleStrokes = 0;
+      for (const { tile } of visible) visibleStrokes += tile.strokes.length;
+      if (visibleStrokes > 0 && visibleStrokes <= maxZoomFallbackStrokes) {
+        for (const { tile } of visible) {
+          if (!tile.bitmap) tile.needsImmediateFallback = true;
+        }
+      }
+    }
     canRasterize &&= visibleBitmapPixels <= pixelBudget;
     this.frameStats.visibleTiles = visitedTiles;
     this.frameStats.canRasterize = canRasterize;
@@ -1174,8 +1188,10 @@ export class InkTileCache {
       !item.tile.rasterPending && needsBitmap(item) &&
       item.tile.strokes.some((stroke) => this.attemptedGeomIds.has(stroke.id) &&
         !this.segments.supports(stroke, zoom) && !this.getGeometry(stroke, zoom)));
+    const initialDenseFrame = oldFrame?.visible.length === 0 &&
+      rasterTiles.reduce((count, { tile }) => count + tile.strokes.length, 0) > maxZoomFallbackStrokes;
     const sliceRaster = !useWorker && canRasterize && !focusedStrokes && (Boolean(this.mainThreadRaster) ||
-      ((zoomTransition || hasAttemptedMissingGeom) &&
+      initialDenseFrame || ((zoomTransition || hasAttemptedMissingGeom) &&
         rasterTiles.reduce((count, item) => count + (needsBitmap(item) ? item.tile.strokes.length : 0), 0) > maxZoomFallbackStrokes));
     const missing = new Set<Stroke>();
     if (!useWorker && !sliceRaster && zoomSettled && (canRasterize || zoom !== 1)) {
@@ -1184,7 +1200,8 @@ export class InkTileCache {
         if (!tile.rasterPending && needsBitmap(item) &&
           !(tile.pendingDeltaStrokes?.length && matchesPlacement(tile.bitmap, placement, screenScale, zoom, tile.size))) {
           for (const stroke of tile.strokes) {
-            if (!this.attemptedGeomIds.has(stroke.id) && !this.segments.supports(stroke, zoom) &&
+            if ((!canBatchTile || !canBatchOverviewStroke(stroke, zoom)) &&
+              !this.attemptedGeomIds.has(stroke.id) && !this.segments.supports(stroke, zoom) &&
               !this.getGeometry(stroke, zoom)) missing.add(stroke);
           }
         }
@@ -1248,7 +1265,8 @@ export class InkTileCache {
         }
         continue;
       }
-      if (!tile.strokes.every((stroke) => this.getGeometry(stroke, zoom) || this.segments.supports(stroke, zoom) ||
+      if (!tile.strokes.every((stroke) => (canBatchTile && canBatchOverviewStroke(stroke, zoom)) ||
+        this.getGeometry(stroke, zoom) || this.segments.supports(stroke, zoom) ||
         (!this.pending && this.attemptedGeomIds.has(stroke.id)))) continue;
       const previous = tile.bitmap;
       releaseSplit(tile);
@@ -1275,6 +1293,10 @@ export class InkTileCache {
       }
       backdrop = this.projectZoomBackdrop(frame, viewport);
     }
+    if (zoomPlaceholder && this.zoomBackdrop) {
+      clearTimeout(this.zoomBackdropTimer);
+      this.zoomBackdropTimer = setTimeout(() => this.releaseZoomBackdrop(), zoomBackdropIdleMs);
+    }
     const fallbackBudget = !zoomSettled || zoomPlaceholder ? { remaining: maxZoomFallbackStrokes } : undefined;
     for (const region of regions) this.paintRegion(ctx, frame, region, this.live, fallbackBudget, zoomPlaceholder, backdrop);
     if (zoomSettled && !zoomPlaceholder) this.releaseZoomBackdrop();
@@ -1291,6 +1313,8 @@ export class InkTileCache {
   }
 
   private releaseZoomBackdrop(): void {
+    if (this.zoomBackdropTimer !== undefined) clearTimeout(this.zoomBackdropTimer);
+    this.zoomBackdropTimer = undefined;
     releaseCanvas(this.zoomBackdrop?.canvas);
     this.zoomBackdrop = undefined;
   }
@@ -1704,6 +1728,7 @@ export class InkTileCache {
       if (!moving && batch?.add(stroke, (content.layerOpacity?.get(layerId(content, stroke)) ?? 1) *
         (content.strokeOpacity?.(stroke) ?? 1))) { this.countDraw(); continue; }
       if (moving) {
+        batch?.flush();
         if (drawLayerStroke(ctx, content, stroke, moving.geometry, false)) this.countDraw();
       } else {
         const geometry = this.strokeGeometry(stroke, zoom, bounds);
@@ -1867,18 +1892,20 @@ export class InkTileCache {
     return true;
   }
 
-  evictToPixelBudget(limit: number, respectPins = false, deadlineMs = Number.POSITIVE_INFINITY): void {
+  evictToPixelBudget(limit: number, pinViewport = false, deadlineMs = Number.POSITIVE_INFINITY): void {
+    if (!pinViewport && limit === 0 && performance.now() < deadlineMs) this.releaseZoomBackdrop();
+    const backdrop = this.zoomBackdrop;
+    if (backdrop) limit = Math.max(0, limit - backdrop.width * backdrop.height);
     let pixels = 0;
     for (const tile of this.tiles.values()) pixels += tilePixelCount(tile);
     if (pixels <= limit) return;
-    let pinned: Set<string> | undefined;
-    if (respectPins && this.frame?.visible.length) {
-      pinned = new Set<string>();
-      for (const item of this.frame.visible) pinned.add(item.tile.key);
-    }
+    const frame = pinViewport ? this.frame : undefined;
+    const pinned = frame && new Set(frame.visible.map(({ tile }) => tile.key));
+    // A zoom can still draw tiles from other pyramid levels within the current viewport.
+    const zoomBounds = frame && (!frame.zoomSettled || frame.zoomPlaceholder || backdrop) ? frame.bounds : undefined;
     for (const [key, tile] of this.tiles) {
       if (pixels <= limit || performance.now() >= deadlineMs) break;
-      if (pinned?.has(key)) continue;
+      if (pinned?.has(key) || (zoomBounds && boundsTouch(zoomBounds, tile.bounds))) continue;
       pixels -= tilePixelCount(tile);
       releaseTile(tile);
       this.tiles.delete(key);
@@ -1888,11 +1915,17 @@ export class InkTileCache {
   private evict(limit: number): void {
     let pixels = 0;
     for (const tile of this.tiles.values()) pixels += tilePixelCount(tile);
-    for (const [key, tile] of this.tiles) {
-      if (this.tiles.size <= limit && pixels <= pixelBudget) break;
-      pixels -= tilePixelCount(tile);
-      releaseTile(tile);
-      this.tiles.delete(key);
+    if (this.tiles.size > limit || pixels > pixelBudget) {
+      const frame = this.frame;
+      const pinned = frame && new Set(frame.visible.map(({ tile }) => tile.key));
+      const zoomBounds = frame && (!frame.zoomSettled || frame.zoomPlaceholder) ? frame.bounds : undefined;
+      for (const [key, tile] of this.tiles) {
+        if (this.tiles.size <= limit && pixels <= pixelBudget) break;
+        if (pinned?.has(key) || (zoomBounds && boundsTouch(zoomBounds, tile.bounds))) continue;
+        pixels -= tilePixelCount(tile);
+        releaseTile(tile);
+        this.tiles.delete(key);
+      }
     }
     let maxPadding = 0;
     for (const tile of this.tiles.values()) if (tile.padding > maxPadding) maxPadding = tile.padding;

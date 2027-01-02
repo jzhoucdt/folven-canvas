@@ -1,4 +1,8 @@
 import { isWritingFrozen } from './writingFreeze';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from './hostMemoryTier';
+
+// Chromium can retain both a Canvas backing store and a GPU copy of its pixels.
+export const GPU_CANVAS_MEMORY_MULTIPLIER = 2;
 
 export type MemoryPressureLevel = 'normal' | 'moderate' | 'high' | 'critical';
 
@@ -36,23 +40,15 @@ export interface CanvasMemoryGovernorOptions {
   idleTimeSliceMs?: number;
 }
 
-const DEFAULT_SOFT_BUDGET_BYTES = 640 * 1024 * 1024;
-const DEFAULT_HARD_BUDGET_BYTES = 896 * 1024 * 1024;
 const DEFAULT_WRITING_TIME_SLICE_MS = 4;
 const DEFAULT_IDLE_TIME_SLICE_MS = 12;
 const DEFAULT_IDLE_TRIM_DELAY_MS = 15_000;
+const UNFOCUSED_IDLE_TRIM_DELAY_MS = 60_000;
 const ZERO_EVICTION_COOLDOWN_MS = 10_000;
 const ZERO_EVICTION_GROWTH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const PRESSURE_RISE_DELAY_MS = 250;
 const PRESSURE_RECOVERY_DELAY_MS = 1000;
 const PRESSURE_RANK: Record<MemoryPressureLevel, number> = { normal: 0, moderate: 1, high: 2, critical: 3 };
-
-function defaultBudgetScale(): number {
-  const deviceMemory = typeof navigator === 'undefined' ? undefined :
-    (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  if (!deviceMemory || deviceMemory > 4) return 1;
-  return deviceMemory <= 2 ? 0.5 : 0.75;
-}
 
 type PressureListener = (pressure: MemoryPressureLevel) => void;
 type UsageListener = (totalBytes: number, softBudgetBytes: number, hardBudgetBytes: number) => void;
@@ -80,9 +76,9 @@ export class CanvasMemoryGovernor {
   private idleTrimAt = 0;
 
   constructor(options: CanvasMemoryGovernorOptions = {}) {
-    const scale = defaultBudgetScale();
-    this.softBudgetBytes = options.softBudgetBytes ?? DEFAULT_SOFT_BUDGET_BYTES * scale;
-    this.hardBudgetBytes = Math.max(this.softBudgetBytes, options.hardBudgetBytes ?? DEFAULT_HARD_BUDGET_BYTES * scale);
+    const budgets = getHostMemoryBudgets();
+    this.softBudgetBytes = options.softBudgetBytes ?? budgets.canvasSoftBytes;
+    this.hardBudgetBytes = Math.max(this.softBudgetBytes, options.hardBudgetBytes ?? budgets.canvasHardBytes);
     this.writingTimeSliceMs = options.writingTimeSliceMs ?? DEFAULT_WRITING_TIME_SLICE_MS;
     this.idleTimeSliceMs = options.idleTimeSliceMs ?? DEFAULT_IDLE_TIME_SLICE_MS;
   }
@@ -161,6 +157,45 @@ export class CanvasMemoryGovernor {
         return;
       }
     }
+  }
+
+  observePageLifecycle(pageWindow: Window, pageDocument: Document): () => void {
+    let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+    let blurTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelBlurTrim = () => {
+      clearTimeout(blurTimer);
+      blurTimer = undefined;
+    };
+    const onBlur = () => {
+      if (blurTimer !== undefined) return;
+      blurTimer = setTimeout(() => {
+        blurTimer = undefined;
+        this.trimIdleOffViewport();
+      }, UNFOCUSED_IDLE_TRIM_DELAY_MS);
+    };
+    const onVisibilityChange = () => {
+      if (pageDocument.visibilityState === 'hidden') {
+        hiddenTimer ??= setTimeout(() => {
+          hiddenTimer = undefined;
+          this.trimIdleOffViewport();
+        }, DEFAULT_IDLE_TRIM_DELAY_MS);
+      } else {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = undefined;
+        cancelBlurTrim();
+      }
+    };
+    pageWindow.addEventListener('blur', onBlur);
+    pageWindow.addEventListener('focus', cancelBlurTrim);
+    pageDocument.addEventListener('visibilitychange', onVisibilityChange);
+    onVisibilityChange();
+    return () => {
+      pageWindow.removeEventListener('blur', onBlur);
+      pageWindow.removeEventListener('focus', cancelBlurTrim);
+      pageDocument.removeEventListener('visibilitychange', onVisibilityChange);
+      clearTimeout(hiddenTimer);
+      cancelBlurTrim();
+    };
   }
 
   /** Runs one bounded pass, independently of pressure eviction and backing DPR. */
@@ -389,3 +424,11 @@ export class CanvasMemoryGovernor {
 }
 
 export const canvasMemoryGovernor = new CanvasMemoryGovernor();
+subscribeHostMemoryTier((tier) => {
+  const { canvasSoftBytes, canvasHardBytes } = getHostMemoryBudgets(tier);
+  canvasMemoryGovernor.setBudgets(canvasSoftBytes, canvasHardBytes);
+});
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const stopObserving = canvasMemoryGovernor.observePageLifecycle(window, document);
+  import.meta.hot?.dispose(stopObserving);
+}

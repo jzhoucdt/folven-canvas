@@ -400,7 +400,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   saveCurrentAsToolSet(name: string): ToolSet | undefined;
   renameToolSet(id: string, name: string): void;
   deleteToolSet(id: string): void;
-  setTimeMachineOpen(open: boolean): void;
+  setTimeMachineOpen(open: boolean, options?: { keepPreview?: boolean }): void;
   enterTimeMachinePreview(snapshot: WorkspaceSnapshotEntry): Promise<void>;
   toggleTimeMachineDiff(): void;
   exitTimeMachinePreview(): void;
@@ -465,6 +465,7 @@ export interface InkStore extends InkPreferences, InkCollections, LibraryState {
   setThemeSettings(patch: Partial<ThemeSettings>): void;
   setPenBoxDock(dock: PenBoxDock): void;
   setPenBoxStyle(style: PenBoxStyle): void;
+  dismissWheelGuide(): void;
   setWheelPosition(position: WheelPosition | null): void;
   activateWheelSlot(index: number): void;
   setWheelSlot(index: number, slot: WheelSlotInput): void;
@@ -676,7 +677,8 @@ const defaultPreferences: InkPreferences = {
   },
   themeSettings: { mode: 'light', accentColor: '#5A4FD8', uiScale: 110 },
   penBoxDock: 'bottom',
-  penBoxStyle: 'wheel',
+  penBoxStyle: 'capsule',
+  wheelGuideDismissed: false,
   wheelPosition: null,
   recentColors: ['#202124', '#3758CA', '#C94A38', '#23775E', '#D97706', '#7C3AED'],
   workspaceSettings: defaultWorkspaceSettings,
@@ -2808,6 +2810,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
           schedulePersistence();
         }
         if (preferences.penBoxStyle !== 'wheel' && preferences.penBoxStyle !== 'capsule') preferences.penBoxStyle = defaultPreferences.penBoxStyle;
+        preferences.wheelGuideDismissed = preferences.wheelGuideDismissed === true;
         preferences.wheelPosition = sanitizeWheelPosition(preferences.wheelPosition);
         if (typeof preferences.workspaceSidebarOpen !== 'boolean') preferences.workspaceSidebarOpen = true;
         preferences.workspaceSidebarWidth = clampWorkspaceSidebarWidth(preferences.workspaceSidebarWidth);
@@ -3918,9 +3921,10 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
       }
       saveToolSet(toolSet, true);
     },
-    setTimeMachineOpen: (timeMachineOpen) => {
-      if (!timeMachineOpen) previewRequest++;
-      set({ timeMachineOpen, ...(!timeMachineOpen && { timeMachinePreview: null }) });
+    setTimeMachineOpen: (timeMachineOpen, options) => {
+      const clearPreview = !timeMachineOpen && !options?.keepPreview;
+      if (clearPreview) previewRequest++;
+      set({ timeMachineOpen, ...(clearPreview && { timeMachinePreview: null }) });
       if (timeMachineOpen) scheduleWorkspaceDiskSnapshotSync(get().activeTabId ?? undefined, true);
     },
     enterTimeMachinePreview: async (entry) => {
@@ -4350,6 +4354,7 @@ export const useInkStore = create<InkStore>()((set, get, api) => {
     setPenBoxStyle: (penBoxStyle) => {
       if (penBoxStyle === 'wheel' || penBoxStyle === 'capsule') savePreferences({ penBoxStyle });
     },
+    dismissWheelGuide: () => savePreferences({ wheelGuideDismissed: true }),
     setWheelPosition: (position) => savePreferences({ wheelPosition: sanitizeWheelPosition(position) }),
     activateWheelSlot,
     setWheelSlot: (index, slot) => {

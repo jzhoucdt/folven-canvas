@@ -623,6 +623,8 @@ describe('smart selection in the mounted ink canvas', () => {
     expectRestoredStroke(transformed);
   });
   it('drops a document reference and changes its preview from crop to fit in the selection toolbar', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
     const source = { ...newDocument('pdf', 'Reference PDF', 'reference'), coverDataUrl: image.imageDataUrl };
     useInkStore.setState({ documents: [board, source] });
     const canvas = await render('select-rect', { strokes: [] });
@@ -653,6 +655,8 @@ describe('smart selection in the mounted ink canvas', () => {
   });
 
   it('resizes only the preview of a rotated document reference at canvas zoom', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
     const source = newDocument('pdf', 'Reference PDF', 'reference');
     useInkStore.setState({ documents: [board, source], activeTool: 'note' });
     const state = useInkStore.getState;

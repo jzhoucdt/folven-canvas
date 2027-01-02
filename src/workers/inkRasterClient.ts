@@ -1,7 +1,8 @@
-import { estimateRasterStrokeBytes, maxCachedRasterStrokes, packLegacyRasterRequest, packRasterStrokes } from './inkRaster';
+import { estimateRasterStrokeBytes, packLegacyRasterRequest, packRasterStrokes } from './inkRaster';
 import type { InkRasterMessage, InkRasterRequest, InkRasterResponse, InkRasterTileRequest, RasterCacheBytes } from './inkRaster';
 import { strokeGeometryCache } from '../canvas/strokeGeometryCache';
 import { canvasMemoryGovernor } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, getHostMemoryTier, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { isStrokeMetadataOnlyUpdate } from '../sync/strokeMetadataPatch';
 import { isWritingFrozen } from '../runtime/writingFreeze';
 import type { Stroke } from '../types/ink';
@@ -179,7 +180,7 @@ function disableWorker(...errors: InkRasterDegradeReason[]): void {
   pending.clear();
 }
 
-function trimSyncedStrokes(maxEntries = maxCachedRasterStrokes): void {
+function trimSyncedStrokes(maxEntries = getHostMemoryBudgets().workerStrokes): void {
   if (syncedStrokes.size <= maxEntries) return;
   const protectedIds = protectedPendingStrokeIds();
   const limit = Math.max(maxEntries, protectedIds.size);
@@ -193,6 +194,23 @@ function trimSyncedStrokes(maxEntries = maxCachedRasterStrokes): void {
   }
   deleteWorkerStrokes(removed);
 }
+
+function sendWorkerBudgets(background: Worker): void {
+  const { workerStrokes, workerGeometry } = getHostMemoryBudgets();
+  background.postMessage({ kind: 'budgets', id: nextId++, tier: getHostMemoryTier(), strokeEntries: workerStrokes,
+    geometryEntries: workerGeometry } satisfies InkRasterMessage);
+}
+
+subscribeHostMemoryTier(() => {
+  if (!worker) return;
+  trimSyncedStrokes();
+  if (!worker) return;
+  try {
+    sendWorkerBudgets(worker);
+  } catch {
+    disableWorker('worker-post-failed');
+  }
+});
 
 canvasMemoryGovernor.register({
   id: 'ink-raster-worker',
@@ -285,6 +303,7 @@ function getWorker(): Worker | null {
       disableWorker('worker-error');
     };
     worker.onmessageerror = () => disableWorker('worker-message-error');
+    if (getHostMemoryTier() === 'compact') sendWorkerBudgets(worker);
   } catch {
     disableWorker('worker-start-failed');
     return null;

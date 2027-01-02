@@ -48,6 +48,39 @@ const roomSourceVisibleMs = 5000;
 const transferRingRadius = 14.25;
 const transferRingLength = 2 * Math.PI * transferRingRadius;
 
+function windowHasFocus() {
+  return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+}
+
+function SyncingTransferRing() {
+  const [paused, setPaused] = useState(() =>
+    typeof document === 'undefined' || document.visibilityState !== 'visible' || !windowHasFocus());
+  useEffect(() => {
+    let focused = windowHasFocus();
+    const update = () => setPaused(!focused || document.visibilityState !== 'visible');
+    const focus = () => { focused = true; update(); };
+    const blur = () => { focused = false; update(); };
+    window.addEventListener('focus', focus);
+    window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', update);
+    update();
+    return () => {
+      window.removeEventListener('focus', focus);
+      window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, []);
+
+  return <span className="transfer-pill-ring-layer" aria-hidden="true">
+    <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none"
+      style={{ animationPlayState: paused ? 'paused' : 'running' }}>
+      <circle className="transfer-pill-ring-value" cx="16" cy="16" r={transferRingRadius} stroke="currentColor"
+        strokeWidth="1.5" strokeLinecap="round" transform="rotate(-90 16 16)"
+        strokeDasharray={`15 ${transferRingLength - 15}`} />
+    </svg>
+  </span>;
+}
+
 function subscribeToNetwork(onChange: () => void) {
   window.addEventListener('online', onChange);
   window.addEventListener('offline', onChange);
@@ -252,8 +285,8 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
 
   const failed = syncProgress?.stage === 'failed' || syncProgress?.aborted
     || syncErrorPrefixes.some((prefix) => syncStatus?.startsWith(prefix));
-  const syncing = syncingDocument || syncStatus?.startsWith('正在同步')
-    || Boolean(syncProgress && !['idle', 'done', 'pending'].includes(syncProgress.stage) && !failed);
+  const syncing = !failed && (syncingDocument || syncStatus?.startsWith('正在同步')
+    || Boolean(syncProgress && !syncProgress.conflictBlocked && !['idle', 'done', 'pending'].includes(syncProgress.stage)));
 
   function clearFeedbackTimer() {
     if (feedbackTimer.current !== undefined) window.clearTimeout(feedbackTimer.current);
@@ -336,9 +369,9 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     showPage && syncProgress.page !== undefined ? `第 ${syncProgress.page} 页 · ${syncProgress.pageOps ?? 0} 条` : '',
     syncProgress.reason,
     conflictBlocked ? '409 冲突 · 已阻断推送' : '',
-    syncing && syncProgress.elapsedSeconds !== undefined ? `已耗时 ${syncProgress.elapsedSeconds} 秒` : '',
     `重试次数 ${syncProgress.retries}`,
   ].filter(Boolean).join(' · ') : undefined;
+  const elapsed = syncing && syncProgress?.elapsedSeconds !== undefined ? `已耗时 ${syncProgress.elapsedSeconds} 秒` : undefined;
   const lastSyncText = lastSyncedAt === null ? '尚未同步' : `上次同步 ${new Date(lastSyncedAt).toLocaleString()}`;
   let state: 'active' | 'error' | 'syncing' | 'synced' | 'idle' = 'idle';
   let tone: 'upload' | 'cache' | undefined;
@@ -392,14 +425,20 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
     title = label = '已同步';
   }
   if (state === 'idle') label = summary;
+  if (!label) label = summary;
+  let accessibleTitle = title;
   if (syncEntries && !pdfOpenError) {
     const isSyncSummary = state === 'syncing' || (state === 'error' && errorCount === 0);
-    title = isSyncSummary && label !== '离线' ? syncEntries : `${title} · ${syncEntries}`;
+    accessibleTitle = isSyncSummary && label !== '离线' ? syncEntries : `${title} · ${syncEntries}`;
+    title = elapsed ? `${accessibleTitle} · ${elapsed}` : accessibleTitle;
   }
-  if (!label) label = summary;
+  if (state === 'idle') accessibleTitle = label;
+  if (state === 'syncing') accessibleTitle = label.replace(/ · 已耗时 \d+ 秒$/, '');
 
   const syncIssue = failed || conflictBlocked;
-  const syncFeedback = syncEntries && <div className="transfer-queue-details transfer-queue-sync-progress" role="status">{syncEntries}</div>;
+  const syncFeedback = syncEntries && <div className="transfer-queue-details transfer-queue-sync-progress">
+    <span><span role="status">{syncEntries}</span>{elapsed && ` · ${elapsed}`}</span>
+  </div>;
   const syncIssueActions = syncIssue && <>
     {Boolean(syncDiagnostic?.length) && <LiquidPillButton size="sm" variant="subtle" bucket="lg-refract-pill-sm" className="transfer-queue-action"
       aria-expanded={diagnosticOpen} onClick={() => setDiagnosticOpen((value) => !value)}>查看详情</LiquidPillButton>}
@@ -415,23 +454,24 @@ export function TransferStatusPill({ pdfOpenError, syncStatus, syncDiagnostic, s
 
   return <div className="ink-popover transfer-pill-anchor" ref={anchor}>
     <button ref={trigger} type="button" className="lg-control transfer-pill dynamic-status-pill" data-transfer-pill data-transfer-state={state}
-      data-transfer-tone={tone} data-transfer-channel={activeItem?.channel} title={title} aria-label={`${queueTitle} · ${title}`}
+      data-transfer-tone={tone} data-transfer-channel={activeItem?.channel} title={title} aria-label={`${queueTitle} · ${accessibleTitle}`}
       aria-expanded={open} aria-controls={open ? popoverId : undefined} onClick={() => setOpen(!open)}>
       <span className="lg-refract-backdrop" data-refract-bucket="pill-sm" aria-hidden="true" />
-      {state !== 'idle' && <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      {state !== 'idle' && state !== 'syncing' && <svg className="transfer-pill-ring" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
         <g transform="rotate(-90 16 16)">
           {state === 'active' && <circle cx="16" cy="16" r={transferRingRadius} strokeWidth="1.75" stroke="var(--lg-track-bg)" />}
           <circle className="transfer-pill-ring-value" cx="16" cy="16" r={transferRingRadius}
-            stroke="currentColor" strokeWidth={state === 'syncing' ? 1.5 : 1.75} strokeLinecap="round"
-            strokeDasharray={state === 'active' ? transferRingLength : state === 'syncing' ? `15 ${transferRingLength - 15}` : undefined}
+            stroke="currentColor" strokeWidth="1.75" strokeLinecap="round"
+            strokeDasharray={state === 'active' ? transferRingLength : undefined}
             strokeDashoffset={state === 'active' ? transferRingLength * (1 - percent / 100) : undefined}
             opacity={state === 'active' && percent === 0 ? 0 : undefined} />
         </g>
       </svg>}
       <Icon className="transfer-pill-icon" size={14} strokeWidth={1.5} aria-hidden="true" />
       {state === 'error' && <span className="transfer-pill-error-dot" aria-hidden="true" />}
-      <span className="sr-only">{label}{bytes ? ` · ${bytes}` : ''}{state !== 'active' && title !== label ? ` · ${title}` : ''}</span>
+      <span className="sr-only">{label}{bytes ? ` · ${bytes}` : ''}{state === 'error' && title !== label ? ` · ${title}` : ''}</span>
     </button>
+    {state === 'syncing' && <SyncingTransferRing />}
     {open && <LiquidSurface tier="control" bucket="lg-refract-card" id={popoverId}
       className="ink-popover-panel ink-popover-end transfer-queue-panel lg-popover-glass"
       role="group" aria-labelledby={titleId} data-transfer-popover>

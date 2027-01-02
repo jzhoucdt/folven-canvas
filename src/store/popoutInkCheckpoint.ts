@@ -116,6 +116,10 @@ export async function readPopoutInkCheckpoint(winId: string): Promise<{
       if (!committed) await markPopoutBatchCommitted(checkpoint);
     }
   });
-  if (localStorage.getItem(key) === serialized) localStorage.removeItem(key);
+  try {
+    if (localStorage.getItem(key) === serialized) localStorage.removeItem(key);
+  } catch {
+    // Ignore cleanup errors after the IndexedDB transaction has committed.
+  }
   return { targets, workspaceIds };
 }

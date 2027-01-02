@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { suiteConfig } from '../../config/suiteConfig';
 import { inkDb } from '../../db/inkDb';
-import { addBoard, addResourceToWorkspace, flushLibrary, hashSource, newDocument, refreshLibrary, setWorkspaceResourceLocalSource,
+import { addResourceToWorkspace, createStudyWorkspace, flushLibrary, hashSource, newDocument, refreshLibrary, setWorkspaceResourceLocalSource,
   updateDocument, updateReadingState } from '../../store/library';
 import { defaultReadingState, defaultWorkspaceSettings, initialLibrary } from '../../store/libraryState';
 import { AUTO_SNAPSHOT_MAX_COUNT, captureWorkspaceSnapshot, deleteWorkspaceSnapshot, resetDiskSnapshotSyncThrottleForTest } from '../../store/timeMachine';
@@ -785,7 +785,7 @@ describe('cloud sync', () => {
 
   it('defaults a 50 MiB video to local-only and uploads it only after explicit opt-in', async () => {
     const cloud = api();
-    const root = await addBoard('Video sources');
+    const root = await createStudyWorkspace('Video sources', null, { open: false });
     const small = await addResourceToWorkspace(root.id, { kind: 'video', title: 'small.mp4', blob: new File(['small'], 'small.mp4', { type: 'video/mp4' }) });
     const largeBlob = new File([new Uint8Array(AUTO_CLOUD_MEDIA_MAX_BYTES)], 'large.mp4', { type: 'video/mp4' });
     const large = await addResourceToWorkspace(root.id, { kind: 'video', title: largeBlob.name, blob: largeBlob });
@@ -830,7 +830,7 @@ describe('cloud sync', () => {
     [422, { detail: 'Checksum mismatch' }, 'INVALID_BLOB', '文件格式或大小校验失败'],
   ] as const)('fails closed on terminal HTTP %i %j and keeps dependent operations queued', async (status, errorBody, code, message) => {
     const cloud = api();
-    const root = await addBoard('Videos');
+    const root = await createStudyWorkspace('Videos', null, { open: false });
     const bad = await addResourceToWorkspace(root.id, { kind: 'video', title: 'bad.mp4', blob: new Blob(['bad']) });
     const good = await addResourceToWorkspace(root.id, { kind: 'video', title: 'good.mp4', blob: new Blob(['good']) });
     await inkDb.syncOps.put(createSyncOperation('notes', root.id, 'note', { id: 'note', targetId: `board:${root.id}` }));
@@ -879,7 +879,7 @@ describe('cloud sync', () => {
 
   it.each([402, 403, 426])('propagates HTTP %i action details through BlobUploadError', async (status) => {
     const cloud = api();
-    const root = await addBoard(`Access ${status}`);
+    const root = await createStudyWorkspace(`Access ${status}`, null, { open: false });
     await addResourceToWorkspace(root.id, { kind: 'video', title: 'blocked.mp4', blob: new Blob(['blocked']) });
     const fallback = cloud.fetchMock.getMockImplementation()!;
     cloud.fetchMock.mockImplementation(async (url, init) => {
@@ -1403,7 +1403,12 @@ describe('cloud sync', () => {
     expect(kept?.lastConflict).toBeUndefined();
 
     await syncWorkspace(config);
-    expect(pushed.map(({ entityId }) => entityId).sort()).toEqual(['stroke-mismatch', 'stroke-other']);
+    expect(pushed.sort((a, b) => a.entityId.localeCompare(b.entityId))).toMatchObject([
+      { opId: rekeyed?.opId, action: opMismatch.action, collection: opMismatch.collection,
+        documentId: opMismatch.documentId, entityId: opMismatch.entityId, value: opMismatch.value },
+      { opId: opOther.opId, action: opOther.action, collection: opOther.collection,
+        documentId: opOther.documentId, entityId: opOther.entityId, value: opOther.value },
+    ]);
     expect(await inkDb.syncOps.count()).toBe(0);
   });
 

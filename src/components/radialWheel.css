@@ -91,11 +91,6 @@
   background: var(--workspace-glass-bg);
   pointer-events: auto;
 }
-.orb-ribbon-backdrop { clip-path: var(--orb-ribbons-clip); }
-.orb-plane:has(> .orb-transition-plane > .orb-island[data-moving]) > .orb-ribbon-backdrop {
-  clip-path: var(--orb-base-clip);
-}
-.orb-ribbon-backdrop,
 .orb-transition-plane:has(> .orb-island[data-moving]) > [data-open="true"] .orb-ribbon,
 .orb-expanded[data-open="true"] .is-disabled .orb-ribbon {
   -webkit-backdrop-filter: blur(var(--orb-blur)) saturate(var(--orb-sat));
@@ -288,6 +283,56 @@
 .rpw-controls[data-on-right="true"][data-narrow="false"] { flex-direction: row-reverse; }
 .rpw-root .rpw-controls > button { width: 32px; height: 32px; min-width: 0; min-height: 0; border-radius: 50%; color: var(--orb-ink); }
 .rpw-root .rpw-controls > button:is(:hover, [aria-expanded="true"]) { background: var(--lg-well-hover); }
+.rpw-controls > .rpw-guide-card {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  width: min(292px, calc(100dvw - 48px));
+  max-height: max(100px, calc(100dvh - 200px));
+  padding: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 16px;
+  pointer-events: auto;
+  font-size: var(--ink-fs-xs);
+}
+.rpw-controls[data-on-right="true"] > .rpw-guide-card { right: 0; left: auto; }
+.rpw-guide-header, .rpw-guide-actions { display: flex; align-items: center; gap: 8px; }
+.rpw-guide-header { justify-content: space-between; }
+.rpw-root .rpw-guide-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--ink-text-muted);
+}
+.rpw-root .rpw-guide-close:hover { background: var(--ink-subtle); }
+.rpw-guide-list {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+  line-height: 1.45;
+  color: var(--ink-text-secondary);
+}
+.rpw-guide-list li { display: flex; align-items: flex-start; gap: 7px; }
+.rpw-guide-list strong { color: var(--ink-text-primary); }
+.rpw-guide-icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--orb-accent); }
+.rpw-guide-actions { flex-wrap: wrap; justify-content: flex-end; }
+.rpw-root .rpw-guide-actions button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--ink-border);
+  border-radius: 999px;
+  background: var(--ink-subtle);
+}
+.rpw-root .rpw-guide-actions .rpw-guide-primary {
+  border-color: var(--orb-accent);
+  background: var(--orb-accent);
+  color: var(--orb-accent-on);
+}
+.rpw-root .rpw-guide-actions .rpw-guide-primary:hover { color: var(--orb-accent-on); opacity: .88; }
 .rpw-root .rpw-compact-orb { width: 56px; height: 56px; }
 .rpw-compact-orb i { position: absolute; width: 12px; height: 12px; right: 6px; bottom: 6px; box-shadow: 0 0 0 1px var(--orb-glass-ring); }
 .rpw-root .rpw-badge {

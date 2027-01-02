@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createSyncClient, normalizeSyncUrl } from '../sync/syncClient';
 import { LiquidPillButton } from '../ui/glass/LiquidPillButton';
+import { useI18n } from '../i18n';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 type McpTokenSummary = {
   tokenHash: string;
@@ -16,6 +18,7 @@ export function McpTokensSection({ serverUrl, authToken, accountId }: {
   authToken: string;
   accountId?: string;
 }) {
+  const { t } = useI18n();
   const client = useMemo(() => createSyncClient({ serverUrl, authToken, accountId }), [serverUrl, authToken, accountId]);
   const endpoint = `${normalizeSyncUrl(serverUrl)}/mcp`;
   const [tokens, setTokens] = useState<McpTokenSummary[]>([]);
@@ -39,12 +42,9 @@ export function McpTokensSection({ serverUrl, authToken, accountId }: {
   useEffect(() => { void refresh(); }, [client]);
 
   async function copy(value: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setStatus(`${label}已复制`);
-    } catch {
-      setError('复制失败，请检查浏览器剪贴板权限');
-    }
+    if (await copyTextToClipboard(value)) {
+      setStatus(label === '端点' ? t('settings.mcp.endpointCopied') : t('settings.mcp.tokenCopied'));
+    } else setError(t('settings.mcp.clipboardUnavailable'));
   }
 
   async function createToken() {
@@ -85,7 +85,7 @@ export function McpTokensSection({ serverUrl, authToken, accountId }: {
     <div className="apple-inset-card space-y-3">
       <div className="apple-row settings-control-row">
         <div className="min-w-0"><div className="apple-row-title">Streamable HTTP 端点</div><div className="apple-row-desc font-mono break-all">{endpoint}</div></div>
-        <LiquidPillButton size="sm" onClick={() => void copy(endpoint, '端点')}>复制端点</LiquidPillButton>
+        <LiquidPillButton size="sm" onClick={() => void copy(endpoint, '端点')}>{t('settings.mcp.copyEndpoint')}</LiquidPillButton>
       </div>
       <div className="apple-row settings-control-row">
         <div className="min-w-0 grid gap-2 sm:grid-cols-2">
@@ -107,7 +107,7 @@ export function McpTokensSection({ serverUrl, authToken, accountId }: {
         <div className="mb-2 text-sm font-medium">此令牌仅显示一次，请立即复制到你的 AI 客户端。</div>
         <code className="block break-all rounded-lg bg-black/5 p-2 font-mono text-xs dark:bg-white/5">{created.token}</code>
         <div className="mt-2 flex flex-wrap gap-2">
-          <LiquidPillButton size="sm" onClick={() => void copy(created.token, '令牌')}>复制令牌</LiquidPillButton>
+          <LiquidPillButton size="sm" onClick={() => void copy(created.token, '令牌')}>{t('settings.mcp.copyToken')}</LiquidPillButton>
           <LiquidPillButton size="sm" onClick={() => setCreated(undefined)}>关闭</LiquidPillButton>
         </div>
       </div>}

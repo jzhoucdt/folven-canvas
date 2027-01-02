@@ -33,15 +33,47 @@ export interface DynamicsProfile {
 
 const noExit = { flickStrength: 0, exitVelocity: 0, taperLength: 0 };
 
+export interface DynamicsCheckpoint {
+	count: number;
+	previous: ModeledSample | undefined;
+	lastSample: ModeledSample;
+	arc: number;
+	contactArc: number;
+	contactCount: number;
+	dotWeight: number;
+	hasRealPressure: boolean;
+	simulatedWeight: number;
+	pressure: number;
+	pressureBaseline: number;
+	speedEma: number;
+	startSpeed: number | undefined;
+	exitVelocity: number;
+	releaseRate: number;
+	tailArc: number;
+	lastContactRadius: number;
+	exit: typeof noExit | undefined;
+}
+
+interface DynamicsContinuation {
+	checkpoint?: DynamicsCheckpoint;
+	frozenCount: number;
+}
+
+/**
+ * With a continuation, input and output cover the suffix after checkpoint.count.
+ * Advance the continuation only through the immutable prefix ending at frozenCount.
+ */
 export function buildDynamicsProfile(
 	input: readonly ModeledSample[],
 	brush: BrushPreset,
 	profile: V2BrushProfile,
 	pressureGamma: number,
 	options: Pick<V2BuildOptions, "pointerType" | "simulatePressure"> = {},
+	continuation?: DynamicsContinuation,
 ): DynamicsProfile {
 	const samples: V2OutlineSample[] = [];
-	if (!input.length) return { samples, ...noExit, dotWeight: 0 };
+	const checkpoint = continuation?.checkpoint;
+	if (!input.length && !checkpoint) return { samples, ...noExit, dotWeight: 0 };
 
 	const size = brush.size;
 	const sizeFactor = Math.min(1.8, Math.max(0.42, (size / 2.8) ** 0.72));
@@ -53,22 +85,38 @@ export function buildDynamicsProfile(
 	const simulate = options.simulatePressure ??
 		(options.pointerType === "mouse" ? true : undefined);
 
-	let previous: ModeledSample | undefined;
-	let arc = 0;
-	let contactArc = 0;
-	let contactCount = 0;
-	let dotWeight = 0;
-	let hasRealPressure = false;
-	let simulatedWeight = 0;
-	let pressure = input[0].contactPressure ?? input[0].pressure;
-	let pressureBaseline = pressure;
-	let speedEma = vStop;
-	let startSpeed: number | undefined;
-	let exitVelocity = 0;
-	let releaseRate = 0;
-	let tailArc = 0;
-	let lastContactRadius = 0;
-	let exit: typeof noExit | undefined;
+	let {
+		previous, arc, contactArc, contactCount, dotWeight, hasRealPressure,
+		simulatedWeight, pressure, pressureBaseline, speedEma, startSpeed,
+		exitVelocity, releaseRate, tailArc, lastContactRadius, exit,
+	} = checkpoint ?? {
+		previous: undefined,
+		arc: 0,
+		contactArc: 0,
+		contactCount: 0,
+		dotWeight: 0,
+		hasRealPressure: false,
+		simulatedWeight: 0,
+		pressure: input[0].contactPressure ?? input[0].pressure,
+		pressureBaseline: input[0].contactPressure ?? input[0].pressure,
+		speedEma: vStop,
+		startSpeed: undefined,
+		exitVelocity: 0,
+		releaseRate: 0,
+		tailArc: 0,
+		lastContactRadius: 0,
+		exit: undefined,
+	};
+
+	const from = checkpoint?.count ?? 0;
+	const checkpointAt = continuation ? continuation.frozenCount - from : 0;
+	function saveCheckpoint(index: number) {
+		continuation!.checkpoint = {
+			count: from + index, previous, lastSample: input[index - 1], arc, contactArc,
+			contactCount, dotWeight, hasRealPressure, simulatedWeight, pressure, pressureBaseline,
+			speedEma, startSpeed, exitVelocity, releaseRate, tailArc, lastContactRadius, exit,
+		};
+	}
 
 	function measureExit() {
 		const relativeExit = exitVelocity / (speedEma + 1e-6);
@@ -92,10 +140,12 @@ export function buildDynamicsProfile(
 		return { flickStrength, exitVelocity, taperLength };
 	}
 
-	for (const sample of input) {
+	for (let index = 0; index < input.length; index++) {
+		if (index > 0 && index === checkpointAt) saveCheckpoint(index);
+		const sample = input[index];
 		if (sample.isEndCatchUp && previous) {
 			exit ??= measureExit();
-			tailArc += distance(samples[samples.length - 1], sample);
+			tailArc += distance(samples[samples.length - 1] ?? checkpoint?.lastSample ?? previous, sample);
 			const u = exit.taperLength > 0
 				? smoothstep(0, exit.taperLength, tailArc) ** profile.exitExponent
 				: 0;
@@ -165,5 +215,6 @@ export function buildDynamicsProfile(
 		previous = sample;
 	}
 
+	if (checkpointAt > 0 && checkpointAt === input.length) saveCheckpoint(input.length);
 	return { samples, ...(exit ?? { ...measureExit(), taperLength: 0 }), dotWeight };
 }

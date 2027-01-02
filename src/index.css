@@ -335,7 +335,6 @@ button:disabled { cursor: default; }
 }
 .ink-dialog[open] { display: flex; flex-direction: column; }
 .ink-dialog-head { flex: none; }
-.ink-about-dialog.ink-dialog { width: min(calc(660px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-dialog-body { min-height: 0; padding: 0 calc(24px * var(--ink-ui-scale)); overflow: auto; overscroll-behavior: contain; }
 .ink-compact-dialog.ink-dialog { width: min(calc(420px * var(--ink-ui-scale)), calc(100vw - 32px)); }
 .ink-pdf-import-dialog.ink-dialog { width: min(calc(640px * var(--ink-ui-scale)), calc(100vw - 32px)); border-radius: 24px; }
