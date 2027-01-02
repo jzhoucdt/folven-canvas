@@ -1,8 +1,8 @@
-import { createEmptyBlockDoc, type BlockDocData } from '../blocknote/blockModel';
-import type { WorkspaceResource } from '../types/ink';
+import { createBlock, createEmptyBlockDoc, type BlockDocData } from '../blocknote/blockModel';
+import type { InkDocument, WorkspaceResource } from '../types/ink';
 import { randomUuid } from '../utils/randomUuid';
 import { canEditWorkspaceContent, useCollabStore } from './collabStore';
-import { focusOrOpenDockResource, updateWorkspaceConfig } from './library';
+import { createStarterStudyWorkspace, focusOrOpenDockResource, updateWorkspaceConfig } from './library';
 import { useInkStore } from './useInkStore';
 import { addResourceToConfig, promoteQuickPdf, resolveStudyWorkspace } from './workspaceModel';
 
@@ -35,6 +35,26 @@ export async function addBlockDocument(workspaceId: string, title?: string, data
 export async function createAndOpenBlockDocument(workspaceId: string, title?: string) {
   const resource = await addBlockDocument(workspaceId, title);
   await focusOrOpenDockResource(workspaceId, resource.id);
+}
+
+export function createReadingNotesWorkspace({ folderId = null, locale = 'zh', open = true }: {
+  folderId?: string | null;
+  locale?: 'zh' | 'en';
+  open?: boolean;
+} = {}): Promise<InkDocument> {
+  const english = locale === 'en';
+  const title = english ? 'Reading Notes' : '结构化阅读笔记';
+  const noteTitle = english ? 'Reading Notes' : '阅读笔记';
+  const description = english ? 'Block notes paired with an infinite canvas' : '块文档与无限画布联动整理要点';
+  const blocks = [
+    createBlock('heading1', noteTitle),
+    createBlock('bulletList', english ? 'Key claims & takeaways' : '核心观点与关键推导'),
+    createBlock('bulletList', english ? 'Open questions to verify on the canvas' : '待验证的问题与假设'),
+    createBlock('todo', english ? 'Link supporting excerpts from your sources' : '在右侧画布补充草图或引用原文摘录'),
+  ];
+  return createStarterStudyWorkspace(title, folderId, { description, open, note: {
+    id: randomUuid(), kind: 'blockdoc', label: noteTitle, createdAt: Date.now(), blockDoc: { blocks, quoteCards: [] },
+  } });
 }
 
 export async function changeBlockDocument(workspaceId: string, id: string, change: (doc: BlockDocData) => BlockDocData) {

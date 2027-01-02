@@ -76,10 +76,14 @@ import {
 	fetchCoverThumbnail,
 	readLocalCoverThumbnail,
 } from "../services/coverThumbnailSync";
+import { createReadingNotesWorkspace } from "../store/blockDocuments";
 import { listAllGroups } from "../store/dockLayout";
 import { DOC_REF_MIME } from "../store/docRefCards";
+import { reportSkippedImport } from "../store/importActivity";
 import {
 	closeTab,
+	createSampleStudyWorkspace,
+	createStarterStudyWorkspace,
 	deleteFolder,
 	documentOrder,
 	duplicateWorkspace,
@@ -130,11 +134,16 @@ import { LiquidSegmented } from "../ui/glass/LiquidSegmented";
 import { LiquidSelect } from "../ui/glass/LiquidSelect";
 import { LiquidSurface } from "../ui/glass/LiquidSurface";
 import { formatRelativeTime } from "../utils/domCompat";
+import { downloadBlob } from "../utils/downloadBlob";
 import {
 	captureFolderDrop,
 	extractFolderDrop,
 	type FolderDropExtraction,
 } from "../utils/folderDropImport";
+import {
+	classifyDropFiles,
+	isWorkspaceBackupFile,
+} from "../utils/importFileClassifier";
 import { useInertRef } from "../utils/useInert";
 import { BetaBadge } from "./BetaBadge";
 import { BrandMark } from "./BrandMark";
@@ -150,7 +159,6 @@ import {
 	type ImportFolders,
 } from "./FolderImportPicker";
 import {
-	libraryWelcomeCopy,
 	resolveLibrarySidebarStatus,
 	resolveLibraryWelcomeState,
 } from "./libraryWelcomeState";
@@ -163,10 +171,7 @@ import {
 } from "./SuiteControls";
 import { TransferStatusPill } from "./TransferStatusPill";
 import { WindowControls, WindowDragRegion } from "./WindowControls";
-import {
-	getWorkspaceDropFiles,
-	hasWorkspaceFileDrag,
-} from "./WorkspaceExplorer";
+import { hasWorkspaceFileDrag } from "./WorkspaceExplorer";
 import { WorkspaceInitMorphCard } from "./WorkspaceInitMorphCard";
 import {
 	type RectLike,
@@ -174,6 +179,81 @@ import {
 } from "./workspaceTransitionMotion";
 import "./libraryView.css";
 import "./libraryWelcome.css";
+
+const starterTemplates = [
+	{
+		kind: "sample",
+		icon: BookOpen,
+		title: "library.welcome.sampleTitle",
+		description: "library.welcome.sampleDescription",
+	},
+	{
+		kind: "blank",
+		icon: LayoutGrid,
+		title: "library.welcome.blankTitle",
+		description: "library.welcome.blankDescription",
+	},
+	{
+		kind: "notes",
+		icon: FileText,
+		title: "library.welcome.notesTitle",
+		description: "library.welcome.notesDescription",
+	},
+] as const satisfies ReadonlyArray<{
+	kind: string;
+	icon: LucideIcon;
+	title: MessageKey;
+	description: MessageKey;
+}>;
+
+type StarterKind = (typeof starterTemplates)[number]["kind"];
+
+function StarterTemplates({
+	busy,
+	compact = false,
+	onLaunch,
+}: {
+	busy: boolean;
+	compact?: boolean;
+	onLaunch(kind: StarterKind): Promise<void>;
+}) {
+	const { t } = useI18n();
+	return (
+		<section
+			className={compact ? "fv-empty-templates" : "fv-welcome-templates"}
+			aria-label={t("library.welcome.templates")}
+		>
+			{!compact && (
+				<h2 className="fv-welcome-templates-heading">
+					{t("library.welcome.templates")}
+				</h2>
+			)}
+			<div className="fv-welcome-template-grid">
+				{starterTemplates.map(({ kind, icon: Icon, title, description }) => (
+					<button
+						key={kind}
+						type="button"
+						className={
+							compact ? "fv-empty-template-chip" : "fv-welcome-template"
+						}
+						disabled={busy}
+						onClick={() => void onLaunch(kind)}
+					>
+						<Icon
+							size={compact ? 13 : 17}
+							strokeWidth={1.6}
+							aria-hidden="true"
+						/>
+						<span className="fv-welcome-template-title">{t(title)}</span>
+						{!compact && (
+							<span className="fv-welcome-template-desc">{t(description)}</span>
+						)}
+					</button>
+				))}
+			</div>
+		</section>
+	);
+}
 
 export type LibraryFilter =
 	| { kind: "all" | "recent" | "starred" | "trash" | "shared" }
@@ -1269,16 +1349,28 @@ function DocumentCard({
 						return;
 					const captured =
 						onAttachFolders && captureFolderDrop(event.dataTransfer);
-					const files = getWorkspaceDropFiles(event.dataTransfer);
-					if (!captured?.hasFolders && !files.length) return;
+					const files = Array.from(event.dataTransfer.files ?? []);
+					if (
+						!captured?.hasFolders &&
+						!files.some((file) => !isWorkspaceBackupFile(file))
+					)
+						return;
 					event.preventDefault();
 					event.stopPropagation();
 					if (captured?.hasFolders && onAttachFolders)
 						void onAttachFolders(doc.id, extractFolderDrop(captured)).catch(
 							reportError,
 						);
-					else if (files.length)
-						void onAttachFiles?.(doc.id, files).catch(reportError);
+					else {
+						const { accepted, rejected, acceptedFormatsLabel } =
+							classifyDropFiles(files, "workspace-resource");
+						reportSkippedImport(rejected, acceptedFormatsLabel);
+						if (accepted.length)
+							void onAttachFiles?.(
+								doc.id,
+								accepted.map(({ file }) => file),
+							).catch(reportError);
+					}
 				},
 			}
 		: {};
@@ -2111,7 +2203,6 @@ export function LibraryView({
 	onAttachInitialFiles,
 	onAttachFolders,
 	onImportFolders,
-	onResetPdfMode,
 	onJoinCollab,
 	onOpenSharedWorkspace,
 	isInitialCloudHydrating,
@@ -2119,7 +2210,6 @@ export function LibraryView({
 	filter: LibraryFilter;
 	onFilter(filter: LibraryFilter): void;
 	onOpen(): void;
-	onResetPdfMode?(): void;
 	onJoinCollab?(): void;
 	onOpenSharedWorkspace?(
 		workspaceId: string,
@@ -2294,14 +2384,11 @@ export function LibraryView({
 			const blob = new Blob([JSON.stringify(bundle, null, 2)], {
 				type: "application/json",
 			});
-			const url = URL.createObjectURL(blob);
-			const anchor = document.createElement("a");
-			anchor.href = url;
-			anchor.download = `${draft.workspace_title || "private-draft"}-${draft.id.slice(0, 8)}.json`;
-			document.body.appendChild(anchor);
-			anchor.click();
-			anchor.remove();
-			window.setTimeout(() => URL.revokeObjectURL(url), 0);
+			await downloadBlob(
+				blob,
+				`${draft.workspace_title || "private-draft"}-${draft.id.slice(0, 8)}.json`,
+				"application/json",
+			);
 		} catch (reason) {
 			reportError(reason);
 		} finally {
@@ -2352,6 +2439,8 @@ export function LibraryView({
 		originRect: RectLike;
 		activeFolderId?: string;
 	} | null>(null);
+	const creatingStarter = useRef(false);
+	const [starterBusy, setStarterBusy] = useState(false);
 	const [folderContextMenu, setFolderContextMenu] =
 		useState<FolderContextMenuState | null>(null);
 	const [docRefSource, setDocRefSource] = useState<InkDocument | null>(null);
@@ -2778,7 +2867,37 @@ export function LibraryView({
 		});
 	};
 	const welcomeLocale = isEn ? "en" : "zh";
-	const welcome = libraryWelcomeCopy[welcomeLocale];
+	const launchStarter = async (kind: StarterKind) => {
+		if (creatingStarter.current) return;
+		creatingStarter.current = true;
+		setStarterBusy(true);
+		setError("");
+		const folderId = activeFolder?.id ?? null;
+		try {
+			switch (kind) {
+				case "sample":
+					await createSampleStudyWorkspace({ folderId, locale: welcomeLocale });
+					break;
+				case "notes":
+					await createReadingNotesWorkspace({
+						folderId,
+						locale: welcomeLocale,
+					});
+					break;
+				case "blank":
+					await createStarterStudyWorkspace(
+						t("library.welcome.blankTitle"),
+						folderId,
+					);
+					break;
+			}
+		} catch (error) {
+			reportError(error);
+		} finally {
+			creatingStarter.current = false;
+			setStarterBusy(false);
+		}
+	};
 	const welcomeState = resolveLibraryWelcomeState({
 		syncEnabled,
 		syncMode,
@@ -3249,17 +3368,6 @@ export function LibraryView({
 									{t("library.joinCollab")}
 								</GlassAction>
 							)}
-							{onResetPdfMode && (
-								<GlassAction
-									size="md"
-									iconOnly
-									onClick={onResetPdfMode}
-									aria-label={t("library.resetPdfMode")}
-									title={t("library.resetPdfMode")}
-								>
-									<RotateCcw size={14} strokeWidth={1.5} />
-								</GlassAction>
-							)}
 							<GlassAction
 								size="md"
 								bucket="lg-refract-pill-sm"
@@ -3368,16 +3476,6 @@ export function LibraryView({
 										<button type="button" data-menu-item onClick={onJoinCollab}>
 											<Users size={15} aria-hidden="true" />
 											{t("library.joinCollab")}
-										</button>
-									)}
-									{onResetPdfMode && (
-										<button
-											type="button"
-											data-menu-item
-											onClick={onResetPdfMode}
-										>
-											<RotateCcw size={15} aria-hidden="true" />
-											{t("library.resetPdfMode")}
 										</button>
 									)}
 									<button
@@ -3637,7 +3735,7 @@ export function LibraryView({
 							{showWelcome && (
 								<section
 									className={`lib-empty fv-welcome${welcomeHydrating ? " is-hydrating" : ""}`}
-									aria-label={welcome.label}
+									aria-label={t("library.welcome.label")}
 									lang={welcomeLocale}
 									data-welcome-state={welcomeState}
 									role={welcomeHydrating ? "status" : undefined}
@@ -3645,54 +3743,78 @@ export function LibraryView({
 									{welcomeHydrating ? (
 										<>
 											<span className="fv-welcome-spinner" aria-hidden="true" />
-											<p className="fv-welcome-copy">{welcome.hydrating}</p>
+											<p className="fv-welcome-copy">
+												{t("library.welcome.hydrating")}
+											</p>
 										</>
 									) : (
 										<>
 											<button
 												type="button"
 												className="fv-welcome-dismiss"
-												aria-label={welcome.dismiss}
-												title={welcome.dismiss}
+												aria-label={t("library.welcome.dismiss")}
+												title={t("library.welcome.dismiss")}
 												onClick={dismissWelcome}
 											>
 												<X size={16} strokeWidth={1.5} />
 											</button>
 											<BrandMark
 												variant="canvas"
-												size={52}
+												size={44}
 												className="fv-welcome-mark"
 											/>
-											<p className="fv-welcome-copy">{welcome[welcomeState]}</p>
+											<p className="fv-welcome-copy">
+												{t(`library.welcome.${welcomeState}`)}
+											</p>
 											<div className="fv-welcome-actions">
 												<button
 													type="button"
 													className="fv-welcome-primary"
-													onClick={createWorkspace}
+													disabled={starterBusy}
+													onClick={() => void launchStarter("sample")}
 												>
-													<Plus size={15} strokeWidth={1.5} />
-													{welcome.create}
+													<BookOpen
+														size={15}
+														strokeWidth={1.6}
+														aria-hidden="true"
+													/>
+													{t(
+														starterBusy
+															? "library.welcome.preparing"
+															: "library.welcome.trySample",
+													)}
 												</button>
 												<button
 													type="button"
 													className="fv-welcome-secondary"
+													disabled={starterBusy}
 													onClick={onOpen}
 												>
-													<FilePlus2 size={15} strokeWidth={1.5} />
-													{welcome.import}
+													<FilePlus2
+														size={15}
+														strokeWidth={1.6}
+														aria-hidden="true"
+													/>
+													{t("library.welcome.import")}
+												</button>
+												<button
+													type="button"
+													className="fv-welcome-secondary"
+													disabled={starterBusy}
+													onClick={createWorkspace}
+												>
+													<Plus
+														size={15}
+														strokeWidth={1.6}
+														aria-hidden="true"
+													/>
+													{t("app.newWorkspace")}
 												</button>
 											</div>
-											{welcomeState === "local" && (
-												<div className="fv-welcome-discovery">
-													<span>{welcome.discovery}</span>
-													<button
-														type="button"
-														onClick={openFolvenAccountSettings}
-													>
-														{welcome.discoveryAction}
-													</button>
-												</div>
-											)}
+											<StarterTemplates
+												busy={starterBusy}
+												onLaunch={launchStarter}
+											/>
 										</>
 									)}
 								</section>
@@ -3919,16 +4041,44 @@ export function LibraryView({
 										)}
 										{filter.kind !== "trash" && !query && (
 											<div className="mt-4 flex flex-wrap justify-center gap-2">
+												{live.length === 0 && !welcomeHydrating && (
+													<LiquidPillButton
+														variant="prominent"
+														size="md"
+														disabled={starterBusy}
+														onClick={() => void launchStarter("sample")}
+													>
+														<BookOpen
+															className="h-3.5 w-3.5"
+															strokeWidth={1.5}
+															aria-hidden="true"
+														/>
+														{t(
+															starterBusy
+																? "library.welcome.preparing"
+																: "library.welcome.trySample",
+														)}
+													</LiquidPillButton>
+												)}
 												<LiquidPillButton
-													variant="prominent"
+													variant={
+														live.length === 0 && !welcomeHydrating
+															? "subtle"
+															: "prominent"
+													}
 													size="md"
 													className="lib-create-workspace"
+													disabled={starterBusy}
 													onClick={createWorkspace}
 												>
 													<Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
 													{t("library.newWorkspace")}
 												</LiquidPillButton>
-												<GlassAction size="md" onClick={onOpen}>
+												<GlassAction
+													size="md"
+													disabled={starterBusy}
+													onClick={onOpen}
+												>
 													<FilePlus2
 														className="h-3.5 w-3.5"
 														strokeWidth={1.5}
@@ -3937,6 +4087,16 @@ export function LibraryView({
 												</GlassAction>
 											</div>
 										)}
+										{filter.kind !== "trash" &&
+											!query &&
+											live.length === 0 &&
+											!welcomeHydrating && (
+												<StarterTemplates
+													compact
+													busy={starterBusy}
+													onLaunch={launchStarter}
+												/>
+											)}
 									</div>
 								)
 							) : (

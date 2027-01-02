@@ -1,11 +1,14 @@
 import 'fake-indexeddb/auto';
+import JSZip from 'jszip';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { emptySelection } from '../../canvas/geometry';
 import { inkDb } from '../../db/inkDb';
-import { newDocument, restoreWorkspacePackage } from '../library';
+import { extractInkOSPackagesFromZip, makeWorkspacePackage, readInkOSPackage, type InkOSBackup } from '../../export/backupFormat';
+import { accountOwnerScope } from '../../sync/accountOwnerScope';
+import { addResourceToWorkspace, createStudyWorkspace, newDocument, restoreWorkspacePackage } from '../library';
 import { defaultWorkspaceSettings } from '../libraryState';
 import { useInkStore } from '../useInkStore';
-import { accountOwnerScope } from '../../sync/accountOwnerScope';
-import type { InkOSBackup } from '../../export/backupFormat';
+import { resolveStudyWorkspace } from '../workspaceModel';
 
 const session = {
   ...defaultWorkspaceSettings,
@@ -57,4 +60,31 @@ it('keeps .inkos import local-only when syncIntent is explicitly local', async (
   const stored = await inkDb.documents.get(restored.id);
   expect(stored?.syncState).toBe('local-only');
   expect(stored?.ownerAccountId).toBeUndefined();
+});
+
+it('aborts queued ZIP workspace restoration if the account changes before its transaction', async () => {
+  const root = newDocument('board', 'Archive Workspace', 'archive-workspace');
+  const document = { ...root, workspace: resolveStudyWorkspace(root, []) };
+  const archive = await makeWorkspacePackage({ document, childDocs: [], content: emptySelection, spatialLinks: [] }, new Map());
+  const zip = new JSZip();
+  zip.file('folder/workspace.inkos', archive);
+  const [file] = await extractInkOSPackagesFromZip(await zip.generateAsync({ type: 'uint8array' }));
+  const backup = await readInkOSPackage(file);
+
+  const restoring = restoreWorkspacePackage(backup);
+  useInkStore.setState({ workspaceSettings: { ...session, accountId: 'user-2', authToken: 'tok-2' } });
+
+  await expect(restoring).rejects.toMatchObject({ name: 'AbortError' });
+  expect(await inkDb.documents.count()).toBe(0);
+  expect(await inkDb.syncOps.count()).toBe(0);
+});
+
+it('aborts an attachment import when the account changes while reading the source file', async () => {
+  const workspace = await createStudyWorkspace('Import target', null, { open: false });
+  const attaching = addResourceToWorkspace(workspace.id, { kind: 'pdf', title: 'notes.pdf', blob: new Blob(['local source']) });
+  useInkStore.setState({ workspaceSettings: { ...session, accountId: 'user-2', authToken: 'tok-2' } });
+
+  await expect(attaching).rejects.toMatchObject({ name: 'AbortError' });
+  expect(await inkDb.documents.count()).toBe(1);
+  expect(await inkDb.blobs.count()).toBe(0);
 });

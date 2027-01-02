@@ -1,0 +1,102 @@
+.ink-pdf-import-dialog.ink-dialog {
+  width: min(calc(640px * var(--ink-ui-scale)), calc(100vw - 32px));
+}
+
+.ink-pdf-import-dialog .ink-dialog-body { container-type: inline-size; }
+
+.pdf-import-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding-block: 16px;
+}
+
+.pdf-import-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--ink-border);
+  border-radius: 16px;
+  background: var(--ink-surface);
+  color: var(--ink-text-primary);
+  text-align: start;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.pdf-import-card[data-pdf-mode='workspace'] {
+  border-color: var(--accent-muted);
+  background: color-mix(in srgb, var(--ink-surface), var(--accent-soft) 55%);
+}
+
+.pdf-import-card:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--ink-surface), var(--accent-soft) 80%);
+}
+
+.pdf-import-card-preview {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 76px;
+  margin-block-end: 4px;
+  border-radius: 12px;
+  background: var(--ink-subtle);
+}
+
+.pdf-import-card-title { font-size: 15px; font-weight: 700; }
+
+.pdf-import-card-description {
+  display: grid;
+  gap: 8px;
+  color: var(--ink-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pdf-import-card-recommendation {
+  justify-self: start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pdf-import-card-details { display: grid; gap: 4px; }
+
+.pdf-import-card-detail {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.pdf-import-card-detail::before {
+  content: '';
+  flex: 0 0 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.pdf-import-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 12px 16px;
+  border-top: 1px solid var(--ink-border);
+  color: var(--ink-text-secondary);
+  font-size: 12px;
+}
+
+.pdf-import-footer label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.pdf-import-footer input { appearance: auto; flex: none; accent-color: var(--accent); }
+.pdf-import-footer button { flex: none; padding: 5px 12px; border-radius: 999px; }
+.pdf-import-footer button:hover { background: var(--ink-subtle); color: var(--ink-text-primary); }
+
+@container (max-width: 420px) {
+  .pdf-import-cards { grid-template-columns: minmax(0, 1fr); }
+}

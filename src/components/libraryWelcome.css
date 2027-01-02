@@ -1,7 +1,7 @@
 .lib-empty.fv-welcome {
   position: relative;
   align-items: flex-start;
-  width: min(620px, 100%);
+  width: min(700px, 100%);
   min-height: 0;
   margin: 68px auto 0;
   padding: 36px;
@@ -29,20 +29,53 @@ html.dark .lib-empty.fv-welcome { background: #161719; }
 @keyframes fv-welcome-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .fv-welcome-spinner { animation: none; } }
 .fv-welcome-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
-.fv-welcome-discovery { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 8px; width: 100%; margin-top: 24px; padding-top: 16px; border-top: 1px solid #eaeaea; color: #64748b; font-size: 12px; line-height: 1.7; }
-.fv-welcome-discovery > button { color: var(--ink-text-primary); font-size: inherit; font-weight: 550; white-space: nowrap; }
-.fv-welcome-discovery > button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.fv-welcome-discovery > button:focus-visible { outline: 2px solid var(--ink-text-muted); outline-offset: 3px; border-radius: 3px; }
-:is(html.dark, [data-theme='dark']) .fv-welcome-discovery { border-color: #2a2c33; color: #94a3b8; }
 .fv-welcome-primary, .fv-welcome-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 8px 15px; border: 1px solid var(--fv-border-hair, #eaeaea); border-radius: 8px; font-size: 12px; font-weight: 550; }
 .fv-welcome-primary { border-color: var(--fv-accent-fill, #0a0a0a); background: var(--fv-accent-fill, #0a0a0a); color: var(--fv-accent-text-on, #fff); }
 .fv-welcome-secondary { background: var(--fv-bg-canvas, #fff); color: var(--ink-text-primary); }
 .fv-welcome-secondary:hover { background: var(--ink-subtle); }
-.fv-welcome-primary:focus-visible, .fv-welcome-secondary:focus-visible, .fv-welcome-dismiss:focus-visible { outline: 2px solid var(--ink-text-muted); outline-offset: 3px; }
+.fv-welcome-primary:focus-visible, .fv-welcome-secondary:focus-visible, .fv-welcome-dismiss:focus-visible { outline-offset: 3px; }
+.fv-welcome-templates {
+  width: 100%;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ink-border);
+}
+.fv-welcome-templates-heading { margin: 0 0 10px; color: var(--ink-text-secondary); font-size: 12px; font-weight: 600; }
+.fv-welcome-template-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.fv-welcome-template {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 5px;
+  padding: 12px;
+  border: 1px solid var(--ink-border);
+  border-radius: 10px;
+  color: var(--ink-text-primary);
+  text-align: start;
+}
+.fv-welcome-template > svg { margin-bottom: 3px; color: var(--ink-text-secondary); }
+.fv-welcome-template-title { font-size: 12px; font-weight: 600; }
+.fv-welcome-template-desc { color: var(--ink-text-secondary); font-size: 11px; line-height: 1.5; }
+.fv-empty-templates { margin-top: 12px; }
+.fv-empty-templates .fv-welcome-template-grid { display: flex; flex-wrap: wrap; justify-content: center; }
+.fv-empty-template-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--ink-border);
+  border-radius: 999px;
+  color: var(--ink-text-secondary);
+}
+:is(.fv-welcome-template, .fv-empty-template-chip):hover:not(:disabled) { background: var(--ink-subtle); }
+:is(.fv-welcome-template, .fv-empty-template-chip, .fv-welcome-primary, .fv-welcome-secondary):disabled { opacity: 0.6; }
 @media (width < 768px) {
   .lib-empty.fv-welcome { margin-top: 34px; padding: 27px 23px; border-radius: 16px; }
   .fv-welcome-copy { font-size: 16px; line-height: 1.9; }
   .fv-welcome-mark { margin-bottom: 20px; }
   .fv-welcome-actions { margin-top: 24px; gap: 8px; }
   .fv-welcome-primary, .fv-welcome-secondary { padding-inline: 11px; }
+}
+@media (width < 480px) {
+  .fv-welcome-template-grid { grid-template-columns: minmax(0, 1fr); }
 }

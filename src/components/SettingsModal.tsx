@@ -46,6 +46,7 @@ import { LifeosAccountLink } from './SuiteControls';
 import { McpTokensSection } from './McpTokensSection';
 import { requestAccountLogout } from './LogoutConfirmModals';
 import { requestOfflineDetachWizard } from './OfflineDetachWizardModal';
+import { rememberedPdfMode, savePdfMode, type PdfImportMode } from './PdfImportDialog';
 import { GROUP_LABEL_KEYS, GROUP_ORDER, getVisibleSettingsSections, resolveInitialSettingsSection, type SettingsInitialTab, type SettingsSectionId } from './settingsSections';
 import './settingsModal.css';
 
@@ -203,6 +204,8 @@ function AppearanceSettings() {
   const setPenBoxStyle = useInkStore((state) => state.setPenBoxStyle);
   const handedness = useInkStore((state) => state.workspaceSettings.handedness);
   const setSettings = useInkStore((state) => state.setWorkspaceSettings);
+  const [pdfImportMode, setPdfImportMode] = useState<'ask' | PdfImportMode>(() => rememberedPdfMode() ?? 'ask');
+  const [pdfPreferenceSaveFailed, setPdfPreferenceSaveFailed] = useState(false);
   const accent = theme.accentColor.toUpperCase();
   const active = ['#4F46E5', '#5A4FD8', DEFAULT_ACCENT].includes(accent) ? DEFAULT_ACCENT : accent;
   const custom = !accents.some(({ color }) => color.toUpperCase() === active);
@@ -305,6 +308,22 @@ function AppearanceSettings() {
         <LiquidSegmented<typeof handedness> compact ariaLabel={t('settings.appearance.handedness')} value={handedness} onChange={(value) => setSettings({ handedness: value })}
           options={[{ value: 'right', label: t('settings.appearance.rightHand') }, { value: 'left', label: t('settings.appearance.leftHand') }]} />
       </Row>
+    </Section>
+    <Section title={t('pdfImport.settingsSection')}>
+      <Row label={t('pdfImport.preference')} desc={t('pdfImport.preferenceDescription')}>
+        <LiquidSegmented<'ask' | PdfImportMode> compact ariaLabel={t('pdfImport.preferenceLabel')} value={pdfImportMode}
+          onChange={(mode) => {
+            const saved = savePdfMode(mode === 'ask' ? undefined : mode);
+            setPdfPreferenceSaveFailed(!saved);
+            if (saved) setPdfImportMode(mode);
+          }}
+          options={[
+            { value: 'ask', label: t('pdfImport.ask') },
+            { value: 'quick-pdf', label: t('pdfImport.quick') },
+            { value: 'workspace', label: t('pdfImport.workspace') },
+          ]} />
+      </Row>
+      {pdfPreferenceSaveFailed && <p className="settings-feedback" role="alert">{t('pdfImport.preferenceSaveFailed')}</p>}
     </Section>
     <SettingsPaperControls />
   </div>;

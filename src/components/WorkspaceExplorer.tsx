@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent, type ReactNode } from 'react';
 import { createAndOpenBlockDocument } from '../store/blockDocuments';
+import { useI18n } from '../i18n';
 import { resolvePaperBackground } from '../canvas/paperRenderer';
 import { getDockLayoutPreset, listAllGroups, type DockLayoutPreset } from '../store/dockLayout';
 import {
@@ -18,10 +19,12 @@ import {
 } from '../store/useInkStore';
 import {
   canMoveWorkspaceGroupToParent, DEFAULT_GLOBAL_CANVAS_TITLE, filterAuthorizedResources, getDockResources, getVisiblePanes, getWorkspaceGroupResources,
-  isDocumentResource, mediaFileKind, resolveCanvasTargetId, resourceForDockTab,
+  isDocumentResource, resolveCanvasTargetId, resourceForDockTab,
 } from '../store/workspaceModel';
 import type { ExternalFileOrigin, InkDocument, StudyWorkspaceConfig, WorkspaceResource, WorkspaceResourceGroup } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop } from '../utils/folderDropImport';
+import { isWorkspaceResourceFile, isWorkspaceBackupFile, classifyDropFiles } from '../utils/importFileClassifier';
+import { reportSkippedImport } from '../store/importActivity';
 import { capturePointerSafely } from '../utils/pointerCapture';
 import { randomUuid } from '../utils/randomUuid';
 import { useInert } from '../utils/useInert';
@@ -46,10 +49,8 @@ type FolderDrag = { workspaceId: string; groupId: string };
 type Transfer = DataTransfer | null | undefined;
 const resourceDragRef: { current: ResourceDrag | null } = { current: null };
 const folderDragRef: { current: FolderDrag | null } = { current: null };
-const supportedFile = /\.(pdf|pptx?|docx)$/i;
-
 export function getWorkspaceDropFiles(transfer: Transfer): File[] {
-  return Array.from(transfer?.files ?? []).filter((file) => supportedFile.test(file.name) || file.type === 'application/pdf' || mediaFileKind(file));
+  return Array.from(transfer?.files ?? []).filter(isWorkspaceResourceFile);
 }
 
 export function hasWorkspaceFileDrag(transfer: Transfer): boolean {
@@ -246,6 +247,7 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
   workspaceId, config, documents, allowedResourceIds, onAttach, onAttachFiles, onImportFolders, onOpenExternalDrive,
   allowExternalFolderManagement, onError, readOnly = false,
 }: WorkspaceExplorerProps) {
+  const { t } = useI18n();
   const open = useInkStore((state) => state.workspaceSidebarOpen && !state.zenMode);
   const width = useInkStore((state) => state.workspaceSidebarWidth);
   const setWidth = useInkStore((state) => state.setWorkspaceSidebarWidth);
@@ -422,20 +424,25 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
         setDrop((old) => old?.groupId === groupId && old.rowId === rowId && old.side === side ? old : { groupId, rowId, side });
       },
       onDrop(event: DragEvent<HTMLElement>) {
-        const files = getWorkspaceDropFiles(event.dataTransfer);
         const dragged = readWorkspaceResourceDrag(event.dataTransfer, workspaceId);
         const folder = readWorkspaceFolderDrag(event.dataTransfer, workspaceId);
+        const files = !dragged && !folder ? Array.from(event.dataTransfer?.files ?? []) : [];
         const captured = !dragged && !folder && onImportFolders && hasWorkspaceFileDrag(event.dataTransfer)
           ? captureFolderDrop(event.dataTransfer) : undefined;
-        if (!captured?.hasFolders && (!files.length || (!onAttachFiles && !onImportFolders)) && !dragged && !folder) return;
+        const hasResources = files.some((file) => !isWorkspaceBackupFile(file)) && Boolean(onAttachFiles || onImportFolders);
+        setDrop(null);
+        if (!captured?.hasFolders && !hasResources && !dragged && !folder) return;
         event.preventDefault();
         event.stopPropagation();
-        setDrop(null);
         resourceDragRef.current = null;
         folderDragRef.current = null;
         if (folder) run(() => moveWorkspaceGroupToParent(workspaceId, folder, groupId));
         else if (captured && onImportFolders && (captured.hasFolders || !onAttachFiles)) run(() => onImportFolders(extractFolderDrop(captured), groupId));
-        else if (files.length && onAttachFiles) run(() => onAttachFiles(files, groupId));
+        else if (hasResources && onAttachFiles) {
+          const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(files, 'workspace-resource');
+          reportSkippedImport(rejected, acceptedFormatsLabel);
+          if (accepted.length) run(() => onAttachFiles(accepted.map(({ file }) => file), groupId));
+        }
         else if (dragged && dragged !== row?.id) {
           const beforeId = row ? sideFor(event) === 'before' ? row.id : nextId : undefined;
           run(() => moveWorkspaceResourceToGroup(workspaceId, dragged, groupId, beforeId));
@@ -616,10 +623,10 @@ export const WorkspaceExplorer = memo(function WorkspaceExplorer({
     <header className="workspace-explorer-header">
       <h2>工作区资料</h2>
       {open && !readOnly && <>
-        <button type="button" className="workspace-explorer-pill" title="新建画布" aria-label="新建画布"
-          onClick={() => setEdit({ kind: 'new-canvas', value: DEFAULT_GLOBAL_CANVAS_TITLE })}>画布</button>
-        <button type="button" className="workspace-explorer-pill" title="新建块文档" aria-label="新建块文档"
-          onClick={() => setEdit({ kind: 'new-blockdoc', value: '块文档' })}>块文档</button>
+        <button type="button" className="workspace-explorer-pill" title={t('workspace.newCanvasTitle')} aria-label={t('topbar.newCanvas')}
+          onClick={() => setEdit({ kind: 'new-canvas', value: DEFAULT_GLOBAL_CANVAS_TITLE })}>{t('workspace.canvas')}</button>
+        <button type="button" className="workspace-explorer-pill" title={t('workspace.newBlockDocTitle')} aria-label={t('topbar.newBlockDoc')}
+          onClick={() => setEdit({ kind: 'new-blockdoc', value: t('workspace.blockDoc') })}>{t('workspace.blockDoc')}</button>
         <ExplorerCreateMenu key={workspaceId} onEdit={setEdit}
           onAttach={onAttach && (() => run(onAttach))} onImportFolders={onImportFolders} onOpenExternalDrive={onOpenExternalDrive} />
       </>}

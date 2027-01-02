@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { libraryWelcomeCopy, resolveLibrarySidebarStatus, resolveLibraryWelcomeLocale, resolveLibraryWelcomeState } from '../libraryWelcomeState';
+import { enUS } from '../../i18n/en-US';
+import { zhCN } from '../../i18n/zh-CN';
+import { resolveLibrarySidebarStatus, resolveLibraryWelcomeLocale, resolveLibraryWelcomeState } from '../libraryWelcomeState';
 
 describe('library welcome state', () => {
-  it('offers the locked local-first discovery copy in both languages', () => {
-    expect(libraryWelcomeCopy.zh.discovery).toBe('需要多端同步、多人实时协作，或连接 AI 助手？');
-    expect(libraryWelcomeCopy.zh.discoveryAction).toBe('配置同步与 AI →');
-    expect(libraryWelcomeCopy.en.discovery).toBe('Need multi-device sync, live collaboration, or AI assistant integration?');
-    expect(libraryWelcomeCopy.en.discoveryAction).toBe('Set up sync & AI →');
+  it('offers the three starter templates in both languages', () => {
+    expect(zhCN['library.welcome.sampleTitle']).toBe('论文精读示例');
+    expect(zhCN['library.welcome.blankTitle']).toBe('空白无限画布');
+    expect(zhCN['library.welcome.notesTitle']).toBe('结构化阅读笔记');
+    expect(enUS['library.welcome.sampleTitle']).toBe('Sample Paper');
+    expect(enUS['library.welcome.blankTitle']).toBe('Blank Canvas');
+    expect(enUS['library.welcome.notesTitle']).toBe('Reading Notes');
   });
 
   it.each([
@@ -61,20 +65,11 @@ describe('library welcome state', () => {
     expect(resolveLibraryWelcomeLocale(language)).toBe(expected);
   });
 
-  it('matches the locked sync-state welcome copy and stays single-language', () => {
-    expect(libraryWelcomeCopy.zh.local).toBe('欢迎。你的数据存在本地，第一天就是这样，之后也是。先建一个工作区，或者拖入一份 PDF 随手写点什么——随你。');
-    expect(libraryWelcomeCopy.zh.cloud).toBe('欢迎。这里已经接上织野云服务，但画布仍会先落在本机——随时可导出，也能随时退回离线。先建一个工作区，或者拖入一份 PDF 随手写点什么——随你。');
-    expect(libraryWelcomeCopy.zh['self-hosted']).toBe('欢迎。你已经连上自己的服务器，画布和资料全归你自己掌控。先建一个工作区，或者拖入一份 PDF 随手写点什么——随你。');
-    expect(libraryWelcomeCopy.zh.hydrating).toBe('正在把云端的工作区拉回这台设备，稍等片刻就好……');
-
-    expect(libraryWelcomeCopy.en.local).toBe("Welcome. Your data lives locally on your device — day one, and every day after. Create a workspace or drop in a PDF whenever you're ready.");
-    expect(libraryWelcomeCopy.en.cloud).toBe('Welcome. Folven Cloud is connected, and your canvases still land on this device first—export anytime, or step back offline whenever you like. Start a workspace or drop in a PDF.');
-    expect(libraryWelcomeCopy.en['self-hosted']).toBe("Welcome. You're connected to your own server—your canvases and files stay entirely in your hands. Start a workspace or drop in a PDF.");
-    expect(libraryWelcomeCopy.en.hydrating).toBe('Bringing your workspaces down from the cloud—just a moment…');
-
-    for (const state of ['local', 'cloud', 'self-hosted', 'hydrating'] as const) {
-      expect(libraryWelcomeCopy.zh[state]).not.toMatch(/\bWelcome\b|Folven/);
-      expect(libraryWelcomeCopy.en[state]).not.toMatch(/[\u4e00-\u9fff]/);
-    }
+  it.each(['local', 'cloud', 'self-hosted', 'hydrating'] as const)('keeps %s welcome copy single-language', (state) => {
+    const key = `library.welcome.${state}` as const;
+    expect(zhCN[key]).toMatch(/[\u4e00-\u9fff]/);
+    expect(zhCN[key]).not.toMatch(/\bWelcome\b|Folven/);
+    expect(enUS[key]).toMatch(/[a-z]/i);
+    expect(enUS[key]).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });

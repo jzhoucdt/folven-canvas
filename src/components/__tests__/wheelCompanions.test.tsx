@@ -75,7 +75,7 @@ describe('pen UI and workspace entry points', () => {
     await act(async () => more.click());
     expect(more.getAttribute('aria-expanded')).toBe('true');
     const menu = mount.querySelector('[role="group"][aria-label="更多操作"]')!;
-    expect(findButton(menu, '导入 PDF / DOCX / .inkos')).toBeDefined();
+    expect(findButton(menu, '导入资料或备份')).toBeDefined();
     expect(removedActions()).toHaveLength(0);
   });
 

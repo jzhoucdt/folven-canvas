@@ -2,6 +2,7 @@ import { Download, FileImage, FileText, FileType2, Package, X, type LucideIcon }
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { getArtboardBounds } from '../canvas/paperRenderer';
 import { downloadExport, exportDocuments, type ExportOptions, type FocusedExportContext, type WorkspaceExportContext } from '../export/exportEngine';
+import { useI18n } from '../i18n';
 import { listPdfPages } from '../pdf/pdfPageOrder';
 import type { InkDocument, InkSelection } from '../types/ink';
 import { useCollabStore } from '../store/collabStore';
@@ -54,6 +55,7 @@ function yieldToBrowser() {
 }
 
 export function ExportModal({ documents, allWorkspaces, selectedPages, selection, forceZip, folderName, focused, workspace, onClose }: ExportModalProps) {
+  const { t } = useI18n();
   const isSharedWorkspace = useInkStore((state) => state.isSharedWorkspace);
   const allowForkExport = useInkStore((state) => state.allowForkExport);
   const isCollabOwner = useCollabStore((state) => state.mode === 'owner');
@@ -190,7 +192,7 @@ export function ExportModal({ documents, allWorkspaces, selectedPages, selection
                   ]} />
               </div>
             </section>}
-            {allWorkspaces ? <p className="apple-row-desc">每个工作区将保存为一个 .inkos 文件并打包为 ZIP。导入前请先解压。</p> : workspaceScope ? <section>
+            {allWorkspaces ? <p className="apple-row-desc">{t('import.zipExportDescription')}</p> : workspaceScope ? <section>
               <h3 className="apple-group-caption">完整工作区导出</h3>
               <div className="export-mode-grid">
                 <button type="button" className="export-mode-card" aria-pressed={workspaceFormat === 'inkos'} onClick={() => setWorkspaceFormat('inkos')}>

@@ -109,6 +109,15 @@ describe('folder drop import', () => {
     expect(picked.skippedNonDocuments).toBe(0);
   });
 
+  it('retains a loose ZIP backup for separate restoration and skips archives inside picked folders', () => {
+    const loose = new File([], 'loose.ZIP');
+    const nested = relativeFile('nested.zip', 'Course/Examples/nested.zip');
+    const paper = relativeFile('notes.docx', 'Course/notes.docx');
+    const result = extractFolderFiles([loose, nested, paper]);
+    expect(result.items.map(({ file, groupName }) => [file, groupName])).toEqual([[loose, null], [paper, 'Course']]);
+    expect(result.skippedNonDocuments).toBe(1);
+  });
+
   it('hashes file bytes via WebCrypto and produces the same SHA-256 without SubtleCrypto', async () => {
     const file = new File(['abc'], 'paper.pdf');
     const expected = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';

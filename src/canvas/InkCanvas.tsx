@@ -90,6 +90,7 @@ import {
 	useCollabStore,
 } from "../store/collabStore";
 import { DOC_REF_MIME } from "../store/docRefCards";
+import { reportImportResult, reportSkippedImport } from "../store/importActivity";
 import {
 	autoLayerIdForBrush,
 	autoLayerIdForStroke,
@@ -152,6 +153,7 @@ import type {
 import { pulseGlassMotion } from "../ui/glass/glassEngine";
 import { LiquidSurface } from "../ui/glass/LiquidSurface";
 import { useInkWritingLock } from "../ui/glass/useInkWritingLock";
+import { classifyDropFiles } from "../utils/importFileClassifier";
 import {
 	geometryZoomBucket,
 	prepareStrokeGeometry,
@@ -6862,11 +6864,11 @@ function InkCanvasTarget({
 		const files = Array.from(e.dataTransfer.files);
 		if (!files.length) return;
 		e.preventDefault();
-		const sources = files.filter(
-			(file) =>
-				file.type === "application/pdf" ||
-				/\.(pdf|docx|inkos|pptx?)$/i.test(file.name),
+		const { accepted, rejected, acceptedFormatsLabel } = classifyDropFiles(
+			files,
+			"canvas",
 		);
+		const sources = accepted.filter(({ kind }) => kind !== "image");
 		// Let the enclosing dock own document drops, including the target pane and edge split.
 		if (
 			workspaceId &&
@@ -6877,16 +6879,17 @@ function InkCanvasTarget({
 			return;
 		e.stopPropagation();
 		if (editsBlockedRef.current) return;
+		reportSkippedImport(rejected, acceptedFormatsLabel);
 		if (sources.length) {
-			if (useCollabStore.getState().mode !== "guest")
-				sources.forEach((file) => onOpenPdf(file));
-			return;
+			if (useCollabStore.getState().mode !== "guest") {
+				sources.forEach(({ file }) => onOpenPdf(file));
+			} else {
+				reportImportResult({ kind: "error", message: t("import.guestDenied") });
+			}
 		}
-		const allowed = files.filter(
-			(file) =>
-				file.type.startsWith("image/") ||
-				/\.(png|jpe?g|webp|gif|svg)$/i.test(file.name),
-		);
+		const allowed = accepted
+			.filter(({ kind }) => kind === "image")
+			.map(({ file }) => file);
 		if (!allowed.length || disabled) return;
 		const at = world(local(e), liveCamera.current);
 		setActiveTarget(targetId);

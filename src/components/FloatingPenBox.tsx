@@ -12,7 +12,7 @@ import { capturePointerSafely } from '../utils/pointerCapture';
 import type { BrushKind, BrushPreset, CanvasTargetId, InkTool, PenBoxDock } from '../types/ink';
 import { OpticalColorPopover } from './OpticalColorPopover';
 import { visibleInkOnDark } from './colorWheelPalette';
-import { BrushStrokeGlyph, RadialPenWheel, ToolSetsSection, WheelSlotPicker, composeWheelItems, itemLabel, toolTips, type WheelItem } from './RadialPenWheel';
+import { BrushStrokeGlyph, RadialPenWheel, ToolSetsSection, WheelSlotPicker, composeWheelItems, itemLabel, toolTip, type WheelItem } from './RadialPenWheel';
 import {
   BrushDetailPanel, FloatingPanel, PANEL_GAP, SelectionBadge, WheelSlotHeader, WheelToolParameters,
   addPenSlot, brushIcons, brushLabels, isPen, localizeBrushName, penSlotsOf, topSafeEdge, useDarkPenSurface, type PenKind,
@@ -27,7 +27,6 @@ const utilities: { tool: InkTool; icon: LucideIcon; label: string }[] = [
   { tool: 'eraser', icon: Eraser, label: '橡皮擦' },
   { tool: 'select-lasso', icon: Lasso, label: '套索选择' },
   { tool: 'select-rect', icon: BoxSelect, label: '框选' },
-  { tool: 'note', icon: Type, label: 'Markdown 笔记 (T)' },
 ];
 
 /** Unified host: the radial pen wheel or the classic capsule dock, per `penBoxStyle`. */
@@ -281,7 +280,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
   const editingActiveSlot = panelIndex >= 0 && panelIndex === activeWheelSlotIndex;
   const toolParameters = editingActiveSlot && (panelItem?.type === 'shape' ? 'shape'
     : panelItem?.type === 'tool' && panelItem.tool === 'laser' ? 'laser' : null);
-  const toolTip = panelItem?.type === 'tool' ? toolTips[panelItem.tool] : null;
+  const panelToolTip = panelItem?.type === 'tool' ? toolTip(panelItem.tool, t) : null;
   const brushDetail = isEditingSelection || (panelItem ? editingActiveSlot && (panelItem.type === 'brush' || (panelItem.type === 'tool' && panelItem.tool === 'eraser')) : brushMode || tool === 'eraser');
   const showPopover = open && (panelItem || brushDetail);
   const dockLabel = { bottom: '底部', left: '左侧', right: '右侧' }[dock];
@@ -334,7 +333,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
       {brushDetail && <BrushDetailPanel controller={controller} showAttributes hideBrushKind={Boolean(panelItem)}
         hideHeader={Boolean(panelItem && !isEditingSelection)} insetCard={Boolean(panelItem && !isEditingSelection)} onDone={closeAllPopovers} />}
       {!isEditingSelection && toolParameters && <WheelToolParameters tool={toolParameters} hideHeader={Boolean(panelItem)} onDone={closeAllPopovers} />}
-      {!isEditingSelection && toolTip && <div className="rpw-param-card rpw-tool-tip-card"><p className="rpw-tool-tip m-0 text-[length:var(--ink-fs-xs)] leading-snug text-[var(--ink-text-secondary)]">{toolTip}</p></div>}
+      {!isEditingSelection && panelToolTip && <div className="rpw-param-card rpw-tool-tip-card"><p className="rpw-tool-tip m-0 text-[length:var(--ink-fs-xs)] leading-snug text-[var(--ink-text-secondary)]">{panelToolTip}</p></div>}
       {panelItem && !isEditingSelection && <p className="mt-2.5 m-0 text-[10.5px] leading-snug text-[var(--ink-text-muted)]">再次点击当前笔位可打开 / 关闭此面板。</p>}
     </FloatingPanel>
     <FloatingPanel open={toolSetsOpen} placeKey={`tool-sets|${dock}`} className="w-[256px] p-2" data-ink-pen-ui="capsule-tool-sets"
@@ -380,7 +379,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
         {items.map((item, index) => {
           const brush = item.type === 'brush' ? item.preset : undefined;
           const active = index === activeWheelSlotIndex;
-          const label = itemLabel(item);
+          const label = itemLabel(item, t);
           const name = isEditingSelection && brush?.kind !== 'eraser' && brush ? `将「${label}」应用到选区` : label;
           const expanded = open && anchorKey === item.slotId;
           return <button key={item.slotId} ref={anchorRef(item.slotId)} type="button" draggable aria-label={name}
@@ -415,7 +414,7 @@ function CapsulePenDock({ historyTarget, clipAvailable }: { historyTarget?: Canv
           <Plus className="h-3.5 w-3.5" /></button>
       </div>
       {sep}
-      {utilities.filter(({ tool }) => !wheelTools.has(tool)).map(({ tool: id, icon: Icon, label }) => {
+      {[...utilities, { tool: 'note' as const, icon: Type, label: `${t('workspace.canvasNoteCard')} (T)` }].filter(({ tool }) => !wheelTools.has(tool)).map(({ tool: id, icon: Icon, label }) => {
         return <button key={id} ref={id === 'eraser' ? anchorRef('eraser') : undefined} type="button" aria-label={label} title={label}
           aria-expanded={id === 'eraser' ? open && anchorKey === 'eraser' : undefined} onClick={() => selectUtility(id)} className={`ink-pen-tool ${toolClass(false)}`}>
           <Icon className="h-[16.5px] w-[16.5px]" /></button>;

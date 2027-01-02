@@ -6,6 +6,7 @@ import { withIdbQuotaRetry } from '../db/idbQuotaGuard';
 import { scheduleLegacyDiskSweep } from '../db/legacyStrokeCleanup';
 import { readDocumentContent, readWorkspaceContent, readWorkspaceDocuments, readTargetRows, readTargetStrokes, workspaceContentScope } from '../db/workspaceContent';
 import { toPlainStroke } from '../engine/compactStrokeStore';
+import { generateSamplePdfBytes } from '../engine/samplePdf';
 import type { InkOSBackup } from '../export/backupFormat';
 import { remapWorkspace, type CopyOptions, type WorkspaceTransfer } from './workspaceTransfer';
 import { multiWindowSync } from '../sync/multiWindowSync';
@@ -706,11 +707,11 @@ export interface CreateStudyWorkspaceOptions {
   open?: boolean;
 }
 
-export async function createStudyWorkspace(
-  title = '未命名工作区',
-  folderId: string | null = null,
+function newStudyWorkspace(
+  title: string,
+  folderId: string | null,
   options?: CreateStudyWorkspaceOptions,
-): Promise<InkDocument> {
+): CachedDocument {
   const description = options?.description?.trim();
   const paperOverride = options?.paperOverride;
   const root = {
@@ -723,8 +724,40 @@ export async function createStudyWorkspace(
     const primary = resolveDefaultWorkspaceCanvas(workspace.resources, root.id);
     workspace.resources = workspace.resources.map((resource) => resource === primary ? { ...resource, paperOverride } : resource);
   }
-  const doc = { ...root, workspace, toolWheel: newWorkspaceWheel(root) };
+  return { ...root, workspace, toolWheel: newWorkspaceWheel(root) };
+}
+
+function withStarterResource(doc: CachedDocument, resource: WorkspaceResource): CachedDocument {
+  const initial = resolveStudyWorkspace(doc, []);
+  const config = { ...initial, resources: addResourceToConfig(initial, resource).resources };
+  const tab = dockTabForResource(resource, config);
+  return { ...doc, workspace: dropIntoDock(config, config.activeGroupId, 'left', tab) };
+}
+
+export async function createStudyWorkspace(
+  title = '未命名工作区',
+  folderId: string | null = null,
+  options?: CreateStudyWorkspaceOptions,
+): Promise<InkDocument> {
+  const doc = newStudyWorkspace(title, folderId, options);
   await enqueue(() => putDocument(doc));
+  store.setState(({ documents }) => ({ documents: [...documents, doc] }));
+  if (options?.open !== false) openTab(doc.id);
+  return doc;
+}
+
+export async function createStarterStudyWorkspace(title: string, folderId: string | null, options?: CreateStudyWorkspaceOptions & {
+  note?: WorkspaceResource & { kind: 'blockdoc' };
+}): Promise<InkDocument> {
+  const assertCurrent = workspaceWriteGuard();
+  const root = newStudyWorkspace(title, folderId, options);
+  const doc = options?.note ? withStarterResource(root, options.note) : root;
+  await enqueue(() => inkDb.transaction('rw', [inkDb.documents, inkDb.syncOps], async () => {
+    assertCurrent();
+    await putDocument(doc);
+    assertCurrent();
+  }));
+  assertCurrent();
   store.setState(({ documents }) => ({ documents: [...documents, doc] }));
   if (options?.open !== false) openTab(doc.id);
   return doc;
@@ -732,6 +765,73 @@ export async function createStudyWorkspace(
 
 export function addBoard(folderId: string | null = null): Promise<InkDocument> {
   return createStudyWorkspace('未命名工作区', folderId);
+}
+
+const samplePdfPages = 12;
+
+export async function createSampleStudyWorkspace({ folderId = null, locale = 'zh', open = true, reuseExisting = true }: {
+  folderId?: string | null;
+  locale?: 'zh' | 'en';
+  open?: boolean;
+  reuseExisting?: boolean;
+} = {}): Promise<InkDocument> {
+  const db = inkDb;
+  const generation = accountSessionGeneration();
+  const assertCurrent = workspaceWriteGuard();
+  const bytes = generateSamplePdfBytes(samplePdfPages);
+  const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
+  const sourceSha256 = await hashImportContent(blob);
+  assertCurrent();
+
+  const english = locale === 'en';
+  const baseTitle = english ? 'Sample Paper' : '论文精读示例';
+  const description = english ? 'Built-in 12-page paper paired with an infinite canvas' : '内置 12 页研究论文与无限推导画布';
+  const result = await enqueue(async () => {
+    const saved = await db.transaction('rw', [db.documents, db.blobs, db.syncOps], async () => {
+      assertCurrent();
+      const settings = store.getState().workspaceSettings;
+      const rows = await db.documents.toArray();
+      const documents = db === personalInkDb ? filterAccountDocuments(rows, settings) : rows;
+      const roots = documents.filter((doc) => isTopLevelWorkspace(doc) && doc.trashedAt === null);
+      const storedBlob = await db.blobs.get(sourceSha256);
+      if (reuseExisting && storedBlob) {
+        const sampleParents = new Map(documents.filter((doc) => doc.kind === 'pdf' && doc.trashedAt === null
+          && doc.sourceSha256 === sourceSha256).map(({ id, parentWorkspaceId }) => [id, parentWorkspaceId]));
+        const existing = roots.find((doc) => doc.folderId === folderId && doc.workspace?.resources.some((resource) =>
+          resource.kind === 'pdf' && resource.docId && sampleParents.get(resource.docId) === doc.id));
+        if (existing) return { doc: existing };
+      }
+
+      const titles = new Set(roots.map(({ title }) => title.trim()));
+      let title = baseTitle;
+      for (let suffix = 2; titles.has(title); suffix++) title = `${baseTitle} ${suffix}`;
+      const root = newStudyWorkspace(title, folderId, { description });
+      const pdfTitle = english ? 'Active Reading Sample Paper.pdf' : 'Active Reading 示例论文.pdf';
+      const child = { ...newDocument('pdf', pdfTitle), parentWorkspaceId: root.id, sourceSha256, pageCount: samplePdfPages };
+      const resource: WorkspaceResource = {
+        id: child.id, docId: child.id, kind: 'pdf', sourceType: 'pdf', sourceBytes: blob.size,
+        label: extractShortLabel(pdfTitle) || pdfTitle, createdAt: child.createdAt,
+      };
+      const doc = withStarterResource(root, resource);
+      if (doc.toolWheel) doc.toolWheel = restoreClipTool(doc.toolWheel);
+      if (!storedBlob) await db.blobs.put({ sha256: sourceSha256, blob });
+      await putDocument(doc);
+      await putDocument(child);
+      assertCurrent();
+      return { doc, child };
+    });
+    assertCurrent();
+    if (saved.child) {
+      const { doc, child } = saved;
+      store.setState(({ documents }) => ({ documents: [...documents, doc, child] }));
+      queueImportedThumbnails(child, db, generation);
+    }
+    return saved.doc;
+  });
+  if (!store.getState().documents.some(({ id }) => id === result.id)) await refreshLibrary();
+  assertCurrent();
+  if (open) openTab(result.id);
+  return result;
 }
 
 export interface WorkspaceStructureSnapshot {
@@ -1175,14 +1275,15 @@ export function openResourceInDropZone(workspaceId: string, resourceId: string, 
   return dropDockResource(workspaceId, targetPaneId, zone, resourceId);
 }
 
-export function openWorkspaceResourceInNextPane(workspaceId: string, resourceId: string): Promise<void> {
+export function openWorkspaceResourceInNextPane(workspaceId: string, resourceId: string, fromGroupId?: string): Promise<void> {
   return saveDockLayout(workspaceId, (config) => {
     const groups = listAllGroups(config.dockRoot);
     if (groups.length === 1) {
       const tab = tabForWorkspaceResource(config, resourceId);
       return tab ? dropIntoDock(config, config.activeGroupId, 'right', tab) : config;
     }
-    const index = groups.findIndex(({ id }) => id === config.activeGroupId);
+    const anchor = fromGroupId && findGroup(config.dockRoot, fromGroupId) ? fromGroupId : config.activeGroupId;
+    const index = groups.findIndex(({ id }) => id === anchor);
     return openDockResourceConfig(config, groups[(index + 1) % groups.length].id, resourceId);
   });
 }
@@ -1305,6 +1406,7 @@ export async function addResourceToWorkspace(workspaceId: string, input: Workspa
   dedupe?: WorkspaceSourceDigests): Promise<WorkspaceResource | undefined> {
   const db = inkDb;
   const generation = accountSessionGeneration();
+  const assertCurrent = workspaceWriteGuard();
   const { documents } = store.getState();
   if (!documents.some((doc) => doc.id === workspaceId && isTopLevelWorkspace(doc) && doc.trashedAt === null)) {
     throw new Error('工作区不存在');
@@ -1321,9 +1423,7 @@ export async function addResourceToWorkspace(workspaceId: string, input: Workspa
   }
 
   const sourceSha256 = dedupe?.sourceSha256 ?? await hashImportContent(input.blob);
-  if (inkDb === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration())) {
-    throw new DOMException('账号会话已切换', 'AbortError');
-  }
+  assertCurrent();
   const originalSourceSha256 = dedupe?.originalSourceSha256 ?? input.originalSourceSha256;
   const sourceBytes = input.blob.size;
   const sourceLocalOnly = sourceBytes > MAX_CLOUD_BLOB_BYTES || input.kind === 'video' && sourceBytes >= AUTO_CLOUD_MEDIA_MAX_BYTES;
@@ -1342,10 +1442,12 @@ export async function addResourceToWorkspace(workspaceId: string, input: Workspa
       ...(originalSourceSha256 && originalSourceSha256 !== sourceSha256 ? { originalSourceSha256 } : {}) };
   }
   const added = await enqueue(async () => {
-    const root = await inkDb.transaction('rw', [inkDb.documents, inkDb.blobs, inkDb.syncOps], async () => {
-      const current = await inkDb.documents.get(workspaceId);
+    const root = await db.transaction('rw', [db.documents, db.blobs, db.syncOps], async () => {
+      assertCurrent();
+      const current = await db.documents.get(workspaceId);
       if (!current || current.trashedAt !== null) throw new Error('工作区不存在');
-      const currentDocuments = await inkDb.documents.toArray();
+      const currentDocuments = await db.documents.toArray();
+      assertCurrent();
       if (dedupe) {
         const digests = getWorkspaceSourceDigests(current, currentDocuments);
         if (digests.has(sourceSha256) || digests.has(dedupe.originalSourceSha256)) return undefined;
@@ -1360,13 +1462,17 @@ export async function addResourceToWorkspace(workspaceId: string, input: Workspa
       const toolWheel = firstDocument && current.toolWheel ? restoreClipTool(current.toolWheel) : current.toolWheel;
       const next = { ...current, workspace, toolWheel, updatedAt: Math.max(Date.now(), current.updatedAt + 1), syncState: current.syncState === 'local-only' ? 'local-only' as const : 'unsynced' as const };
       if (child) child.syncState = current.syncState === 'local-only' ? 'local-only' : 'unsynced';
-      if (!(await inkDb.blobs.where('sha256').equals(sourceSha256).count())) {
-        await inkDb.blobs.put({ sha256: sourceSha256, blob: input.blob });
+      if (!(await db.blobs.where('sha256').equals(sourceSha256).count())) {
+        await db.blobs.put({ sha256: sourceSha256, blob: input.blob });
       }
+      assertCurrent();
       if (child) await putDocument(child);
+      assertCurrent();
       await putDocument(next);
+      assertCurrent();
       return next;
     });
+    assertCurrent();
     if (!root) return false;
     store.setState((state) => ({ documents: [...state.documents.map((doc) => doc.id === root.id
       ? { ...doc, workspace: root.workspace, toolWheel: root.toolWheel, updatedAt: root.updatedAt, syncState: root.syncState } : doc), ...(child ? [child] : [])] }));
@@ -1593,27 +1699,38 @@ export async function relinkDocumentSource(docId: string, file: Blob): Promise<s
   return hash;
 }
 
+export interface SourceImportProgress {
+  stage: 'reading' | 'verifying' | 'saving';
+  percent: number;
+}
+
 export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blob, legacyId?: string,
   sourceType: 'pdf' | 'docx' | 'pptx' = kind, originalSourceSha256?: string,
-  options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string } = {}): Promise<InkDocument> {
+  options: { mode?: StudyWorkspaceConfig['mode']; folderId?: string; onProgress?(progress: SourceImportProgress): void } = {}): Promise<InkDocument> {
   const db = inkDb;
   const generation = accountSessionGeneration();
+  const assertCurrent = workspaceWriteGuard();
+  options.onProgress?.({ stage: 'reading', percent: 15 });
   await flushLibrary();
+  options.onProgress?.({ stage: 'verifying', percent: 40 });
   const hash = await hashImportContent(source);
-  if (inkDb === personalInkDb && (accountCacheBlocked() || generation !== accountSessionGeneration())) {
-    throw new DOMException('账号会话已切换', 'AbortError');
-  }
-  const created = await enqueue(() => inkDb.transaction('rw', [inkDb.documents, inkDb.blobs, inkDb.syncOps], async () => {
-    if (!(await inkDb.blobs.get(hash))) await inkDb.blobs.put({ sha256: hash, blob: source });
+  assertCurrent();
+  options.onProgress?.({ stage: 'saving', percent: 75 });
+  const created = await enqueue(() => db.transaction('rw', [db.documents, db.blobs, db.syncOps], async () => {
+    assertCurrent();
+    if (!(await db.blobs.get(hash))) await db.blobs.put({ sha256: hash, blob: source });
+    assertCurrent();
     // The sample document has a stable public ID referenced by bundled clips.
     if (legacyId) {
-      const existing = await inkDb.documents.get(legacyId);
-      if (existing && inkDb === personalInkDb && !isAccountRecordVisible(existing, store.getState().workspaceSettings)) {
+      const existing = await db.documents.get(legacyId);
+      assertCurrent();
+      if (existing && db === personalInkDb && !isAccountRecordVisible(existing, store.getState().workspaceSettings)) {
         throw new Error('工作区不存在');
       }
       const root = existing ?? { ...newDocument(kind, title, legacyId), sourceSha256: hash };
       const doc = { ...root, trashedAt: null, workspace: root.workspace ?? resolveStudyWorkspace(root, []) };
       if (!existing || existing.trashedAt !== null) await putDocument(doc);
+      assertCurrent();
       return [doc];
     }
     const root = { ...newDocument('board', title), folderId: options.folderId ?? null, pageCount: 0 };
@@ -1627,14 +1744,18 @@ export async function addSource(kind: 'pdf' | 'docx', title: string, source: Blo
       : { ...openDockResourceConfig(config, config.activeGroupId, resource.id), mode: 'workspace' as const };
     const doc = { ...root, workspace, toolWheel: newWorkspaceWheel({ ...root, workspace }) };
     await putDocument(doc);
+    assertCurrent();
     await putDocument(child);
+    assertCurrent();
     return [doc, child];
   }));
+  assertCurrent();
   const [root] = created;
   store.setState(({ documents }) => ({ documents: [...documents.filter((entry) => entry.id !== root.id), ...created] }));
   const imported = created.at(-1);
   if (imported?.sourceSha256 === hash) queueImportedThumbnails(imported, db, generation);
   openTab(root.id);
+  options.onProgress?.({ stage: 'saving', percent: 100 });
   return root;
 }
 
@@ -1778,7 +1899,7 @@ export async function restoreWorkspacePackage(backup: InkOSBackup, { syncIntent 
 
 /** Compatibility path for 1.0 archives, which contain only the root document. */
 export async function copyDocument(source: InkDocument, content: InkSelection, options: WorkspaceCopyOptions & { sourceBlob?: Blob } = {}) {
-  const assertCurrent = workspaceCopyGuard();
+  const assertCurrent = workspaceWriteGuard();
   const doc = { ...source };
   if (doc.workspace) {
     let workspace = doc.workspace;
@@ -1796,7 +1917,7 @@ export async function copyDocument(source: InkDocument, content: InkSelection, o
   return saveWorkspaceCopy({ document: doc, childDocs: [], content, spatialLinks: [] }, options, sources, assertCurrent);
 }
 
-function workspaceCopyGuard() {
+function workspaceWriteGuard() {
   const db = inkDb;
   const generation = accountSessionGeneration();
   const account = authenticatedAccountId(store.getState().workspaceSettings);
@@ -1809,7 +1930,7 @@ function workspaceCopyGuard() {
 }
 
 async function saveWorkspaceCopy(
-  source: WorkspaceTransfer, options: WorkspaceCopyOptions, sources: ReadonlyMap<string, Blob>, assertCurrent = workspaceCopyGuard(),
+  source: WorkspaceTransfer, options: WorkspaceCopyOptions, sources: ReadonlyMap<string, Blob>, assertCurrent = workspaceWriteGuard(),
 ) {
   assertCurrent();
   const { document, childDocs, content, spatialLinks } = remapWorkspace(source, options);

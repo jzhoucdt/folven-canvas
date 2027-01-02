@@ -1,4 +1,4 @@
-import { mediaFileKind } from './mediaFiles';
+import { isWorkspaceBackupFile, isWorkspaceResourceFile } from './importFileClassifier';
 import { bytesToHex, sha256Bytes } from './sha256';
 
 export { sha256Bytes };
@@ -20,9 +20,6 @@ export interface CapturedFolderDrop {
   entries: readonly (FileSystemEntry | File)[];
   hasFolders: boolean;
 }
-
-const isWorkspaceImport = (file: File) =>
-  /\.(pdf|docx|pptx?)$/i.test(file.name) || file.type === 'application/pdf' || Boolean(mediaFileKind(file));
 
 function parseFolderPath(path: string): string[] {
   return path.split('/').slice(0, -1).filter(Boolean);
@@ -56,7 +53,7 @@ export function captureFolderDrop(dataTransfer: DataTransfer): CapturedFolderDro
 function collectFile(result: FolderDropExtraction, folders: Set<string>, file: File, groupPath: string[]): void {
   const groupName = groupPath[0] ?? null;
   if (groupName !== null) folders.add(groupName);
-  if (isWorkspaceImport(file) || (groupName === null && /\.inkos$/i.test(file.name))) result.items.push({ file, groupName, groupPath });
+  if (isWorkspaceResourceFile(file) || (groupName === null && isWorkspaceBackupFile(file))) result.items.push({ file, groupName, groupPath });
   else result.skippedNonDocuments++;
 }
 

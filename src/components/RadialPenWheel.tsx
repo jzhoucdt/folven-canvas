@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { Check, Feather, LayoutGrid, Move, PanelBottom, Pencil, Plus, RotateCcw, SlidersHorizontal, Trash2, Undo2, Wrench, X, type LucideIcon } from 'lucide-react';
 import { useCanvasInteraction } from '../canvas/canvasInteraction';
 import { normalizeWheelDelta } from '../canvas/wheelRouter';
-import { useI18n } from '../i18n';
+import { t as translate, useI18n } from '../i18n';
 import {
   DEFAULT_HIGHLIGHTER_QUICK_INKS, DEFAULT_WRITING_QUICK_INKS, normalizeUiScale, quickInkGroupForBrush,
   sanitizeQuickInkSlots, selectCanRedo, selectCanUndo, useInkStore,
@@ -57,9 +57,13 @@ export const toolLabels: Record<WheelToolKind, string> = {
   'select-rect': '框选',
   'clip': 'PDF 摘录',
   'pan': '抓手平移',
-  'note': 'Markdown 笔记',
+  get note() { return translate('workspace.canvasNoteCard'); },
   'laser': '激光笔',
 };
+
+function toolLabel(tool: WheelToolKind, t = translate): string {
+  return tool === 'note' ? t('workspace.canvasNoteCard') : toolLabels[tool];
+}
 
 /** Resolve wheel items from universal wheel slots and brush presets. */
 export function composeWheelItems(slots: readonly WheelSlotConfig[], brushSlots: readonly BrushPreset[]): WheelItem[] {
@@ -70,7 +74,7 @@ export function composeWheelItems(slots: readonly WheelSlotConfig[], brushSlots:
       return { type: 'brush', slotId: slot.slotId, preset };
     }
     if (slot.kind === 'shape') return { type: 'shape', slotId: slot.slotId, shapeConfig: slot.shapeConfig };
-    return { type: 'tool', slotId: slot.slotId, tool: slot.tool, label: toolLabels[slot.tool], laserConfig: slot.laserConfig, eraserMode: slot.eraserMode };
+    return { type: 'tool', slotId: slot.slotId, tool: slot.tool, label: toolLabel(slot.tool), laserConfig: slot.laserConfig, eraserMode: slot.eraserMode };
   });
 }
 
@@ -82,10 +86,16 @@ function itemKey(item: WheelItem, index: number): string {
 export const toolTips: Partial<Record<WheelToolKind, string>> = {
   'select-lasso': '自由圈选笔画，选中后可整体移动、缩放或统一改色',
   'select-rect': '拖出矩形框选笔画，选中后可整体移动、缩放或统一改色',
-  'clip': '在 PDF 页面框选区域摘录到伴生笔记区',
+  get clip() { return translate('workspace.clipToCompanionNotes'); },
   'pan': '拖动平移画布，双指捏合缩放',
-  'note': '在画布上点击放置 Markdown 笔记卡片',
+  get note() { return translate('workspace.canvasNoteCardTip'); },
 };
+
+export function toolTip(tool: WheelToolKind, t = translate): string | undefined {
+  if (tool === 'clip') return t('workspace.clipToCompanionNotes');
+  if (tool === 'note') return t('workspace.canvasNoteCardTip');
+  return toolTips[tool];
+}
 
 type SlotCategory = 'brushes' | 'tools';
 const slotBrushKinds = penKinds as readonly PenKind[];
@@ -103,10 +113,11 @@ function previewBrush(item: WheelItem, kind: PenKind): WheelItem {
 
 function previewTool(tool: WheelToolKind | 'shape'): WheelItem {
   if (tool === 'shape') return { type: 'shape', slotId: 'preview-shape', shapeConfig: { ...DEFAULT_SHAPE_CONFIG } };
-  return { type: 'tool', slotId: `preview-${tool}`, tool, label: toolLabels[tool] };
+  return { type: 'tool', slotId: `preview-${tool}`, tool, label: toolLabel(tool) };
 }
 
 export function WheelSlotPicker({ item, index, clipAvailable }: { item: WheelItem; index: number; clipAvailable: boolean }) {
+  const { t } = useI18n();
   const [category, setCategory] = useState<SlotCategory>(item.type === 'brush' ? 'brushes' : 'tools');
   const darkSurface = useDarkPenSurface();
   useEffect(() => {
@@ -144,7 +155,7 @@ export function WheelSlotPicker({ item, index, clipAvailable }: { item: WheelIte
     const preview = previewTool(tool);
     const label = tool === 'shape' ? '图形/胶带' : tool === 'eraser' ? '橡皮擦'
       : tool === 'select-lasso' ? '套索' : tool === 'select-rect' ? '框选'
-        : tool === 'clip' ? 'PDF 摘录' : tool === 'pan' ? '平移' : tool === 'note' ? '笔记' : '激光笔';
+        : tool === 'pan' ? '平移' : toolLabel(tool, t);
     const accessibleLabel = tool === 'shape' ? '图形 / 遮挡胶带' : label;
     return <button key={tool} type="button" aria-label={accessibleLabel} title={tool === 'shape' ? accessibleLabel : undefined}
       aria-pressed={selected} className="rpw-slot-tile rpw-slot-tile-tool"
@@ -294,7 +305,7 @@ export function BrushStrokeGlyph({ item, displayColor, darkSurface = false }: {
   }
 }
 
-export function itemLabel(item: WheelItem): string {
+export function itemLabel(item: WheelItem, t = translate): string {
   if (item.type === 'brush') {
     const kind = item.preset.kind;
     const displayName = localizeBrushName(item.preset.name, kind);
@@ -305,7 +316,7 @@ export function itemLabel(item: WheelItem): string {
       : `${displayName} · ${kindLabel} ${formatSize(item.preset.size, kind)}pt`;
   }
   if (item.type === 'shape') return `${shapeLabels[item.shapeConfig.shapeKind]}${item.shapeConfig.maskReveal ? ' · 遮挡胶带' : ''}`;
-  return item.label;
+  return item.tool === 'note' ? toolLabel(item.tool, t) : item.label;
 }
 
 export interface RadialPenWheelProps {
@@ -694,6 +705,7 @@ function ToolSlot({ item, index, count, active, orientation, onSelect, onConfigu
   item: WheelItem; index: number; count: number; active: boolean; orientation: OrbitalOrientation;
   onSelect(): void; onConfigure(): void;
 }) {
+  const { t } = useI18n();
   const timer = useRef<number | undefined>(undefined);
   const held = useRef(false);
   const stop = () => window.clearTimeout(timer.current);
@@ -702,8 +714,9 @@ function ToolSlot({ item, index, count, active, orientation, onSelect, onConfigu
   const angle = count === 1 ? 45 : 84 - 78 * index / (count - 1);
   const diameter = (count >= 8 ? 40 : 42) + (active ? 4 : 0);
   const color = itemColor(item);
+  const label = itemLabel(item, t);
   return <button type="button" className="orb-at orb-slot" data-wheel-item={itemKey(item, index)}
-    data-wheel-slot={index} data-slot-id={item.slotId} aria-pressed={active} aria-label={itemLabel(item)} title={itemLabel(item)}
+    data-wheel-slot={index} data-slot-id={item.slotId} aria-pressed={active} aria-label={label} title={label}
     style={{ ...position(orbit.tools, angle, orientation), width: diameter, height: diameter }}
     onPointerDown={(event) => {
       held.current = false;
@@ -794,6 +807,7 @@ function parameterArc(start: number, end: number, label: string) {
 }
 
 function OrbitalDetailArc({ open = true, item, index, orientation, darkSurface, clipAvailable, shapeColorChannel, onToggleShapeColorChannel, onChoose }: DetailArcProps & { open?: boolean }) {
+  const { t } = useI18n();
   const subarcRef = useRef<HTMLDivElement>(null);
   const { mounted, phase } = usePresence(open, subarcRef);
   const [view, setView] = useState<DetailView>(detailViewForItem[item.type]);
@@ -835,7 +849,7 @@ function OrbitalDetailArc({ open = true, item, index, orientation, darkSurface, 
         angle={80 - optionIndex * 70 / (detailBrushKinds.length - 1)} orientation={orientation} selected={currentKind === kind} onClick={() => selectBrush(kind)} />)}
     </div>}
     {view === 'tools' && <div className="orb-subarc-options" role="group" aria-label="工具">
-      {detailTools.map((tool, optionIndex) => <DetailArcOption key={tool} kind={tool} label={tool === 'shape' ? '图形 / 遮挡胶带' : toolLabels[tool]}
+      {detailTools.map((tool, optionIndex) => <DetailArcOption key={tool} kind={tool} label={tool === 'shape' ? '图形 / 遮挡胶带' : toolLabel(tool, t)}
         angle={82 - optionIndex * 74 / (detailTools.length - 1)} orientation={orientation} selected={currentKind === tool}
         disabled={tool === 'clip' && !clipAvailable} onClick={() => selectTool(tool)} />)}
     </div>}
