@@ -469,26 +469,14 @@
   opacity: .86;
   box-shadow: 0 12px 30px rgba(20, 24, 36, .22), 0 2px 7px rgba(20, 24, 36, .14), inset 0 0 0 1px rgba(255,255,255,.62);
 }
-.ink-lift-ghost.is-exiting {
-  animation: ink-lift-drop 160ms cubic-bezier(.4, 0, .2, 1) forwards;
-}
-.ink-lift-ghost.is-exiting::before {
-  animation: none;
-  opacity: 0;
-  transition: opacity 140ms ease;
-}
 @keyframes ink-lift-pop {
   from { scale: .86; opacity: .7; }
   62% { scale: 1.04; opacity: 1; }
   to { scale: 1; opacity: 1; }
 }
-@keyframes ink-lift-drop {
-  from { scale: 1; opacity: 1; }
-  to { scale: .9; opacity: 0; }
-}
 @keyframes ink-lift-flow { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) {
-  .ink-lift-ghost, .ink-lift-ghost::before, .ink-lift-ghost.is-exiting, .ink-lift-ghost.is-exiting::before {
+  .ink-lift-ghost, .ink-lift-ghost::before {
     animation: none;
     transition: none;
   }
