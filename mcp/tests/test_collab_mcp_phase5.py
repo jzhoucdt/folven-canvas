@@ -11,7 +11,7 @@ from starlette.testclient import TestClient
 
 from mcp.ink_mcp_http import create_http_app
 from mcp.ink_mcp_server import ink_get_dirty_clusters
-from mcp.tools.containers import manage_share, manage_workspace
+from mcp.tools.containers import manage_document, manage_share, manage_workspace
 from mcp.tools.content import extract_content, manage_layers
 from mcp.tools.elements import mutate_elements, query_elements
 from mcp.tools.spatial import query_spatial
@@ -271,6 +271,33 @@ def test_private_layers_are_strictly_invisible_and_own_content_remains_visible(c
     }, env.collaborator)
     assert "SECRET_COLLAB_DRAFT" not in json.dumps(owner_http, ensure_ascii=False)
     assert "SECRET_OWNER_DRAFT" not in json.dumps(collaborator_http, ensure_ascii=False)
+
+    for token, own_layer, foreign_layer in ((env.owner, OWNER_LAYER, COLLAB_LAYER),
+                                            (env.collaborator, COLLAB_LAYER, OWNER_LAYER)):
+        env.use(token)
+        listed = manage_workspace("list")["workspaces"][0]
+        fetched = manage_workspace("get", "phase5b")["workspace"]
+        for document in (listed, fetched):
+            layer_ids = {layer["id"] for layer in document["layers"]}
+            assert {SHARED_LAYER, own_layer} <= layer_ids
+            assert foreign_layer not in layer_ids
+
+    env.use(env.owner)
+    updated = manage_workspace("update", "phase5b", title="Renamed workspace")["workspace"]
+    assert COLLAB_LAYER not in {layer["id"] for layer in updated["layers"]}
+    manage_document("create", "phase5b", "child", title="Child canvas")
+    manage_layers("board:child", "create", layerId=OWNER_LAYER, layer={"visibility": "private"})
+
+    env.use(env.collaborator)
+    assert manage_document("list", "phase5b")["documents"][0]["layers"] == []
+    assert manage_document("get", "phase5b", "child")["document"]["layers"] == []
+    renamed = manage_document("update", "phase5b", "child", title="Renamed child")["document"]
+    assert renamed["layers"] == []
+
+    env.use(env.owner)
+    child = manage_document("get", "phase5b", "child")["document"]
+    assert child["title"] == "Renamed child"
+    assert [layer["id"] for layer in child["layers"]] == [OWNER_LAYER]
 
 
 def test_structured_author_grouping_filters_and_point_redaction(collab_env):

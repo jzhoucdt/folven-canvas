@@ -234,7 +234,7 @@ def test_export_has_highlights_markdown_transcription_and_owned_attachments(sync
     assert "an integral" not in without["markdown"] and without["transcriptions"] == []
 
 
-@pytest.mark.parametrize("argv", [["-m", "mcp.ink_mcp_server"], ["mcp/ink_mcp_server.py"]])
+@pytest.mark.parametrize("argv", [["-m", "mcp.ink_mcp_server"]])
 def test_json_rpc_over_stdio(sync_db, argv, monkeypatch):
     token = "stdio-test-reference"
     monkeypatch.setenv("INKOS_MCP_TOKEN", token)

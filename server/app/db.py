@@ -15,7 +15,7 @@ from tempfile import TemporaryFile, gettempdir
 from threading import Lock, RLock, Thread, local
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 import zlib
 
@@ -29,6 +29,7 @@ from .cloud_storage_db import (
 from .collab_storage import CollaborationDatabaseMixin
 from .collab_canvas import CanvasPrivacy, canvas_privacy
 from .config import DEFAULT_DB_POOL_SIZE, positive_int_env
+from .services.privacy_service import explicit_private_owner, has_private_canvas_marker
 from .room_strokes import is_room_stroke_retry
 from .stroke_codec import compact_stroke_value
 from .snapshot_json import CHUNK_SIZE, SnapshotPayload, copy_span, json_members, write_response
@@ -76,13 +77,7 @@ _SYNC_READ_BATCH_SIZE = 16
 
 
 def _contains_private_canvas_marker(value):
-    if isinstance(value, dict):
-        if value.get("privateOwnerUserId") is not None or value.get("visibility") == "private":
-            return True
-        return any(_contains_private_canvas_marker(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_contains_private_canvas_marker(child) for child in value)
-    return False
+    return has_private_canvas_marker(value)
 _SNAPSHOT_METADATA = (
     "doc_id, id, created_at, kind, label, storage_path, byte_size, summary, head_cursor, "
     "ops_namespace, storage_backend, storage_key, checksum_sha256, canvas_private"
@@ -111,8 +106,9 @@ class SnapshotConflict(ValueError):
     pass
 
 
+_PRIVATE_OWNER_FIELDS = ("privateOwnerUserId", "private_owner_user_id")
 _PRIVATE_FIELDS = {
-    "previous_value", "previousValue", "author_user_id", "authorUserId", "authorName", "privateOwnerUserId",
+    "previous_value", "previousValue", "author_user_id", "authorUserId", "authorName", *_PRIVATE_OWNER_FIELDS,
     "via", "batch_id", "base_version",
     "ops_namespace", "opsNamespace", "namespace_id", "namespaceId", "acl", "acl_node_id", "aclNodeId",
     "acl_entries", "aclEntries", "effectiveRole", "effective_role", "principal_id", "principal_kind",
@@ -129,7 +125,7 @@ def wire_operation(op, *, from_log=False):
     """Remove server fields even from imported operations or untrusted extra fields."""
     clean = {key: value for key, value in op.items() if key not in _PRIVATE_FIELDS and key != "cursor"}
     if from_log:
-        for key in ("authorUserId", "authorName", "privateOwnerUserId"):
+        for key in ("authorUserId", "authorName", *_PRIVATE_OWNER_FIELDS):
             if key in op:
                 clean[key] = op[key]
         if clean.get("batchId") and "via" in op:
@@ -138,17 +134,32 @@ def wire_operation(op, *, from_log=False):
         clean["value"] = {k: v for k, v in clean["value"].items() if k not in _PRIVATE_DOCUMENT_FIELDS}
     elif not from_log and clean.get("collection") in SHARE_ANNOTATIONS and isinstance(clean.get("value"), dict):
         clean["value"] = {k: v for k, v in clean["value"].items()
-                          if k not in {"authorUserId", "authorName", "privateOwnerUserId"}}
+                          if k not in {"authorUserId", "authorName", *_PRIVATE_OWNER_FIELDS}}
     return clean
 
 
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / ".data" / "inkos.sqlite3"
+
+
 class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabaseMixin):
-    def __init__(self, url=None, *, snapshot_dir: Path | str | None = None):
-        default_path = Path(__file__).resolve().parents[1] / ".data" / "inkos.sqlite3"
+    def __init__(
+        self,
+        url=None,
+        *,
+        snapshot_dir: Path | str | None = None,
+        statement_timeout_ms: int | None = None,
+        read_only: bool = False,
+    ):
+        default_path = DEFAULT_DB_PATH
         configured_path = os.environ.get("INKOS_DB_PATH", "").strip()
         configured_url = os.environ.get("DATABASE_URL")
         self.url = url or configured_url or (f"sqlite:///{configured_path}" if configured_path else f"sqlite:///{default_path}")
         self.postgres = self.url.startswith(("postgresql://", "postgres://"))
+        if statement_timeout_ms is not None:
+            if not isinstance(statement_timeout_ms, int) or isinstance(statement_timeout_ms, bool) or statement_timeout_ms <= 0:
+                raise ValueError("statement_timeout_ms must be a positive integer")
+        self.statement_timeout_ms = statement_timeout_ms
+        self.read_only = bool(read_only)
         self._documents_lock = RLock()
         self._memory_lock = RLock()
         self._blob_transaction = local()
@@ -181,20 +192,53 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                 snapshot_dir = (default_path if self.postgres else Path(self.path)).parent / "snapshots"
         self.snapshot_store = SnapshotStore(snapshot_dir)
 
-    def _connect(self):
+    def _postgres_connect_kwargs(self, row_factory):
+        kwargs: dict[str, Any] = {"row_factory": row_factory}
+        if self.statement_timeout_ms is not None:
+            query = parse_qs(urlsplit(self.url).query, keep_blank_values=True)
+            options = query.get("options", [os.environ.get("PGOPTIONS", "")])[-1]
+            kwargs["options"] = f"{options} -c statement_timeout={self.statement_timeout_ms}".strip()
+        return kwargs
+
+    def _connect(self, *, read_only: bool | None = None):
+        use_read_only = self.read_only if read_only is None else bool(read_only)
         if self.postgres:
             try:
                 import psycopg
                 from psycopg.rows import dict_row
             except ImportError as exc:
                 raise RuntimeError("Install requirements-postgres.txt for PostgreSQL support") from exc
-            return psycopg.connect(self.url, row_factory=dict_row)
-        connection = sqlite3.connect(self.path, uri=self.memory, timeout=30, check_same_thread=False)
+            return psycopg.connect(self.url, **self._postgres_connect_kwargs(dict_row))
+        if use_read_only and not self.memory:
+            resolved = Path(self.path).resolve()
+            try:
+                connection = sqlite3.connect(
+                    f"{resolved.as_uri()}?mode=ro", uri=True, timeout=30, check_same_thread=False,
+                )
+            except sqlite3.OperationalError:
+                if Path(self.path).exists():
+                    raise
+                connection = sqlite3.connect(":memory:", check_same_thread=False)
+        else:
+            connection = sqlite3.connect(self.path, uri=self.memory, timeout=30, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         return connection
 
+    def open_connection(self, *, read_only: bool | None = None):
+        """Open a configured database connection honoring statement timeouts and read-only mode."""
+        return self._connect(read_only=read_only)
+
     @contextmanager
-    def transaction(self, *, write=False, before_rollback=None, consistent_read=False, serializable=False):
+    def transaction(
+        self,
+        *,
+        write=False,
+        before_rollback=None,
+        consistent_read=False,
+        serializable=False,
+        read_only=False,
+        lock_sequence=False,
+    ):
         current = getattr(self._blob_transaction, "run", None)
         if current is not None:
             yield current
@@ -202,21 +246,35 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
         # SQLite shared-cache memory databases return SQLITE_LOCKED immediately
         # on reader/writer contention. File databases already use WAL and timeout.
         with self._memory_lock if self.memory else nullcontext():
-            with self._transaction(write=write, before_rollback=before_rollback, consistent_read=consistent_read,
-                                   serializable=serializable) as run:
+            with self._transaction(
+                write=write,
+                before_rollback=before_rollback,
+                consistent_read=consistent_read,
+                serializable=serializable,
+                read_only=read_only,
+                lock_sequence=lock_sequence,
+            ) as run:
                 yield run
 
     @contextmanager
-    def _transaction(self, *, write, before_rollback, consistent_read, serializable):
+    def _transaction(self, *, write, before_rollback, consistent_read, serializable, read_only=False, lock_sequence=False):
         pool = self._pool
-        connection = pool.getconn() if pool is not None else self._connect()
+        if read_only and not self.postgres:
+            connection = self._connect(read_only=True)
+            pool = None
+        else:
+            connection = pool.getconn() if pool is not None else self._connect()
         try:
             if write and not self.postgres:
                 connection.execute("BEGIN IMMEDIATE")
             if serializable and self.postgres:
                 connection.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
-            elif consistent_read or serializable:
+            elif read_only and self.postgres:
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            elif consistent_read or serializable or read_only:
                 connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" if self.postgres else "BEGIN")
+            if write and lock_sequence and self.postgres:
+                connection.execute("SELECT cursor FROM sync_sequence WHERE id = 1 FOR UPDATE")
 
             def run(sql, params=(), *, stream=False):
                 # Support legacy four-column oplog importers after additive migrations.
@@ -234,7 +292,16 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                     return cursor
                 return connection.execute(sql, params)
 
+            @contextmanager
+            def stream_rows(sql, params=()):
+                if self.postgres:
+                    with connection.cursor() as cursor, closing(cursor.stream(sql.replace("?", "%s"), params)) as rows:
+                        yield rows
+                else:
+                    yield connection.execute(sql, params)
+
             run.supports_streaming = self.postgres
+            run.stream = stream_rows
             yield run
             connection.commit()
         except BaseException:
@@ -260,7 +327,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                 except ImportError as exc:
                     raise RuntimeError("Install requirements-postgres.txt for PostgreSQL support") from exc
                 pool = ConnectionPool(
-                    self.url, kwargs={"row_factory": dict_row}, open=False, min_size=0,
+                    self.url, kwargs=self._postgres_connect_kwargs(dict_row), open=False, min_size=0,
                     max_size=positive_int_env("INKOS_DB_POOL_SIZE", DEFAULT_DB_POOL_SIZE),
                 )
                 pool.open()
@@ -1226,7 +1293,7 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
                                (cursor, owner, document_id, ops_namespace, namespace_id)
                                VALUES (?, ?, ?, ?, ?) ON CONFLICT (cursor) DO NOTHING""",
                             (cursor, private_owner, op.get('documentId') or namespace_id, namespace, namespace_id))
-                    if op.get('privateOwnerUserId') is not None or (collection in WORKSPACE_COLLECTIONS
+                    if explicit_private_owner(op) is not None or (collection in WORKSPACE_COLLECTIONS
                                                                   and _contains_private_canvas_marker(op)):
                         private_owner = share_owner or owner
                         if attributes[-2] == 'shared':
@@ -1687,8 +1754,8 @@ class Database(AclDatabaseMixin, CloudStorageDatabaseMixin, CollaborationDatabas
             versions[collection][entity_id] = {
                 "timestamp": op["timestamp"], "opId": op["opId"], "documentId": op["documentId"],
             }
-            if op.get("privateOwnerUserId"):
-                versions[collection][entity_id]["privateOwnerUserId"] = op["privateOwnerUserId"]
+            if (private_owner := explicit_private_owner(op)) is not None:
+                versions[collection][entity_id]["privateOwnerUserId"] = private_owner
             if op.get("_meta_timestamp") is not None:
                 versions[collection][entity_id]["metaTimestamp"] = op["_meta_timestamp"]
                 versions[collection][entity_id]["metaOpId"] = op.get("_meta_op_id")

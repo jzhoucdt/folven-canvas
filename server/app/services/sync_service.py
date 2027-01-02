@@ -6,7 +6,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from ..collab_canvas import (
-    CanvasPrivacy, CanvasRuleError, canvas_privacy, collaborator_layer, document_layers, layer_id, layer_owner,
+    CanvasPrivacy, CanvasRuleError, canvas_privacy, collaborator_layer, document_layers, layer_id,
     merge_document_layers, owner_layer,
 )
 from ..cloud_storage_db import blob_references
@@ -14,6 +14,7 @@ from ..db import SHARE_ANNOTATIONS, SNAPSHOT_COLLECTION, Database, wire_operatio
 from ..stroke_codec import COMPACT_COORDINATE_SCALE
 from ..transcription import normalize_operation_transcription
 from .acl_service import AclService, PermissionDeniedError, UserIdentity
+from .privacy_service import explicit_private_owner, is_private_layer, private_layer_owner
 from .spatial_index import SpatialIndex
 from .workspace_operations import WorkspaceOperations
 
@@ -107,7 +108,7 @@ class SyncService(WorkspaceOperations):
         ai_layer = f"ai-{actor.user_id}"
         restricted = "write_any_layer" not in actor.scopes and not layout_operation
         value = op.get("value") or {}
-        if op["collection"] == "documents" and op["action"] == "put" and restricted:
+        if op["collection"] == "documents" and op["action"] == "put" and restricted and "layers" in value:
             before = (previous or {}).get("layers") or []
             after = value.get("layers") or []
             if before == after:
@@ -184,10 +185,6 @@ class SyncService(WorkspaceOperations):
         for op in ops:
             raw = op.model_dump(exclude_unset=True) if hasattr(op, "model_dump") else op
             cleaned = wire_operation(raw)
-            cleaned.pop("privateOwnerUserId", None)
-            if cleaned["collection"] in SHARE_ANNOTATIONS and isinstance(cleaned.get("value"), dict):
-                cleaned["value"] = {key: item for key, item in cleaned["value"].items()
-                                    if key not in {"authorUserId", "authorName", "privateOwnerUserId"}}
             operations.append(normalize_operation_transcription(cleaned))
         batch_id = "b_" + uuid4().hex
         room_owner = room_share["owner"] if room_share else None
@@ -396,7 +393,7 @@ class SyncService(WorkspaceOperations):
                 elif op["action"] == "delete":
                     if protect and actor.user_id != canvas_owner:
                         raise CanvasRuleError("OWNER_LAYER_PROTECTED", "The workspace owner's layer is protected")
-                    if any(layer.get("visibility") == "private" for layer in document_layers(previous)):
+                    if any(is_private_layer(layer) for layer in document_layers(previous)):
                         raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Detach private layers before deleting this document")
             if op["collection"] in SHARE_ANNOTATIONS:
                 nickname = author_name(run, workspace)
@@ -411,9 +408,10 @@ class SyncService(WorkspaceOperations):
                 target = layer_id(op.get("value") or {}) or layer_id(op)
                 if target is None and previous is not None:
                     target = old_target
-                private_layers = {layer["id"]: layer_owner(layer) or "" for layer in layers
-                                  if layer.get("visibility") == "private"}
-                old_private = (winner or {}).get("privateOwnerUserId", private_layers.get(old_target))
+                private_layers = {layer["id"]: private_layer_owner(layer) for layer in layers
+                                  if is_private_layer(layer)}
+                winner_private = explicit_private_owner(winner)
+                old_private = winner_private if winner_private is not None else private_layers.get(old_target)
                 new_private = private_layers.get(target)
                 if old_private is not None or new_private is not None:
                     if any(private is not None and private != actor.user_id for private in (old_private, new_private)):
@@ -436,7 +434,7 @@ class SyncService(WorkspaceOperations):
                         op["layerId"] = target
                     if "layerId" in op and op["layerId"] != target:
                         op["layerId"] = target
-                if governed or "privateOwnerUserId" in op or (room_share and actor.user_id != room_owner and not actor.user_id.startswith("guest:")):
+                if governed or explicit_private_owner(op) is not None or (room_share and actor.user_id != room_owner and not actor.user_id.startswith("guest:")):
                     op.update(authorUserId=actor.user_id, authorName=nickname)
                     if op["action"] == "put":
                         original_author = (previous or {}).get("authorUserId") or (winner or {}).get("authorUserId")

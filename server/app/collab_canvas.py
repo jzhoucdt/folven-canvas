@@ -2,6 +2,15 @@
 
 import json
 
+from .services.privacy_service import (
+    explicit_private_owner,
+    is_owner_visible,
+    is_private_entity,
+    is_private_layer,
+    layer_id as layer_id,
+    owner_user_id,
+)
+
 
 _ELEMENTS = frozenset({"strokes", "notes", "clips", "images", "docRefs", "pageFrames", "spatialLinks", "elements"})
 _ANNOTATED = _ELEMENTS | {"layers"}
@@ -17,16 +26,11 @@ class CanvasRuleError(PermissionError):
 
 
 def layer_owner(layer):
-    return layer.get("ownerUserId") or layer.get("owner_user_id")
-
-
-def layer_id(item):
-    value = item.get("layerId") or item.get("layer_id")
-    return value if isinstance(value, str) else None
+    return owner_user_id(layer)
 
 
 def _private_layer(layer):
-    return layer.get("visibility") == "private"
+    return is_private_layer(layer)
 
 
 def _document_key(value, collection, document_id, versions=None):
@@ -120,12 +124,12 @@ class CanvasPrivacy:
             document_id = _document_key(value, collection, document_id)
             if document_id and collection in _DOCUMENTS:
                 self._known_documents.add(document_id)
-            if _private_layer(value) and (collection == "layers" or "id" in value and "layerId" not in value):
+            if _private_layer(value) and (collection == "layers" or "id" in value and layer_id(value) is None):
                 if isinstance(key := value.get("id"), str):
                     # Empty owner is an inaccessible legacy private layer.
                     self._record_layer(document_id, key, layer_owner(value) or "")
             if isinstance(value.get("collection"), str) and isinstance(value.get("entityId"), str):
-                if value["collection"] == "layers" and isinstance(owner := value.get("privateOwnerUserId"), str):
+                if value["collection"] == "layers" and (owner := explicit_private_owner(value)) is not None:
                     self._record_layer(document_id, value["entityId"], owner)
                 self._collect_layers(value.get("value"), value["collection"], document_id)
             else:
@@ -156,21 +160,21 @@ class CanvasPrivacy:
                         for name, entries in entry.items():
                             if isinstance(entries, dict):
                                 for entity, version in entries.items():
-                                    if isinstance(version, dict) and isinstance(owner := version.get("privateOwnerUserId"), str):
+                                    if isinstance(version, dict) and (owner := explicit_private_owner(version)) is not None:
                                         self._record_entity(version.get("documentId", document_id), name, entity, owner)
                     elif key != "points":
                         self._collect_entities(entry, key, document_id, versions)
 
     def _item_owner(self, item, collection=None, document_id=None):
-        if isinstance(owner := item.get("privateOwnerUserId"), str):
+        if (owner := explicit_private_owner(item)) is not None:
             return owner
-        if _private_layer(item):
+        if is_private_entity(item):
             return layer_owner(item) or self.private_layer_owner(layer_id(item), document_id) or ""
         key = item.get("id") if collection == "layers" else layer_id(item)
         return self.private_layer_owner(key, document_id) if isinstance(key, str) else None
 
     def private_owner(self, op, *, document_id=None):
-        if isinstance(owner := op.get("privateOwnerUserId"), str):
+        if (owner := explicit_private_owner(op)) is not None:
             return owner
         document_id = op.get("documentId", document_id)
         collection, entity_id = op.get("collection"), op.get("entityId")
@@ -189,7 +193,7 @@ class CanvasPrivacy:
 
     @staticmethod
     def _visible(owner, viewer):
-        return owner is None or (viewer(owner) if callable(viewer) else bool(viewer and owner == viewer))
+        return is_owner_visible(owner, viewer)
 
     def filter_op(self, op, viewer):
         if not self._visible(self.private_owner(op), viewer):
@@ -412,15 +416,17 @@ def merge_document_layers(value, previous, actor, owner, protect):
         visibility = layer.get("visibility", "shared")
         if visibility not in ("shared", "private"):
             raise CanvasRuleError("INVALID_LAYER", "Invalid canvas layer visibility")
-        if old is not None and _private_layer(old):
-            if layer_owner(old) != actor:
-                raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Private layers belong to their author")
-            if visibility != "private":
-                raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Private layers cannot be published with a document update")
+        private = _private_layer(layer)
+        was_private = _private_layer(old)
         claimed = layer_owner(layer)
-        if old is not None and not _private_layer(old) and visibility == "private":
+        if was_private:
+            if layer_owner(old) != actor or claimed not in {None, actor}:
+                raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Private layers belong to their author")
+            if not private:
+                raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Private layers cannot be published with a document update")
+        if old is not None and not was_private and private:
             raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "Create a separate private layer for private drafts")
-        if old is None and (visibility == "private" or key.startswith("collab:")):
+        if old is None and (private or key.startswith("collab:")):
             if not actor or claimed not in {None, actor} or (key.startswith("collab:") and key != f"collab:{actor}"):
                 raise CanvasRuleError("PRIVATE_LAYER_FORBIDDEN", "New layers must belong to their author")
         if old is not None and protect and actor != owner and owner_layer([old], key, owner) and layer != old:
@@ -428,8 +434,8 @@ def merge_document_layers(value, previous, actor, owner, protect):
             if {**old, **layer} != old:
                 raise CanvasRuleError("OWNER_LAYER_PROTECTED", "The workspace owner's layer is protected")
             layer = old
-        if visibility == "private":
-            layer = {**layer, "visibility": visibility, "ownerUserId": actor}
+        if private:
+            layer = {**layer, "visibility": "private", "ownerUserId": actor}
         elif old is None and actor and (protect or "ownerUserId" in layer or "visibility" in layer):
             layer = {**layer, "visibility": visibility, "ownerUserId": actor}
         elif old is not None and layer_owner(old):
