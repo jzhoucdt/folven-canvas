@@ -494,6 +494,15 @@ html.dark .zen-exit-pill.lg-control {
   gap: 8px;
   pointer-events: none;
 }
+.ink-performance-satin-prompt {
+  position: fixed;
+  z-index: 56;
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  left: 50%;
+  max-width: calc(100vw - 32px);
+  transform: translateX(-50%);
+}
+.ink-performance-satin-prompt .ink-folder-import-pill { flex-wrap: wrap; }
 .ink-folder-import-pill {
   display: flex;
   align-items: center;

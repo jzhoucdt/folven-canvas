@@ -441,7 +441,8 @@ async function renderPng(selection: InkSelection, options: SelectionRenderOption
   const scale = options.fitSingleCanvas
     ? Math.min(requestedScale, maxDim / Math.max(width, height), Math.sqrt(maxPixels / (width * height)))
     : requestedScale;
-  const canvas = await renderSelectionCanvas(groups, bounds, padding, scale, dark, options, coverScale, sliceMs);
+  const canvas = await renderSelectionCanvas(groups, bounds, padding, scale, dark, options,
+    coverScale === undefined ? undefined : scale, sliceMs);
   try {
     options.signal?.throwIfAborted();
     let blob = await canvasBlob(canvas);

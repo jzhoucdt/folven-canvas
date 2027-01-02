@@ -70,7 +70,7 @@ const compactPointsHandler: ProxyHandler<StrokePoint[]> = {
   },
 };
 
-function readCompactPoint(backing: CompactPointsBacking, index: number): StrokePoint {
+export function readCompactPoint(backing: CompactPointsBacking, index: number): StrokePoint {
   const offset = index * backing.stride;
   const data = backing.data;
   const dtIndex = offset + backing.stride - 1;
@@ -115,12 +115,23 @@ export function compactStrokePoints(points: Stroke['points'], minimumPoints = 4)
   let tilted = false;
   let float32Exact = true;
   const firstTimestamp = points[0].timestamp;
+  const plainPrototype = Object.keys(Object.prototype).length === 0 ? Object.prototype : undefined;
+  let standardKeys: string[] | undefined;
   for (let index = 0; index < points.length; index++) {
     const point = points[index];
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.pressure) ||
       !Number.isFinite(point.tiltX) || !Number.isFinite(point.tiltY) || !Number.isFinite(point.timestamp)) return points;
-    for (const key in point) {
-      if (key !== 'x' && key !== 'y' && key !== 'pressure' && key !== 'tiltX' && key !== 'tiltY' && key !== 'timestamp') return points;
+    const keys = Object.keys(point);
+    const plain = Object.getPrototypeOf(point) === plainPrototype;
+    if (!plain || keys.length !== 6 || !standardKeys ||
+      keys[0] !== standardKeys[0] || keys[1] !== standardKeys[1] || keys[2] !== standardKeys[2] ||
+      keys[3] !== standardKeys[3] || keys[4] !== standardKeys[4] || keys[5] !== standardKeys[5]) {
+      // Validate the first ordinary point's key order once per stroke. Atypical
+      // points retain the previous check, including enumerable inherited fields.
+      for (const key in point) {
+        if (key !== 'x' && key !== 'y' && key !== 'pressure' && key !== 'tiltX' && key !== 'tiltY' && key !== 'timestamp') return points;
+      }
+      if (plain && keys.length === 6) standardKeys = keys;
     }
     if (point.tiltX !== 0 || point.tiltY !== 0) tilted = true;
     if (float32Exact) {

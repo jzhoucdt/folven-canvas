@@ -12,16 +12,15 @@ import { boundsTouch, combineBounds, mergeDirtyRects } from './dirtyRects';
 import type { Camera } from './geometry';
 import { strokeBounds, strokeDisplayBounds } from './geometry';
 import { StrokeSegmentCache } from './strokeSegmentCache';
-import { createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
+import { canBatchOverviewStroke, createOverviewStrokeBatch, drawStroke } from './strokeRenderer';
 import { strokeFadeOpacity } from '../sync/workspaceSyncUiState';
 import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { deferDuringWritingFreeze, isWritingFrozen } from '../runtime/writingFreeze';
 import { strokeGeometryCache } from './strokeGeometryCache';
 
 const baseTileSize = 512;
-const pixelBudget = 32_000_000;
-const globalPixelBudget = 64_000_000;
-const activeIdlePixelBudget = 12_000_000;
+let { tilePixels: pixelBudget, globalTilePixels: globalPixelBudget, idleTilePixels: activeIdlePixelBudget } = getHostMemoryBudgets();
 const zoomBackdropIdleMs = 2500;
 const maxBitmapSize = 4096;
 const maxBatch = 256;
@@ -327,7 +326,7 @@ function registerTileMemorySubsystem(offscreen: boolean): void {
     getBytes,
     evict: (targetReductionBytes, _pressure, deadlineMs) => evict(targetReductionBytes, deadlineMs),
     idleTrim: {
-      targetBytes: offscreen ? 0 : activeIdlePixelBudget * 4 * GPU_CANVAS_MEMORY_MULTIPLIER,
+      get targetBytes() { return offscreen ? 0 : activeIdlePixelBudget * 4 * GPU_CANVAS_MEMORY_MULTIPLIER; },
       evictToBytes: (targetBytes, deadlineMs) => evict(getBytes() - targetBytes, deadlineMs),
     },
   });
@@ -335,6 +334,13 @@ function registerTileMemorySubsystem(offscreen: boolean): void {
 
 registerTileMemorySubsystem(true);
 registerTileMemorySubsystem(false);
+subscribeHostMemoryTier((tier) => {
+  const budgets = getHostMemoryBudgets(tier);
+  pixelBudget = budgets.tilePixels;
+  globalPixelBudget = budgets.globalTilePixels;
+  activeIdlePixelBudget = budgets.idleTilePixels;
+  enforceGlobalPixelBudget();
+});
 
 export function registerTileCache(cache: InkTileCache, invalidate: () => void, offscreen = false): () => void {
   const entry: MountedCacheEntry = {
@@ -997,6 +1003,9 @@ export class InkTileCache {
     const { width, height } = ctx.canvas;
     const oldFrame = this.frame;
     const exitingFocus = Boolean(oldFrame?.focused) && !focusedStrokes;
+    const contentChangedThisPaint = Boolean(oldFrame && oldFrame.revision !== this.contentRevision);
+    const editedVisibleContent = contentChangedThisPaint &&
+      Boolean(oldFrame?.visible.some(({ tile }) => tile.strokes.length > 0));
     const oldLive = this.live;
     this.frame = undefined;
     this.live = [];
@@ -1036,6 +1045,7 @@ export class InkTileCache {
     const maxVisible = (endX - startX) * (endY - startY);
     const maxTilePixels = Math.ceil(tilePixels) + 2 * bitmapGutter;
     const zoomSettled = camera.zoom === rasterZoom;
+    const canBatchTile = zoom < .25 && !content.fade;
     // Transient alpha stays out of worker and bitmap caches.
     let canRasterize = !content.fade && zoomSettled && maxTilePixels <= maxBitmapSize &&
       maxTilePixels ** 2 * maxVisible <= pixelBudget;
@@ -1071,7 +1081,7 @@ export class InkTileCache {
             tile = {
               key, level, size: tileSize, x, y, bounds: tileBounds, padding, strokes, glowRadius,
               scanned, hit, revision: this.contentRevision, rasterRevision: 0,
-              needsImmediateFallback: Boolean(oldFrame && oldFrame.revision !== this.contentRevision) || exitingFocus,
+              needsImmediateFallback: editedVisibleContent || exitingFocus,
             };
           } else {
             const contentChanged = tile.revision !== this.contentRevision;
@@ -1089,9 +1099,9 @@ export class InkTileCache {
               tile.pendingDeltaStrokes = undefined;
               tile.rasterRevision++;
               // Wider query padding can add edge strokes at a new scale. The old raster is still a zoom placeholder.
-              if (tile.bitmap && contentChanged) {
-                tile.stale = true;
-                tile.needsImmediateFallback = true;
+              if (contentChanged) {
+                if (tile.bitmap) tile.stale = true;
+                if (tile.bitmap || editedVisibleContent || exitingFocus) tile.needsImmediateFallback = true;
               }
               if (tile.split) releaseSplit(tile);
             }
@@ -1102,7 +1112,7 @@ export class InkTileCache {
         indexScanned += tile.scanned;
         indexHit += tile.hit;
         if (!tile.strokes.length) continue;
-        if (exitingFocus && !tile.bitmap) tile.needsImmediateFallback = true;
+        if ((exitingFocus || editedVisibleContent) && !tile.bitmap) tile.needsImmediateFallback = true;
         const placement = tilePlacement(tile, screenScale, offsetX, offsetY);
         if (!placement.width || !placement.height) continue;
         visible.push({ tile, placement });
@@ -1116,6 +1126,15 @@ export class InkTileCache {
       if (nextRow === row) break;
     }
     this.recordIndex(indexScanned, indexHit);
+    if (contentChangedThisPaint && !editedVisibleContent) {
+      let visibleStrokes = 0;
+      for (const { tile } of visible) visibleStrokes += tile.strokes.length;
+      if (visibleStrokes > 0 && visibleStrokes <= maxZoomFallbackStrokes) {
+        for (const { tile } of visible) {
+          if (!tile.bitmap) tile.needsImmediateFallback = true;
+        }
+      }
+    }
     canRasterize &&= visibleBitmapPixels <= pixelBudget;
     this.frameStats.visibleTiles = visitedTiles;
     this.frameStats.canRasterize = canRasterize;
@@ -1169,8 +1188,10 @@ export class InkTileCache {
       !item.tile.rasterPending && needsBitmap(item) &&
       item.tile.strokes.some((stroke) => this.attemptedGeomIds.has(stroke.id) &&
         !this.segments.supports(stroke, zoom) && !this.getGeometry(stroke, zoom)));
+    const initialDenseFrame = oldFrame?.visible.length === 0 &&
+      rasterTiles.reduce((count, { tile }) => count + tile.strokes.length, 0) > maxZoomFallbackStrokes;
     const sliceRaster = !useWorker && canRasterize && !focusedStrokes && (Boolean(this.mainThreadRaster) ||
-      ((zoomTransition || hasAttemptedMissingGeom) &&
+      initialDenseFrame || ((zoomTransition || hasAttemptedMissingGeom) &&
         rasterTiles.reduce((count, item) => count + (needsBitmap(item) ? item.tile.strokes.length : 0), 0) > maxZoomFallbackStrokes));
     const missing = new Set<Stroke>();
     if (!useWorker && !sliceRaster && zoomSettled && (canRasterize || zoom !== 1)) {
@@ -1179,7 +1200,8 @@ export class InkTileCache {
         if (!tile.rasterPending && needsBitmap(item) &&
           !(tile.pendingDeltaStrokes?.length && matchesPlacement(tile.bitmap, placement, screenScale, zoom, tile.size))) {
           for (const stroke of tile.strokes) {
-            if (!this.attemptedGeomIds.has(stroke.id) && !this.segments.supports(stroke, zoom) &&
+            if ((!canBatchTile || !canBatchOverviewStroke(stroke, zoom)) &&
+              !this.attemptedGeomIds.has(stroke.id) && !this.segments.supports(stroke, zoom) &&
               !this.getGeometry(stroke, zoom)) missing.add(stroke);
           }
         }
@@ -1243,7 +1265,8 @@ export class InkTileCache {
         }
         continue;
       }
-      if (!tile.strokes.every((stroke) => this.getGeometry(stroke, zoom) || this.segments.supports(stroke, zoom) ||
+      if (!tile.strokes.every((stroke) => (canBatchTile && canBatchOverviewStroke(stroke, zoom)) ||
+        this.getGeometry(stroke, zoom) || this.segments.supports(stroke, zoom) ||
         (!this.pending && this.attemptedGeomIds.has(stroke.id)))) continue;
       const previous = tile.bitmap;
       releaseSplit(tile);
@@ -1705,6 +1728,7 @@ export class InkTileCache {
       if (!moving && batch?.add(stroke, (content.layerOpacity?.get(layerId(content, stroke)) ?? 1) *
         (content.strokeOpacity?.(stroke) ?? 1))) { this.countDraw(); continue; }
       if (moving) {
+        batch?.flush();
         if (drawLayerStroke(ctx, content, stroke, moving.geometry, false)) this.countDraw();
       } else {
         const geometry = this.strokeGeometry(stroke, zoom, bounds);

@@ -1,11 +1,11 @@
 import { canvasMemoryGovernor, GPU_CANVAS_MEMORY_MULTIPLIER } from '../runtime/canvasMemoryGovernor';
+import { getHostMemoryBudgets, subscribeHostMemoryTier } from '../runtime/hostMemoryTier';
 import { isWritingFrozen, subscribeWritingFreeze } from '../runtime/writingFreeze';
 
 export const MAX_PDF_RASTER_PIXELS = 8_000_000;
 export const MAX_PDF_RASTER_EDGE = 8192;
 export const MAX_PDF_RASTER_IN_FLIGHT = 2;
 export const MAX_PDF_POOL_PIXELS = 48_000_000;
-const IDLE_PDF_POOL_PIXELS = 12_000_000;
 const RGBA_BYTES_PER_PIXEL = 4;
 const GPU_BYTES_PER_PIXEL = RGBA_BYTES_PER_PIXEL * GPU_CANVAS_MEMORY_MULTIPLIER;
 
@@ -47,13 +47,32 @@ export class PdfRasterPool {
   private readonly retained = new Map<PdfRasterSurface, { pixels: number; dispose: DisposeRaster }>();
   private pumpScheduled = false;
   private unsubscribeFreeze?: () => void;
+  private pixelLimit: number;
+  private replacementLimit: number;
 
   constructor(
     readonly maxInFlight: number,
-    readonly maxPixels: number,
-    readonly replacementPixels: number,
+    maxPixels: number,
+    replacementPixels: number,
     private readonly scheduleIdleTrim?: () => void,
-  ) {}
+  ) {
+    this.pixelLimit = maxPixels;
+    this.replacementLimit = replacementPixels;
+  }
+
+  get maxPixels(): number { return this.pixelLimit; }
+  get replacementPixels(): number { return this.replacementLimit; }
+
+  setMaxPixels(maxPixels: number, replacementPixels = this.replacementLimit): void {
+    const shrank = maxPixels < this.pixelLimit;
+    this.pixelLimit = maxPixels;
+    this.replacementLimit = replacementPixels;
+    if (shrank) {
+      const { inFlightPixels } = this.usage;
+      this.evictToBytes(Math.max(0, maxPixels - Math.max(this.replacementPixels, inFlightPixels)) * RGBA_BYTES_PER_PIXEL);
+    }
+    this.wake();
+  }
 
   get usage() {
     let retainedPixels = 0;
@@ -252,12 +271,17 @@ export class PdfRasterPool {
 
 export const pdfRasterPool = new PdfRasterPool(
   MAX_PDF_RASTER_IN_FLIGHT,
-  MAX_PDF_POOL_PIXELS,
-  MAX_PDF_RASTER_PIXELS,
+  getHostMemoryBudgets().pdfPixels,
+  getHostMemoryBudgets().pdfPagePixels,
   () => {
-    if (pdfRasterPool.usage.retainedPixels > IDLE_PDF_POOL_PIXELS) canvasMemoryGovernor.scheduleIdleTrim();
+    if (pdfRasterPool.usage.retainedPixels > getHostMemoryBudgets().idlePdfPixels) canvasMemoryGovernor.scheduleIdleTrim();
   },
 );
+subscribeHostMemoryTier((tier) => {
+  const { pdfPixels, pdfPagePixels } = getHostMemoryBudgets(tier);
+  pdfRasterPool.setMaxPixels(pdfPixels, pdfPagePixels);
+  canvasMemoryGovernor.scheduleIdleTrim();
+});
 
 function evictPdfRastersToBytes(targetBytes: number, deadlineMs: number): number {
   return pdfRasterPool.evictToBytes(targetBytes / GPU_CANVAS_MEMORY_MULTIPLIER, deadlineMs)
@@ -269,7 +293,7 @@ canvasMemoryGovernor.register({
   tier: 2,
   getBytes: () => pdfRasterPool.usage.totalPixels * GPU_BYTES_PER_PIXEL,
   idleTrim: {
-    targetBytes: IDLE_PDF_POOL_PIXELS * GPU_BYTES_PER_PIXEL,
+    get targetBytes() { return getHostMemoryBudgets().idlePdfPixels * GPU_BYTES_PER_PIXEL; },
     evictToBytes: evictPdfRastersToBytes,
   },
   evict: (targetReductionBytes, _pressure, deadlineMs) => {
@@ -278,11 +302,11 @@ canvasMemoryGovernor.register({
   },
 });
 
-export function pdfRasterSize(width: number, height: number, dpr: number) {
+export function pdfRasterSize(width: number, height: number, dpr: number, pixelLimit = MAX_PDF_RASTER_PIXELS) {
   const density = Math.min(Math.max(1, dpr || 1), MAX_PDF_RASTER_EDGE / Math.max(width, height, 1),
-    Math.sqrt(MAX_PDF_RASTER_PIXELS / Math.max(1, width * height)));
+    Math.sqrt(pixelLimit / Math.max(1, width * height)));
   const extent = (length: number, scale: number) => Math.min(MAX_PDF_RASTER_EDGE, Math.max(1, Math.ceil(length * scale)));
-  const fits = (scale: number) => extent(width, scale) * extent(height, scale) <= MAX_PDF_RASTER_PIXELS;
+  const fits = (scale: number) => extent(width, scale) * extent(height, scale) <= pixelLimit;
   let scale = density;
   if (!fits(scale)) {
     // Test the rounded dimensions while preserving a single uniform render scale.

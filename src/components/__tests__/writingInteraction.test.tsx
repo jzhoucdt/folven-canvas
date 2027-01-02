@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { CanvasInteractionProvider, useCanvasInteraction, useCanvasTargetInteraction, useWritingState } from '../../canvas/canvasInteraction';
 import { enterWritingFreeze, exitWritingFreeze, resetWritingFreezeForTest } from '../../runtime/writingFreeze';
+import { markCameraActivity } from '../../runtime/interactionActivity';
 import * as library from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
 import type { CanvasTargetId } from '../../types/ink';
@@ -110,7 +111,7 @@ describe('writing interaction isolation', () => {
   it.each([true, false])('defers a board cover through cooldown and respects unmount=%s', async (unmount) => {
     const view = render(<App />);
     enterWritingFreeze();
-    await act(() => vi.advanceTimersByTimeAsync(5100));
+    await act(() => vi.advanceTimersByTimeAsync(15_100));
     if (unmount) view.unmount();
     exitWritingFreeze();
     await act(() => vi.advanceTimersByTimeAsync(499));
@@ -119,5 +120,22 @@ describe('writing interaction isolation', () => {
     await act(() => vi.advanceTimersByTimeAsync(10));
     await vi.dynamicImportSettled();
     expect(capture).toHaveBeenCalledTimes(unmount ? 0 : 1);
+  });
+
+  it('keeps a hydrated cover until editing and defers the replacement while the camera moves', async () => {
+    useInkStore.setState({ documents: [{ ...board, coverDataUrl: 'data:image/png;base64,aW5r' }] });
+    render(<App />);
+    await act(() => vi.advanceTimersByTimeAsync(15_100));
+    await vi.dynamicImportSettled();
+    expect(capture).not.toHaveBeenCalled();
+
+    act(() => useInkStore.setState({ boardPaper: { ...useInkStore.getState().boardPaper, spacing: 62 } }));
+    await act(() => vi.advanceTimersByTimeAsync(14_990));
+    markCameraActivity();
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(capture).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(151));
+    await vi.dynamicImportSettled();
+    expect(capture).toHaveBeenCalledOnce();
   });
 });

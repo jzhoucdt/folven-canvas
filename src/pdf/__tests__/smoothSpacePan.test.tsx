@@ -299,6 +299,8 @@ describe('PDF scroll pane Space drag', () => {
   });
 
   it('clips to the pinned scratchpad and follows both anchor directions', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360);
     vi.stubGlobal('matchMedia', () => ({ matches: true }));
     const change = vi.fn<(patch: Partial<ReadingState>) => void>();
     const pane = await renderReader(change);

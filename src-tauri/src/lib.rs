@@ -19,6 +19,7 @@ use tauri::{
 };
 
 mod deep_link;
+mod host_memory;
 mod local_streamer;
 mod native_drag;
 mod net_policy;
@@ -417,6 +418,7 @@ pub fn run() {
             #[cfg(desktop)]
             acknowledge_app_close_request,
             get_runtime_info,
+            host_memory::get_host_memory_info,
             stylus_detect::detect_stylus_hardware,
             set_minimize_to_tray,
             get_minimize_to_tray,
