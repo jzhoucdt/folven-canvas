@@ -6,7 +6,7 @@ import { CanvasPaneOffscreenContext } from '../canvas/canvasPaneVisibility';
 import { useShallow } from 'zustand/react/shallow';
 import { isEditing, useCanvasSurfaceCommands } from '../canvas/canvasInteraction';
 import { createCameraMotionController, prefersReducedMotion, type CameraMotionController } from '../canvas/cameraMotion';
-import { documentViewport, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
+import { documentViewport, isPresentationLocked, pauseFollowingViewport, publishRoomViewport, useDocumentFollow } from '../canvas/collabViewport';
 import { useScrollPan } from '../canvas/useScrollPan';
 import { computeWheelZoomScale, normalizeWheelDelta, ROUTED_WHEEL_EVENT, type WheelInput } from '../canvas/wheelRouter';
 import { CompanionScratchpad, ScratchpadExpandTab } from '../components/CompanionScratchpad';
@@ -879,6 +879,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     };
     const wheel = (event: WheelEvent) => {
       if (event.defaultPrevented) return;
+      if (isPresentationLocked()) {
+        event.preventDefault();
+        return;
+      }
       interruptNavigation();
       pauseFollowingViewport();
       if (!(event.ctrlKey || event.metaKey)) return;
@@ -888,6 +892,11 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
     const routedWheel = (event: Event) => {
       const { detail } = event as CustomEvent<WheelInput>;
       if (!detail || event.defaultPrevented) return;
+      if (isPresentationLocked()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       interruptNavigation();
       pauseFollowingViewport();
       event.preventDefault();
@@ -916,6 +925,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
 
   useEffect(() => {
     registerFit(() => {
+      if (isPresentationLocked()) return;
       pauseFollowingViewport();
       interruptNavigation();
       const element = pane.current;
@@ -947,7 +957,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   }, [loaded.firstPageSize, saveAnchor]);
 
   const pan = useCallback((dx: number, dy: number) => {
-    if (!pane.current) return;
+    if (!pane.current || isPresentationLocked()) return;
     interruptNavigation();
     pauseFollowingViewport();
     pane.current.scrollLeft -= dx;
@@ -1110,6 +1120,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   }, [canEditPages, canRedo, canUndo, document, isFocusedPane, organizerOpen, replayPages]);
 
   const jumpFromOrganizer = useCallback((page: number) => {
+    if (isPresentationLocked()) return;
     const element = pane.current;
     const frame = currentView.current.layout.frames[page - 1];
     if (!element || !frame) return;
@@ -1131,6 +1142,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
   useLayoutEffect(() => {
     const element = pane.current;
     if (!jump || !element || (jump.docId && jump.docId !== source.id)) return;
+    if (isPresentationLocked()) {
+      useInkStore.getState().clearPdfJumpRequest(jump.nonce);
+      return;
+    }
     pauseFollowingViewport();
     if (isPanning.current) {
       useInkStore.getState().clearPdfJumpRequest(jump.nonce);
@@ -1293,6 +1308,10 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
       <div className="pdf-scroll pdf-viewport" ref={pane} onScroll={() => { checkManualScroll(); handleScroll(); }} {...scrollPan} aria-label="PDF 阅读区" tabIndex={0}
         onKeyDown={(event) => {
           if (event.target === event.currentTarget && ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) {
+            if (isPresentationLocked()) {
+              event.preventDefault();
+              return;
+            }
             interruptNavigation();
             pauseFollowingViewport();
           }
@@ -1340,6 +1359,7 @@ function PdfDocumentViewport({ source, loaded, zoom, setZoom, registerFit, onCli
         <LiquidSurface tier="control" bucket="lg-refract-pill-sm" className="pdf-quick-jump" ref={quickJumpRef}>
           <form onSubmit={(event) => {
             event.preventDefault();
+            if (isPresentationLocked()) return;
             const match = /^(\d+)(?:\s*\/\s*(\d+))?$/.exec((jumpInput ?? String(currentPage)).trim());
             if (!match || (match[2] && Number(match[2]) !== pages.length)) return;
             const next = Number(match[1]);

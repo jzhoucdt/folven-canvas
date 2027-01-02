@@ -91,6 +91,16 @@
   white-space: nowrap;
 }
 
+.shared-online[data-room-full='true'] {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.shared-secondary {
+  width: 100%;
+  min-height: 42px;
+}
+
 .shared-join-form {
   display: grid;
   gap: 16px;
@@ -274,20 +284,29 @@
 }
 
 .shared-stage1-track {
+  appearance: none;
   display: block;
+  width: 100%;
   height: 2px;
   overflow: hidden;
+  border: 0;
   border-radius: 999px;
   background: color-mix(in srgb, var(--shared-accent) 17%, transparent);
 }
 
-.shared-stage1-track > span {
-  display: block;
-  height: 100%;
+.shared-stage1-track::-webkit-progress-bar {
+  background: transparent;
+}
+
+.shared-stage1-track::-webkit-progress-value {
   border-radius: inherit;
   background: var(--shared-accent);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--shared-accent) 55%, transparent);
   transition: width 180ms ease-out;
+}
+
+.shared-stage1-track::-moz-progress-bar {
+  border-radius: inherit;
+  background: var(--shared-accent);
 }
 
 @keyframes shared-spin { to { transform: rotate(360deg); } }

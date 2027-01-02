@@ -1414,7 +1414,7 @@ export const StudyWorkspaceView = memo(function StudyWorkspaceView({ doc: rootDo
         </div>
         {timeMachineOpen && <TimeMachineDrawer key={doc.id} doc={doc} restoring={restoring}
           restoreStatus={restoreStatus} onCancelRestore={cancelRestore}
-          onRestore={(snapshotId) => void restoreSnapshot('workspace', snapshotId)}
+          onRestore={(snapshotId, scope = 'workspace') => void restoreSnapshot(scope, snapshotId)}
           onClose={() => useInkStore.getState().setTimeMachineOpen(false)} />}
       </div>}
       {externalDriveOpen && !guest && !readOnly && !restoring && <ExternalDriveModal workspaceId={doc.id} onAttachFiles={onAttachFiles}

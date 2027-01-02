@@ -17,16 +17,29 @@ export interface SelectionToolbarPlacement {
 }
 
 const EDGE_MARGIN = 6;
+export const SELECTION_TOOLBAR_TOP_INSET = 100;
+export const SELECTION_TOOLBAR_BOTTOM_INSET = 84;
 
 function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
+}
+
+export function clampCropActionBarTop(
+  rawTop: number,
+  viewportHeight: number,
+  minTop = SELECTION_TOOLBAR_TOP_INSET,
+): number {
+  const safeHeight = Math.max(0, viewportHeight);
+  const maxBottom = Math.max(0, safeHeight - SELECTION_TOOLBAR_BOTTOM_INSET);
+  const effectiveMinTop = Math.min(minTop, maxBottom);
+  return clamp(rawTop, effectiveMinTop, maxBottom);
 }
 
 export function placeSelectionToolbar(
   anchor: { x: number; aboveBottom: number; belowBottom: number },
   size: SelectionToolbarSize,
   viewport: SelectionToolbarViewport,
-  minTop = 38,
+  minTop = SELECTION_TOOLBAR_TOP_INSET,
 ): SelectionToolbarPlacement {
   const safeWidth = Math.max(0, viewport.width);
   const safeHeight = Math.max(0, viewport.height);
@@ -37,12 +50,16 @@ export function placeSelectionToolbar(
   const maxHeight = Math.max(0, safeHeight - verticalEdge * 2);
   const height = Math.min(Math.max(0, size.height), maxHeight);
   const left = clamp(anchor.x, horizontalEdge + width / 2, safeWidth - horizontalEdge - width / 2);
+  const bottomInset = Math.max(verticalEdge, SELECTION_TOOLBAR_BOTTOM_INSET);
+  const maxBottom = Math.max(verticalEdge + height, safeHeight - bottomInset);
+  const maxTop = maxBottom - height;
+  const effectiveMinTop = Math.min(Math.max(verticalEdge, minTop), maxTop);
   const aboveTop = anchor.aboveBottom - height;
   const belowTop = anchor.belowBottom - height;
-  const aboveFits = aboveTop >= Math.max(verticalEdge, minTop);
-  const belowFits = belowTop >= verticalEdge && anchor.belowBottom <= safeHeight - verticalEdge;
+  const aboveFits = aboveTop >= effectiveMinTop && anchor.aboveBottom <= maxBottom;
+  const belowFits = belowTop >= effectiveMinTop && anchor.belowBottom <= maxBottom;
   const bottom = aboveFits || !belowFits ? anchor.aboveBottom : anchor.belowBottom;
-  const top = clamp(bottom - height, verticalEdge, Math.max(verticalEdge, safeHeight - verticalEdge - height));
+  const top = clamp(bottom - height, effectiveMinTop, maxTop);
 
   return { left, bottom: top + height, top, maxWidth, maxHeight };
 }

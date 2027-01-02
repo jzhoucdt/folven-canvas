@@ -10,6 +10,7 @@ from .access_guard import AccessError
 from .cloud_storage_db import WORKSPACE_COLLECTIONS, WorkspaceInventory, blob_references
 from .collab_canvas import CanvasPrivacy
 from .services.collab_policy import explicit_role
+from .services.privacy_service import explicit_private_owner, has_private_canvas_marker
 
 
 DETACHED_DRAFT_SECONDS = 7 * 86400
@@ -40,13 +41,7 @@ def _canvas_items(value, collections, collection=None):
 
 
 def _has_private_marker(value):
-    if isinstance(value, dict):
-        if value.get('privateOwnerUserId') is not None or value.get('visibility') == 'private':
-            return True
-        return any(_has_private_marker(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_has_private_marker(child) for child in value)
-    return False
+    return has_private_canvas_marker(value)
 
 
 def _remap_canvas(value, ids, key=None):
@@ -128,7 +123,7 @@ class CollaborationDatabaseMixin:
                             namespace = row["ops_namespace"] or "personal"
                             namespace_id = row["namespace_id"] or row["owner"]
                             document_id = operation.get("documentId") or namespace_id
-                            private_owner = operation.get("privateOwnerUserId") or private_owners.get(document_id) or row["owner"]
+                            private_owner = explicit_private_owner(operation) or private_owners.get(document_id) or row["owner"]
                             run("""INSERT INTO private_canvas_operations
                                    (cursor, owner, document_id, ops_namespace, namespace_id)
                                    VALUES (?, ?, ?, ?, ?) ON CONFLICT (cursor) DO NOTHING""",

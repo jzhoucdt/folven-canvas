@@ -1030,9 +1030,9 @@ it('seeds owner cursor from welcome, advances on live ops and op-ack, and replay
   await vi.waitFor(async () => {
     expect(await personalDb.strokes.get(missedStroke.id)).toEqual(missedStroke);
     expect(await personalDb.notes.get(missedNote.id)).toEqual(missedNote);
+    expect(useInkStore.getState().notesByTarget[targetId]).toContainEqual(missedNote);
+    expect(useInkStore.getState().strokesByTarget[targetId]).toContainEqual(missedStroke);
   });
-  expect(useInkStore.getState().notesByTarget[targetId]).toContainEqual(missedNote);
-  expect(useInkStore.getState().strokesByTarget[targetId]).toContainEqual(missedStroke);
   expect(syncSpy).not.toHaveBeenCalled();
 
   // Subsequent reconnect must carry the updated cursor 14.

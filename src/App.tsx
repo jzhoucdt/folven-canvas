@@ -52,6 +52,7 @@ import { subscribeMainPopoutLifecycle } from './runtime/popoutTabs';
 import { useDesktopUpdater } from './runtime/useDesktopUpdater';
 import { parsePopoutParams } from './runtime/windowManager';
 import { useCollabStore } from './store/collabStore';
+import { isPresentationLocked } from './canvas/collabViewport';
 import { useImportActivityStore, type ImportActivityStage } from './store/importActivity';
 import { findGroup, listAllGroups } from './store/dockLayout';
 import { addBoard, addSource, addResourceToWorkspace, closeDockTab, restoreWorkspacePackage, createStudyWorkspace, flushLibrary, focusOrOpenDockResource, initializeLibrary, openDockTarget, openTab,
@@ -105,7 +106,7 @@ const cloud = suiteConfig.cloud?.enabled ? suiteConfig.cloud : undefined;
 const syncUnavailableMessage = () => translate('app.connectSyncFirst');
 
 type SyncConnection = Pick<SyncConfig, 'serverUrl' | 'authToken'>;
-type SyncPass = Promise<string | ManualSyncResult>;
+type SyncPass = Promise<string | Error | ManualSyncResult>;
 
 export function resolveZoomShortcutAction(
   event: KeyboardEvent,
@@ -521,7 +522,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
     const forceBlobReconcile = trigger === 'manual';
     const manual = trigger !== 'automatic';
     if (!mounted.current) return Promise.resolve(syncUnavailableMessage());
-    if (!manual && syncAttempts.current >= 8) return Promise.resolve({});
+    if (!manual && (syncHalted.current || navigator.onLine === false)) return Promise.resolve({});
     const config = useInkStore.getState().workspaceSettings;
     if (!config.syncEnabled || !config.serverUrl.trim() || (cloud && !config.authToken)) {
       if (config.syncEnabled && !config.serverUrl.trim()) {
@@ -569,6 +570,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
       let remaining = 0;
       let repairedBlobs = 0;
       let reason: string | undefined;
+      let failure: unknown;
       let currentStage = 'flush';
       let progress: SyncProgress = { stage: 'flush' };
       let conflictBlocked = false;
@@ -712,6 +714,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
         repairedBlobs = result.repairedBlobs ?? 0;
       } catch (problem) {
         if (!isCurrent()) return syncUnavailableMessage();
+        failure = problem;
         emitWorkspaceDiagnostic(useInkStore.getState().activeTabId, 'failed', 0, problem);
         currentStage = controller.signal.aborted ? 'aborted' : currentStage;
         if (!controller.signal.aborted && problem instanceof Error && 'stage' in problem) currentStage = String(problem.stage);
@@ -787,6 +790,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
       } catch (problem) {
         if (!isCurrent()) return reason ?? syncUnavailableMessage();
         if (reason === undefined) {
+          failure = problem;
           reason = formatCanvasError(problem, '同步未能完成，请稍后重试');
           reportProgress({ stage: 'failed' }, reason);
         }
@@ -814,7 +818,8 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
           void inkDb.kv.delete(pendingExitKey).catch(() => undefined);
         }
       }
-      return reason ?? (isCurrent() ? { repairedBlobs, pendingChanges: remaining } : syncUnavailableMessage());
+      if (reason) return new Error(reason, { cause: failure });
+      return isCurrent() ? { repairedBlobs, pendingChanges: remaining } : syncUnavailableMessage();
     })().finally(() => {
       window.clearInterval(syncTimer);
       syncRequest.current = null;
@@ -829,9 +834,12 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
 
   const runSync = useCallback(async (trigger: 'manual' | 'automatic' | 'lifecycle' = 'manual') => {
     const result = await runSyncPass(trigger);
-    return typeof result === 'string' ? result : undefined;
+    return result instanceof Error ? result.message : typeof result === 'string' ? result : undefined;
   }, [runSyncPass]);
-  const runManualSync = useCallback(() => runSyncPass('manual'), [runSyncPass]);
+  const runManualSync = useCallback(async () => {
+    const result = await runSyncPass('manual');
+    return result instanceof Error ? result.message : result;
+  }, [runSyncPass]);
 
   const cancelSync = useCallback(() => syncRequest.current?.controller.abort(), []);
   useEffect(() => {
@@ -839,7 +847,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
     syncHalted.current = false;
     autoScheduler.current?.resetHalt();
     clearCloudAccessNotice();
-  }, [settings.serverUrl, settings.syncEnabled, settings.syncMode]);
+  }, [settings.authToken, settings.serverUrl, settings.syncEnabled, settings.syncMode]);
   useEffect(() => {
     if (!settings.syncEnabled) {
       setInitialSyncAttempt(undefined);
@@ -885,9 +893,10 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
     }
   }, [cancelSync, countPendingLogout, runSync]);
   const pushOnExit = useCallback(async () => {
-    const reason = await runSync('lifecycle');
-    if (reason) throw new Error(reason);
-  }, [runSync]);
+    const result = await runSyncPass('lifecycle');
+    if (result instanceof Error) throw result;
+    if (typeof result === 'string') throw new Error(result);
+  }, [runSyncPass]);
 
   useEffect(() => {
     if (runtimeAdapter.platform === 'tauri') return;
@@ -958,6 +967,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
       changed: () => syncChanged.current,
       inFlight: () => syncRequest.current !== null,
       shouldRetry: () => !syncHalted.current,
+      onOnline: () => { if (!syncHalted.current) syncAttempts.current = 0; },
       hasConflicts: async () => {
         if (hasForeignAccountCache()) {
           const queued = await readAccountQueue();
@@ -1170,6 +1180,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
     })().catch(() => notify('无法打开摘录来源'));
   }, [docId, notify]);
   function setZoom(zoom: number) {
+    if (useCollabStore.getState().workspaceId === docId && isPresentationLocked()) return;
     const next = Math.min(5, Math.max(.1, zoom));
     if (activeReader) updateReadingState(activeReader.id, { zoom: next });
     else {
@@ -1324,7 +1335,7 @@ function AppWorkspace({ onImport, prepareSource, filter, navigateLibrary, onJoin
     return () => window.removeEventListener('keydown', shortcut);
   });
   const clipAvailable = workspace?.resources.some(isDocumentResource) ?? false;
-  const exitGuard = runtimeAdapter.platform === 'tauri' && <ExitSyncGuardModal {...desktopExit} push={pushOnExit} />;
+  const exitGuard = runtimeAdapter.platform === 'tauri' && <ExitSyncGuardModal {...desktopExit} online={online} push={pushOnExit} />;
 
   const loginDialog = shouldShowCloudAuth && <ModalErrorBoundary label={t('app.cloudLogin')} onClose={closeCloudAuth}>
     <Suspense fallback={null}>
