@@ -522,6 +522,7 @@ class CollaborationDatabaseMixin:
             return user not in users
 
         retired = []
+        rewritten = False
         for row, op in operations:
             filtered = privacy.filter_op(op, keep_private)
             if filtered is None:
@@ -537,6 +538,7 @@ class CollaborationDatabaseMixin:
                     run("DELETE FROM private_canvas_operations WHERE cursor = ?", (row['cursor'],))
                 run('UPDATE operations SET payload = ?, previous_value = ? WHERE cursor = ?',
                     (json.dumps(filtered), json.dumps(new_previous) if new_previous is not None else None, row['cursor']))
+                rewritten = True
         if retired:
             if self.postgres:
                 self._retire_operations(run, 'o.cursor = ANY(?)', (retired,))
@@ -556,12 +558,15 @@ class CollaborationDatabaseMixin:
             if entity in members and (cleaned := privacy.filter_snapshot(value, keep_snapshot_item)) != value:
                 run('UPDATE metadata SET payload = ? WHERE owner = ? AND kind = ? AND id = ?',
                     (json.dumps(cleaned), owner, collection, entity))
+                rewritten = True
         for row, state, extras in snapshots:
             cleaned = privacy.filter_snapshot(state, keep_snapshot_item)
             cleaned_extras = privacy.filter_snapshot(extras, keep_snapshot_item)
             if cleaned != state or cleaned_extras != extras:
                 self._rewrite_collab_snapshot(run, owner, row, cleaned, cleaned_extras)
         self._reconcile_workspace_blobs_indexed(run, owner)
+        if rewritten and not retired:
+            self.invalidate_share_blob_scopes(run)
         return drafts
 
     @staticmethod

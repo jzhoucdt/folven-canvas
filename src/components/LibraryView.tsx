@@ -25,6 +25,7 @@ import { exportDetachedPrivateDraft, fetchDetachedPrivateDrafts, fetchSharedWith
 import { evictWorkspaceLocalBlobs, pinWorkspaceOffline, setWorkspaceLocalOnly, uploadWorkspaceToCloud } from '../sync/workspaceCloudState';
 import { isCoverBlobHash } from '../sync/workspaceBlobReferences';
 import type { SyncProgressState } from '../sync/syncProgress';
+import type { ManualSyncHandler } from '../sync/syncDisplay';
 import type { Folder, InkDocument } from '../types/ink';
 import { captureFolderDrop, extractFolderDrop, type FolderDropExtraction } from '../utils/folderDropImport';
 import { formatRelativeTime } from '../utils/domCompat';
@@ -883,7 +884,7 @@ export function LibraryView({ filter, onFilter, onOpen, onExport, onExportAll, o
   onResetPdfMode?(): void;
   onJoinCollab?(): void;
   onOpenSharedWorkspace?(workspaceId: string, serverUrl?: string, token?: string): void;
-  onExport(docs: InkDocument[], folderName?: string): void; onSync(): void; syncStatus?: string;
+  onExport(docs: InkDocument[], folderName?: string): void; onSync: ManualSyncHandler; syncStatus?: string;
   onExportAll?(): void;
   onCancelSync?(): void; syncDiagnostic?: string[]; syncProgress?: SyncProgressState;
   isInitialCloudHydrating?: boolean;

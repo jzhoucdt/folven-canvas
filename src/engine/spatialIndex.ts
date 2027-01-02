@@ -1,6 +1,6 @@
 import RBush from 'rbush';
 import type { BBox, SnappedShape, Stroke, StrokePoint } from '../types/ink';
-import { COMPACT_BBOX_STRIDE, CompactStrokeStore } from './compactStrokeStore';
+import { COMPACT_BBOX_STRIDE, CompactStrokeStore, isCompactStrokePoints, materializeStrokePoints } from './compactStrokeStore';
 import { activeRulerSnap, smoothPoints } from './pressure';
 import { pointInShapeFill, shapeStrokePaths } from './shapeStroke';
 
@@ -60,6 +60,7 @@ const EPSILON = 1e-10;
 
 /** Returns the bounds of the sampled centerline with optional canvas-unit padding. */
 export function computePointsBBox(points: readonly Point[], padding = 0): BBox {
+  if (isCompactStrokePoints(points as Stroke['points'])) points = materializeStrokePoints(points as Stroke['points']);
   if (points.length === 0) {
     return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   }
@@ -107,7 +108,7 @@ export function strokePaths(stroke: Stroke): readonly (readonly Point[])[] {
   if (stroke.shape) return shapeStrokePaths(stroke.shape);
   if (stroke.snappedShape) return snappedPaths(stroke.snappedShape);
   const ruler = activeRulerSnap(stroke);
-  return ruler ? [[ruler.start, ruler.end]] : [stroke.points];
+  return ruler ? [[ruler.start, ruler.end]] : [isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points];
 }
 
 function squaredDistanceToSegment(point: Point, start: Point, end: Point): number {
@@ -309,6 +310,13 @@ export class StrokeSpatialIndex {
     if (this.compactStore) return this.compactStore.getStrokeById(id);
     const handle = this.idToHandle.get(id);
     return handle === undefined ? undefined : this.strokes[handle - 1];
+  }
+
+  /** Refreshes an object reference after an edit that leaves indexed geometry and mask state unchanged. */
+  replaceStrokeReference(previous: Stroke, next: Stroke): void {
+    if (this.compactStore || previous.id !== next.id) return;
+    const handle = this.idToHandle.get(previous.id);
+    if (handle !== undefined && this.strokes[handle - 1] === previous) this.strokes[handle - 1] = next;
   }
 
   getBounds(id: string): BBox | undefined {
@@ -523,10 +531,11 @@ export function sliceStrokeByEraserBatch(stroke: Stroke, eraser: EraserSegmentIn
 
   if (stroke.shape && (stroke.shape.fillMode !== 'stroke' || stroke.shape.maskReveal) &&
     eraser.points.some((point) => pointInShapeFill(stroke.shape!, point))) return [];
+  const sourcePoints = isCompactStrokePoints(stroke.points) ? materializeStrokePoints(stroke.points) : stroke.points;
   const ruler = activeRulerSnap(stroke);
   const paths = stroke.snappedShape || stroke.shape
-    ? strokePaths(stroke).map((path) => toStrokePoints(path, stroke.points))
-    : [ruler ? smoothPoints(stroke.points, stroke.brush.smoothing, ruler) : stroke.points];
+    ? strokePaths(stroke).map((path) => toStrokePoints(path, sourcePoints))
+    : [ruler ? smoothPoints(sourcePoints, stroke.brush.smoothing, ruler) : sourcePoints];
   const fragments: StrokePoint[][] = [];
   const queryBox: BBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   const radiusSquared = radius * radius;

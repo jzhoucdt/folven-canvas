@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as compact from '../../engine/compactStrokeStore';
 import { appendStrokeContactPoint } from '../../engine/inkFilter';
 import { buildStrokeOutline, resolveSimulatePressure, smoothPoints } from '../../engine/pressure';
 import { shapeFromDrag, shapeStrokePoints } from '../../engine/shapeStroke';
 import type { ShapeToolKind, Stroke, StrokePoint } from '../../types/ink';
 import { performGeometryRequest, prepareStrokeGeometry, type PreparedStrokeGeometry } from '../../workers/inkGeometry';
 import { strokeBounds } from '../geometry';
-import { adaptStrokeColorForSurface, createOverviewStrokeBatch, drawStroke, traceStroke } from '../strokeRenderer';
+import { strokeGeometryCache } from '../strokeGeometryCache';
+import { adaptStrokeColorForSurface, createOverviewStrokeBatch, drawStroke, strokeStyle, traceStroke } from '../strokeRenderer';
 
 function makeStroke(points: StrokePoint[], kind: Stroke['brush']['kind'] = 'fountain'): Stroke {
   const stroke: Stroke = {
@@ -57,6 +59,60 @@ describe('live and committed stroke geometry', () => {
     batch.flush();
     expect(calls.filter((call) => call === 'stroke')).toHaveLength(1);
   });
+
+  it.each(['fountain', 'gel', 'ballpoint'] as const)('batches compact V2 %s only below normal zoom', (kind) => {
+    const stroke = { ...makeStroke(samples, kind), engineVersion: 2 as const, points: compact.compactStrokePoints(samples) };
+    expect(compact.isCompactStrokePoints(stroke.points)).toBe(true);
+    const ctx = { beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), save: vi.fn(), restore: vi.fn() };
+    const context = ctx as unknown as CanvasRenderingContext2D;
+    const overview = createOverviewStrokeBatch(context, .249);
+    expect(overview.add(stroke)).toBe(true);
+    overview.flush();
+    expect(ctx.moveTo).toHaveBeenCalledWith(samples[0].x, samples[0].y);
+    expect(ctx.lineTo).toHaveBeenLastCalledWith(samples.at(-1)!.x, samples.at(-1)!.y);
+    expect(ctx.stroke).toHaveBeenCalledOnce();
+
+    for (const zoom of [.25, .35, 1]) {
+      expect(createOverviewStrokeBatch(context, zoom).add(stroke)).toBe(false);
+      const geometry = prepareStrokeGeometry(stroke, zoom);
+      expect(geometry.outlineMode).toBe('polyline');
+      expect(pathCommands(stroke, geometry).at(-1)).toEqual(['close']);
+    }
+    expect(ctx.stroke).toHaveBeenCalledOnce();
+  });
+
+  it('draws compact overview endpoints directly for short strokes and dots', () => {
+    const ctx = { beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), save: vi.fn(), restore: vi.fn() };
+    const overview = createOverviewStrokeBatch(ctx as unknown as CanvasRenderingContext2D, .1);
+    const points = samples.slice(0, 4).map((point, index) => ({ ...point, x: 4 + index, y: 3 + index }));
+    const short = { ...makeStroke(points), points: compact.compactStrokePoints(points), engineVersion: 2 as const };
+    const dot = { ...short, points: compact.compactStrokePoints(points.slice(0, 1), 1) };
+    expect(overview.add(short)).toBe(true);
+    expect(overview.add(dot)).toBe(true);
+    expect(ctx.moveTo.mock.calls).toEqual([[4, 3], [4, 3]]);
+    expect(ctx.lineTo.mock.calls).toEqual([[7, 6], [4.001, 3]]);
+  });
+
+  it('does not materialize compact samples to style ink or replay a cached flat outline or shape', () => {
+    const materialize = vi.spyOn(compact, 'materializeStrokePoints');
+    try {
+      const stroke = { ...makeStroke(samples), points: compact.compactStrokePoints(samples) };
+      expect(strokeStyle(stroke).opacity).toBe(stroke.brush.opacity);
+      const outline = new Float64Array([0, 0, 1, 1, 0, 1]);
+      expect(pathCommands(stroke, { outlineSubpathsFlat: [outline], outlineMode: 'polyline' }))
+        .toEqual([['move', 0, 0], ['line', 1, 1], ['line', 0, 1], ['close']]);
+      expect(pathCommands(stroke, { outlineFlat: outline }).at(-1)).toEqual(['close']);
+      expect(pathCommands({ ...stroke, snappedShape: { kind: 'line', points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] } }))
+        .toEqual([['move', 0, 0], ['line', 1, 1]]);
+      expect(materialize).not.toHaveBeenCalled();
+      const pencil = makeStroke(samples, 'pencil');
+      expect(strokeStyle(pencil, stroke.points)).toEqual(strokeStyle(pencil));
+      expect(materialize).toHaveBeenCalledOnce();
+    } finally {
+      materialize.mockRestore();
+    }
+  });
+
   it.each([.75, 1, 1.3])('traces the exact same outline after commit at zoom %s', (zoom) => {
     const live = makeStroke(samples);
     const committed = makeStroke([...samples]);
@@ -122,10 +178,13 @@ describe('live and committed stroke geometry', () => {
     expect(points.map(({ timestamp }) => timestamp)).toEqual([0, 8]);
   });
 
-  it('sends the live fountain flag through the worker request', () => {
-    const stroke = makeStroke(samples.slice(0, 3).map((point, index) => ({ ...point, pressure: .05, x: index, y: 0 })));
+  it.each([1, 2] as const)('preserves v%s live fountain geometry through the worker request', (engineVersion) => {
+    const points = samples.slice(0, 3).map((point, index) => ({ ...point, pressure: .05, x: index, y: 0 }));
+    const stroke = { ...makeStroke(points), engineVersion };
     const live = prepareStrokeGeometry(stroke, 1, { isFinal: false });
-    expect(live.outline).not.toEqual(prepareStrokeGeometry(stroke, 1).outline);
+    const final = prepareStrokeGeometry(stroke, 1, { isFinal: true });
+    if (engineVersion === 1) expect(live.outline).not.toEqual(final.outline);
+    else expect(live).toEqual(final);
     expect(performGeometryRequest({ kind: 'prepare', strokes: [stroke], zoom: 1, options: { isFinal: false } }))
       .toEqual({ kind: 'prepare', geometry: [live] });
   });
@@ -158,7 +217,10 @@ function render(stroke: Stroke, dark = false, opacity = 1, dimmed = false) {
   return { strokes, fills, context };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  strokeGeometryCache.clear();
+  vi.unstubAllGlobals();
+});
 
 describe('neon glow', () => {
   const stroke = makeStroke(samples.map((point) => ({ ...point, y: 30 })), 'neon');
@@ -180,24 +242,29 @@ describe('neon glow', () => {
 });
 
 describe('cached static paths', () => {
-  it('releases retained outline arrays after path compilation and reuses the compiled path', () => {
+  it.each([false, true])('releases outlines and reuses the compiled path with primary geometry=%s', (primary) => {
     vi.stubGlobal('Path2D', TestPath);
     const stroke = makeStroke(samples);
-    const geometry = prepareStrokeGeometry(stroke, 1);
-    const pathCalls: unknown[] = [];
+    const prepared = prepareStrokeGeometry(stroke, .5, { previewLegacyWithV2: true });
+    const geometry = primary ? strokeGeometryCache.setGeometry(stroke, .5, prepared, true) : prepared;
+    const pathCalls: Path2D[] = [];
     const context = {
       save: vi.fn(), restore: vi.fn(), globalAlpha: 1, fillStyle: '', strokeStyle: '',
-      globalCompositeOperation: 'source-over', fill: vi.fn((path: unknown) => pathCalls.push(path)),
+      globalCompositeOperation: 'source-over', fill: vi.fn((path: Path2D) => pathCalls.push(path)),
       stroke: vi.fn(), setLineDash: vi.fn(),
     } as unknown as CanvasRenderingContext2D;
 
     drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
     expect(geometry.outline).toBeUndefined();
+    expect(geometry.outlineFlat).toBeUndefined();
     expect(geometry.outlineSubpaths).toBeUndefined();
     drawStroke(context, stroke, false, true, geometry, 1, false, false, false, true);
 
     expect(pathCalls).toHaveLength(2);
     expect(pathCalls[1]).toBe(pathCalls[0]);
+    expect(strokeGeometryCache.getPath(stroke, .5, true)).toBe(primary ? pathCalls[0] : undefined);
+    expect(strokeGeometryCache.getCustomGeometryPath(geometry)).toBe(primary ? undefined : pathCalls[0]);
+    expect(strokeGeometryCache.stats().pathEntries).toBe(1);
   });
 });
 

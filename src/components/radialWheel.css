@@ -101,6 +101,10 @@
   -webkit-backdrop-filter: blur(var(--orb-blur)) saturate(var(--orb-sat));
   backdrop-filter: blur(var(--orb-blur)) saturate(var(--orb-sat));
 }
+.orb-plane[data-ribbon-expanded="false"] > .orb-ribbon-backdrop {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 .rpw-root .orb-glass,
 .rpw-root .orb-primary,
 .rpw-root .rpw-badge {

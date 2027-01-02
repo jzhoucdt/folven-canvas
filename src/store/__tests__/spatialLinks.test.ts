@@ -60,6 +60,7 @@ describe('spatial links', () => {
     const link = createClipSpatialLink(root.id, clip, root.id, 'Example');
     expect(link).toEqual({
       id: clipLinkId(clip.id), workspaceId: root.id, label: 'Example', createdAt: clip.createdAt, kind: 'clip',
+      updatedAt: clip.createdAt,
       from: { docId: child.id, targetId: 'pdf-page:child:2', bbox, kind: 'pdf-region', pageNumber: 2 },
       to: { docId: root.id, targetId, bbox: { minX: 70, minY: -5, maxX: 90, maxY: 35 }, kind: 'clip', elementIds: [clip.id] },
     });

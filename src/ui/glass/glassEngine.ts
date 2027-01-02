@@ -278,7 +278,6 @@ export function enterMotionLock(): void {
   motionUnlockTimer = undefined;
   if (motionActive) return;
   motionActive = true;
-  document.documentElement.dataset.glassMotion = 'active';
 }
 export function pulseGlassMotion(): void {
   enterMotionLock();
@@ -286,7 +285,6 @@ export function pulseGlassMotion(): void {
 }
 function clearMotionLock(): void {
   motionActive = false;
-  delete document.documentElement.dataset.glassMotion;
   motionUnlockTimer = undefined;
   cancelInteractionFrame();
 }

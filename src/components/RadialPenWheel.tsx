@@ -1365,7 +1365,7 @@ export const RadialPenWheel = memo(function RadialPenWheel({ historyTarget, clip
     style={{ '--orb-origin': `${spec.originX}px ${spec.originY}px` } as React.CSSProperties}>
     <div ref={stage} className="rpw-stage" data-positioned={isCustomPositioned ? 'true' : undefined}
       style={{ width: stageWidth, height: stageHeight, ...stagePosition }}>
-      <div className="orb-plane" style={{ ...pigment(display.color), ...(scale !== 1 ? { transform: `scale(${scale})` } : {}),
+      <div className="orb-plane" data-ribbon-expanded={expanded} style={{ ...pigment(display.color), ...(scale !== 1 ? { transform: `scale(${scale})` } : {}),
         width: spec.planeW, height: spec.planeH }}>
         {compact ? <button type="button" className="orb-at orb-glass rpw-compact-orb" aria-label="展开环形笔轮"
           style={position(0, 0, orientation)} onPointerDown={startOrbDrag} onClick={(event) => clickOrb(event, () => setCompact(false))}>

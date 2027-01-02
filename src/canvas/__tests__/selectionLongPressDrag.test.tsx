@@ -1,27 +1,27 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
+import { createCanvas, Image, loadImage, Path2D, type Canvas as RasterCanvas } from '@napi-rs/canvas';
 import { isTauri } from '@tauri-apps/api/core';
-import { act, useEffect } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newDocument } from '../../store/library';
 import { useInkStore } from '../../store/useInkStore';
-import type { BBox, InkSelection, Stroke } from '../../types/ink';
+import type { BBox, Stroke } from '../../types/ink';
 import { CanvasInteractionProvider, useCanvasInteraction } from '../canvasInteraction';
+import { SELECTION_COPY_PADDING, type SelectionSubstrate } from '../clipboard';
 import { InkCanvas } from '../InkCanvas';
 
 const { renderCopyPng, renderRegionPng, nativeDrag, stageNative, beginPointer, movePointer, endPointer, dropPane, dropCrossWindow, copyDrag } = vi.hoisted(() => ({
   renderCopyPng: vi.fn(), renderRegionPng: vi.fn(), nativeDrag: vi.fn(), stageNative: vi.fn(), beginPointer: vi.fn(), movePointer: vi.fn(),
   endPointer: vi.fn(), dropPane: vi.fn(), dropCrossWindow: vi.fn(), copyDrag: vi.fn(),
 }));
-const hitPane = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...(await importOriginal<typeof import('@tauri-apps/api/core')>()), isTauri: vi.fn() }));
 vi.mock('../clipboard', async (importOriginal) => ({ ...(await importOriginal<typeof import('../clipboard')>()), renderSelectionCopyPng: renderCopyPng, renderRegionCopyPng: renderRegionPng }));
 vi.mock('../selectionNativeDrag', () => ({ startSelectionNativeDrag: nativeDrag, stageSelectionNativeDrag: stageNative,
   beginPointerDragPreview: beginPointer, movePointerDragPreview: movePointer, endPointerDragPreview: endPointer,
   dropPngIntoWebPane: dropPane, dropPngIntoAnyWebPaneAtCursor: dropCrossWindow,
   copyDragPngToClipboard: copyDrag, isNativeSelectionDragActive: () => false }));
-vi.mock('../../web/nativePane', () => ({ hitTestVisibleWebPane: hitPane }));
 
 const targetId = 'board:long-press';
 const board = newDocument('board', 'Long press', 'long-press');
@@ -31,12 +31,68 @@ const stroke: Stroke = {
   bbox: { minX: 10, minY: 10, maxX: 20, maxY: 20 },
   points: [{ x: 10, y: 15, pressure: .5, tiltX: 0, tiltY: 0, timestamp: 0 }, { x: 20, y: 15, pressure: .5, tiltX: 0, tiltY: 0, timestamp: 1 }],
 };
-let captureSubstrate: ReturnType<typeof vi.fn<(region: BBox, signal: AbortSignal) => Promise<{ imageDataUrl: string; bounds: BBox; opacity?: number } | null>>>;
+const paddedBounds = {
+  minX: stroke.bbox.minX - SELECTION_COPY_PADDING, minY: stroke.bbox.minY - SELECTION_COPY_PADDING,
+  maxX: stroke.bbox.maxX + SELECTION_COPY_PADDING, maxY: stroke.bbox.maxY + SELECTION_COPY_PADDING,
+};
+const captureSubstrate = vi.fn<(region: BBox, signal: AbortSignal) => Promise<SelectionSubstrate | null>>();
 
-describe('selection long-press drag-out', () => {
+function Canvas({ withSubstrate }: { withSubstrate: boolean }) {
+  const { status } = useCanvasInteraction();
+  return <>
+    <InkCanvas targetId={targetId} zoom={1} initialOrigin={{ x: 0, y: 0 }}
+      onCaptureSubstrateRegion={withSubstrate ? captureSubstrate : undefined} />
+    <output>{status}</output>
+  </>;
+}
+
+class TestClipboardItem {
+  constructor(readonly formats: Record<string, Blob>) {}
+}
+
+async function decodePng(blob: Blob) {
+  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
+  return loadImage(new Uint8Array(buffer));
+}
+
+function stubSystemClipboard() {
+  const write = vi.fn<(items: TestClipboardItem[]) => Promise<void>>().mockResolvedValue(undefined);
+  vi.stubGlobal('ClipboardItem', TestClipboardItem);
+  vi.stubGlobal('navigator', { clipboard: { write } });
+  vi.stubGlobal('createImageBitmap', decodePng);
+  vi.stubGlobal('Image', Image);
+  vi.stubGlobal('Path2D', Path2D);
+  const rasters = new WeakMap<HTMLCanvasElement, RasterCanvas>();
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+    if (this.isConnected) return null;
+    const canvas = createCanvas(this.width, this.height);
+    rasters.set(this, canvas);
+    return canvas.getContext('2d');
+  } as unknown as HTMLCanvasElement['getContext']);
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(function (this: HTMLCanvasElement, callback) {
+    callback(new Blob([new Uint8Array(rasters.get(this)!.encodeSync('png'))], { type: 'image/png' }));
+  });
+  return write;
+}
+
+async function clipboardPixels(item: TestClipboardItem) {
+  const png = item.formats['image/png'];
+  expect(png.type).toBe('image/png');
+  const raster = await decodePng(png);
+  const context = createCanvas(raster.width, raster.height).getContext('2d');
+  context.drawImage(raster, 0, 0);
+  const pixel = (x: number, y: number) => Array.from(context.getImageData(x, y, 1, 1).data);
+  return { width: raster.width, height: raster.height, pixel };
+}
+
+describe('selection copy, cut and drag-out', () => {
   let mount: HTMLDivElement;
   let root: Root;
-  let selection: () => InkSelection;
 
   beforeEach(() => {
     useInkStore.setState({ ...useInkStore.getInitialState(), documents: [board], activeTabId: board.id,
@@ -54,9 +110,8 @@ describe('selection long-press drag-out', () => {
     dropPane.mockReset().mockResolvedValue(undefined);
     dropCrossWindow.mockReset().mockResolvedValue(false);
     copyDrag.mockReset().mockResolvedValue(undefined);
-    hitPane.mockReset().mockReturnValue(null);
     renderRegionPng.mockReset().mockResolvedValue(new Blob(['region'], { type: 'image/png' }));
-    captureSubstrate = vi.fn().mockResolvedValue(null);
+    captureSubstrate.mockReset().mockResolvedValue(null);
     mount = document.createElement('div');
     document.body.append(mount);
     root = createRoot(mount);
@@ -70,18 +125,8 @@ describe('selection long-press drag-out', () => {
     vi.unstubAllGlobals();
   });
 
-  function Canvas() {
-    const { getSelection, status } = useCanvasInteraction();
-    useEffect(() => { selection = () => getSelection(targetId)!; }, [getSelection]);
-    return <>
-      <InkCanvas targetId={targetId} zoom={1} initialOrigin={{ x: 0, y: 0 }} onCaptureSubstrateRegion={(region, signal) =>
-        (captureSubstrate as unknown as (region: BBox, signal: AbortSignal) => Promise<{ imageDataUrl: string; bounds: BBox; opacity?: number } | null>)(region, signal)} />
-      <output>{status}</output>
-    </>;
-  }
-
-  async function render() {
-    await act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}><Canvas /></CanvasInteractionProvider>));
+  async function render(withSubstrate = true) {
+    await act(() => root.render(<CanvasInteractionProvider onOpenPdf={() => undefined}><Canvas withSubstrate={withSubstrate} /></CanvasInteractionProvider>));
     const canvas = mount.querySelector<HTMLElement>('.ink-canvas')!;
     canvas.setPointerCapture = () => undefined;
     canvas.hasPointerCapture = () => false;
@@ -100,11 +145,83 @@ describe('selection long-press drag-out', () => {
       button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true }));
   }
 
+  function shortcut(target: Element, key: 'c' | 'x') {
+    const event = new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true });
+    expect(target.dispatchEvent(event)).toBe(false);
+  }
+
+  it('copies a non-PDF selection with its usual padded PNG', async () => {
+    const canvas = await render(false);
+    const write = stubSystemClipboard();
+    await act(async () => {
+      shortcut(canvas, 'c');
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    });
+
+    expect(captureSubstrate).not.toHaveBeenCalled();
+    const { width, height, pixel } = await clipboardPixels(write.mock.calls[0][0][0]);
+    expect([width, height]).toEqual([92, 92]);
+    expect(pixel(0, 0)).toEqual([255, 255, 255, 255]);
+    expect(pixel(46, 46)[1]).toBeLessThan(80);
+  });
+
+  it('cuts with the padded PDF substrate and removes the selection after writing', async () => {
+    const canvas = await render();
+    const write = stubSystemClipboard();
+    const source = createCanvas(38, 38);
+    const context = source.getContext('2d');
+    context.fillStyle = '#20a060';
+    context.fillRect(0, 0, 38, 38);
+    captureSubstrate.mockResolvedValue({
+      imageDataUrl: source.toDataURL('image/png'), bounds: { minX: 0, minY: 0, maxX: 38, maxY: 38 },
+    });
+    let finishWrite!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((resolve) => { finishWrite = resolve; }));
+
+    await act(async () => {
+      shortcut(canvas, 'x');
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    });
+    expect(captureSubstrate).toHaveBeenCalledExactlyOnceWith(paddedBounds, expect.any(AbortSignal));
+    expect(useInkStore.getState().strokesByTarget[targetId]).toEqual([stroke]);
+    const { pixel } = await clipboardPixels(write.mock.calls[0][0][0]);
+    expect(pixel(0, 0)).toEqual([255, 255, 255, 255]);
+    expect(pixel(16, 16)).toEqual([32, 160, 96, 255]);
+    expect(pixel(46, 46)[1]).toBeLessThan(80);
+
+    await act(async () => finishWrite());
+    expect(useInkStore.getState().strokesByTarget[targetId]).toEqual([]);
+  });
+
+  it('aborts copy capture when superseded and on unmount', async () => {
+    const canvas = await render();
+    const write = stubSystemClipboard();
+    captureSubstrate.mockImplementation((_region, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+
+    await act(async () => {
+      shortcut(canvas, 'c');
+      shortcut(canvas, 'c');
+    });
+    expect(captureSubstrate).toHaveBeenCalledTimes(2);
+    const first = captureSubstrate.mock.calls[0][1];
+    const latest = captureSubstrate.mock.calls[1][1];
+    expect(first.aborted).toBe(true);
+    expect(latest.aborted).toBe(false);
+
+    await act(() => root.render(null));
+    expect(latest.aborted).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('lifts an existing selection and keeps canvas coordinates (Tauri=%s)', async (tauri) => {
     vi.useFakeTimers();
     vi.mocked(isTauri).mockReturnValue(tauri);
-    let finishNative!: (result: 'dropped') => void;
+    let finishNative!: (result: 'dropped' | 'dropped-webpane') => void;
     nativeDrag.mockImplementation(() => new Promise((resolve) => { finishNative = resolve; }));
+    const substrate = { imageDataUrl: 'data:image/png;base64,AA==', bounds: { minX: 0, minY: 0, maxX: 38, maxY: 38 } };
+    captureSubstrate.mockResolvedValue(substrate);
     await render();
     const original = useInkStore.getState().strokesByTarget[targetId][0];
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
@@ -118,12 +235,15 @@ describe('selection long-press drag-out', () => {
     const toolbar = mount.querySelector('[role="toolbar"]');
     expect(toolbar?.classList.contains('is-transforming')).toBe(true);
     expect(toolbar?.getAttribute('aria-hidden')).toBe('true');
-    expect(renderCopyPng).toHaveBeenCalledWith(selection(), expect.objectContaining({ layers: expect.any(Array) }));
+    expect(captureSubstrate).toHaveBeenCalledExactlyOnceWith(paddedBounds, expect.any(AbortSignal));
+    expect(renderCopyPng).toHaveBeenCalledWith(expect.objectContaining({ strokes: [stroke] }),
+      expect.objectContaining({ layers: expect.any(Array), substrate }));
 
     expect(releaseCapture).toHaveBeenCalledWith(1);
     expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob), stagedId: 'stage-1', pointerType: 'mouse',
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }));
-    await act(async () => { finishNative('dropped'); await Promise.resolve(); });
+    await act(async () => { finishNative(tauri ? 'dropped-webpane' : 'dropped'); await Promise.resolve(); });
+    expect(mount.querySelector('output')?.textContent).toBe(tauri ? '已发送选区图片到内置浏览器' : '');
     if (!tauri) {
       expect(mount.querySelector('.ink-lift-ghost')?.classList.contains('is-exiting')).toBe(true);
       act(() => { vi.advanceTimersByTime(160); });
@@ -159,8 +279,11 @@ describe('selection long-press drag-out', () => {
     expect(nativeDrag).not.toHaveBeenCalled();
   });
 
-  it('lowers on pointerup after lift without dragging or invoking native drag', async () => {
+  it('cancels the backdrop capture and lowers on pointerup during lift', async () => {
     vi.useFakeTimers();
+    captureSubstrate.mockImplementation((_region, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
     const canvas = await render();
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
     Object.assign(interior, { setPointerCapture: () => undefined });
@@ -170,8 +293,12 @@ describe('selection long-press drag-out', () => {
       vi.advanceTimersByTime(380);
     });
     expect(mount.querySelector('[data-lifted="true"]')).not.toBeNull();
-    act(() => pointer(canvas, 'pointerup', 15, 15));
+    const signal = captureSubstrate.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
+    await act(async () => pointer(canvas, 'pointerup', 15, 15));
     expect(mount.querySelector('[data-lifted="true"]')).toBeNull();
+    expect(signal.aborted).toBe(true);
+    expect(renderCopyPng).not.toHaveBeenCalled();
     expect(nativeDrag).not.toHaveBeenCalled();
   });
 
@@ -206,6 +333,30 @@ describe('selection long-press drag-out', () => {
     expect(mount.querySelector('.ink-lift-ghost')).toBeNull();
   });
 
+  it.each(['existing selection', 'held region'])('still drags out the %s if PDF capture fails', async (source) => {
+    vi.useFakeTimers();
+    captureSubstrate.mockRejectedValue(new Error('PDF raster unavailable'));
+    const canvas = await render();
+    act(() => {
+      if (source === 'existing selection') {
+        const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
+        Object.assign(interior, { setPointerCapture: () => undefined });
+        pointer(interior, 'pointerdown', 15, 15);
+      } else {
+        pointer(canvas, 'pointerdown', 5, 5);
+        pointer(canvas, 'pointermove', 25, 25);
+      }
+    });
+    await act(async () => { vi.advanceTimersByTime(380); });
+
+    expect(captureSubstrate).toHaveBeenCalledOnce();
+    const options = expect.objectContaining({ substrate: undefined });
+    if (source === 'existing selection') expect(renderCopyPng).toHaveBeenCalledWith(expect.objectContaining({ strokes: [stroke] }), options);
+    else expect(renderRegionPng).toHaveBeenCalledWith({ minX: 5, minY: 5, maxX: 25, maxY: 25 },
+      expect.objectContaining({ strokes: [stroke] }), options);
+    expect(nativeDrag).toHaveBeenCalledWith(expect.objectContaining({ blob: expect.any(Blob) }));
+  });
+
   it('keeps an 8px pen wobble inside the stationary lift tolerance', async () => {
     vi.useFakeTimers();
     let finishNative!: (result: 'dropped') => void;
@@ -226,7 +377,9 @@ describe('selection long-press drag-out', () => {
   it('keeps pen capture for the pointer preview and routes the final point to an embedded pane', async () => {
     vi.useFakeTimers();
     vi.mocked(isTauri).mockReturnValue(true);
-    hitPane.mockReturnValue({ label: 'pane-1', localX: 14, localY: 19 });
+    let finishPreview!: (point: { screenX: number; screenY: number }) => void;
+    endPointer.mockImplementation(() => new Promise((resolve) => { finishPreview = resolve; }));
+    dropCrossWindow.mockResolvedValue(true);
     const canvas = await render();
     const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
     const releaseCapture = vi.fn();
@@ -240,15 +393,17 @@ describe('selection long-press drag-out', () => {
     act(() => pointer(canvas, 'pointermove', 28, 29, 'pen'));
     expect(movePointer).toHaveBeenCalledWith(expect.objectContaining({ clientX: 28, clientY: 29 }));
     act(() => pointer(canvas, 'pointerup', 40, 45, 'pen'));
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-    expect(endPointer).toHaveBeenCalledOnce();
-    expect(dropPane).toHaveBeenCalledWith({ label: 'pane-1', stagedId: 'stage-1', localX: 14, localY: 19 });
+    expect(endPointer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ clientX: 40, clientY: 45 }));
     expect(dropCrossWindow).not.toHaveBeenCalled();
+    await act(async () => finishPreview({ screenX: 80, screenY: 90 }));
+    expect(dropCrossWindow).toHaveBeenCalledExactlyOnceWith({ stagedId: 'stage-1', screenX: 80, screenY: 90 });
+    expect(dropPane).not.toHaveBeenCalled();
     expect(copyDrag).not.toHaveBeenCalled();
+    expect(mount.querySelector('output')?.textContent).toBe('已发送选区图片到内置浏览器');
   });
 
   it.each([
-    { name: 'sends a cross-window pen drop', clientX: -8, dropped: true, copied: false, status: '已发送选区图片到内置浏览器' },
+    { name: 'sends a pen drop to a detached pane', clientX: -8, dropped: true, copied: false, status: '已发送选区图片到内置浏览器' },
     { name: 'copies an outside drop after a cross-window miss', clientX: -8, dropped: false, copied: true, status: '已复制图片与文件，在目标软件按 Ctrl+V 即可粘贴' },
     { name: 'silently cancels an inside drop after a cross-window miss', clientX: 30, dropped: false, copied: false, status: '' },
   ])('$name', async ({ clientX, dropped, copied, status }) => {
@@ -271,6 +426,24 @@ describe('selection long-press drag-out', () => {
     if (copied) expect(copyDrag).toHaveBeenCalledExactlyOnceWith('stage-1');
     else expect(copyDrag).not.toHaveBeenCalled();
     expect(mount.querySelector('output')?.textContent).toBe(status);
+  });
+
+  it('stages the pen PNG on release if staging before preview failed', async () => {
+    vi.useFakeTimers();
+    vi.mocked(isTauri).mockReturnValue(true);
+    stageNative.mockResolvedValueOnce(null);
+    dropCrossWindow.mockResolvedValue(true);
+    const canvas = await render();
+    const interior = mount.querySelector<SVGPolygonElement>('.ink-selection-interior')!;
+    Object.assign(interior, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+    act(() => pointer(interior, 'pointerdown', 15, 15, 'pen'));
+    await act(async () => { vi.advanceTimersByTime(380); await Promise.resolve(); await Promise.resolve(); });
+
+    await act(async () => pointer(canvas, 'pointerup', 40, 45, 'pen'));
+
+    expect(beginPointer).toHaveBeenCalledWith(expect.objectContaining({ stagedId: undefined }));
+    expect(stageNative).toHaveBeenCalledTimes(2);
+    expect(dropCrossWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stagedId: 'stage-1' }));
   });
 
   it('ends a pen preview on Escape without routing a drop', async () => {

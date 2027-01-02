@@ -54,10 +54,9 @@ describe('v2 compatibility and platform parity', () => {
 			const live = new LiveInkLayer();
 			const camera = { x: 0, y: 0, zoom: 1 };
 			live.paint(fakeCanvas, { ...v2Stroke, points: v2Stroke.points.slice(0, 10) }, [], camera, 1, false, 1, false, false);
-			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, false, false);
 			drawnPaths.length = 0;
 			fillRules.length = 0;
-			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, true, false);
+			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, false, false);
 			expect(drawnPaths).toHaveLength(1);
 			expect(fillRules).toEqual(['nonzero']);
 			const liveOutline = drawnPaths[0].subpaths;
@@ -74,6 +73,8 @@ describe('v2 compatibility and platform parity', () => {
 				}
 			}
 			expect(maxDiff).toBeLessThanOrEqual(1e-6);
+			live.paint(fakeCanvas, v2Stroke, [], camera, 1, false, 1, true, false);
+			expect(drawnPaths).toHaveLength(1);
 		} finally {
 			(globalThis as unknown as { Path2D: typeof RecordingPath }).Path2D = previousPath2D as unknown as typeof RecordingPath;
 		}

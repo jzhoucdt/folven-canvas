@@ -5,6 +5,7 @@ import { computePointsBBox } from '../engine/spatialIndex';
 import { computeShapeBBox } from '../engine/shapeSnap';
 import { isClosedShape, shapeCornerRadius, shapeFrame, shapeStrokePaths, shapeStrokePoints } from '../engine/shapeStroke';
 import { normalizeDocRefCard } from '../store/docRefCards';
+import { nextEntityUpdatedAt } from '../store/entityTimestamps';
 import { normalizePageFrame } from '../store/pageFrames';
 import type { BBox, BrushPreset, CanvasPageFrame, InkSelection, ShapeStrokeData, SnappedShape, Stroke } from '../types/ink';
 
@@ -272,24 +273,25 @@ export function transformSelection(selection: InkSelection, m: Matrix, { scaleSt
         rulerSnap: stroke.rulerSnap && { start: applyMatrix(stroke.rulerSnap.start, m), end: applyMatrix(stroke.rulerSnap.end, m) },
         brush: scaleStrokeWidth ? { ...stroke.brush, size: Math.max(.25, stroke.brush.size * widthScale) } : stroke.brush,
         cluster_id: preserveTranscription ? stroke.cluster_id : null,
-        transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: now };
+        transcription: preserveTranscription ? stroke.transcription : undefined, dirty: true, updatedAt: nextEntityUpdatedAt(stroke, now) };
       return { ...next, bbox: strokeBounds(next) };
     }),
-    notes: selection.notes.map((note) => ({ ...object(note), updatedAt: now })),
-    clips: selection.clips.map(object),
+    notes: selection.notes.map((note) => ({ ...object(note), updatedAt: nextEntityUpdatedAt(note, now) })),
+    clips: selection.clips.map((clip) => ({ ...object(clip), updatedAt: nextEntityUpdatedAt(clip, now) })),
     ...(selection.docRefs && { docRefs: selection.docRefs.map((card) => {
       const { x, y, width, height, rotation } = object(card);
-      return normalizeDocRefCard({ ...card, x, y, width, height, rotation, updatedAt: now });
+      return normalizeDocRefCard({ ...card, x, y, width, height, rotation, updatedAt: nextEntityUpdatedAt(card, now) });
     }) }),
     pageFrames: selection.pageFrames.map((frame) => {
-      if (m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1) return normalizePageFrame({ ...frame, ...applyMatrix(frame, m) });
+      const updatedAt = nextEntityUpdatedAt(frame, now);
+      if (m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1) return normalizePageFrame({ ...frame, ...applyMatrix(frame, m), updatedAt });
       const { x, y, width, height, rotation = 0, skew = 0 } = object<Positioned>({ ...frame, width: frame.w, height: frame.h });
       // Keep the center of the transformed page when an anisotropic scale produces shear.
       const shift = Math.tan(skew) * height / 2;
       return normalizePageFrame({ ...frame, x: x + Math.cos(rotation) * shift, y: y + Math.sin(rotation) * shift,
-        w: width, h: height, rotation });
+        w: width, h: height, rotation, updatedAt });
     }),
-    images: selection.images.map(object),
+    images: selection.images.map((image) => ({ ...object(image), updatedAt: nextEntityUpdatedAt(image, now) })),
   };
 }
 

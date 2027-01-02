@@ -11,7 +11,8 @@ import { runtimeAdapter } from '../../runtime/adapter';
 import { flushLibrary, newDocument } from '../../store/library';
 import { useTransferStore, type TransferItem } from '../../store/transferStore';
 import { useInkStore } from '../../store/useInkStore';
-import { createSyncOperation } from '../../sync/syncClient';
+import { useCloudAccessNotice } from '../../sync/cloudAccessNotice';
+import { createSyncOperation, SyncHttpError, type SyncProgress } from '../../sync/syncClient';
 import * as workspaceSync from '../../sync/workspaceSync';
 import { LibraryView } from '../LibraryView';
 import { SettingsModal } from '../SettingsModal';
@@ -61,6 +62,7 @@ describe('Wave 4B transfer UI', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: true }));
     useInkStore.setState(useInkStore.getInitialState(), true);
     useTransferStore.getState().resetTransferStore();
+    useCloudAccessNotice.getState().dismiss();
     await inkDb.open();
     mount = document.body.appendChild(document.createElement('div'));
     root = createRoot(mount);
@@ -295,6 +297,104 @@ describe('Wave 4B transfer UI', () => {
     expect(onSync).toHaveBeenCalledOnce();
   });
 
+  it('shows queued feedback when manual sync is requested during an active sync', async () => {
+    const onSync = vi.fn(() => new Promise<void>(() => undefined));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(onSync).toHaveBeenCalledOnce();
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    expect(queue()?.querySelector('.transfer-manual-feedback-queued .transfer-sync-spin')).toBeTruthy();
+  });
+
+  it('pauses the isolated sync ring while the window is unfocused or hidden', async () => {
+    let visibility: DocumentVisibilityState = 'visible';
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill syncStatus="正在同步 · 推送" />);
+
+    const layer = pill().nextElementSibling;
+    const ring = layer?.querySelector<SVGSVGElement>('.transfer-pill-ring');
+    expect(layer?.classList.contains('transfer-pill-ring-layer')).toBe(true);
+    expect(pill().querySelector('.transfer-pill-ring')).toBeNull();
+    expect(pill().querySelector('.lg-refract-backdrop')).not.toBeNull();
+    expect(ring?.style.animationPlayState).toBe('paused');
+    await act(() => window.dispatchEvent(new Event('focus')));
+    expect(ring?.style.animationPlayState).toBe('running');
+    await act(() => window.dispatchEvent(new Event('blur')));
+    expect(ring?.style.animationPlayState).toBe('paused');
+
+    visibility = 'hidden';
+    await act(() => { document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); });
+    expect(ring?.style.animationPlayState).toBe('paused');
+    visibility = 'visible';
+    await act(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect(ring?.style.animationPlayState).toBe('running');
+  });
+
+  it('keeps the accessible name and progress announcement stable as elapsed time updates', async () => {
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    const stage = {
+      stage: 'pull', stageLabel: '拉取', page: 1, pageOps: 3, retries: 0, conflictBlocked: false, aborted: false,
+    } as const;
+    await render(<TransferStatusPill syncProgress={{ ...stage, elapsedSeconds: 1 }} />);
+    await act(() => pill().click());
+    const announcement = queue()?.querySelector('.transfer-queue-sync-progress [role="status"]');
+    const name = pill().getAttribute('aria-label');
+    expect(announcement?.textContent).toContain('第 1 页 · 3 条');
+    const announcementText = announcement?.textContent;
+
+    await render(<TransferStatusPill syncProgress={{ ...stage, elapsedSeconds: 2 }} />);
+    expect(pill().getAttribute('aria-label')).toBe(name);
+    expect(announcement?.textContent).toBe(announcementText);
+    expect(queue()?.textContent).toContain('已耗时 2 秒');
+  });
+
+  it.each([
+    [{ repairedBlobs: 0 }, '已同步 · 云端已是最新'],
+    [{ repairedBlobs: 3 }, '已同步 · 补传 3 个文件'],
+  ])('shows the completed manual sync result %s and clears it after four seconds', async (result, expected) => {
+    vi.useFakeTimers();
+    let finish!: (value: typeof result) => void;
+    const onSync = vi.fn(() => new Promise<typeof result>((resolve) => { finish = resolve; }));
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('正在检查云端同步…');
+    expect(queue()?.querySelector('.transfer-manual-feedback-checking .transfer-sync-spin')).toBeTruthy();
+    await act(async () => { finish(result); await Promise.resolve(); });
+    expect(queue()?.textContent).toContain(expected);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(queue()?.textContent).not.toContain(expected);
+  });
+
+  it('shows returned sync errors as inline alerts', async () => {
+    const onSync = vi.fn().mockResolvedValue('服务器连接失败');
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    await act(async () => { await Promise.resolve(); });
+    expect(queue()?.querySelector('[role="alert"]')?.textContent).toContain('服务器连接失败');
+    expect(queue()?.querySelector('.transfer-manual-feedback-error')).toBeTruthy();
+  });
+
+  it('completes standalone prop driven feedback when syncStatus leaves the in-flight state', async () => {
+    const onSync = vi.fn();
+    await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
+    await render(<TransferStatusPill onSync={onSync} syncStatus="正在同步 · 推送" />);
+    await act(() => pill().click());
+    await act(() => button('立即同步', queue()!).click());
+    expect(queue()?.textContent).toContain('已排队，当前完成后立即同步');
+    await render(<TransferStatusPill onSync={onSync} syncStatus="上次同步" syncProgress={{
+      stage: 'done', stageLabel: '完成', retries: 0, conflictBlocked: false, aborted: false,
+    }} />);
+    expect(queue()?.textContent).toContain('已同步 · 云端已是最新');
+  });
+
   it('shows sync stage progress and structured failure details in the status popover', async () => {
     await act(() => useInkStore.setState({ workspaceSettings: { ...useInkStore.getState().workspaceSettings, syncEnabled: true } }));
     await render(<TransferStatusPill syncStatus="正在同步 · 推送 3/12 批 · 214/880 条 · 已耗时 42 秒"
@@ -473,5 +573,124 @@ describe('Wave 4B transfer UI', () => {
 
     await act(() => root.render(null));
     expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { name: 'pending local operations' },
+    { name: 'remote pull', event: { stage: 'pull', pageOps: 1 } },
+    { name: 'remote apply', event: { stage: 'apply', pageOps: 1 } },
+    { name: 'push', event: { stage: 'push', opsTotal: 1 } },
+    { name: 'workspace download', event: { stage: 'workspace' } },
+  ] satisfies { name: string; event?: SyncProgress }[])('shows automatic sync during $name', async ({ event }) => {
+    let finish!: () => void;
+    const suspended = new Promise<void>((resolve) => { finish = resolve; });
+    const operation = event ? undefined : createSyncOperation('strokes', 'book', 'stroke', { id: 'stroke' }, 100);
+    if (operation) await inkDb.syncOps.put(operation);
+    let report: ((progress: SyncProgress) => void) | undefined;
+    const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockImplementation(async (_config, _refresh, options) => {
+      report = options?.onProgress;
+      await suspended;
+      if (operation) await inkDb.syncOps.delete(operation.opId);
+      return { cursor: 0, changed: false };
+    });
+    const interval = vi.spyOn(window, 'setInterval');
+    await render(<App />);
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    try {
+      await act(async () => { await vi.waitFor(() => expect(syncWorkspace).toHaveBeenCalledOnce()); });
+      if (event) {
+        expect(pill().dataset.transferState).toBe('idle');
+        expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(false);
+        await act(() => report?.(event));
+      }
+      expect(pill().dataset.transferState).toBe('syncing');
+      expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(true);
+    } finally {
+      await act(async () => {
+        finish();
+        await vi.waitFor(() => expect(useTransferStore.getState().lastSyncedAt).not.toBeNull());
+      });
+    }
+  });
+
+  it('acknowledges automatic changes reported only in the final result', async () => {
+    vi.spyOn(workspaceSync, 'syncWorkspace').mockResolvedValue({ cursor: 1, changed: true });
+    const markSynced = vi.spyOn(useTransferStore.getState(), 'markSynced');
+    const interval = vi.spyOn(window, 'setInterval');
+    await render(<App />);
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    await act(async () => { await vi.waitFor(() => expect(markSynced).toHaveBeenCalledWith(expect.any(Number), true)); });
+    expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(true);
+    expect(pill().dataset.transferState).toBe('synced');
+  });
+
+  it('surfaces a cloud access failure from a silent poll without starting the sync clock', async () => {
+    vi.spyOn(workspaceSync, 'syncWorkspace').mockRejectedValue(new SyncHttpError(402, '订阅受限'));
+    const interval = vi.spyOn(window, 'setInterval');
+    await render(<App />);
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    await act(async () => {
+      await vi.waitFor(() => expect(useCloudAccessNotice.getState().notice).toMatchObject({ status: 402 }));
+    });
+    expect(pill().dataset.transferState).toBe('error');
+    expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(false);
+  });
+
+  it('forces blob reconciliation for manual sync and resync even when background sync is running', async () => {
+    let releaseBackground!: () => void;
+    const background = new Promise<void>((resolve) => { releaseBackground = resolve; });
+    let releaseManual!: () => void;
+    const manual = new Promise<void>((resolve) => { releaseManual = resolve; });
+    const result = { cursor: 0, changed: false };
+    const syncWorkspace = vi.spyOn(workspaceSync, 'syncWorkspace').mockResolvedValue(result)
+      .mockImplementationOnce(async (_config, _refresh, options) => {
+        options?.onProgress?.({ stage: 'flush' });
+        options?.onProgress?.({ stage: 'pull', pageOps: 0 });
+        options?.onProgress?.({ stage: 'apply', pageOps: 0 });
+        options?.onProgress?.({ stage: 'push', opsTotal: 0 });
+        options?.onProgress?.({ stage: 'snapshot' });
+        await background;
+        return result;
+      })
+      .mockImplementationOnce(async () => { await manual; return result; });
+    const markSynced = vi.spyOn(useTransferStore.getState(), 'markSynced');
+    const interval = vi.spyOn(window, 'setInterval');
+
+    await act(() => root.render(<App />));
+    await act(async () => { await vi.waitFor(() => expect(useInkStore.getState().libraryReady).toBe(true)); });
+    await act(() => useInkStore.getState().setWorkspaceSettings({ serverUrl: '/sync', syncEnabled: true }));
+    try {
+      await act(async () => { await vi.waitFor(() => expect(syncWorkspace).toHaveBeenCalledOnce()); });
+      expect(syncWorkspace.mock.calls[0][2]).toMatchObject({ forceBlobReconcile: false });
+      expect(pill().dataset.transferState).toBe('idle');
+      expect(pill().parentElement?.querySelector('.transfer-pill-ring')).toBeNull();
+      expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(false);
+
+      await act(() => pill().click());
+      await act(() => button('立即同步', queue()!).click());
+      expect(syncWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      releaseBackground();
+    }
+    try {
+      await act(async () => { await vi.waitFor(() => expect(syncWorkspace).toHaveBeenCalledTimes(2)); });
+      expect(markSynced).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false);
+      expect(useTransferStore.getState().justSyncedUntil).toBeNull();
+      expect(pill().dataset.transferState).toBe('syncing');
+      expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(true);
+    } finally {
+      releaseManual();
+    }
+    await act(async () => { await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(2)); });
+    expect(syncWorkspace.mock.calls[1][2]).toMatchObject({ forceBlobReconcile: true });
+
+    await act(async () => {
+      button('重同步', queue()!).click();
+      await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(3));
+    });
+    expect(syncWorkspace.mock.calls[2][2]).toMatchObject({ forceBlobReconcile: true });
   });
 });

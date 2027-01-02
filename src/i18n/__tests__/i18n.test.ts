@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SyncHttpError } from '../../sync/syncErrors';
 import { enUS } from '../en-US';
 import {
   applyLaunchLanguageHint,
@@ -195,6 +196,53 @@ describe('startLanguageSync timestamp conflict resolution', () => {
       }, expect.any(AbortSignal));
     } finally {
       stop();
+    }
+  });
+
+  it.each([400, 422])('pauses language synchronization after PATCH returns %s until an edit or new connection', async (status) => {
+    vi.useFakeTimers();
+    useI18nStore.getState().setLanguage('en-US');
+    const oldServer = {
+      getPreferences: vi.fn().mockResolvedValue({}),
+      patchPreferences: vi.fn().mockRejectedValue(new SyncHttpError(status)),
+    };
+    const scope = 'acct-4';
+    const stop = startLanguageSync(oldServer, scope);
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(oldServer.patchPreferences).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(oldServer.getPreferences).toHaveBeenCalledTimes(1);
+      expect(oldServer.patchPreferences).toHaveBeenCalledTimes(1);
+
+      useI18nStore.getState().setLanguage('zh-CN');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(oldServer.patchPreferences).toHaveBeenCalledTimes(2);
+      expect(oldServer.patchPreferences).toHaveBeenLastCalledWith(
+        expect.objectContaining({ language: 'zh-CN' }), expect.any(AbortSignal),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+    }
+
+    const nextServer = {
+      getPreferences: vi.fn().mockResolvedValue({}),
+      patchPreferences: vi.fn().mockResolvedValue({}),
+    };
+    const stopNext = startLanguageSync(nextServer, scope);
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(nextServer.patchPreferences).toHaveBeenCalledTimes(1);
+      expect(nextServer.patchPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({ language: 'zh-CN' }), expect.any(AbortSignal),
+      );
+    } finally {
+      stopNext();
     }
   });
 });
